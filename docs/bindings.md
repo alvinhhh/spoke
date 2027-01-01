@@ -68,7 +68,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | discard | accountId, draftId, expectedRevision?:Long | null |
 | queue | draft:Draft, sender:String, expectedRevision?:Long, acknowledgeMissing?:Bool, undoSeconds?:Int | Outbox item. Pass the From address shown at confirmation. A missing or changed address blocks delivery. Only simulations accept an omitted address. |
 | queueAndDone | Same fields as queue, for a bound reply | Outbox item. After submission, archive only the Inbox messages captured at queue time. Cancellation leaves them in place. |
-| readerImages | accountId, action, action-specific fields | [Incoming images](#incoming-images). Pass the message and layout version for a load or sender exception. |
+| readerImages | accountId, action, action-specific fields | [Incoming images](#incoming-images) and formatting. Pass the message and layout version for image requests and sender image permissions. |
 | openActivity | accountId?, statusOnly?:Bool, refresh?:Bool | [Recent outgoing image loads](tracking.md#recent-activity). Use at most one flag. |
 | outbox | accountId? | Outbox item[] |
 | cancelSend | accountId, draftId, ticket?:String, expectedRevision?:Long | Recover the queued draft before pickup. |
@@ -92,7 +92,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | checkReplies | accountId and exactly one of token:String or appPassword:String (incoming only) | Read incoming mail using the mailbox’s own provider. Uses the background page and time limits, with no submission, draft upload or remote mailbox edits. The response has the same shape as sync. Never fall back to sync if this operation fails. |
 | backgroundSync | accountId, token:String | Same response as sync. Call once per mailbox per background wake. Checks the inbox before resuming other folders, using up to eight pages and a 20-second HTTP budget. Commits each completed page separately. A write interrupted after dispatch can require reconciliation. |
 | remoteSearch | accountId, token:String, query:String | {more:Bool,changed:Int,incomplete:Bool,limited?:Bool}. Relist even if changed is zero. |
-| loadMessage | accountId, threadId, messageId, messageRevision and exactly one of token:String or appPassword:String (incoming only) | {more:false,changed:Int}. Refresh the selected thread and search results on success. |
+| loadMessage | accountId, threadId, messageId, messageRevision and exactly one of token:String or appPassword:String (incoming only) | {more:false,changed:Int,readerImageVersion?:String}. Refresh the selected thread and search results on success. |
 | chatgpt | accountId, action, action-specific fields | [ChatGPT sign-in, models and usage](chatgpt-api.md), desktop only |
 | handoff | action, action-specific fields | [Claude Code connector](handoff-api.md), desktop only |
 | getAI | accountId | Mailbox settings with route and pre-draft preferences |
@@ -141,22 +141,28 @@ Keep the shared password or both separate passwords in one protected native cred
 
 ## Incoming images
 
+A thread message may contain `readerHtml`, a bounded fragment of supported text, structure and styling. Rebuild it without sender scripts, forms, navigation or external resource access. The `body` is always the plain text fallback. A `spoke-image://local/N` reference names a picture by index. A `data-spoke-link` value identifies a slot in `formattedLinks`, an optional array of `{slot,host,url}`. Slots may have gaps. Offer only validated destinations for review and recheck the current message and content version before acting.
+
 A thread message may include `pictures: {version, sender?, items}`. Each item has a UTF-16 `offset`, `alt` and `remote` flag. Keep the original zero-based index when hiding quoted content. The layout contains neither URLs nor file bytes. The same index on another message or after a refresh can refer to a different image.
 
 Use `readerImages` with the receiving account. Run it off the UI thread.
 
 | Action | Additional fields | Result |
 |---|---|---|
-| `status` | — | `{always,senders}` for settings |
+| `status` | — | `{always,senders,formatted,formattedSenders?}` for settings |
 | `policy` | `messageId, version` | `{allowed,onceOnly}` for this message |
 | `load` | `messageId, version, index, once?` | `{data}` containing a base64 image, up to 4 MiB decoded |
 | `setMailbox` | `always` | Updated settings |
-| `allowSender` | `messageId, version` | Replaces that address's allowed sites with the sites in this message. Returns updated settings. |
+| `setFormatted` | `formatted` | Updated settings |
+| `setFormattedSender` | `sender, allowed` | Add or remove one address for formatted mail. Image permissions are independent. |
+| `allowSender` | `messageId, version` | Adds this message’s image sites to those already allowed for the sender. Returns updated settings. |
 | `removeSender` | `sender` | Updated settings |
 
-Display embedded files locally. For remote items, query `policy` only for an open message. Load automatically only if `allowed` is true and `onceOnly` is false. A sender exception checks the From address and the HTTPS origins. Only a user choosing **Load images once** can set `once: true`. Drop this choice on leaving the message. Never offer to save an exception for Junk or Trash.
+Both switches default to on when unset. Preserve stored choices. With formatting off, the engine omits the fragment and supplies `formatSender` if a sender exception is available. Display embedded files locally. For remote items, query `policy` only for a message the user opened and can see. Load automatically only if `allowed` is true and `onceOnly` is false. A sender exception checks the From address and the HTTPS origins. Only a user choosing **Load images once** can set `once: true`. Drop this choice on leaving the message. Never offer to save an image exception for Junk or Trash.
 
 Limit decoded dimensions and memory before display. Discard images after a selection or version change. If `imagesScanned` is missing or false and the message has image counts or supported files, the reader may offer to refresh it with `loadMessage`. Use the new layout after the refresh.
+
+For an older copy with `needsHtmlRefresh`, the visible reader may request the original once per explicit visit. If only `canRequestHtml` is set, offer a manual check in the message details. The older copy lacks enough information to tell whether the original was formatted. If `htmlRefreshIssue` is present (`notFound`, `tooLarge` or `unavailable`), offer a manual retry and keep showing the saved text. Allow automatic image loading after the refresh only for the same open request, account, conversation and message, with a matching returned `readerImageVersion` and a fresh policy check.
 
 ## Online search and message details
 

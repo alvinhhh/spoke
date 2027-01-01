@@ -119,6 +119,10 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val composeVersion: String? = null,
     val contentVersion: String? = null,
     private val sentWith: String? = null, val autoSubmitted: Boolean? = null,
+    val readerHtml: String? = null, val needsHtmlRefresh: Boolean = false,
+    val formattedLinks: List<FormattedLink> = emptyList(),
+    val htmlRefreshIssue: String? = null, val formatSender: String? = null,
+    val canRequestHtml: Boolean = false,
 ) {
     override fun toString() = "Message(<redacted>)"
     /** Only the app reported by this message's own headers. Unknown values have no display name. */
@@ -139,6 +143,19 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
         attachmentInfo.size == attachments.size && it.bytes >= 0 && it.version.isNotBlank()
     }
 }
+
+/** Flags and provider revisions can change without replacing the text, image layout or sender. */
+internal data class ReaderContent(
+    val accountId: String, val threadId: String, val id: String, val at: Long, val folder: String,
+    val internetId: String, val from: String, val version: String?, val body: String, val html: String?,
+    val pictures: ReaderPictures?, val partial: Boolean,
+) {
+    override fun toString() = "ReaderContent(<redacted>)"
+}
+
+internal fun Message.readerContent() = ReaderContent(accountId, threadId, id, at, folder, internetId, from,
+    contentVersion, body, readerHtml, pictures, "spoke:body-unavailable" in labels)
+
 /** The message a reply or forward was written for. The engine refuses it once another is the newest. */
 @Serializable internal data class ComposeSource(val id: String, val version: String? = null)
 @Serializable data class Draft(
@@ -234,6 +251,8 @@ enum class Group(val title: String) {
     val more: Boolean, val changed: Int, val incomplete: Boolean = false, val limited: Boolean = false,
     /** Epoch seconds when the local read budget refills. Delivery can continue. */
     val resumeAt: Long? = null,
+    /** Only loadMessage can identify the picture layout it just stored. */
+    val readerImageVersion: String? = null,
 )
 /** [failed] counts changes the provider refused. [retryAfter] is when the provider accepts requests again. */
 @Serializable data class Status(

@@ -1,7 +1,7 @@
 namespace Spoke.Desktop;
 
 // Parts belong to one read result, never to another revision or visit.
-internal sealed record ReaderBody(Message Message, (string Text, int Style, int? LinkIndex)[] Parts, bool CanReview)
+internal sealed record ReaderBody(Message Message, (string Text, int Style, int? LinkIndex)[] Parts, bool CanReview, FormattedBody? Formatted)
 {
     internal static IEnumerable<(string Text, int Style, int? LinkIndex)> PartsFor(
         Message message, bool allowLinks, ReaderBody? prepared, out bool canReview)
@@ -33,12 +33,12 @@ internal sealed record ReaderMessages(Message[] Items, int Newest, ReaderBody?[]
         {
             ct.ThrowIfCancellationRequested();
             var message = messages[i];
-            if ((message.BodyRuns is not { Length: > 0 } && message.WebLinks.Count == 0) || reuse(message)) continue;
+            if ((message.BodyRuns is not { Length: > 0 } && message.WebLinks.Count == 0 && message.ReaderHtml == null) || reuse(message)) continue;
             ct.ThrowIfCancellationRequested();
             var parts = MessageLinks.ReaderParts(message, true, out bool canReview).ToArray();
             ct.ThrowIfCancellationRequested();
             if (bodies.Length == 0) bodies = new ReaderBody?[messages.Length - newest];
-            bodies[i - newest] = new(message, parts, canReview);
+            bodies[i - newest] = new(message, parts, canReview, FormattedBody.Read(message));
         }
         return new(messages, newest, bodies);
     }

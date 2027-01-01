@@ -175,6 +175,11 @@ struct MessageLink: Codable, Equatable, Sendable {
     var repeats: [Int]? = nil
 }
 
+struct FormattedLink: Codable, Equatable, Sendable {
+    let slot: Int
+    let host, url: String
+}
+
 struct AttachmentPreview: Decodable, Sendable, CustomStringConvertible {
     let text: String
     var description: String { "AttachmentPreview(<redacted>)" }
@@ -268,13 +273,23 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     }
 
     var bodyRuns: [BodyRun]? = nil
+    var readerHtml: String? = nil
+    var needsHtmlRefresh: Bool? = nil
+    var canRequestHtml: Bool? = nil
+    var canLoadFormatting: Bool {
+        (needsHtmlRefresh == true || canRequestHtml == true) && !isUnsent &&
+            !id.hasPrefix("smtp-copy:") && !labels.contains("spoke:body-unavailable") && formatSender == nil
+    }
+    var htmlRefreshIssue: String? = nil
+    var formatSender: String? = nil
     var webLinks: [MessageLink]? = nil
+    var formattedLinks: [FormattedLink]? = nil
     var remoteImages: Int? = nil
     var suspectedTrackers: Int? = nil
     var pictures: PictureLayout? = nil
     var imagesScanned: Bool? = nil
     var needsImageRefresh: Bool {
-        guard pictures == nil, imagesScanned != true, folder != "drafts" else { return false }
+        guard pictures == nil, imagesScanned != true, folder != "drafts", !id.hasPrefix("smtp-copy:") else { return false }
         return (remoteImages ?? 0) > (suspectedTrackers ?? 0) || attachments.contains {
             let mime = $0.mime.prefix { $0 != ";" }.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return ["image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"].contains(mime)
@@ -302,10 +317,14 @@ struct MessageLoad: Equatable, Sendable {
     let account: MailAccount
     let key: MailKey
     let messageId, revision: String
+    let contentVersion: String?
+    let refreshFormatting: Bool
+    let automaticFormatting: Bool
+    let formattingIssue: String?
 
     init?(_ message: MailMessage, account: MailAccount) {
         guard !account.sample, message.accountId == account.id, message.folder != "drafts",
-              message.labels.contains("spoke:body-unavailable") || message.needsImageRefresh,
+              message.labels.contains("spoke:body-unavailable") || message.needsImageRefresh || message.canLoadFormatting,
               [account.id, message.threadId, message.id].allSatisfy({
                   !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
               }),
@@ -315,6 +334,21 @@ struct MessageLoad: Equatable, Sendable {
         key = MailKey(accountId: account.id, threadId: message.threadId)
         messageId = message.id
         revision = message.revision
+        contentVersion = message.contentVersion
+        refreshFormatting = message.canLoadFormatting
+        automaticFormatting = refreshFormatting && message.needsHtmlRefresh == true
+        switch message.htmlRefreshIssue {
+        case nil: formattingIssue = nil
+        case "notFound": formattingIssue = "The original message is no longer on the server."
+        case "tooLarge": formattingIssue = "The original message is too large to load."
+        default: formattingIssue = "The original message is unavailable."
+        }
+    }
+
+    func loadedImageVersion(_ result: ProviderResult, in message: MailMessage) -> Bool {
+        guard result.changed > 0, let version = result.readerImageVersion, !version.isEmpty else { return false }
+        return message.accountId == key.accountId && message.threadId == key.threadId && message.id == messageId
+            && message.pictures?.version == version && !message.labels.contains("spoke:body-unavailable")
     }
 
     static func failure(_ error: Error) -> String {
@@ -664,6 +698,7 @@ struct ProviderResult: Decodable, Sendable {
     var resumeAt: Int64?
     /// Cached messages may be verified without changing any thread.
     var checked: Int?
+    var readerImageVersion: String?
 }
 
 /// When to read a mailbox again after a provider limit or a spent read budget.

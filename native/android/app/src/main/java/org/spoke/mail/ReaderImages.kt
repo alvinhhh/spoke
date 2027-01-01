@@ -27,8 +27,18 @@ import kotlinx.serialization.Serializable
 
 @Serializable internal class ImageData(val data: String)
 
-/** For display in settings only. [ImagePolicy] decides what one message may load. */
-@Serializable internal class ImageSettings(val always: Boolean, val senders: List<String>)
+/** Display choices never grant permission for remote images. Only [ImagePolicy] can do that. */
+@Serializable internal class ImageSettings(
+    val always: Boolean, val senders: List<String>, val formatted: Boolean = true,
+    val formattedSenders: List<String> = emptyList(),
+) {
+    fun formats(message: Message): Boolean {
+        if (formatted) return true
+        val entry = recipients(message.from).singleOrNull()?.takeIf(::validRecipient) ?: return false
+        val address = entry.substringAfter('<').removeSuffix(">").trim()
+        return formattedSenders.any { it.equals(address, ignoreCase = true) }
+    }
+}
 
 /** [onceOnly] marks Spam and Trash, where nothing loads unasked and no choice can be saved. */
 @Serializable internal class ImagePolicy(val allowed: Boolean, val onceOnly: Boolean) {
@@ -36,6 +46,24 @@ import kotlinx.serialization.Serializable
 }
 
 private val rasterTypes = setOf("image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp")
+
+internal fun Message.wantsReaderHtml() = (needsHtmlRefresh || canRequestHtml) && readerHtml == null &&
+    formatSender == null && !isUnsent && !id.startsWith("smtp-copy:") && "spoke:body-unavailable" !in labels
+
+// Short cached letters can be requested explicitly without downloading every plain message on upgrade.
+internal fun Message.autoRefreshHtml() = needsHtmlRefresh && wantsReaderHtml() && htmlRefreshIssue == null &&
+    !folder.equals("spam", true) && !folder.equals("junk", true) && !folder.equals("trash", true)
+
+internal fun Message.formattingProblem(): String? = if (!wantsReaderHtml()) null else when (htmlRefreshIssue) {
+    null -> null
+    "notFound" -> "The server couldn’t find this message."
+    "tooLarge" -> "This message is too large to refresh."
+    else -> "Formatting is unavailable for this message."
+}
+
+internal fun Message.formattingOffer() = formatSender?.takeIf {
+    readerHtml == null && !isUnsent && "spoke:body-unavailable" !in labels && validAddress(it)
+}
 
 internal fun Message.needsImageRefresh() = !imagesScanned && pictures == null &&
     (remoteImages > suspectedTrackers || attachments.any { it.mime.substringBefore(';').trim().lowercase() in rasterTypes })
@@ -88,16 +116,18 @@ internal class ImagePreferences(
         private set
     var failed by mutableStateOf(false)
         private set
+    var imageChangeFailed by mutableStateOf(false)
+        private set
 
     private val policies = mutableStateMapOf<Triple<String, String, String>, Pair<Int, ImagePolicy>>()
-    /** Counts saved choices. Each one can change the policy of every message in this visit. */
+    /** Only a remote image choice can change the policy of every message in this visit. */
     var changes by mutableIntStateOf(0)
         private set
     private fun Message.policyKey() = pictures?.let { Triple(id, it.version, folder) }
     fun arrivedLater(message: Message) = visit != null && !visit.openedWith(message)
 
     fun policy(message: Message): ImagePolicy? {
-        if (message.accountId != owner.id || revoking) return null
+        if (message.accountId != owner.id || revoking || arrivedLater(message)) return null
         val (version, policy) = policies[message.policyKey() ?: return null] ?: return null
         return policy.takeIf { version == revocation }
     }
@@ -111,15 +141,16 @@ internal class ImagePreferences(
         val version = revocation
         val policy = try { engine.imagePolicy(message) } catch (_: MailError) { null }
         // An answer from before a saved choice is out of date. The next check replaces it.
-        if (!open() || asked != changes || version != revocation) return true
+        if (!open() || arrivedLater(message) || asked != changes || version != revocation) return true
         if (policy == null) policies.remove(key) else policies[key] = version to policy
         return policy != null
     }
 
-    private suspend fun update(saves: Boolean = true, revoke: Boolean = false, request: suspend () -> ImageSettings) {
+    private suspend fun update(changesImages: Boolean = true, revoke: Boolean = false, request: suspend () -> ImageSettings) {
         if (busy || !current() || owner.sample) return
         busy = true
         failed = false
+        if (changesImages) imageChangeFailed = false
         if (revoke) {
             revoked.pending++
             revoked.version++
@@ -128,17 +159,24 @@ internal class ImagePreferences(
             val result = request()
             if (current()) settings = result
         } catch (_: MailError) {
-            if (current()) failed = true
+            if (current()) {
+                failed = true
+                if (changesImages) imageChangeFailed = true
+            }
         } finally {
             // A failed or cancelled request may still have been saved.
             if (revoke) revoked.pending--
-            if (saves) changes++
+            if (changesImages) changes++
             busy = false
         }
     }
 
-    suspend fun status() = update(saves = false) { engine.imageSettings(owner.id) }
+    suspend fun status() = update(changesImages = false) { engine.imageSettings(owner.id) }
     suspend fun setAlways(always: Boolean) = update(revoke = !always) { engine.setMailboxImages(owner.id, always) }
+    suspend fun setFormatted(formatted: Boolean) = update(changesImages = false) { engine.setFormatted(owner.id, formatted) }
+    suspend fun setFormattedSender(sender: String, allowed: Boolean) = update(changesImages = false) {
+        engine.setFormattedSender(owner.id, sender, allowed)
+    }
     suspend fun allow(message: Message) {
         if (message.accountId == owner.id && policy(message)?.onceOnly == false) update { engine.allowImageSender(message) }
     }
@@ -146,8 +184,8 @@ internal class ImagePreferences(
 
     // Bound both the temporary base64/decode allocations and the sum of images held by composed rows.
     private val loads = Mutex()
-    private var retained = 0
-    fun release(bitmap: Bitmap) { retained -= bitmap.allocationByteCount }
+    private val retained = WeakHashMap<Bitmap, Triple<String, String, String>>()
+    fun release(bitmap: Bitmap) { retained.remove(bitmap) }
 
     suspend fun load(message: Message, index: Int, access: ImageAccess, version: Int = revocation,
                      reading: () -> Boolean): Bitmap? = loads.withLock {
@@ -166,15 +204,22 @@ internal class ImagePreferences(
             }
         } catch (_: MailError) { return null }
         if (!eligible()) return null
+        // Embedded and remote pictures can finish in a different order from the manifest.
+        // Count only published rows from this version, but charge every open message.
+        val key = message.policyKey() ?: return null
+        val remaining = pictures.items.size.coerceAtMost(64) - retained.values.count { it == key }
+        val available = readerImageBytes - retained.keys.sumOf { it.allocationByteCount }
+        val byteLimit = imageByteLimit(remaining, available)
+        if (byteLimit < 4) return null
         // Cancellation can discard the return value on dispatch back to the reader.
         // Recycle only unpublished pixels. Compose may still be drawing a released row.
         var unpublished: Bitmap? = null
         try {
-            withContext(Dispatchers.Default) { unpublished = decodePicture(data.data, pictures.items.size) }
+            withContext(Dispatchers.Default) { unpublished = decodePicture(data.data, remaining, available) }
             val bitmap = unpublished ?: return null
-            if (!eligible() || bitmap.width > 1280 || bitmap.height > 1280 ||
-                bitmap.allocationByteCount > 12 * 1024 * 1024 - retained) return null
-            retained += bitmap.allocationByteCount
+            if (!eligible() || bitmap.width > maxPictureWidth || bitmap.height > maxPictureHeight ||
+                bitmap.allocationByteCount !in 1..byteLimit) return null
+            retained[bitmap] = key
             unpublished = null
             bitmap
         } finally {
@@ -183,26 +228,43 @@ internal class ImagePreferences(
     }
 }
 
-internal fun imageSample(width: Int, height: Int, count: Int): Int? {
+private const val readerImageBytes = 12 * 1024 * 1024
+private const val maxPictureBytes = 4 * 1024 * 1024
+private const val maxPictureWidth = 1280
+private const val maxPictureHeight = 4096
+
+internal fun imageByteLimit(remaining: Int, available: Int): Int {
+    // Leave a 192 x 192 ARGB thumbnail per outstanding picture. If another message
+    // has already used that space, share what remains equally. Tiny icons return
+    // their unused allowance to the next decode.
+    val count = remaining.coerceIn(1, 64)
+    val bytes = available.coerceIn(0, readerImageBytes)
+    val reserve = minOf(192 * 192 * 4, bytes / count)
+    return minOf(maxPictureBytes, bytes - (count - 1) * reserve)
+}
+
+internal fun imageSample(width: Int, height: Int, count: Int = 1, available: Int = readerImageBytes): Int? {
     if (width !in 1..16384 || height !in 1..16384 || width * height > 32 * 1024 * 1024) return null
-    val limit = 1024 * 1024 / count.coerceIn(1, 64)
+    val limit = imageByteLimit(count, available) / 4
+    if (limit < 1) return null
     var sample = 1
     while (true) {
         val w = (width + sample - 1) / sample
         val h = (height + sample - 1) / sample
-        if (w <= 1280 && h <= 1280 && w * h <= limit) return sample
+        if (w <= maxPictureWidth && h <= maxPictureHeight && w * h <= limit) return sample
         sample *= 2
     }
 }
 
-private fun decodePicture(data: String, count: Int): Bitmap? {
+private fun decodePicture(data: String, remaining: Int, available: Int): Bitmap? {
     if (data.length !in 1..(12 * 1024 * 1024)) return null
     return try {
         val bytes = Base64.getDecoder().decode(data)
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-        options.inSampleSize = imageSample(options.outWidth, options.outHeight, count) ?: return null
+        options.inSampleSize = imageSample(options.outWidth, options.outHeight, remaining, available) ?: return null
         options.inJustDecodeBounds = false
+        options.inScaled = false
         options.inPreferredConfig = Bitmap.Config.ARGB_8888
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     } catch (_: RuntimeException) { null }

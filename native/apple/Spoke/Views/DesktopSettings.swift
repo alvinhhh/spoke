@@ -91,7 +91,7 @@ struct SettingsSearch {
                     || matches("devices pairing privacy support help notices licenses")
             case .mail:
                 return matches("mail writing signature snippets auto labels rules achievements notifications reminders alerts")
-                    || matches("remote images loading pictures senders tracking")
+                    || matches("email display html formatted email plain text remote images loading pictures senders tracking")
             case .ai:
                 return matches("ai assistant apple intelligence local templates writing style prepared replies")
                     || matches("ai local model models server ollama lm studio lmstudio llm openai anthropic compatible endpoint")
@@ -704,7 +704,7 @@ private struct MailSettings: View {
                 SettingsRow("Auto-labels…", symbol: "tag") { panel = .labels }.names(account)
                 SettingsRow("Achievements…", symbol: "trophy") { panel = .achievements }.names(account)
             }
-            SettingsGroup("Images") { ReaderImagesSettings(account: account).id(account.id) }
+            SettingsGroup("Email display") { ReaderImagesSettings(account: account).id(account.id) }
             if let alerts = model.alerts {
                 SettingsGroup("Notifications") {
                     VStack(alignment: .leading, spacing: 8) {

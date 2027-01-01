@@ -45,6 +45,8 @@ final class Workspace {
     private(set) var imageVisit: MailKey?
     private(set) var readerVisitID: UInt64 = 0
     private var openedPictures: [String: String] = [:]
+    private var openedForFormatting: [String: String] = [:]
+    @ObservationIgnored private var requestedFormatting = Set<String>()
     @ObservationIgnored private var awaitingPictures: ImageScope?
 
     struct ImageScope: Equatable {
@@ -89,10 +91,15 @@ final class Workspace {
         // body. Only the images present at the time of the open are eligible.
         awaitingPictures = messages.isEmpty ? scope : nil
         var versions: [String: String] = [:]
+        var formatting: [String: String] = [:]
         for item in messages where item.accountId == scope.key.accountId && item.threadId == scope.key.threadId {
             if let layout = item.pictures { versions[item.id] = layout.version }
+            if item.canLoadFormatting || item.formatSender != nil, let version = item.contentVersion {
+                formatting[item.id] = version
+            }
         }
         if versions != openedPictures { openedPictures = versions }
+        if formatting != openedForFormatting { openedForFormatting = formatting }
     }
     var engine: MailEngine? {
         didSet {
@@ -2076,6 +2083,7 @@ final class Workspace {
                     selectConversation(key, besideList: showsSplitReader)
                     #else
                     open(key)
+                    if selection == key, readerVisible { requestReadVisit() }
                     #endif
                     return
                 }
@@ -2217,16 +2225,45 @@ final class Workspace {
     }
 
     func messageLoad(for message: MailMessage) -> MessageLoad? {
-        guard message.labels.contains("spoke:body-unavailable") || message.needsImageRefresh,
+        guard message.labels.contains("spoke:body-unavailable") || message.needsImageRefresh || message.canLoadFormatting,
               engine != nil, editor == nil, pendingEditor == nil,
               let account = currentAccount, accountId == nil || accountId == account.id,
               let target = MessageLoad(message, account: account), selectedRow?.id == target.key else { return nil }
         return target
     }
 
+    func canRefreshFormatting(_ target: MessageLoad) -> Bool {
+        guard target.automaticFormatting, target.formattingIssue == nil, !offline, !removingAccount, !changingAddress,
+              loadingMessage == nil, readerImagesVisible, selection == target.key, imageVisit == target.key,
+              let version = target.contentVersion, openedForFormatting[target.messageId] == version,
+              !requestedFormatting.contains(target.messageId),
+              !pausedByProvider().contains(target.account.id),
+              let mail = messages.first(where: { $0.id == target.messageId }),
+              messageLoad(for: mail) == target else { return false }
+        return true
+    }
+
+    func refreshFormattingIfNeeded(_ target: MessageLoad) {
+        guard canRefreshFormatting(target) else { return }
+        loadMessage(target)
+    }
+
+    func showSenderFormatting(_ record: MailMessage, in scope: ImageScope) async {
+        guard selection == scope.key, scope == imageScope(for: scope.key), readerImagesVisible,
+              let version = record.contentVersion else { return }
+        open(scope.key)
+        await threadTask?.value
+        guard !Task.isCancelled, selection == scope.key, scope == imageScope(for: scope.key),
+              readerImagesVisible, threadFailure == nil,
+              let updated = messages.first(where: { $0.id == record.id && $0.contentVersion == version }),
+              updated.canLoadFormatting, let target = messageLoad(for: updated) else { return }
+        loadMessage(target)
+    }
+
     func loadMessage(_ target: MessageLoad) {
         guard let engine, loadingMessage == nil, !removingAccount, !changingAddress else { return }
         let visit = selectionVersion
+        let imageScope = imageScope(for: target.key)
         @MainActor func current() -> Bool {
             guard !Task.isCancelled, self.engine === engine, selectionVersion == visit, selection == target.key,
                   !departing.contains(target.key),
@@ -2234,6 +2271,7 @@ final class Workspace {
             return messageLoad(for: record) == target
         }
         guard current() else { return }
+        if target.refreshFormatting { requestedFormatting.insert(target.messageId) }
         messageLoadIssue = nil
         loadingMessage = target
         // Join the selected account's network queue after its current page.
@@ -2242,15 +2280,26 @@ final class Workspace {
             defer { loadingMessage = nil; messageTask = nil }
             guard current() else { return }
             do {
-                _ = try await access.loadMessage(target, engine: engine, isCurrent: current)
+                let result = try await access.loadMessage(target, engine: engine, isCurrent: current)
                 guard current() else { return }
                 // Another reader may already have cached it, with no new change to observe.
                 refreshVisiblePage()
                 open(target.key)
                 await threadTask?.value
+                // Only the message the reader requested inherits this visit.
+                // A new arrival in the same thread still needs its own open.
+                if !Task.isCancelled, selectionVersion == visit, imageVisit == target.key,
+                   let refreshed = messages.first(where: { $0.id == target.messageId }),
+                   target.loadedImageVersion(result, in: refreshed) {
+                    allowVisibleImages(in: imageScope, message: refreshed)
+                }
             } catch {
                 guard current(), !(error is CancellationError) else { return }
                 messageLoadIssue = (target, MessageLoad.failure(error))
+                if target.refreshFormatting, (error as? MailFailure)?.code == "unavailable" {
+                    // Read the provider's persistent reason without losing the saved text.
+                    open(target.key)
+                }
             }
         }
     }
@@ -2333,6 +2382,8 @@ final class Workspace {
         imageVisit = nil
         awaitingPictures = nil
         if !openedPictures.isEmpty { openedPictures.removeAll() }
+        if !openedForFormatting.isEmpty { openedForFormatting.removeAll() }
+        requestedFormatting.removeAll()
         readVisitGeneration = nil
         readInFilter = nil
     }
@@ -2538,14 +2589,18 @@ final class Workspace {
             ? readInFilter?.row : nil
         var advanced: MailKey?
         #if os(macOS)
+        var nextReading: ImageScope?
         if advance, !stale, folder == .inbox || folder == .unreadInbox, query.isEmpty, let anchor, let index {
             guard departing.insert(anchor).inserted else { return }
             advanced = anchor
+            let reading = showsSplitReader && readerImagesVisible && imageVisit == anchor
             readerPresented = false
             let next = rows[(index + 1)...].first { !departing.contains($0.id) }
                 ?? rows[..<index].last { !departing.contains($0.id) }
-            if let next { open(next.id) }
-            else {
+            if let next {
+                open(next.id)
+                if reading, selection == next.id { nextReading = imageScope(for: next.id) }
+            } else {
                 threadTask?.cancel()
                 selection = nil
                 messages = []
@@ -2592,6 +2647,13 @@ final class Workspace {
                 trimUndoHistory()
                 refreshCountsAfterEdit()
                 if scopeGeneration == scope {
+                    #if os(macOS)
+                    // Done advances an open split reader. A list highlight
+                    // alone must not contact the next message's image hosts.
+                    if let nextReading, let advanced, affected.contains(advanced), showsSplitReader {
+                        allowVisibleImages(in: nextReading)
+                    }
+                    #endif
                     if !marked.isDisjoint(with: keys) {
                         marked.subtract(keys)
                         if marked.isEmpty { selecting = false }

@@ -62,13 +62,15 @@ When mail headers identify a sending app or an automated message, Spoke can disp
 
 ## Remote content and read receipts
 
-Spoke displays text, limited formatting and supported images attached to the message. It does not run HTML or scripts. A sender can request a read receipt. Spoke never sends one automatically.
+Spoke displays formatted email by default. It rebuilds supported text, lists, tables, links and pictures from the message and discards sender scripts and forms. Opening older mail may download the original message again from your mail provider to restore its layout. Embedded images work offline. Spoke never sends a requested read receipt automatically.
 
-Remote images are blocked by default. **Load images once** applies to the open message. To remember the choice, allow images for the mailbox or for the sender and the sites used by this message. A new image site needs approval under a sender exception. Junk and Trash always ask first. Manage these choices in the mailbox's **Images** settings. Turning off the mailbox setting leaves individual exceptions in place.
+**Show formatted email** and **Always load remote images** are separate settings in each mailbox. Both start on. Spoke keeps existing choices. Remote images load when you open a message, including in plain text if images are enabled. Junk and Trash always ask first.
 
-Spoke filters hidden pixels and known tracker addresses, but an ordinary image can still identify a message. The image host can see the request time, your IP address and identifiers in the URL. Someone can forge a From address or use a shared image host. Leave remote images off to avoid these requests. Revoking permission stops future loads and cannot undo an earlier request.
+With formatting off, you can allow formatting for a specific sender. With automatic image loading off, choose **Load images once** or allow the sender and the image sites used in that message. A new site needs separate approval. Turning off a switch leaves saved exceptions in place. Remove them in the mailbox’s display settings.
 
-The reader lists supported HTTPS addresses written in the message text. It ignores hidden HTML destinations and makes no request for a preview. Review the complete address before choosing Open. Opening it hands the address to the operating system. The destination can identify a visit by the address itself, even when images are blocked. Copying an address puts it on the system clipboard, which may keep a history or share its contents with other apps or devices.
+Spoke filters hidden pixels and known tracker addresses, but an ordinary image can still identify a message. The image host can see the request time, your IP address and identifiers in the URL. Someone can forge a From address or use a shared image host. To prevent automatic requests, turn off **Always load remote images** and remove any remote image exceptions. Revoking permission cannot undo an earlier request.
+
+The reader lets you review supported HTTPS links in the message text and formatted email. It makes no request for a preview. Check the complete address before choosing Open. Opening it hands the address to the operating system. The destination can identify a visit by the address itself, even when images are blocked. Copying an address puts it on the system clipboard, which may keep a history or share its contents with other apps or devices.
 
 Outgoing image tracking is off by default. You can choose [Spoke’s image service](open-service.md) or another host. Enabling it for a mailbox or message adds a unique image URL. The host can see the IP address, time and software making each request. The app keeps subjects and recipient addresses on the device when matching these requests to mail. It sends the service no mailbox address or message content.
 

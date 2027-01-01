@@ -49,6 +49,8 @@ Use space to separate groups of controls. Reserve shadows for surfaces that sit 
 
 ## Reading and writing
 
+Show the sender’s formatting and ordinary graphics by default. Fit tables, headings and receipt amounts into the reading column even with large type. Keep image permissions separate from text formatting. Put exceptions in the receiving mailbox and one-time choices next to the message. Reveal blocked tracker details with the sender information.
+
 On touch screens, Done follows the assigned swipe direction. Show the action while dragging and let the reader cancel by sliding back. Keep the screen edge free for Back, provide the same action to assistive technology and leave Undo available after filing.
 
 Keep a readable line length, visible sender address and date. Tapping a source opens its original message. The composer displays the full sending address before the user edits a reply. Original opens the referenced message. If another message has arrived since, show the count beside the original. Proposals are reviewed separately, with a way back to the untouched draft.

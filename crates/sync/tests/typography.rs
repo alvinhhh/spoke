@@ -49,7 +49,7 @@ fn trimming_and_implicit_closures_preserve_exact_ranges() {
 fn only_visible_tags_add_styles_and_destinations_remain_plain_text() {
     let message = html(concat!(
         "<style>span{font-weight:bold}</style><script>bad()</script>",
-        "<span style='font-style:italic'>ok</span>",
+        "<span style='font-style:italic;background:url(https://hidden.invalid);--extra:private'>ok</span>",
         "<div hidden><b>secret</b><img src=https://pixel.invalid/id></div><br>",
         "<a href='https://example.test' onclick='bad()'><b>go</b></a>",
         "<code> 👋</code>",
@@ -66,7 +66,24 @@ fn only_visible_tags_add_styles_and_destinations_remain_plain_text() {
         wire["bodyRuns"][0],
         serde_json::json!({"start":3,"length":2,"style":1})
     );
-    for private in ["pixel.invalid", "secret", "bad()", "font-style"] {
+    // The reader can use normalized italics. Neither the canonical text nor
+    // the separate fragment should inherit arbitrary sender CSS.
+    assert!(
+        wire["readerHtml"]
+            .as_str()
+            .unwrap()
+            .starts_with(r#"<span style="font-style:italic;">ok</span>"#)
+    );
+    assert!(!message.body.contains("font-style"));
+    for private in [
+        "pixel.invalid",
+        "hidden.invalid",
+        "--extra",
+        "private",
+        "secret",
+        "bad()",
+        "onclick",
+    ] {
         assert!(!wire.to_string().contains(private));
     }
 }

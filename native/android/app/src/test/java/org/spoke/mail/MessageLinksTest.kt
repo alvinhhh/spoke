@@ -43,6 +43,131 @@ class MessageLinksTest {
         requireNotNull(action.linkInteractionListener).onClick(action)
     }
 
+    private val orderUrl = "https://$host/receipt/%2Forder?item=tea&size=2"
+    private val order = FormattedLink(23, host, orderUrl)
+    private fun receipt() = message().copy(
+        body = "Tea, 2.45  ", webLinks = emptyList(), contentVersion = "body-1",
+        readerHtml = """<a data-spoke-link="23">Track <b>order</b></a> or <a data-spoke-link="1">print</a>""" +
+            """<a data-spoke-link="23"><img src="spoke-image://local/0"></a>""",
+        pictures = ReaderPictures("picture-1", items = listOf(ReaderPicture(0, "Order", true))),
+        formattedLinks = listOf(FormattedLink(1, host, "https://$host/print"), order),
+    )
+
+    private fun Message.document() = requireNotNull(parseReaderHtml(requireNotNull(readerHtml), setOf(0)))
+
+    @Test fun sparseReceiptTextAndPictureReviewExactDestinationsMissingFromPlainText() {
+        val source = receipt()
+        val payload = Json.encodeToString(source)
+        assertTrue(payload.contains("\"formattedLinks\":["))
+        assertEquals(source, Json.decodeFromString<Message>(payload))
+        assertFalse(source.formattedLinks.toString().contains(host))
+        assertFalse(Json.encodeToString(message()).contains("formattedLinks"))
+        assertTrue(MessageLinkReview(visit, source).links.isEmpty())
+        val review = MessageLinkReview(visit, source, source.body.trimEnd().length, source.document())
+        val thread = listOf(source)
+        val bound = requireNotNull(review.receipt(Color.Blue) { review.show(visit, thread, it) })
+        val text = (bound.blocks.first() as ReaderBlock.Line).text
+        val actions = text.getLinkAnnotations(0, text.length)
+        assertEquals(listOf("Track order", "print"), actions.map { text.text.substring(it.start, it.end) })
+        assertTrue(actions.all { it.item is LinkAnnotation.Clickable })
+        assertNull(review.session)
+        actions.last().item.tap()
+        val second = requireNotNull(review.session)
+        assertEquals(1..1, second.indices)
+        assertNull(review.destination(second, 0, visit, thread))
+        assertEquals("https://$host/print", review.destination(second, 1, visit, thread)?.toString())
+        review.close()
+        val picture = requireNotNull((bound.blocks.last() as ReaderBlock.Picture).review)
+        for (tap in listOf({ actions.first().item.tap() }, picture)) {
+            tap()
+            val token = requireNotNull(review.session)
+            assertEquals(0..0, token.indices)
+            assertEquals(orderUrl, review.destination(token, 0, visit, thread)?.toString())
+            review.close()
+            assertNull(review.destination(token, 0, visit, thread))
+        }
+    }
+
+    @Test fun sameAddressInBothSourcesAndMultipleSlotsUsesOneReviewEntry() {
+        val plain = message(orderUrl)
+        val source = receipt().copy(body = plain.body, webLinks = plain.webLinks, formattedLinks = listOf(order.copy(slot = 1), order))
+        val review = MessageLinkReview(visit, source, document = source.document())
+        assertEquals(plain.webLinks, review.links)
+        val doc = requireNotNull(review.receipt(Color.Blue) { review.show(visit, listOf(source), it) })
+        val text = (doc.blocks.first() as ReaderBlock.Line).text
+        assertEquals(listOf("review-0", "review-0"), text.getLinkAnnotations(0, text.length).map { (it.item as LinkAnnotation.Clickable).tag })
+        val damaged = source.copy(webLinks = listOf(plain.webLinks.single().copy(start = 0)))
+        val separate = MessageLinkReview(visit, damaged, document = damaged.document())
+        assertEquals(listOf(order), separate.links)
+        val body = separate.annotate(AnnotatedString(damaged.body), Color.Blue) { fail() }
+        assertTrue(body.getLinkAnnotations(0, body.length).isEmpty())
+    }
+
+    @Test fun unmatchedAmbiguousAndInvalidReceiptMappingsHaveNoActionOrOverviewEntry() {
+        val original = receipt()
+        val bad = listOf(emptyList(), listOf(order, order.copy(url = "https://$host/other")),
+            listOf(order.copy(slot = 2)), listOf(order.copy(slot = 32)), List(33) { order.copy(slot = it) },
+            listOf(order.copy(host = "other.example.org")), listOf(order.copy(url = "http://$host")),
+            listOf(order.copy(url = "https://$host:443/")), listOf(order.copy(url = "https://user@$host/")),
+            listOf(order.copy(url = "https://$host/a/%2e./b")), listOf(order.copy(url = "https://$host/x%zz")),
+            listOf(order.copy(url = orderUrl.padEnd(2049, 'x')))) +
+            listOf("host.local", "test.localhost", "srv.internal", "host.onion", "127.0.0.1").map {
+                listOf(order.copy(host = it, url = "https://$it/"))
+            }
+        for (entries in bad) {
+            val source = original.copy(formattedLinks = entries)
+            val review = MessageLinkReview(visit, source, document = source.document())
+            assertTrue(review.links.isEmpty())
+            val doc = requireNotNull(review.receipt(Color.Blue) { fail() })
+            val text = (doc.blocks.first() as ReaderBlock.Line).text
+            assertEquals("Track order or print", text.text)
+            assertTrue(text.getLinkAnnotations(0, text.length).isEmpty())
+            assertNull((doc.blocks.last() as ReaderBlock.Picture).review)
+            review.show(visit, listOf(source))
+            assertNull(review.session)
+        }
+        val other = original.copy(readerHtml = """<a data-spoke-link="23">Different label</a>""")
+        assertTrue(MessageLinkReview(visit, other, document = original.document()).links.isEmpty())
+    }
+
+    @Test fun receiptReviewExpiresOnSourceVersionMappingOrVisibilityChange() {
+        val links = mutableListOf(order)
+        val source = receipt().copy(formattedLinks = links)
+        var live = source
+        var visible = true
+        val review = MessageLinkReview(visit, source, document = source.document()) { visible }
+        val bound = requireNotNull(review.receipt(Color.Blue) { review.show(visit, listOf(live), it) })
+        val text = (bound.blocks.first() as ReaderBlock.Line).text
+        val tap = text.getLinkAnnotations(0, text.length).single().item
+        val picture = requireNotNull((bound.blocks.last() as ReaderBlock.Picture).review)
+        for (changed in listOf(source.copy(readerHtml = null), source.copy(readerHtml = "<p>Order</p>"),
+            source.copy(revision = "2"), source.copy(contentVersion = "body-2"), source.copy(at = 3),
+            source.copy(pictures = source.pictures?.copy(version = "picture-2")), source.copy(folder = "outbox"),
+            source.copy(formattedLinks = emptyList()), source.copy(formattedLinks = listOf(order.copy(slot = 1))),
+            source.copy(formattedLinks = listOf(order.copy(host = "other.example.org"))),
+            source.copy(formattedLinks = listOf(order.copy(url = orderUrl + "0"))))) {
+            live = source
+            tap.tap()
+            val token = requireNotNull(review.session)
+            live = changed
+            assertNull(review.destination(token, 0, visit, listOf(live)))
+            review.close()
+            picture()
+            assertNull(review.session)
+        }
+        live = source
+        picture()
+        val token = requireNotNull(review.session)
+        visible = false
+        assertNull(review.destination(token, 0, visit, listOf(live)))
+        visible = true
+        links[0] = order.copy(url = "https://$host/changed")
+        assertNull(review.destination(token, 0, visit, listOf(live)))
+        review.close()
+        tap.tap()
+        assertNull(review.session)
+    }
+
     private fun interleaved(): Message {
         val second = "https://$host/second"
         val body = "$prefix$address 📬 $second\r\n<$address> $second\r\n\r\n> $address"

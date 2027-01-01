@@ -463,6 +463,29 @@ final class ReaderActionFlowTests: XCTestCase {
         }
     }
 
+    func testDoneContinuesAnOpenSplitReaderWithoutOpeningListPreviews() async throws {
+        try await withInbox { mail, _ in
+            mail.showsSplitReader = true
+            mail.markReadOnOpen = false
+            let preview = try XCTUnwrap(mail.selection)
+            XCTAssertNil(mail.imageVisit)
+            mail.perform(.archive, label: "Done")
+            try await settle(mail)
+            XCTAssertNotEqual(mail.selection, preview)
+            XCTAssertNil(mail.imageVisit)
+
+            let current = try XCTUnwrap(mail.selection)
+            mail.readSelection()
+            XCTAssertEqual(mail.imageVisit, current)
+            mail.perform(.archive, label: "Done")
+            try await settle(mail)
+            let next = try XCTUnwrap(mail.selection)
+            XCTAssertNotEqual(next, current)
+            XCTAssertEqual(mail.imageVisit, next)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
     func testReadingNewMailExplicitlyGrantsAnImageVisitInSplitView() async throws {
         try await withInbox { mail, _ in
             let row = try XCTUnwrap(mail.rows.first { $0.threadId == "quote" && $0.accountId == "work" })

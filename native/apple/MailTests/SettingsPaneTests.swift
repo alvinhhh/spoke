@@ -327,7 +327,7 @@ final class SettingsPaneTests: XCTestCase {
     }
 
     func testSettingsSearchFindsRemoteImagesInMail() {
-        for query in ["remote images", "load pictures", "images senders"] {
+        for query in ["remote images", "load pictures", "images senders", "html", "formatted email", "plain text"] {
             XCTAssertEqual(SettingsSearch(query, hasAccount: true).pages, [.mail], query)
         }
         XCTAssertEqual(SettingsSearch("tracking", hasAccount: true).pages, [.mail, .delivery])

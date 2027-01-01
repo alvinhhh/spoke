@@ -9,6 +9,12 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS conversation ON messages(tid,sent_at DESC,uid DESC);
 CREATE INDEX IF NOT EXISTS internet ON messages(internet_id);
 CREATE INDEX IF NOT EXISTS mail_folder ON messages(folder,uid);
+-- A missing original must not trigger a new formatting request on every open.
+CREATE TABLE IF NOT EXISTS format_failures (
+    uid TEXT PRIMARY KEY REFERENCES messages(uid) ON DELETE CASCADE ON UPDATE CASCADE,
+    revision TEXT NOT NULL, version TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK(reason IN ('notFound','tooLarge','unavailable'))
+);
 -- Resolve full-text row IDs to conversations without loading each message
 -- body. This index lives inside the same encrypted database as the mail.
 CREATE INDEX IF NOT EXISTS message_filter ON messages(rowid,tid,sent_at,has_files,unread,starred,folder);

@@ -1,0 +1,424 @@
+//! A small output language. Only fixed tags, bounded numbers, validated color
+//! literals and escaped text can reach the fragment. Image slots are filled once
+//! MIME selection has established the final order of the native images.
+use super::{Page, Tag, reorders, tiny};
+use crate::mime::escape_char;
+use std::fmt::Write;
+use url::Url;
+
+pub(super) const MAX_BYTES: usize = 512 * 1024;
+pub(super) const MAX_DEPTH: usize = 64;
+const MAX_TARGETS: usize = 32;
+const MAX_TARGET_BYTES: usize = 2048;
+
+pub(super) fn element(name: &str) -> Option<&'static str> {
+    const ALLOWED: &[&str] = &[
+        "p",
+        "div",
+        "span",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "blockquote",
+        "ul",
+        "ol",
+        "li",
+        "dl",
+        "dt",
+        "dd",
+        "pre",
+        "code",
+        "kbd",
+        "samp",
+        "b",
+        "strong",
+        "i",
+        "em",
+        "s",
+        "del",
+        "u",
+        "sub",
+        "sup",
+        "small",
+        "table",
+        "caption",
+        "thead",
+        "tbody",
+        "tfoot",
+        "tr",
+        "td",
+        "th",
+    ];
+    match name {
+        "center" | "section" | "article" | "main" | "header" | "footer" | "address" | "figure"
+        | "figcaption" => Some("div"),
+        "font" => Some("span"),
+        "strike" => Some("s"),
+        "listing" | "plaintext" | "xmp" => Some("pre"),
+        _ => ALLOWED.iter().copied().find(|&tag| tag == name),
+    }
+}
+
+pub(super) fn omit(tag: &Tag, style: &str) -> bool {
+    matches!(
+        tag.name.as_str(),
+        "math"
+            | "svg"
+            | "noscript"
+            | "object"
+            | "applet"
+            | "audio"
+            | "video"
+            | "button"
+            | "select"
+            | "textarea"
+            | "option"
+            | "dialog"
+    ) || style.split(';').any(|rule| {
+        let Some((key, value)) = rule.split_once(':') else {
+            return false;
+        };
+        let value = value.split('!').next().unwrap_or_default().trim();
+        key.trim().eq_ignore_ascii_case("color") && value.eq_ignore_ascii_case("transparent")
+    })
+}
+
+/// Zero-size type is often used to remove gaps between inline receipt columns.
+/// Images still display, and a nested cell can restore the text size.
+pub(super) fn tiny_text(style: &str) -> Option<bool> {
+    style.rsplit(';').find_map(|rule| {
+        let (key, value) = rule.split_once(':')?;
+        let value = value.split('!').next().unwrap_or_default();
+        if key.trim().eq_ignore_ascii_case("font-size") {
+            Some(tiny(value))
+        } else if key.trim().eq_ignore_ascii_case("font") {
+            font_size(value).map(tiny)
+        } else {
+            None
+        }
+    })
+}
+
+// In a shorthand like "italic 700 16px/1.4 Arial", 700 is a weight.
+// Recognize only a numeric CSS size, never the sender's font family.
+fn font_size(value: &str) -> Option<&str> {
+    value.split_ascii_whitespace().find_map(|word| {
+        let word = word.split('/').next()?;
+        let number = word.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+        let size = number.parse::<f64>().ok()?;
+        (size.is_finite() && size >= 0. && (size == 0. || number.len() != word.len()))
+            .then_some(word)
+    })
+}
+
+impl Page {
+    pub(super) fn visible_text(&mut self, text: &str) {
+        if self.in_head
+            || self.hidden != 0
+            || self.open.last().is_some_and(|e| e.omit || e.tiny_text)
+        {
+            return;
+        }
+        let Some(fragment) = &mut self.fragment else {
+            return;
+        };
+        for c in text.chars() {
+            if fragment.html.len() > MAX_BYTES {
+                self.fragment = None;
+                return;
+            }
+            if reorders(c)
+                || (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+                || matches!(
+                    c,
+                    '\u{ad}' | '\u{34f}' | '\u{180e}' | '\u{200b}' | '\u{2060}'
+                        ..='\u{2064}' | '\u{feff}'
+                )
+            {
+                continue;
+            }
+            if !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}') {
+                fragment.mark_visible();
+            }
+            escape_char(&mut fragment.html, c);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Fragment {
+    html: String,
+    visible: bool,
+    targets: Vec<String>,
+    pending_link: Option<PendingLink>,
+}
+
+struct PendingLink {
+    start: usize,
+    index: usize,
+    new_target: Option<String>,
+}
+
+impl Fragment {
+    pub(super) fn finish(self) -> Option<(String, Vec<String>)> {
+        (self.visible && self.html.len() <= MAX_BYTES).then_some((self.html, self.targets))
+    }
+
+    pub(super) fn open_link(&mut self, tag: &Tag) -> Option<&'static str> {
+        let href = tag.get("href").filter(|href| valid_target(href))?;
+        let index = self
+            .targets
+            .iter()
+            .position(|s| s == href.as_ref())
+            .unwrap_or(self.targets.len());
+        if index >= MAX_TARGETS {
+            return None;
+        }
+        self.pending_link = Some(PendingLink {
+            start: self.html.len(),
+            index,
+            new_target: (index == self.targets.len()).then(|| href.into_owned()),
+        });
+        Some("a")
+    }
+
+    // Wait for actual text or an image before consuming a slot. Insert before
+    // any child formatting, and before recording the first child image offset.
+    fn mark_visible(&mut self) {
+        self.visible = true;
+        if let Some(link) = self.pending_link.take() {
+            if let Some(target) = link.new_target {
+                self.targets.push(target);
+            }
+            self.html.insert_str(
+                link.start,
+                &format!("<a data-spoke-link=\"{}\">", link.index),
+            );
+        }
+    }
+
+    pub(super) fn separator(&mut self, name: &str) {
+        if self.html.len() <= MAX_BYTES {
+            match name {
+                "br" => self.html.push_str("<br>"),
+                "hr" => self.html.push_str("<hr>"),
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn open(&mut self, name: &'static str, tag: &Tag, style: &str) {
+        if self.html.len() > MAX_BYTES {
+            return;
+        }
+        let out = &mut self.html;
+        let _ = write!(out, "<{name}");
+        if matches!(name, "td" | "th") {
+            for key in ["colspan", "rowspan"] {
+                if let Some(size) = tag.get(key).and_then(|v| v.trim().parse::<u8>().ok())
+                    && (2..=16).contains(&size)
+                {
+                    let _ = write!(out, " {key}=\"{size}\"");
+                }
+            }
+        }
+        let css = presentation(tag, style);
+        if !css.is_empty() {
+            let _ = write!(out, " style=\"{css}\"");
+        }
+        out.push('>');
+    }
+
+    pub(super) fn close(&mut self, name: &'static str) {
+        if name == "a" && self.pending_link.take().is_some() {
+            return;
+        }
+        if self.html.len() <= MAX_BYTES {
+            let _ = write!(self.html, "</{name}>");
+        }
+    }
+
+    pub(super) fn reopen(&mut self, name: &'static str) {
+        if self.html.len() <= MAX_BYTES {
+            let _ = write!(self.html, "<{name}>");
+        }
+    }
+
+    pub(super) fn image(&mut self, tag: &Tag, style: &str, alt: &str) -> Option<usize> {
+        if self.html.len() > MAX_BYTES {
+            return None;
+        }
+        self.mark_visible();
+        self.html.push_str("<img src=\"spoke-image://local/");
+        let slot = self.html.len();
+        self.html.push_str("\" alt=\"");
+        if !url_label(alt) {
+            for c in alt.chars() {
+                escape_char(&mut self.html, c);
+            }
+        }
+        self.html.push('"');
+        for key in ["width", "height"] {
+            let mut size = tag.get(key).and_then(|v| pixels(&v));
+            let mut maximum = None;
+            for (property, value) in declarations(style) {
+                if property.eq_ignore_ascii_case(key) {
+                    size = pixels(value).or(size);
+                } else if property
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("max-"))
+                    && property[4..].eq_ignore_ascii_case(key)
+                {
+                    maximum = pixels(value);
+                }
+            }
+            if let Some(n) = size.into_iter().chain(maximum).min() {
+                let _ = write!(self.html, " {key}=\"{}\"", n.clamp(3, 1024));
+            }
+        }
+        self.html.push('>');
+        Some(slot)
+    }
+}
+
+// Validate the decoded spelling before a URL parser can discard credentials,
+// default ports or extra slashes. Never use its serialized URL as the target.
+fn valid_target(href: &str) -> bool {
+    let Some(rest) = href.strip_prefix("https://") else {
+        return false;
+    };
+    if href.len() > MAX_TARGET_BYTES
+        || !href.bytes().all(|b| b.is_ascii_graphic())
+        || href.contains(['#', '\\', '"', '<', '>'])
+    {
+        return false;
+    }
+    let host = rest.split(['/', '?']).next().unwrap_or_default();
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && Url::parse(href)
+            .is_ok_and(|url| url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)))
+}
+
+pub(super) fn url_label(alt: &str) -> bool {
+    alt.contains("//")
+        || alt.split_whitespace().any(|word| {
+            word.split_once(':').is_some_and(|(scheme, rest)| {
+                !rest.is_empty()
+                    && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && scheme
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+            })
+        })
+}
+
+fn pixels(value: &str) -> Option<u16> {
+    let value = value.trim().to_ascii_lowercase();
+    let digits = value.strip_suffix("px").unwrap_or(&value);
+    digits.parse().ok()
+}
+
+fn declarations(style: &str) -> impl Iterator<Item = (&str, &str)> {
+    style.split(';').take(64).filter_map(|rule| {
+        let (key, value) = rule.split_once(':')?;
+        let (value, _) = value.split_once('!').unwrap_or((value, ""));
+        (key.len() <= 40 && value.len() <= 64).then_some((key.trim(), value.trim()))
+    })
+}
+
+fn presentation(tag: &Tag, style: &str) -> String {
+    let mut css = String::new();
+    if tag.name == "center" {
+        css.push_str("text-align:center;");
+    }
+    for (attribute, key) in [
+        ("align", "text-align"),
+        ("valign", "vertical-align"),
+        ("bgcolor", "background-color"),
+        ("color", "color"),
+    ] {
+        if let Some(value) = tag.get(attribute)
+            && value.len() <= 16
+        {
+            property(&mut css, key, &value.to_ascii_lowercase());
+        }
+    }
+    for (key, value) in declarations(style) {
+        property(
+            &mut css,
+            &key.to_ascii_lowercase(),
+            &value.to_ascii_lowercase(),
+        );
+    }
+    css
+}
+
+fn property(out: &mut String, key: &str, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    match key {
+        "text-align" if matches!(value, "left" | "center" | "right" | "justify") => {}
+        "vertical-align" if matches!(value, "top" | "middle" | "bottom" | "baseline") => {}
+        "font-weight"
+            if matches!(
+                value,
+                "normal" | "bold" | "400" | "500" | "600" | "700" | "800" | "900"
+            ) => {}
+        "font-style" if value == "italic" => {}
+        "text-decoration" if matches!(value, "underline" | "line-through") => {}
+        "white-space" if matches!(value, "pre-wrap" | "pre-line") => {}
+        "color" | "background-color"
+            if value.strip_prefix('#').is_some_and(|hex| {
+                matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            }) => {}
+        "font" => {
+            if let Some(size) = font_size(value) {
+                property(out, "font-size", size);
+            }
+            return;
+        }
+        "font-size" => {
+            if let Some(size) = pixels(value).filter(|&n| n > 2) {
+                let _ = write!(out, "font-size:{}px;", size.clamp(12, 40));
+            }
+            return;
+        }
+        "padding" | "padding-top" | "padding-bottom" | "padding-left" | "padding-right"
+        | "margin" | "margin-top" | "margin-bottom" | "margin-left" | "margin-right" => {
+            let limit = if matches!(key, "margin" | "padding") {
+                4
+            } else {
+                1
+            };
+            let start = out.len();
+            let _ = write!(out, "{key}:");
+            for (i, part) in value.split_ascii_whitespace().enumerate() {
+                let Some(n) = pixels(part).filter(|_| i < limit) else {
+                    out.truncate(start);
+                    return;
+                };
+                if i > 0 {
+                    out.push(' ');
+                }
+                let _ = write!(out, "{}px", n.min(48));
+            }
+            out.push(';');
+            return;
+        }
+        _ => return,
+    }
+    let _ = write!(out, "{key}:{value};");
+}

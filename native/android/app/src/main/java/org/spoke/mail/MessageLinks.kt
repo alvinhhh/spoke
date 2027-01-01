@@ -35,16 +35,27 @@ import java.net.URI
 import java.net.URISyntaxException
 import kotlinx.serialization.Serializable
 
+sealed interface ReviewLink {
+    val host: String
+    val url: String
+}
+
+@Serializable data class FormattedLink(val slot: Int, override val host: String, override val url: String) : ReviewLink {
+    override fun toString() = "FormattedLink(<redacted>)"
+}
+
 @Serializable data class WebLink(
-    val start: Int, val length: Int, val host: String, val url: String,
+    val start: Int, val length: Int, override val host: String, override val url: String,
     /** Additional UTF-16 offsets of the same literal in the original body. */
     val repeats: List<Int> = emptyList(),
-) {
+) : ReviewLink {
     override fun toString() = "WebLink(<redacted>)"
 }
 
 private val dnsLabel = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-private val topLevel = Regex("[a-z]{2,63}|xn--[a-z0-9-]+[a-z0-9]")
+private val topLevel = Regex("[a-z]{2,63}")
+private val privateSuffixes = setOf("localhost", "local", "internal", "home", "lan", "arpa", "onion", "invalid")
+private val dotSegment = Regex("""(?:\.|%2[eE]){1,2}""")
 
 // A syntactically valid prefix can still omit part of the authority, path or query.
 // Allow the wrappers and trailing prose punctuation stripped by the reader.
@@ -77,17 +88,19 @@ private fun WebLink.isWholeLiteral(body: String, start: Int): Boolean {
 }
 
 // Check the exact text supplied by the reader. Never discover destinations in the message here.
-private fun WebLink.checkedUri(): Uri? {
-    if (length !in 1..2048 || length != url.length || !url.startsWith("https://") ||
-        url.any { it !in '!'..'~' || it == '\\' }) return null
-    if (host.length !in 4..253 || '.' !in host || !topLevel.matches(host.substringAfterLast('.')) ||
+private fun ReviewLink.checkedUri(): Uri? {
+    if (url.length !in 1..2048 || !url.startsWith("https://") ||
+        url.any { it !in '!'..'~' || it == '\\' || it == '[' || it == ']' }) return null
+    if (host.length !in 4..253 || '.' !in host) return null
+    val suffix = host.substringAfterLast('.')
+    if (suffix in privateSuffixes || !topLevel.matches(suffix) ||
         !host.split('.').all(dnsLabel::matches)) return null
 
     // Android's Uri parser is lenient. Check syntax and the entire raw authority before
     // asking Android for the host or port, then hand off only that same unmodified Uri.
     val parsed = try { URI(url) } catch (_: URISyntaxException) { return null }
     if (!host.equals(parsed.rawAuthority, ignoreCase = true) || !host.equals(parsed.host, ignoreCase = true) ||
-        parsed.rawUserInfo != null || parsed.port != -1) return null
+        parsed.rawUserInfo != null || parsed.port != -1 || parsed.rawPath.orEmpty().split('/').any(dotSegment::matches)) return null
     return Uri.parse(url).takeIf {
         it.scheme == "https" && it.encodedAuthority == parsed.rawAuthority && it.host == parsed.host &&
             it.userInfo == null && it.port == -1 && it.toString() == url
@@ -95,13 +108,14 @@ private fun WebLink.checkedUri(): Uri? {
 }
 
 private class LinkOccurrence(val index: Int, val start: Int, val end: Int)
-private class CheckedLinks(val links: List<WebLink>, val destinations: List<Uri>, val occurrences: List<LinkOccurrence>)
+private class CheckedLinks(val links: List<WebLink>, val occurrences: List<LinkOccurrence>)
+
+private fun Message.canReview() = !isUnsent && "spoke:body-unavailable" !in labels && id.isNotBlank() && revision.isNotBlank()
 
 private fun Message.checkedLinks(): CheckedLinks? {
-    if (folder == "drafts" || "spoke:body-unavailable" in labels || id.isBlank() || revision.isBlank() || webLinks.size !in 1..32) return null
+    if (!canReview() || webLinks.size !in 1..32) return null
     val seen = HashSet<String>()
     val links = mutableListOf<WebLink>()
-    val destinations = mutableListOf<Uri>()
     val occurrences = mutableListOf<LinkOccurrence>()
     var remaining = 32
     for ((index, entry) in webLinks.withIndex()) {
@@ -109,10 +123,9 @@ private fun Message.checkedLinks(): CheckedLinks? {
         remaining -= entry.repeats.size
         // Freeze both levels of the decoded list before binding actions to their ordinals.
         val link = entry.copy(repeats = entry.repeats.toList())
-        val uri = link.checkedUri() ?: return null
+        if (link.length != link.url.length || link.checkedUri() == null) return null
         if (link.start <= (links.lastOrNull()?.start ?: -1) || !seen.add(link.url)) return null
         links.add(link)
-        destinations.add(uri)
         var previous = -1
         for (start in listOf(link.start) + link.repeats) {
             if (start <= previous || !link.isWholeLiteral(body, start)) return null
@@ -123,17 +136,32 @@ private fun Message.checkedLinks(): CheckedLinks? {
     // Repeats can interleave with other destinations. Keep the dialog in canonical order.
     occurrences.sortBy { it.start }
     for (i in 1 until occurrences.size) if (occurrences[i].start < occurrences[i - 1].end) return null
-    return CheckedLinks(links, destinations, occurrences)
+    return CheckedLinks(links, occurrences)
 }
 
 internal class MessageLinkReview(
     private val visit: ThreadVisit,
     private val message: Message,
     visibleEnd: Int = message.body.length,
+    private val document: ReaderDocument? = null,
     private val reading: () -> Boolean = { true },
 ) {
     private val all = message.checkedLinks()
-    val links = all?.links.orEmpty().takeWhile { it.start + it.length <= visibleEnd }
+    private val formatted = if (document != null && document.html == message.readerHtml && message.canReview() &&
+        message.formattedLinks.size in 1..32) message.formattedLinks.toList() else emptyList()
+    private val pictures = if (formatted.isEmpty()) null else message.pictures?.let { it.copy(items = it.items.toList()) }
+    private val bySlot = mutableMapOf<Int, Int>()
+    val links = buildList<ReviewLink> {
+        addAll(all?.links.orEmpty().takeWhile { it.start + it.length <= visibleEnd })
+        // Slots are sparse. Only a displayed slot with one unambiguous mapping can request review.
+        for (slot in document?.slots.orEmpty()) {
+            val link = formatted.singleOrNull { it.slot == slot } ?: continue
+            if (slot !in 0..31 || link.checkedUri() == null) continue
+            val index = indexOfFirst { it.url == link.url && it.host == link.host }
+            if (index == -1) add(link)
+            bySlot[slot] = if (index == -1) lastIndex else index
+        }
+    }
     private val visible = all?.occurrences.orEmpty().takeWhile { it.end <= visibleEnd }
     private var disposed = false
     // Keep the original ordinals even when the dialog contains only the tapped link.
@@ -154,18 +182,48 @@ internal class MessageLinkReview(
         }.toAnnotatedString()
     }
 
-    private fun current(active: ThreadVisit?, messages: List<Message>): CheckedLinks? {
+    fun receipt(color: Color, review: (Int) -> Unit): ReaderDocument? {
+        val source = document ?: return null
+        if (bySlot.isEmpty()) return source
+        val styles = TextLinkStyles(style = SpanStyle(color = color, textDecoration = TextDecoration.Underline))
+        fun bind(blocks: List<ReaderBlock>): List<ReaderBlock> = blocks.map { block ->
+            when (block) {
+                is ReaderBlock.Line -> {
+                    val text = AnnotatedString.Builder(block.text)
+                    for (range in block.ranges) {
+                        val index = bySlot[range.slot] ?: continue
+                        text.addLink(LinkAnnotation.Clickable("review-$index", styles) { review(index) }, range.start, range.end)
+                    }
+                    ReaderBlock.Line(text.toAnnotatedString(), block.align, block.ranges)
+                }
+                is ReaderBlock.Picture -> {
+                    val index = block.slot?.let(bySlot::get)
+                    if (index == null) block else block.copy(review = { review(index) })
+                }
+                is ReaderBlock.Cells -> block.copy(columns = block.columns.map { bind(it) })
+                ReaderBlock.Rule -> block
+            }
+        }
+        return ReaderDocument(source.html, bind(source.blocks), source.ordinals, source.slots)
+    }
+
+    private fun current(active: ThreadVisit?, messages: List<Message>): Boolean {
         if (disposed || active !== visit || visit.key.accountId != message.accountId ||
-            visit.key.threadId != message.threadId || !reading()) return null
-        val live = messages.singleOrNull { it.id == message.id } ?: return null
+            visit.key.threadId != message.threadId || !reading()) return false
+        val live = messages.singleOrNull { it.id == message.id } ?: return false
         if (live.accountId != message.accountId || live.threadId != message.threadId || live.at != message.at ||
-            live.revision != message.revision || live.body != message.body) return null
-        return live.checkedLinks()?.takeIf { it.links == all?.links }
+            live.revision != message.revision || live.contentVersion != message.contentVersion ||
+            live.body != message.body || !live.canReview() || live.checkedLinks()?.links != all?.links) return false
+        return bySlot.isEmpty() || (live.readerHtml == document?.html && live.pictures == pictures &&
+            live.formattedLinks == formatted && bySlot.all { (slot, index) ->
+                val link = live.formattedLinks.singleOrNull { it.slot == slot }
+                link != null && link.url == links[index].url && link.host == links[index].host && link.checkedUri() != null
+            })
     }
 
     fun show(active: ThreadVisit?, messages: List<Message>, index: Int? = null) {
         if (session != null || links.isEmpty() || (index != null && index !in links.indices)) return
-        if (current(active, messages) != null) session = Session(if (index == null) links.indices else index..index)
+        if (current(active, messages)) session = Session(if (index == null) links.indices else index..index)
     }
 
     fun close(token: Session? = session) {
@@ -179,7 +237,8 @@ internal class MessageLinkReview(
 
     fun destination(token: Session, index: Int, active: ThreadVisit?, messages: List<Message>): Uri? {
         if (token !== session || index !in token.indices) return null
-        return current(active, messages)?.destinations?.getOrNull(index)
+        if (!current(active, messages)) return null
+        return links[index].checkedUri()
     }
 }
 
@@ -192,15 +251,15 @@ private val chain by lazy {
 }
 
 @Composable internal fun rememberMessageLinkReview(
-    vm: Mailbox, visit: ThreadVisit, message: Message, visibleEnd: Int, visible: () -> Boolean,
+    vm: Mailbox, visit: ThreadVisit, message: Message, visibleEnd: Int, document: ReaderDocument?, visible: () -> Boolean,
 ): MessageLinkReview? {
     val account = vm.account(message.accountId) ?: return null
     fun reading() = !vm.removing && vm.editor == null && vm.account(message.accountId) == account &&
         (vm.filter == null || vm.filter == message.accountId)
-    if (!reading() || vm.visit !== visit || message.folder == "drafts" ||
+    if (!reading() || vm.visit !== visit || !message.canReview() ||
         visit.key.accountId != message.accountId || visit.key.threadId != message.threadId) return null
-    val review = remember(vm, visit, account, message.id, message.at, message.revision, message.body, message.webLinks, visibleEnd) {
-        MessageLinkReview(visit, message, visibleEnd) { visible() && reading() }
+    val review = remember(vm, visit, account, message, visibleEnd, document) {
+        MessageLinkReview(visit, message, visibleEnd, document) { visible() && reading() }
     }
     if (review.links.isEmpty()) return null
     DisposableEffect(review) { onDispose { review.dispose() } }
@@ -227,7 +286,7 @@ private val chain by lazy {
     }
 }
 
-@Composable private fun LinkDialog(links: List<WebLink>, indices: IntRange, dismiss: () -> Unit, destination: (Int) -> Uri?) {
+@Composable private fun LinkDialog(links: List<ReviewLink>, indices: IntRange, dismiss: () -> Unit, destination: (Int) -> Uri?) {
     val context = LocalContext.current
     var feedback by remember { mutableStateOf<Pair<Int, String>?>(null) }
     fun act(index: Int, copy: Boolean) {

@@ -18,9 +18,10 @@ internal sealed partial class Workspace
         public Message Message { get; set; } = message;
         public Disclosure? Fold { get; } = fold;
         public ReplyControls? Actions { get; set; }
-        // Text alone, or text with pictures in it.
+        // Selectable text, inline pictures or a formatted layout.
         public FrameworkElement? Body { get; set; }
         public LetterPictures? Pictures { get; set; }
+        public Func<MessageLoadReason, Task>? RefreshHtml { get; set; }
         public MatchRange? Highlight { get; set; }
         // A search links the matching disclosure and the latest message in both directions.
         public (ReadingLink Kind, Flow Line, Button Jump)? Navigation { get; set; }
@@ -222,6 +223,7 @@ internal sealed partial class Workspace
             fold.Expanded = !fold.Expanded;
             if (fold.Expanded) viewed.Include(new(row.Message.AccountId, row.Message.ThreadId), row.Message);
             Draw(row);
+            if (fold.Expanded) RefreshOpenedHtml(row, expanded: true);
         };
         Draw(row);
         return row;
@@ -255,6 +257,7 @@ internal sealed partial class Workspace
         {
             row.Body = null;
             row.Pictures = null;
+            row.RefreshHtml = null;
             row.Highlight = null;
             // Leave the navigation beside the heading even when the message folds away.
             int keep = row.Navigation == null ? 1 : 2;

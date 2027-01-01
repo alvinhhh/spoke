@@ -412,6 +412,31 @@ class ConversationTest {
         assertTrue(text.getLinkAnnotations(0, text.length).isEmpty())
     }
 
+    @Test fun bodyMatchOpensFormattedAndPictureOffersReviewBeforePlainTextRevealsMatch() {
+        keepUnreadOnOpen()
+        val url = "https://store.example.org/orders/23?item=tea&size=2"
+        val body = "Estimate USD 800"
+        val receipt = fake.install().thread(key).first().copy(body = body, webLinks = emptyList(),
+            readerHtml = """<a data-spoke-link="7">Track order<img src="spoke-image://local/0"></a>""",
+            pictures = ReaderPictures("receipt", items = listOf(ReaderPicture(body.length, "Order picture", true))),
+            formattedLinks = listOf(FormattedLink(7, "store.example.org", url)))
+        openResult(receipt, body, "Earlier")
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Track order").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText(body).assertDoesNotExist()
+        rule.onNodeWithText(url).assertDoesNotExist()
+        rule.onNodeWithText("Order picture").assertHasClickAction().performClick()
+        rule.onNode(hasText("Review link") and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        rule.onNode(hasText(url) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        rule.onNode(hasText("Cancel") and hasAnyAncestor(isDialog())).performClick()
+        rule.onNodeWithText("Show plain text to see match").performClick()
+        assertHighlighted(body)
+        rule.onNodeWithText("Track order").assertDoesNotExist()
+        rule.onNodeWithText("Order picture").assertHasNoClickAction()
+        rule.onNodeWithText("Show formatted email").performClick()
+        rule.onNodeWithText("Track order").assertIsDisplayed()
+        rule.onNodeWithText(body).assertDoesNotExist()
+    }
+
     @Test fun searchStillIdentifiesTheMatchingMessageWithInboxPreviewsHidden() {
         val host = (RuntimeEnvironment.getApplication() as TestApp).host
         host.settings = host.settings.copy(preview = InboxPreview.None)

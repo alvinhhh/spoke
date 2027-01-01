@@ -62,7 +62,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.withContext
 
 /** The widest comfortable column of text. Every page on a large window is this wide, bars included, so their edges agree. */
 internal val ReadingWidth = 640.dp
@@ -697,6 +699,9 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
     }
 }
 
+// A null document is a completed parse that needs the illustrated text fallback.
+private class ReaderParse(val document: ReaderDocument?)
+
 @Composable private fun MessageView(vm: Mailbox, visit: ThreadVisit?, message: Message, clock: Clock, open: Boolean, label: String?, hit: SearchHighlight?,
                                     reveal: Boolean, onRevealed: () -> Unit, account: Account? = null, images: ImagePreferences? = null,
                                     inView: () -> Boolean = { false }) {
@@ -707,7 +712,9 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
     val (text, quote) = remember(message.body) { splitQuote(message.body) }
     val boundary = remember(message.body) { message.body.beforeQuote(text) }
     val hitInQuote = hit != null && quote.isNotEmpty() && hit.start + hit.length > boundary
-    var showQuote by rememberSaveable(message.id) { mutableStateOf(hitInQuote) }
+    var showQuote by rememberSaveable(message.id) {
+        mutableStateOf(hitInQuote || (hit != null && quote.isNotEmpty() && (message.readerHtml != null || message.wantsReaderHtml())))
+    }
     // Measure the destination open even if LazyColumn restores a collapsed, offscreen row.
     val expanded = reveal || showBody
     val quoted = showQuote || (reveal && hitInQuote)
@@ -716,8 +723,40 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
         if (hitInQuote) showQuote = true
         onRevealed()
     }
+    val folded = quote.isNotEmpty() && !quoted
+    val canFormat = expanded && images != null && visit != null && !partial && !message.isUnsent && !folded
+    val html = message.readerHtml?.takeIf { canFormat }
+    val source = message.readerContent()
+    val tint = MaterialTheme.colorScheme.surface.matchBackground()
+    val visibleEnd = if (quoted && quote.isNotEmpty()) message.body.length else boundary
+    val highlighted = if (expanded) remember(message.body, message.bodyRuns, visibleEnd, hit, tint) {
+        message.visibleBody(visibleEnd, hit, tint)
+    } else null
+    val parsed = if (html == null || highlighted == null) null else key(source) {
+        val result by produceState<ReaderParse?>(null) {
+            value = withContext(Dispatchers.Default) {
+                val indices = message.visiblePictures(highlighted, false).mapTo(mutableSetOf()) { it.index }
+                ReaderParse(parseReaderHtml(html, indices))
+            }
+        }
+        result
+    }
+    var showPlain by rememberSaveable(message.id, message.at) { mutableStateOf(false) }
+    val plain = showPlain
+    val issue = message.formattingProblem()
+    val load = vm.messageLoad
+    val refreshing = load != null && load.matches(message) && load.automatic
+    val canLoad = expanded && visit != null && vm.canLoadMessage(visit, message)
+    val manualFormat = canFormat && canLoad && !refreshing && message.wantsReaderHtml() &&
+        (visit?.canAutoRefresh(message) == false || load?.problem != null)
+    val requestInDetails = manualFormat && !message.needsHtmlRefresh && issue == null && !message.needsImageRefresh()
+    val displayDetails = requestInDetails || (parsed?.document != null && hit == null) || message.suspectedTrackers > 0
+    var showDetails by rememberSaveable(message.id, message.at) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(bottom = if (expanded) 12.dp else 0.dp)) {
-        BoxWithConstraints(Modifier.fillMaxWidth().threadTarget(onClickLabel = if (expanded) "Collapse" else "Expand") { showBody = !expanded }
+        BoxWithConstraints(Modifier.fillMaxWidth().threadTarget(onClickLabel = if (expanded) "Collapse" else "Expand") {
+            if (expanded) visit?.closedBody(message) else visit?.openedBody(message)
+            showBody = !expanded
+        }
             .semantics {
                 val state = if (expanded) "Expanded" else "Collapsed"
                 stateDescription = if (message.unread && label != null) "Unread, $state" else state
@@ -735,22 +774,20 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
                     val foldRecipients = expanded && scale >= 1.5f && narrow &&
                         account != null && !message.isUnsent && message.folder != "sent" &&
                         message.from.isNotBlank() && account.addresses.none { it.equals(message.from, true) }
-                    if (foldRecipients) {
-                        var showRecipients by rememberSaveable(message.id) { mutableStateOf(false) }
+                    if (foldRecipients || displayDetails) {
                         HStack {
                             SenderLine(message, label, time, expanded, Modifier.weight(1f))
-                            Action(Icons.Outlined.Info, if (showRecipients) "Hide recipients" else "Show recipients") {
-                                showRecipients = !showRecipients
-                            }
+                            val action = if (displayDetails) {
+                                if (showDetails) "Hide message details" else "Show message details"
+                            } else if (showDetails) "Hide recipients" else "Show recipients"
+                            Action(Icons.Outlined.Info, action) { showDetails = !showDetails }
                         }
-                        if (showRecipients) Text(message.route(), color = quiet, style = type.bodyMedium)
-                        else if (message.senderName.isNotBlank()) Text(message.from, color = quiet, style = type.bodyMedium)
-                    } else {
-                        SenderLine(message, label, time, expanded)
-                        if (expanded) {
-                            val style = if (showInitial) type.bodyMedium.copy(fontSize = 13.sp, lineHeight = 18.sp) else type.bodyMedium
-                            Text(message.route(), color = quiet, style = style)
-                        }
+                    } else SenderLine(message, label, time, expanded)
+                    if (foldRecipients && !showDetails) {
+                        if (message.senderName.isNotBlank()) Text(message.from, color = quiet, style = type.bodyMedium)
+                    } else if (expanded) {
+                        val style = if (showInitial) type.bodyMedium.copy(fontSize = 13.sp, lineHeight = 18.sp) else type.bodyMedium
+                        Text(message.route(), color = quiet, style = style)
                     }
                     if (expanded) {
                         message.reportedMailApp?.let { Text("Reported mail app · $it", Modifier.fillMaxWidth(), color = quiet, style = type.bodySmall) }
@@ -764,37 +801,76 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
                 }
             }
         }
-        if (expanded) {
-            if (partial || (visit != null && message.needsImageRefresh() && vm.canLoadMessage(visit, message))) {
-                LoadMessage(vm, visit, message, partial)
+        if (expanded && highlighted != null) {
+            if (canFormat && canLoad && message.autoRefreshHtml() &&
+                images.current() && inView() && showBody) {
+                // Claiming the attempt updates the retry action. Keep the effect alive until the row leaves.
+                LaunchedEffect(visit, images, source, message.revision) {
+                    vm.refreshReaderHtml(visit, message) {
+                        images.current() && inView() && showBody && showQuote == quoted
+                    }
+                }
             }
-            if (message.suspectedTrackers > 0 || message.remoteImages > 0 &&
+            val reading = { images != null && images.current() && inView() && showBody && showQuote == quoted }
+            if (parsed?.document != null && (hit != null || showDetails)) {
+                TextButton(onClick = { showPlain = !plain }, Modifier.padding(horizontal = Edge - 12.dp)) {
+                    Text(when {
+                        plain -> "Show formatted email"
+                        hit != null -> "Show plain text to see match"
+                        else -> "Show plain text"
+                    })
+                }
+            }
+            if (partial || canLoad && !refreshing && (issue != null || message.needsImageRefresh() ||
+                    manualFormat && (!requestInDetails || showDetails))) {
+                LoadMessage(vm, visit, message, partial, issue, manualFormat, reading)
+            }
+            val sender = message.formattingOffer()
+            if (sender != null && images != null && !images.owner.sample && !folded) {
+                TextButton(enabled = !images.busy && images.current(), onClick = {
+                    if (reading()) vm.allowFormattedSender(images, message, reading)
+                }, modifier = Modifier.padding(horizontal = Edge - 12.dp)) {
+                    Text("Always format mail from $sender", style = type.labelMedium)
+                }
+            }
+            if (showDetails && message.suspectedTrackers > 0) {
+                Text("Possible tracking image blocked", Modifier.padding(horizontal = Edge, vertical = 3.dp),
+                    color = quiet, style = type.bodySmall)
+            }
+            if (message.remoteImages > message.suspectedTrackers && !refreshing && html == null &&
                 (images == null || partial || message.pictures?.items?.none { it.remote } != false)) {
-                Text(if (message.suspectedTrackers > 0) "Possible tracking image blocked" else "Remote images blocked",
+                Text("Remote images blocked",
                     Modifier.padding(horizontal = Edge, vertical = 3.dp), color = quiet, style = type.bodySmall)
             }
             if (message.receiptRequested) {
                 Text("The sender requested a read receipt. No receipt was sent.",
                     Modifier.padding(horizontal = Edge, vertical = 3.dp), color = quiet, style = type.bodySmall)
             }
-            val tint = MaterialTheme.colorScheme.surface.matchBackground()
-            val visibleEnd = if (quoted && quote.isNotEmpty()) message.body.length else boundary
-            val review = if (visit != null && !partial && message.webLinks.isNotEmpty()) {
-                // Recheck live visibility on tap, even before a pending collapse recomposes.
-                rememberMessageLinkReview(vm, visit, message, visibleEnd) { showBody && showQuote == quoted }
+            val document = parsed?.document?.takeUnless { plain }
+            val review = if (visit != null && !partial && (message.webLinks.isNotEmpty() ||
+                    document != null && message.formattedLinks.isNotEmpty())) {
+                // Recheck visibility on tap, even before a pending collapse or mode change recomposes.
+                rememberMessageLinkReview(vm, visit, message, visibleEnd, document) {
+                    showBody && showQuote == quoted && showPlain == plain
+                }
             } else null
             val linkColor = MaterialTheme.colorScheme.primary
-            val content = remember(message.body, message.bodyRuns, visibleEnd, hit, tint, review, linkColor) {
-                val highlighted = message.visibleBody(visibleEnd, hit, tint)
-                review?.annotate(highlighted, linkColor) { index ->
-                    review.show(vm.visit, vm.messages, index)
-                } ?: highlighted
+            val layout = remember(document, review, linkColor) {
+                review?.receipt(linkColor) { review.show(vm.visit, vm.messages, it) } ?: document
             }
-            if (images == null || partial || message.pictures == null || message.folder == "drafts") {
+            val content = remember(highlighted, review, linkColor, layout) {
+                if (layout != null || review == null) highlighted else review.annotate(highlighted, linkColor) {
+                    review.show(vm.visit, vm.messages, it)
+                }
+            }
+            val parsing = html != null && parsed == null
+            val plainPictures = message.pictures != null && (!parsing || plain)
+            if (images == null || partial || message.isUnsent || layout == null && !plainPictures) {
                 MessageText(content, Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp))
-            } else key(images, message.id, message.revision, message.pictures) {
-                IllustratedBody(images, message, content, quote.isNotEmpty() && !quoted) {
-                    inView() && showBody && showQuote == quoted && vm.messages.singleOrNull { it.id == message.id } == message
+            } else key(images, source, document) {
+                IllustratedBody(images, message, content, folded, layout) {
+                    inView() && showBody && showQuote == quoted && showPlain == plain &&
+                        vm.messages.singleOrNull { it.id == message.id }?.readerContent() == source
                 }
             }
             if (quote.isNotEmpty()) TextButton(onClick = { showQuote = !quoted }, Modifier.padding(horizontal = Edge - 12.dp)) {
@@ -807,7 +883,8 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
     }
 }
 
-@Composable private fun LoadMessage(vm: Mailbox, visit: ThreadVisit?, message: Message, partial: Boolean) {
+@Composable private fun LoadMessage(vm: Mailbox, visit: ThreadVisit?, message: Message, partial: Boolean,
+                                    issue: String?, manualFormat: Boolean, reading: () -> Boolean) {
     if (visit == null || !vm.canLoadMessage(visit, message)) {
         Problem("This message could not be read completely.", Modifier.padding(horizontal = Edge))
         return
@@ -818,13 +895,17 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
     val problem = target?.problem
     Column(Modifier.padding(horizontal = Edge).semantics { liveRegion = LiveRegionMode.Polite }) {
         if (problem != null) Problem(problem)
+        else if (issue != null) Text(issue, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodyMedium)
         FlowRow(verticalArrangement = Arrangement.Center, itemVerticalAlignment = Alignment.CenterVertically) {
             if (partial && problem == null) Text("Message incomplete", color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium)
-            TextButton(onClick = { vm.loadMessage(visit, message) }, enabled = !busy) {
+            TextButton(onClick = { vm.loadMessage(visit, message, reading) }, enabled = !busy) {
                 Text(when {
                     busy && target != null -> "Loading message…"
                     partial -> "Load message"
+                    issue != null || manualFormat && visit.triedHtml(message) -> "Retry formatting"
+                    manualFormat -> "Load formatted email"
                     else -> "Refresh message for images"
                 })
             }

@@ -12,7 +12,7 @@ using Windows.Storage.Streams;
 
 namespace Spoke.Desktop;
 
-// Pictures in the open message. Attached ones appear by themselves, remote ones only after the person allows them.
+// Attached pictures appear locally. Remote pictures also require the current message policy or a one-time request.
 internal sealed partial class Workspace
 {
     // Read a few files at a time, but decode one after another, because a small file can hold a large picture.
@@ -29,13 +29,14 @@ internal sealed partial class Workspace
         public PictureSlot[] Slots { get; } = [.. layout.Items.Select(item => new PictureSlot(item))];
         // Where each picture went in the text, for the search highlight.
         public List<int> Placed { get; } = [];
-        public RichTextBlock Body { get; } = new() { IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap };
         public TextBlock? Privacy { get; set; }
         public ImageOffer? Offer { get; set; }
         // Null until the engine answers. Everything remote stays blocked until then, and nothing lasting is offered.
         public ReaderImagePolicy? Policy { get; set; }
+        public bool PolicyFailed { get; set; }
         public CancellationTokenSource? Loading { get; set; }
         public bool Again { get; set; }
+        public bool Deferred { get; set; }
         public PictureRequest Request { get; } = new();
         public bool Stale { get; set; }
         public int RemoteShown => Slots.Count(slot => slot.Item.Remote && slot.Shown);
@@ -69,12 +70,20 @@ internal sealed partial class Workspace
         }
 
         public MessagePicture Item { get; }
+        public (int Width, int Height) DeclaredSize { get; set; } = (1024, 1024);
         public Grid Host { get; } = new();
         public bool Shown => image != null;
         public bool Failed { get; set; }
         // The engine doesn't load this one even when the person asks, so trying again is no use.
         public bool Refused { get; set; }
-        public bool Waiting => !Shown && !Failed && !Refused;
+        private string? description;
+        public bool Waiting => description != null && !Shown && !Failed && !Refused;
+        public void Place(string text) => Describe(description = text);
+        public void Retry()
+        {
+            Failed = false;
+            Describe(description ?? "");
+        }
 
         public void Describe(string text)
         {
@@ -119,7 +128,7 @@ internal sealed partial class Workspace
     // The message is on screen as something to read, not behind the list, the settings or a draft.
     private bool ShowsPictures(Letter row, LetterPictures set) =>
         !closing && MailShown && composer == null && readerPane.Visibility == Visibility.Visible && (!panes || ReaderMatchesSelection) &&
-        row.Pictures == set && set.Body.IsLoaded && shown?.Thread is ThreadKey key &&
+        row.Pictures == set && row.Body?.IsLoaded == true && shown?.Thread is ThreadKey key &&
         key.AccountId == row.Message.AccountId && key.ThreadId == row.Message.ThreadId && Scope.Any(a => a.Id == key.AccountId);
 
     // Beside the list, a message can be shown only because its neighbor left. Nothing remote may load for that, not even when a
@@ -130,6 +139,7 @@ internal sealed partial class Workspace
         var key = new ThreadKey(row.Message.AccountId, row.Message.ThreadId);
         if (viewed.Reads(key)) picturesOpened = key;
         else if (panes) picturesOpened = null;
+        if (picturesOpened == key && PicturesActive) viewed.IncludeHydrated(ReaderLocation(), row.Message);
         return picturesOpened == key && viewed.Includes(key, row.Message);
     }
 
@@ -171,13 +181,23 @@ internal sealed partial class Workspace
 
     private void RefreshPictures()
     {
+        ResumeHtml();
         foreach (var row in Letters.ToArray())
             if (row.Pictures is { } set) _ = Run(() => LoadPictures(row, set));
     }
 
-    private RichTextBlock PictureBody(Letter row, LetterPictures set, out bool canReview, ReaderBody? prepared)
+    private void ResumeVisibleLoads()
     {
-        var body = set.Body;
+        if (!PicturesActive || !MailShown || composer != null) return;
+        ResumeHtml();
+        foreach (var row in Letters.ToArray())
+            if (row.Pictures is { Deferred: true } set && VisibleLetter(row))
+                _ = Run(() => LoadPictures(row, set));
+    }
+
+    private RichTextBlock PictureBody(Letter row, LetterPictures set, out ReaderLinks? links, ReaderBody? prepared)
+    {
+        var body = new RichTextBlock { IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap };
         var message = row.Message;
         body.FontSize = BodySize;
         body.LineHeight = BodyLine;
@@ -187,12 +207,14 @@ internal sealed partial class Workspace
         Hyperlink? link = null;
         int? previous = null;
         int offset = 0;
-        foreach (var (part, style, index, picture) in PictureLayout.Place(set.Layout, ReaderBody.PartsFor(message, true, prepared, out canReview)))
+        var parts = ReaderBody.PartsFor(message, true, prepared, out bool canReview);
+        links = canReview ? new(message) : null;
+        foreach (var (part, style, index, picture) in PictureLayout.Place(set.Layout, parts))
         {
             if (picture is int at)
             {
                 var slot = set.Slots[at];
-                slot.Describe(slot.Item.Description(message.Body));
+                slot.Place(slot.Item.Description(message.Body));
                 text.Inlines.Add(new InlineUIContainer { Child = slot.Host });
                 set.Placed.Add(offset);
                 continue;
@@ -200,7 +222,7 @@ internal sealed partial class Workspace
             if (index != previous)
             {
                 previous = index;
-                link = index is int i ? ReviewLink(row, body, message.WebLinks, i) : null;
+                link = index is int i ? ReviewLink(row, body, links!, i) : null;
                 if (link != null) text.Inlines.Add(link);
             }
             (link?.Inlines ?? text.Inlines).Add(BodyPart(part, style));
@@ -214,6 +236,11 @@ internal sealed partial class Workspace
             width = e.NewSize.Width;
             foreach (var slot in set.Slots) slot.Fit(width);
         };
+        return body;
+    }
+
+    private void WatchPictureBody(Letter row, LetterPictures set, FrameworkElement body)
+    {
         body.Loaded += (_, _) => _ = Run(() => LoadPictures(row, set));
         // Folding the message or leaving the conversation frees its pictures.
         body.Unloaded += (_, _) =>
@@ -222,7 +249,6 @@ internal sealed partial class Workspace
             set.Leave();
             foreach (var slot in set.Slots) slot.Clear(pictureMemory);
         };
-        return body;
     }
 
     private async Task LoadPictures(Letter row, LetterPictures set)
@@ -257,7 +283,10 @@ internal sealed partial class Workspace
                     if (!Current()) return;
                 }
                 // A click during this pass counts for the next one.
-                bool once = set.Request.Once, remote = set.Request.Sends(set.Policy, OpenedByPerson(row), PicturesActive);
+                bool once = set.Request.Once;
+                bool allowed = set.Request.Loads(set.Policy, OpenedByPerson(row));
+                bool remote = allowed && VisibleLetter(row);
+                set.Deferred = allowed && !remote && set.Slots.Any(slot => slot.Item.Remote && slot.Waiting);
                 if (!set.Request.Keeps(set.Policy))
                     foreach (var slot in set.Slots.Where(slot => slot.Item.Remote)) slot.Clear(pictureMemory);
                 var waiting = Enumerable.Range(0, set.Slots.Length).Where(i => set.Slots[i] is { Waiting: true } slot &&
@@ -293,7 +322,11 @@ internal sealed partial class Workspace
             catch (MailException e) when (e.Code == "conflict") { if (Current()) set.Stale = true; }
             // Without an answer, everything remote stays blocked. Attached pictures don't need one.
             catch (Exception) { }
-            if (Current()) set.Policy = policy;
+            if (Current())
+            {
+                set.Policy = policy;
+                set.PolicyFailed = policy == null && !set.Stale;
+            }
         }
 
         async Task Load(int index, bool once)
@@ -306,10 +339,15 @@ internal sealed partial class Workspace
                 {
                     if (!Current() || set.Stale) return;
                     // The person can have left the window while this one waited. It stays blocked until they come back.
-                    if (slot.Item.Remote && !set.Request.Sends(set.Policy, OpenedByPerson(row), PicturesActive)) return;
+                    if (slot.Item.Remote)
+                    {
+                        bool visible = VisibleLetter(row);
+                        if (!visible) set.Deferred = true;
+                        if (!set.Request.Sends(set.Policy, OpenedByPerson(row), visible)) return;
+                    }
                     var data = await store.LoadReaderImage(row.Message, index, once, ct);
                     if (!Current()) return;
-                    var (bitmap, fit) = await DecodePicture(data, root.XamlRoot?.RasterizationScale ?? 1, ct);
+                    var (bitmap, fit) = await DecodePicture(data, root.XamlRoot?.RasterizationScale ?? 1, slot.DeclaredSize, ct);
                     var next = new SoftwareBitmapSource();
                     bool kept = false;
                     try
@@ -342,7 +380,8 @@ internal sealed partial class Workspace
     }
 
     // Shows the first frame only. The header is checked before anything is decoded.
-    private async Task<(SoftwareBitmap Bitmap, PictureFit Fit)> DecodePicture(byte[] data, double scale, CancellationToken ct)
+    private async Task<(SoftwareBitmap Bitmap, PictureFit Fit)> DecodePicture(byte[] data, double scale,
+        (int Width, int Height) declared, CancellationToken ct)
     {
         await pictureDecodes.WaitAsync(ct);
         try
@@ -357,7 +396,8 @@ internal sealed partial class Workspace
                 bool turned = decoder.OrientedPixelWidth != decoder.PixelWidth;
                 foreach (double detail in new[] { scale, 1 })
                 {
-                    if (PictureFit.For(decoder.OrientedPixelWidth, decoder.OrientedPixelHeight, detail) is not { } fit) break;
+                    if (PictureFit.For(decoder.OrientedPixelWidth, decoder.OrientedPixelHeight, detail,
+                        declared.Width, declared.Height) is not { } fit) break;
                     if (!pictureMemory.TryTake(fit.Bytes)) continue;
                     try
                     {
@@ -428,11 +468,14 @@ internal sealed partial class Workspace
             () => Allow(store => store.AlwaysLoadImages(row.Message.AccountId, true)));
         var retry = Choice("Try again", "RetryImages", () =>
         {
-            foreach (var slot in set.Slots.Where(slot => slot.Item.Remote && slot.Failed))
+            if (set.PolicyFailed)
             {
-                slot.Failed = false;
-                slot.Describe(slot.Item.Description(row.Message.Body));
+                set.PolicyFailed = false;
+                UpdateOffer(row, set, loading: false);
+                return LoadPictures(row, set);
             }
+            foreach (var slot in set.Slots.Where(slot => slot.Item.Remote && slot.Failed))
+                slot.Retry();
             set.Request.AskAllowed();
             return LoadPictures(row, set);
         });
@@ -446,12 +489,16 @@ internal sealed partial class Workspace
 
     private void UpdateOffer(Letter row, LetterPictures set, bool loading)
     {
-        if (set.Privacy is { } privacy) SetNote(privacy, row.Message.PrivacyNotice(set.RemoteShown));
         if (set.Offer is not { } offer) return;
         int waiting = set.Slots.Count(slot => slot.Item.Remote && slot.Waiting);
         int failed = set.Slots.Count(slot => slot.Item.Remote && slot.Failed);
         bool focused = HasFocus(offer.Panel);
-        bool ask = waiting > 0 && !set.Stale;
+        bool ask = waiting > 0 && !loading && !set.Stale && set.Policy != null && PicturesActive &&
+            set.Request.OffersLoad(set.Policy, OpenedByPerson(row));
+        // Keep read-receipt requests visible. Pictures waiting for a
+        // policy decision or an automatic download are not yet blocked.
+        int pending = ask || set.Stale || set.PolicyFailed ? 0 : waiting;
+        if (set.Privacy is { } privacy) SetNote(privacy, row.Message.PrivacyNotice(set.RemoteShown, pending));
         offer.Disclosure.Visibility = offer.Choices.Visibility = Shown(ask);
         // Loading once is enough when this message is already allowed but nobody opened it yet, and the only choice in spam and trash.
         bool lasting = set.Policy?.OffersLasting == true;
@@ -459,11 +506,45 @@ internal sealed partial class Workspace
         if (offer.Sender != null) offer.Sender.Visibility = Shown(lasting);
         if (offer.Sites != null) offer.Sites.Visibility = Shown(lasting && ask);
         SetNote(offer.Status, set.Stale ? "This message changed. Reopen the conversation to load its images." : loading ? "Loading images…"
+            : set.PolicyFailed ? "Couldn’t check image permissions."
             : failed == 0 ? "" : failed == 1 ? "One image couldn’t be loaded." : $"{failed} images couldn’t be loaded.");
-        offer.Retry.Visibility = Shown(failed > 0 && !loading && !set.Stale);
+        offer.Retry.Visibility = Shown((set.PolicyFailed || failed > 0) && !loading && !set.Stale);
         offer.Panel.Visibility = Shown(ask || offer.Status.Text.Length > 0);
         // The button that was used can be gone now.
         if (focused && !HasFocus(offer.Panel)) Enter(reading);
+    }
+
+    private Button FormatSenderButton(Letter row, ThreadKey key, string address)
+    {
+        var store = mail;
+        string label = $"Always format mail from {address}";
+        Button button = null!;
+        button = Action(label, async () =>
+        {
+            if (!ReadingThread(store, key) || !MailShown || Conversation != key || readerPane.Visibility != Visibility.Visible ||
+                !button.IsLoaded || !row.Children.Contains(button) || !Letters.Contains(row) ||
+                Mail.FormattingAddress(key, row.Message) != address) return;
+            var message = row.Message;
+            var visit = ReaderLocation();
+            await store.SetFormattedSender(key.AccountId, address, allowed: true);
+            if (visit == ReaderLocation() && ReadingThread(store, key) && MailShown)
+                viewed.RequestHtml(visit, message, senderRule: true);
+            await RefreshFormatting(store, key.AccountId);
+            ResumeHtml();
+        }, quiet: true);
+        button.Content = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap };
+        button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        AutomationProperties.SetName(button, label);
+        AutomationProperties.SetAutomationId(button, "AlwaysFormatFromSender");
+        return button;
+    }
+
+    private async Task RefreshFormatting(Mail store, string accountId)
+    {
+        bool Current() => !closing && store == mail && shown?.Thread?.AccountId == accountId;
+        if (!Current()) return;
+        if (!MailShown) rereadAfterSettings = true;
+        else await pages.RefreshWhenIdle(() => Current() && MailShown, () => Load(reread: true));
     }
 
     private async Task<UIElement> ImageSettings(Account account)
@@ -475,7 +556,31 @@ internal sealed partial class Workspace
         try { saved = await store.ReaderImages(account.Id); }
         catch (MailException e) { return SettingGroup("Reading", Setting(always, Explain(e))); }
 
-        var group = SettingGroup("Reading", Toggle(always, saved.Always, on => store.AlwaysLoadImages(account.Id, on), detail));
+        var group = SettingGroup("Reading",
+            Toggle("Show formatted email", saved.Formatted, async on =>
+            {
+                await store.SetFormatted(account.Id, on);
+                await RefreshFormatting(store, account.Id);
+            }),
+            Toggle(always, saved.Always, on => store.AlwaysLoadImages(account.Id, on), detail));
+        if (saved.FormattedSenders is { Length: > 0 } addresses)
+        {
+            var formatted = Column(12);
+            foreach (var address in addresses.Order(StringComparer.OrdinalIgnoreCase))
+            {
+                var remove = Action("Remove", "Remove formatting rule for " + address, async () =>
+                {
+                    if (store != mail || closing || MailShown) return;
+                    await store.SetFormattedSender(account.Id, address, allowed: false);
+                    await RefreshFormatting(store, account.Id);
+                    if (store == mail && !closing && !MailShown) await ShowSettings();
+                });
+                AutomationProperties.SetAutomationId(remove, "RemoveFormattedSender");
+                formatted.Children.Add(Setting(address, "", remove));
+            }
+            group.Children.Add(Column(8, Theme.Text("Always format mail from"),
+                new ScrollViewer { Content = formatted, MaxHeight = 320, Padding = new(0, 0, 16, 0) }));
+        }
         if (saved.Senders.Length == 0) return group;
         var senders = Column(12);
         foreach (var address in saved.Senders.Order(StringComparer.OrdinalIgnoreCase))

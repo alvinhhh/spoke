@@ -3,6 +3,23 @@ using System.Text.Json.Serialization;
 
 namespace Spoke;
 
+// A damaged optional fragment must not prevent opening the text.
+internal sealed class ReaderHtmlConverter : JsonConverter<string>
+{
+    public override string? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            string? html = reader.GetString();
+            return html is { Length: > 0 } && System.Text.Encoding.UTF8.GetByteCount(html) <= 512 * 1024 ? html : null;
+        }
+        reader.Skip();
+        return null;
+    }
+
+    public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options) => throw new NotSupportedException();
+}
+
 // Offsets count UTF-16 code units in Message.Body, including all whitespace.
 public readonly record struct BodyRun([property: JsonRequired] int Start, [property: JsonRequired] int Length, [property: JsonRequired] int Style)
 {
@@ -63,14 +80,19 @@ public static class MessageBody
         if (end < body.Length) yield return (body[end..], 0);
     }
 
-    public static string PrivacyNotice(this Message message, int loaded = 0)
+    public static string TrackingDetails(this Message message) => message.SuspectedTrackers switch
+    {
+        <= 0 => "",
+        1 => "1 possible tracking image blocked.",
+        var count => $"{count} possible tracking images blocked."
+    };
+
+    public static string PrivacyNotice(this Message message, int loaded = 0, int pending = 0)
     {
         List<string> notes = [];
-        // Hidden images and possible trackers are never offered, so they still count once the others are loaded.
-        int blocked = message.RemoteImages - loaded;
+        // Possible trackers are reported separately in message details.
+        int blocked = message.RemoteImages - loaded - pending - message.SuspectedTrackers;
         if (blocked > 0) notes.Add(blocked == 1 ? "1 remote image blocked." : $"{blocked} remote images blocked.");
-        if (message.SuspectedTrackers > 0)
-            notes.Add(message.SuspectedTrackers == 1 ? "1 possible tracker." : $"{message.SuspectedTrackers} possible trackers.");
         if (message.ReceiptRequested) notes.Add("Read receipt requested. Spoke won’t send one automatically.");
         return string.Join(' ', notes);
     }

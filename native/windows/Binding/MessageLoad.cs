@@ -11,6 +11,24 @@ public sealed partial class Mail
         (message.RemoteImages > message.SuspectedTrackers || message.Attachments.Any(file =>
             file.Mime.Split(';', 2)[0].Trim().ToLowerInvariant() is "image/png" or "image/jpeg" or "image/jpg" or "image/gif" or "image/webp")) && CanRead(account, key, message);
 
+    public static bool CanRefreshHtml(Account account, ThreadKey key, Message message) =>
+        (message.CanRequestHtml || message.NeedsHtmlRefresh) && message.ReaderHtml == null && CanRead(account, key, message) &&
+        !message.IsUnsent() && !message.Labels.Contains("spoke:body-unavailable");
+
+    public static string HtmlRefreshReason(string? issue) => issue switch
+    {
+        null => "",
+        "notFound" => "The original message couldn’t be found.",
+        "tooLarge" => "The original message is too large to format.",
+        _ => "The formatted message is unavailable."
+    };
+
+    // Only the engine knows whether a sender qualifies for a formatting exception.
+    public static string? FormattingAddress(ThreadKey key, Message message) =>
+        message.AccountId == key.AccountId && message.ThreadId == key.ThreadId && message.ReaderHtml == null &&
+        !message.IsUnsent() && !message.Labels.Contains("spoke:body-unavailable") &&
+        !string.IsNullOrWhiteSpace(message.FormatSender) ? message.FormatSender : null;
+
     private static bool CanRead(Account account, ThreadKey key, Message message) =>
         !account.Sample && account.Kind != null && !string.IsNullOrWhiteSpace(account.Id) &&
         account.Id == key.AccountId && message.AccountId == key.AccountId &&
@@ -22,7 +40,8 @@ public sealed partial class Mail
     // Read only this version of this message, in turn with sync and account removal.
     public Task<SyncPage> LoadMessage(Account account, ThreadKey key, Message message, string secret, CancellationToken ct = default)
     {
-        if (!CanLoadMessage(account, key, message) && !CanFindImages(account, key, message)) throw new MailException("conflict");
+        if (!CanLoadMessage(account, key, message) && !CanFindImages(account, key, message) &&
+            !CanRefreshHtml(account, key, message)) throw new MailException("conflict");
         if (string.IsNullOrWhiteSpace(secret)) throw new MailException("unauthorized");
         return Call<SyncPage>(new
         {

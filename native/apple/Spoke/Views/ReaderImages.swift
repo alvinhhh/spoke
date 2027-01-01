@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 struct ReaderImageSettings: Decodable, Equatable, Sendable {
     let always: Bool
     let senders: [String]
+    var formatted: Bool?
+    var formattedSenders: [String]?
 }
 
 /// The core resolves sender, image sites and folder against the current message.
@@ -29,10 +31,66 @@ struct ReaderImageRequest: Encodable, Sendable {
     var once: Bool?
     var always: Bool?
     var sender: String?
+    var formatted: Bool?
+    var allowed: Bool?
 }
 
 private struct ImageResponse: Decodable, Sendable {
     let data: Data
+}
+
+/// A slow host should not hold up every other picture in the letter. Reserve
+/// pixels before decoding and return the unused part to the next pictures.
+enum ReaderPictureBatch {
+    enum Outcome: Sendable {
+        case ready(CGImage), unsupported, failed
+    }
+
+    @MainActor
+    static func load(_ indices: [Int], pixels: Int, isCurrent: () -> Bool,
+                     fetch: @escaping @Sendable (Int) async throws -> Data,
+                     display: (Int, Outcome) -> Void) async -> Bool {
+        var remaining = pixels
+        var next = 0
+        return await withTaskGroup(of: (Int, Int, Outcome).self) { group in
+            defer { group.cancelAll() }
+            var running = 0
+            while !Task.isCancelled, isCurrent() {
+                while running < 3, next < indices.count, remaining >= 4096 {
+                    let index = indices[next]
+                    // A newsletter can have one large photo and dozens of
+                    // icons. Allow the photo room before we know the sizes,
+                    // reserving at least a thumbnail for each later image.
+                    let count = indices.count - next
+                    let fair = remaining / count
+                    let available = remaining - (count - 1) * min(fair, 32_768)
+                    let share = min(available, max(fair, min(1_200_000, remaining / 6)))
+                    next += 1
+                    remaining -= share
+                    running += 1
+                    group.addTask(priority: .utility) {
+                        do {
+                            try Task.checkCancellation()
+                            let bytes = try await fetch(index)
+                            try Task.checkCancellation()
+                            guard let image = ReaderPicture.decode(bytes, maxPixels: share) else {
+                                return (index, share, .unsupported)
+                            }
+                            return (index, share - image.width * image.height, .ready(image))
+                        } catch {
+                            return (index, share, .failed)
+                        }
+                    }
+                }
+                guard let (index, unused, result) = await group.next() else { return next < indices.count }
+                guard !Task.isCancelled, isCurrent() else { break }
+                running -= 1
+                remaining += unused
+                display(index, result)
+            }
+            return false
+        }
+    }
 }
 
 /// Decoded first frames only. Never hand an email URL or an animated file to the text view.
@@ -56,7 +114,17 @@ struct ReaderPicture: Equatable, Sendable {
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
               (2...16384).contains(width), (2...16384).contains(height),
               width * height <= 40_000_000 else { return nil }
-        let edge = min(1280, Int(Double(maxPixels).squareRoot()))
+        // Scans and tickets can be many times taller than they are wide.
+        // Keep them legible without increasing the per-letter pixel budget.
+        let rotated = (5...8).contains(properties[kCGImagePropertyOrientation] as? Int ?? 1)
+        let displayWidth = rotated ? height : width
+        let displayHeight = rotated ? width : height
+        let scale = min(1, 1280 / Double(displayWidth), 4096 / Double(displayHeight),
+                        (Double(maxPixels) / Double(width * height)).squareRoot())
+        let long = max(width, height), short = min(width, height)
+        var edge = max(1, Int(Double(long) * scale))
+        // ImageIO may round the shorter dimension up.
+        while edge > 1 && edge * ((edge * short + long - 1) / long) > maxPixels { edge -= 1 }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -82,7 +150,7 @@ struct ReaderPicture: Equatable, Sendable {
                let left = text.attribute(.reviewedLink, at: at - 1, effectiveRange: nil) as? String,
                text.attribute(.reviewedLink, at: at, effectiveRange: nil) as? String == left { continue }
             let image = picture.bitmap
-            let ratio = min(1, (width - 3) / CGFloat(image.width), 430 / CGFloat(image.height))
+            let ratio = min(1, (width - 3) / CGFloat(image.width))
             let size = CGSize(width: CGFloat(image.width) * ratio, height: CGFloat(image.height) * ratio)
             let attachment = NSTextAttachment()
             #if os(macOS)
@@ -110,6 +178,45 @@ struct ReaderPicture: Equatable, Sendable {
     }
 }
 
+/// A search hit indexes the canonical message text, even if the sender also
+/// supplied a differently worded HTML version.
+struct ReaderLetter: View {
+    @Environment(Workspace.self) private var model
+    let record: MailMessage
+    let destinations: [LinkDestination]
+    let searchHit: NSRange?
+    var pictures: [ReaderPicture] = []
+    var pictureWidth: CGFloat = 0
+    var plain = false
+    @State private var failedVersion: String?
+    @State private var review: LinkReview?
+
+    var body: some View {
+        let version = record.contentVersion ?? record.id
+        if !plain, failedVersion != version,
+           let fragment = record.readerHtml, !fragment.isEmpty {
+            FormattedMail(fragment: fragment, fallback: record.body, pictures: pictures, linkSlots: Set(destinations.compactMap(\.formattedSlot)),
+                          onLink: { slot in
+                guard let destination = destinations.first(where: { $0.formattedSlot == slot }),
+                      let shown = LinkReview(record),
+                      let current = shown.confirmed(destination, in: model.messages, selection: model.selection) else { return }
+                review = shown.only(current)
+            }, onFailure: { failedVersion = version })
+            .id(version)
+            .linkReview($review, for: record)
+        } else {
+            if !plain, failedVersion == version {
+                Button("Retry formatted view") { failedVersion = nil }
+                    .buttonStyle(.plain).foregroundStyle(ComposerStyle.accent).font(.callout)
+                    .accessibilityIdentifier("reader.format.retry")
+            }
+            LinkedMessageText(record: record, destinations: destinations, searchHit: searchHit,
+                              pictures: pictures, pictureWidth: pictureWidth)
+                .onChange(of: plain) { _, _ in failedVersion = nil }
+        }
+    }
+}
+
 struct MessagePictures: View {
     @Environment(Workspace.self) private var model
     @Environment(\.scenePhase) private var phase
@@ -120,6 +227,7 @@ struct MessagePictures: View {
     let layout: PictureLayout
     let destinations: [LinkDestination]
     let searchHit: NSRange?
+    var plain = false
     @State private var pictures: [ReaderPicture] = []
     @State private var width: CGFloat = 0
     @State private var onScreen = false
@@ -129,6 +237,9 @@ struct MessagePictures: View {
     @State private var loading = false
     @State private var saving = false
     @State private var issue: String?
+    @State private var failedImages = Set<Int>()
+    @State private var skippedImages = Set<Int>()
+    @State private var reachedLimit = false
     @State private var attempt = 0
 
     private struct Visit: Equatable {
@@ -156,11 +267,11 @@ struct MessagePictures: View {
     var body: some View {
         let key = visit
         VStack(alignment: .leading, spacing: 10) {
-            if layout.items.contains(where: \.remote), (!key.opened || policy?.allowed != true), !key.once {
+            if layout.items.contains(where: \.remote), (!key.opened || policy?.allowed == false), !key.once {
                 HStack(spacing: 6) {
                     Button { once = key.scope } label: { Label("Load images once", systemImage: "photo") }
                         .accessibilityIdentifier("reader.images.once")
-                    if policy?.onceOnly == false {
+                    if policy?.onceOnly == false && policy?.allowed == false {
                         Menu {
                             if let sender = layout.sender {
                                 Button { allow(senderOnly: true) } label: {
@@ -185,24 +296,38 @@ struct MessagePictures: View {
             if let issue {
                 HStack {
                     Text(verbatim: issue).foregroundStyle(MailColor.secondary)
-                    Button("Retry") { attempt += 1 }.buttonStyle(.plain).foregroundStyle(ComposerStyle.accent)
+                    Button("Retry") {
+                        failedImages.removeAll()
+                        attempt += 1
+                    }.buttonStyle(.plain).foregroundStyle(ComposerStyle.accent)
                 }.font(.callout)
-            } else if loading {
-                HStack(spacing: 7) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading images…")
-                }.font(.caption).foregroundStyle(MailColor.secondary)
             }
-            LinkedMessageText(record: record, destinations: destinations, searchHit: searchHit,
-                              pictures: loadedScope == key.scope ? pictures : [], pictureWidth: width)
+            if reachedLimit {
+                Text("Some images were left out because of their size.")
+                    .font(.caption).foregroundStyle(MailColor.secondary)
+            }
+            ReaderLetter(record: record, destinations: destinations, searchHit: searchHit,
+                         pictures: loadedScope == key.scope ? pictures : [], pictureWidth: width, plain: plain)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .onGeometryChange(for: CGFloat.self) { floor($0.size.width) } action: { width = $0 }
+            if loading && (key.once || (pictures.isEmpty && record.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)) {
+                ProgressView("Loading images…").controlSize(.small)
+                    .font(.caption).foregroundStyle(MailColor.secondary)
+            } else if !loading, pictures.isEmpty, !skippedImages.isEmpty, issue == nil,
+                      record.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Label("Image unavailable", systemImage: "photo")
+                    .font(.caption).foregroundStyle(MailColor.secondary)
+            }
         }
+        // A letter made entirely of pictures must be measurable before
+        // the first image can load.
+        .frame(minHeight: 24, alignment: .topLeading)
         .onGeometryChange(for: Bool.self) { area in
             ReaderImagePolicy.onScreen(size: area.size, viewport: area.bounds(of: .scrollView))
         } action: { onScreen = $0 }
         .task(id: key) { await load(key) }
         .onDisappear {
+            guard !model.readerVisible || model.selection != key.scope.key || loadedScope != key.scope else { return }
             once = nil
             loadedScope = nil
             pictures = []
@@ -233,21 +358,21 @@ struct MessagePictures: View {
 
     private func load(_ key: Visit) async {
         guard !Task.isCancelled, key == visit else { return }
-        guard key.selected, let engine = model.engine else {
-            pictures = []
-            once = nil
-            loadedScope = nil
-            policy = nil
-            loading = false
-            return
-        }
+        loading = false
         if key.scope != loadedScope {
             pictures = []
+            if once != key.scope { once = nil }
             policy = nil
+            issue = nil
+            failedImages.removeAll()
+            skippedImages.removeAll()
+            reachedLimit = false
             loadedScope = key.scope
         }
+        // A sheet or an expanded reply suspends requests. The same open
+        // message can still use its decoded images when the sheet closes.
+        guard key.selected, let engine = model.engine else { return }
         issue = nil
-        loading = false
         let hasRemote = layout.items.contains(where: \.remote)
         if hasRemote {
             let request = ReaderImageRequest(accountId: record.accountId, action: "policy",
@@ -255,41 +380,83 @@ struct MessagePictures: View {
             let settings: ReaderImagePolicy? = try? await engine.extensionCall(request)
             guard !Task.isCancelled, key == visit, model.engine === engine else { return }
             policy = settings
+            if settings == nil { issue = "Couldn’t check image settings." }
         }
         let remote = key.once || (key.opened && policy?.allowed == true)
         if !remote { pictures.removeAll { $0.item.remote } }
         // Scrolling away stops new network requests without dropping an image
         // we already have. Scrolling back must not fetch it a second time.
-        let loaded = Set(pictures.map(\.index))
+        let loaded = Set(pictures.map(\.index)).union(failedImages).union(skippedImages)
+        if !failedImages.isEmpty { issue = "Some images couldn’t load." }
         // Display embedded files before waiting for any network response.
         let items = layout.items.prefix(64).enumerated().filter {
             !loaded.contains($0.offset) && (!$0.element.remote || (remote && key.visible))
         }.sorted { !$0.element.remote && $1.element.remote }
         guard !items.isEmpty else { return }
         loading = true
-        var remaining = 6_000_000 - pictures.reduce(0) { $0 + $1.bitmap.width * $1.bitmap.height }
-        var failed = false
-        for (index, item) in items {
-            guard !Task.isCancelled, key == visit, model.engine === engine else { return }
-            guard remaining >= 4096 else { break }
-            let request = ReaderImageRequest(accountId: record.accountId, action: "load", messageId: record.id,
-                                             version: layout.version, index: index, once: key.once)
-            do {
-                let result: ImageResponse = try await engine.extensionCall(request, lane: .sync)
-                try Task.checkCancellation()
-                let budget = remaining
-                let decoded = await Task.detached(priority: .utility) {
-                    ReaderPicture.decode(result.data, maxPixels: budget)
-                }.value
-                guard !Task.isCancelled, key == visit, model.engine === engine else { return }
-                guard let decoded else { failed = true; continue }
-                pictures.append(ReaderPicture(index: index, item: item, bitmap: decoded))
-                remaining -= decoded.width * decoded.height
-            } catch { failed = true }
+        let remaining = 6_000_000 - pictures.reduce(0) { $0 + $1.bitmap.width * $1.bitmap.height }
+        let base = ReaderImageRequest(accountId: record.accountId, action: "load", messageId: record.id,
+                                      version: layout.version, once: key.once)
+        let limited = await ReaderPictureBatch.load(items.map(\.offset), pixels: remaining, isCurrent: {
+            key == visit && model.engine === engine
+        }, fetch: { index in
+            var request = base
+            request.index = index
+            let response: ImageResponse = try await engine.extensionCall(request, lane: .sync)
+            return response.data
+        }) { index, outcome in
+            switch outcome {
+            case .ready(let bitmap):
+                let picture = ReaderPicture(index: index, item: layout.items[index], bitmap: bitmap)
+                pictures.insert(picture, at: pictures.firstIndex { $0.index > index } ?? pictures.count)
+            case .unsupported: skippedImages.insert(index)
+            case .failed: failedImages.insert(index)
+            }
         }
-        guard !Task.isCancelled, key == visit else { return }
+        guard !Task.isCancelled, key == visit, model.engine === engine else { return }
         loading = false
-        if failed { issue = "Some images couldn’t load." }
+        reachedLimit = limited
+        if !failedImages.isEmpty { issue = "Some images couldn’t load." }
+    }
+}
+
+struct AllowSenderFormatting: View {
+    @Environment(Workspace.self) private var model
+    let record: MailMessage
+    let sender: String
+    @State private var saving = false
+    @State private var failed = false
+
+    var body: some View {
+        let key = MailKey(accountId: record.accountId, threadId: record.threadId)
+        if model.selection == key {
+            Button {
+                guard let engine = model.engine, !saving,
+                      model.messages.contains(where: { $0.id == record.id && $0.formatSender == sender }) else { return }
+                let scope = model.imageScope(for: key)
+                saving = true
+                failed = false
+                Task {
+                    defer { saving = false }
+                    let request = ReaderImageRequest(accountId: record.accountId, action: "setFormattedSender",
+                                                     sender: sender, allowed: true)
+                    do {
+                        let _: ReaderImageSettings = try await engine.extensionCall(request, lane: .write)
+                        if model.engine === engine {
+                            await model.showSenderFormatting(record, in: scope)
+                        }
+                    } catch {
+                        if model.engine === engine, model.imageScope(for: key) == scope { failed = true }
+                    }
+                }
+            } label: {
+                Text(verbatim: "Always format mail from " + sender)
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            }
+            .disabled(saving).buttonStyle(.plain).foregroundStyle(ComposerStyle.accent)
+            .accessibilityIdentifier("reader.format.sender")
+            if failed { Text("Couldn’t save this sender. Try again.").font(.caption) }
+        }
     }
 }
 
@@ -302,6 +469,16 @@ struct ReaderImagesSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: Binding(get: { policy?.formatted ?? true }, set: { value in
+                update(ReaderImageRequest(accountId: account.id, action: "setFormatted", formatted: value))
+            })) {
+                Text("Show formatted email").frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(busy || policy == nil)
+            .accessibilityIdentifier("settings.images.formatted")
+            if let senders = policy?.formattedSenders, !senders.isEmpty {
+                senderList("Formatted email senders", senders: senders, formatting: true)
+            }
             Toggle(isOn: Binding(get: { policy?.always == true }, set: { value in
                 update(ReaderImageRequest(accountId: account.id, action: "setMailbox", always: value))
             })) {
@@ -312,22 +489,30 @@ struct ReaderImagesSettings: View {
             Text("Remote images can reveal when you open mail. Junk and Trash always ask first.")
                 .font(.caption).foregroundStyle(MailColor.secondary).fixedSize(horizontal: false, vertical: true)
             if let policy, !policy.senders.isEmpty {
-                Text("Allowed senders").font(.callout.weight(.medium))
-                ForEach(policy.senders, id: \.self) { sender in
-                    HStack(spacing: 10) {
-                        Text(verbatim: sender).lineLimit(2).truncationMode(.middle)
-                        Spacer()
-                        Button("Remove") {
-                            update(ReaderImageRequest(accountId: account.id, action: "removeSender", sender: sender))
-                        }.disabled(busy).accessibilityLabel(Text(verbatim: "Remove " + sender))
-                    }
-                }
+                senderList("Remote image senders", senders: policy.senders, formatting: false)
             }
             if failed {
                 Button("Reload image settings") { Task { await read() } }
             }
         }
         .task(id: account.id) { policy = nil; await read() }
+    }
+
+    @ViewBuilder private func senderList(_ title: String, senders: [String], formatting: Bool) -> some View {
+        Text(verbatim: title).font(.callout.weight(.medium))
+        ForEach(senders, id: \.self) { sender in
+            HStack(spacing: 10) {
+                Text(verbatim: sender).lineLimit(2).truncationMode(.middle)
+                Spacer()
+                Button("Remove") {
+                    update(ReaderImageRequest(accountId: account.id,
+                                              action: formatting ? "setFormattedSender" : "removeSender",
+                                              sender: sender, allowed: formatting ? false : nil))
+                }
+                .disabled(busy)
+                .accessibilityLabel(Text(verbatim: "Remove " + sender + " from " + title))
+            }
+        }
     }
 
     private func read() async {
@@ -349,7 +534,11 @@ struct ReaderImagesSettings: View {
                 guard model.engine === engine else { return }
                 policy = result
                 failed = false
-                model.readerImageChanges[account.id, default: 0] &+= 1
+                if request.action == "setFormatted" || request.action == "setFormattedSender" {
+                    if let key = model.selection, key.accountId == account.id { model.open(key) }
+                } else {
+                    model.readerImageChanges[account.id, default: 0] &+= 1
+                }
             } catch { failed = true }
         }
     }

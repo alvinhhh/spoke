@@ -172,15 +172,28 @@ pub(crate) fn suspected_tracker(url: &Url) -> bool {
     }) {
         return true;
     }
-    let decoded = percent_decode_str(url.as_str()).decode_utf8_lossy();
-    if decoded
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| HINTS.iter().any(|hint| word.eq_ignore_ascii_case(hint)))
-    {
-        return true;
-    }
     let path = percent_decode_str(url.path()).decode_utf8_lossy();
-    path.starts_with("/v1/p/") && path.ends_with(".gif")
+    let hints = |text: &str| {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| HINTS.iter().any(|hint| word.eq_ignore_ascii_case(hint)))
+    };
+    // A transparent logo and a parcel-tracking button are common in receipts.
+    // Only exempt the asset name itself. Still inspect the host, containing
+    // directories, query, fragment and the dimensions declared in the mail.
+    let (directory, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    let asset = name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp"
+        ) && matches!(
+            stem.to_ascii_lowercase().replace('_', "-").as_str(),
+            "logo-transparent" | "transparent-logo" | "track-order" | "track-shipment"
+        )
+    });
+    (path.starts_with("/v1/p/") && path.ends_with(".gif"))
+        || hints(&percent_decode_str(&url[..url::Position::BeforePath]).decode_utf8_lossy())
+        || hints(if asset { directory } else { &path })
+        || hints(&percent_decode_str(&url[url::Position::AfterPath..]).decode_utf8_lossy())
 }
 
 pub(crate) fn target(raw: &str) -> Result<Url> {
@@ -362,6 +375,11 @@ mod tests {
             "https://mailtrack.io/r.png",
             "https://t.sidekickopen.com/e1.jpg",
             "https://cdn.example.org/%70ixel.png",
+            "https://cdn.example.org/transparent.png",
+            "https://cdn.example.org/track-order.png?open=123",
+            "https://tracking.example.org/logo-transparent.png",
+            "https://cdn.example.org/%70ixel/logo-transparent.png",
+            "https://emltrk.com/track-order.png",
             "https://cdn.example.org/r?id=trackingpixel",
             "https://cdn.example.org/v1/p/id.gif",
             "https://cdn.example.org/hat.%73vg",
@@ -375,6 +393,8 @@ mod tests {
             "https://notemltrk.com/r.png",
             "https://emltrk.com.example.org/r.png",
             "https://cdn.example.org/hat.jpg?size=64",
+            "https://cdn.example.org/logo-transparent.png",
+            "https://cdn.example.org/Track_Order.webp?size=160",
         ] {
             assert!(eligible_url(good), "{good}");
         }

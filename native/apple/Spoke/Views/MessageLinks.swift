@@ -9,6 +9,7 @@ extension RedactedLink {
     var customMirror: Mirror { Mirror(self, children: []) }
 }
 extension MessageLink: RedactedLink {}
+extension FormattedLink: RedactedLink {}
 
 /// A web address that matches the message text and that Foundation reads the same way.
 struct LinkDestination: Equatable, Identifiable, Sendable, RedactedLink {
@@ -17,26 +18,31 @@ struct LinkDestination: Equatable, Identifiable, Sendable, RedactedLink {
     let host: String
     let address: String
     let url: URL
+    private(set) var formattedSlot: Int?
     var id: Int { start }
 
     init?(_ link: MessageLink, in body: NSString) {
-        let address = link.url
+        guard link.start >= 0, link.length == link.url.utf16.count, link.start <= body.length - link.length,
+              // String equality would accept canonically equivalent characters.
+              body.substring(with: NSRange(location: link.start, length: link.length)).utf16.elementsEqual(link.url.utf16)
+        else { return nil }
+        self.init(address: link.url, host: link.host, start: link.start, occurrences: [link.start] + (link.repeats ?? []))
+    }
+
+    private init?(address: String, host: String, start: Int, occurrences: [Int]) {
         guard address.utf8.count <= 2048, address.hasPrefix("https://"),
               address.utf8.allSatisfy({ (0x21 ... 0x7E).contains($0) && $0 != UInt8(ascii: "\\") }),
-              Self.isPublicName(link.host),
+              Self.isPublicName(host),
               // Rules out credentials and ports before any URL parser sees the address.
-              address.dropFirst(8).prefix(while: { !"/?#".contains($0) }).lowercased() == link.host,
-              link.start >= 0, link.length == address.utf16.count, link.start <= body.length - link.length,
-              // String equality would accept canonically equivalent characters.
-              body.substring(with: NSRange(location: link.start, length: link.length)).utf16.elementsEqual(address.utf16),
+              address.dropFirst(8).prefix(while: { !"/?#".contains($0) }).lowercased() == host,
               let url = URL(string: address, encodingInvalidCharacters: false), url.absoluteString == address,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.scheme == "https", parts.encodedHost?.lowercased() == link.host,
+              parts.scheme == "https", parts.encodedHost?.lowercased() == host,
               parts.user == nil, parts.password == nil, parts.port == nil
         else { return nil }
-        start = link.start
-        occurrences = [link.start] + (link.repeats ?? [])
-        host = link.host
+        self.start = start
+        self.occurrences = occurrences
+        self.host = host
         self.address = address
         self.url = url
     }
@@ -86,8 +92,33 @@ struct LinkDestination: Equatable, Identifiable, Sendable, RedactedLink {
         return true
     }
 
-    /// The parser sends at most 32 distinct addresses in text order. Leave out any that don't check out.
     static func all(in message: MailMessage) -> [LinkDestination] {
+        let plain = textLinks(in: message)
+        guard !message.isUnsent, !message.labels.contains("spoke:body-unavailable"),
+              let html = message.readerHtml, !html.isEmpty, message.contentVersion?.isEmpty == false,
+              let links = message.formattedLinks, (1 ... 32).contains(links.count),
+              Set(links.map(\.slot)).count == links.count else { return plain }
+        var result = plain
+        var targets = Set<String>()
+        for link in links {
+            // Negative IDs can't collide with an offset in the plain version.
+            // Only real text occurrences are used to construct native ranges.
+            guard (0..<32).contains(link.slot), targets.insert(link.url).inserted,
+                  html.contains("<a data-spoke-link=\"\(link.slot)\">"),
+                  var checked = LinkDestination(address: link.url, host: link.host, start: -1 - link.slot, occurrences: [])
+            else { continue }
+            if let i = result.firstIndex(where: { $0.address == checked.address }) {
+                result[i].formattedSlot = link.slot
+            } else {
+                checked.formattedSlot = link.slot
+                result.append(checked)
+            }
+        }
+        return result
+    }
+
+    /// The parser sends at most 32 distinct addresses in text order. Leave out any that don't check out.
+    private static func textLinks(in message: MailMessage) -> [LinkDestination] {
         guard let links = message.webLinks, (1 ... 32).contains(links.count), message.folder != "drafts",
               !message.labels.contains("spoke:body-unavailable") else { return [] }
         let body = message.body as NSString
@@ -131,12 +162,14 @@ struct LinkDestination: Equatable, Identifiable, Sendable, RedactedLink {
 struct LinkReview: Identifiable, RedactedLink {
     struct Source: Equatable, RedactedLink {
         let accountId, threadId, messageId, revision, body: String
+        let contentVersion: String?
 
         init(_ message: MailMessage) {
             accountId = message.accountId
             threadId = message.threadId
             messageId = message.id
             revision = message.revision
+            contentVersion = message.contentVersion
             body = message.body
         }
     }
@@ -176,7 +209,10 @@ struct LinkReview: Identifiable, RedactedLink {
     func identifier(at start: Int) -> String { "\(id.uuidString)/\(start)" }
 
     func destination(for identifier: String) -> LinkDestination? {
-        destinations.first { entry in entry.occurrences.contains { self.identifier(at: $0) == identifier } }
+        destinations.first { entry in
+            entry.occurrences.isEmpty ? self.identifier(for: entry) == identifier
+                : entry.occurrences.contains { self.identifier(at: $0) == identifier }
+        }
     }
 
     /// Check again when an action runs, against the conversation that is open now.
@@ -255,7 +291,7 @@ private struct LinkReviewPresenter: ViewModifier {
             .onDisappear { review = nil }
     }
 }
-private extension View {
+extension View {
     func linkReview(_ review: Binding<LinkReview?>, for record: MailMessage) -> some View {
         modifier(LinkReviewPresenter(record: record, review: review))
     }

@@ -13,8 +13,9 @@ One event represents one outgoing message. A load means someone or something
 fetched an image. Mail privacy proxies, security scanners, previews and forwarded
 copies can trigger it. Image blocking, caching and outages can hide loads.
 There is no evidence of who read a message, whether anyone read it, or when.
-Keep incoming remote content blocked by default. A voluntary read receipt is a
-separate action by a recipient and never uses this service.
+Incoming mail has separate [image settings](privacy.md#remote-content-and-read-receipts).
+A voluntary read receipt is a separate action by a recipient and never uses
+this service.
 
 ## Protocol
 

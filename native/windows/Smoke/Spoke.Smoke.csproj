@@ -8,6 +8,7 @@
   <ItemGroup>
     <None Include="../../../notices/windows/ThirdPartyNotices.txt" Link="ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../Binding/Spoke.Binding.csproj" />
+    <Compile Include="../Desktop/FormattedBody.cs" Link="FormattedBody.cs" />
     <Compile Include="../Desktop/ReaderMessages.cs" Link="ReaderMessages.cs" />
     <Compile Include="../Desktop/MailShortcuts.cs" Link="MailShortcuts.cs" />
     <Compile Include="../Desktop/OutboxEdits.cs" Link="OutboxEdits.cs" />

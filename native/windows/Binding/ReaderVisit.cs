@@ -3,6 +3,8 @@ namespace Spoke;
 // The version of a message that was on screen.
 public sealed record ViewedMessage(string Id, string Revision);
 
+public enum MessageLoadReason { Manual, Automatic, SenderRule }
+
 // A later visit to the same thread must not accept results from the previous visit.
 public sealed record ConversationVisit(Mail Store, ThreadKey Thread, long List, long Selection, long? Reader)
 {
@@ -18,6 +20,9 @@ public sealed class ReaderVisit
     private ThreadKey? thread, opened, read;
     private Message[]? loaded;
     private bool settled;
+    private readonly HashSet<string> requestedHtml = [];
+    private readonly Dictionary<string, (ConversationVisit Visit, string Content, MessageLoadReason Reason)> pendingHtml = [];
+    private readonly Dictionary<string, (HtmlRequest Request, string Version)> hydrated = [];
     private (ThreadKey Key, long List)? kept;
     // A replacement can keep the message ID while changing every image URL.
     private HashSet<(string Id, string Version)>? current, included;
@@ -32,6 +37,8 @@ public sealed class ReaderVisit
     {
         visit++;
         opened = read = null;
+        pendingHtml.Clear();
+        hydrated.Clear();
     }
 
     // A refresh can change the action a toggle promises without changing the thread.
@@ -61,12 +68,83 @@ public sealed class ReaderVisit
         if (current?.Contains(entry) == true) included?.Add(entry);
     }
 
+    // Take consumes the open before layout can settle. Keep only that letter
+    // eligible until it is visible and a download can actually start.
+    private static string Content(Message message) =>
+        string.IsNullOrWhiteSpace(message.ContentVersion) ? message.Revision : message.ContentVersion;
+
+    private bool Matches(ConversationVisit? origin, Message message) =>
+        origin != null && origin.Reader == visit && origin.Thread == thread &&
+        message.AccountId == origin.Thread.AccountId && message.ThreadId == origin.Thread.ThreadId;
+
+    public bool RequestHtml(ConversationVisit? origin, Message message, bool expanded = false, bool senderRule = false)
+    {
+        if (origin == null || !Matches(origin, message) || message.ReaderHtml != null) return false;
+        if (senderRule)
+        {
+            // The local reread after saving the rule may reveal a cached layout.
+            if (Mail.FormattingAddress(origin.Thread, message) == null) return false;
+        }
+        else if (!(expanded || opened == thread && loaded != null) || !message.NeedsHtmlRefresh ||
+            message.HtmlRefreshIssue != null || requestedHtml.Contains(message.Id)) return false;
+        var reason = senderRule ? MessageLoadReason.SenderRule : MessageLoadReason.Automatic;
+        return pendingHtml.TryAdd(message.Id, (origin, Content(message), reason));
+    }
+
+    public bool HasPendingHtml => pendingHtml.Count > 0;
+
+    public MessageLoadReason? PendingHtml(ConversationVisit? now, Message message)
+    {
+        if (!Matches(now, message) || !pendingHtml.TryGetValue(message.Id, out var pending) ||
+            pending.Visit != now || pending.Content != Content(message) || message.ReaderHtml != null ||
+            !(message.CanRequestHtml || message.NeedsHtmlRefresh)) return null;
+        if (pending.Reason == MessageLoadReason.Automatic &&
+            (!message.NeedsHtmlRefresh || message.HtmlRefreshIssue != null)) return null;
+        return pending.Reason;
+    }
+
+    public bool BeginHtml(ConversationVisit? now, Message message, MessageLoadReason reason)
+    {
+        if (!Matches(now, message) || reason != MessageLoadReason.Manual && PendingHtml(now, message) != reason) return false;
+        pendingHtml.Remove(message.Id);
+        requestedHtml.Add(message.Id);
+        return true;
+    }
+
+    // A formatting reload replaces the old letter. Carry the explicit open only to the
+    // picture layout returned for this UID, never to everything in the new conversation.
+    public sealed record HtmlRequest(ConversationVisit Opened, string MessageId);
+
+    public HtmlRequest? Hydrating(ConversationVisit? origin, Message message) =>
+        origin != null && Matches(origin, message) && Reads(origin.Thread) &&
+        (message.NeedsHtmlRefresh || message.CanRequestHtml) && message.ReaderHtml == null ? new(origin, message.Id) : null;
+
+    // Provider completion and the local read can arrive in either order.
+    public void RememberHydrated(HtmlRequest request, ConversationVisit? now, string? version)
+    {
+        if (now != null && now == request.Opened && now.Reader == visit && Reads(now.Thread) && !string.IsNullOrWhiteSpace(version))
+            hydrated[request.MessageId] = (request, version);
+    }
+
+    public bool IncludeHydrated(ConversationVisit? now, Message reread)
+    {
+        if (now == null || !Matches(now, reread) || !Reads(now.Thread) ||
+            !hydrated.TryGetValue(reread.Id, out var saved) || now != saved.Request.Opened ||
+            reread.ReaderPictures()?.Version != saved.Version || current?.Contains((reread.Id, saved.Version)) != true) return false;
+        hydrated.Remove(reread.Id);
+        Include(now.Thread, reread);
+        return Includes(now.Thread, reread);
+    }
+
     // The reader begins a visit.
     public void Start(ThreadKey? key)
     {
         visit++;
         (thread, loaded, settled) = (key, null, false);
         current = included = null;
+        requestedHtml.Clear();
+        pendingHtml.Clear();
+        hydrated.Clear();
         if (opened != key) opened = null;
         if (read != key) read = null;
     }
@@ -79,8 +157,13 @@ public sealed class ReaderVisit
             if (!settled) loaded = messages;
             current = [];
             foreach (var message in messages)
+            {
+                if (pendingHtml.TryGetValue(message.Id, out var pending) &&
+                    (message.ReaderHtml != null || Content(message) != pending.Content))
+                    pendingHtml.Remove(message.Id);
                 if (message.AccountId == key.AccountId && message.ThreadId == key.ThreadId && message.Pictures is { } layout)
                     current.Add((message.Id, layout.Version));
+            }
             included ??= [.. current];
         }
         if (messages.Length == 0) Release([key]);

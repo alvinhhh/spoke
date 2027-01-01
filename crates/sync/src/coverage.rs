@@ -133,6 +133,12 @@ impl ImportRetry {
 pub(crate) fn placeholder(mut message: Message) -> Message {
     message.body = String::new();
     message.body_runs = Vec::new();
+    message.body_images = Vec::new();
+    message.reader_html = None;
+    message.html_targets.clear();
+    message.html_version = None;
+    message.html_deferred = false;
+    message.images_scanned = false;
     message.attachments = Vec::new();
     if !body_unavailable(&message) {
         message.labels.push(BODY_UNAVAILABLE.into());
@@ -163,6 +169,12 @@ impl Budget {
     }
 
     pub(super) fn admit(&mut self, mut message: Message) -> Message {
+        // Optional formatting must never displace a readable body or its files.
+        if message.reader_html.is_some() && size(&message) > self.0 {
+            message.reader_html = None;
+            message.html_targets.clear();
+            message.html_deferred = true;
+        }
         if message.body.len() > spoke_model::MAX_BODY_BYTES
             || message.attachments.len() > spoke_model::MAX_ATTACHMENT_COUNT
             || size(&message) > self.0
@@ -175,9 +187,17 @@ impl Budget {
 }
 
 fn size(m: &Message) -> usize {
-    let lists = [&m.to, &m.cc, &m.bcc, &m.references, &m.labels];
+    let lists = [
+        &m.to,
+        &m.cc,
+        &m.bcc,
+        &m.references,
+        &m.labels,
+        &m.html_targets,
+    ];
     let files = m.attachments.iter();
     m.body.len()
+        + m.reader_html.as_ref().map_or(0, String::len)
         + std::mem::size_of_val(m.body_runs.as_slice())
         + m.subject.len()
         + lists.into_iter().flatten().map(String::len).sum::<usize>()
@@ -202,6 +222,19 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_omitted_fragment_can_still_be_refreshed_on_open() {
+        let mut receipt = mail("receipt", 100, 20);
+        receipt.html_version = Some(spoke_model::READER_HTML_VERSION);
+        receipt.reader_html = Some("<p>Receipt</p>".into());
+        receipt.html_targets = vec![format!("https://shop.example/{}", "a".repeat(240))];
+        let saved = Budget(225).admit(receipt);
+        assert!(saved.needs_html_refresh());
+        assert!(saved.reader_html.is_none() && saved.html_targets.is_empty());
+        assert_eq!(saved.body.len(), 100);
+        assert_eq!(saved.attachments.len(), 1);
     }
 
     #[test]

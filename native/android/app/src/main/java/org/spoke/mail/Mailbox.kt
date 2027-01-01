@@ -175,7 +175,54 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
     var savedDraftId by mutableStateOf<String?>(null)
     var hit by mutableStateOf(match?.takeIf { fromSearch && it.folder != "drafts" }); private set
     val matchId get() = hit?.messageId
-    private var openingPictures: Map<String, String>? = null
+    private data class OpeningPicture(val at: Long, val folder: String, val version: String)
+    private var openingPictures: Map<String, OpeningPicture>? = null
+    class OpenBody(val at: Long, val folder: String) {
+        var manualOnly by mutableStateOf(false)
+        var refreshedVersion by mutableStateOf<String?>(null)
+            private set
+
+        // A load may race a provider update. Only the exact layout the engine stored
+        // can enter the usual image policy check for this particular expansion.
+        fun refreshed(request: Message, version: String?, thread: List<Message>) {
+            if (version.isNullOrBlank() || !request.wantsReaderHtml()) return
+            val saved = thread.singleOrNull { it.id == request.id } ?: return
+            if (saved.accountId == request.accountId && saved.threadId == request.threadId && saved.at == at &&
+                saved.folder == folder && !saved.isUnsent && "spoke:body-unavailable" !in saved.labels && saved.pictures?.version == version) {
+                refreshedVersion = version
+            }
+        }
+    }
+    private val openedForHtml = mutableStateMapOf<String, OpenBody>()
+    private val htmlAttempts = mutableStateMapOf<String, Boolean>()
+
+    // Auto-expanded arrivals are not an invitation to fetch mail. Pin the opening target
+    // and any individual rows the reader subsequently expands. Revisions can change on read.
+    fun openedBody(message: Message) {
+        if (message.accountId == key.accountId && message.threadId == key.threadId && !message.isUnsent) {
+            openedForHtml[message.id] = OpenBody(message.at, message.folder)
+        }
+    }
+    fun openBody(message: Message) = openedForHtml[message.id]?.takeIf {
+        message.accountId == key.accountId && message.threadId == key.threadId && it.at == message.at && it.folder == message.folder
+    }
+    fun closedBody(message: Message) {
+        if (openBody(message) != null) openedForHtml.remove(message.id)
+    }
+    fun triedHtml(message: Message) = message.id in htmlAttempts
+    fun canAutoRefresh(message: Message) = message.autoRefreshHtml() && openBody(message)?.manualOnly == false &&
+        !triedHtml(message)
+
+    fun claimHtmlRefresh(message: Message): Boolean {
+        if (!canAutoRefresh(message)) return false
+        attemptedHtml(message)
+        return true
+    }
+
+    fun attemptedHtml(message: Message) {
+        if (message.accountId == key.accountId && message.threadId == key.threadId) htmlAttempts[message.id] = true
+    }
+
     private var knownBodies: Map<String, Boolean>? = null
     private var unseenMessages by mutableStateOf(emptySet<String>())
     val hasNewMessage get() = unseenMessages.isNotEmpty()
@@ -195,10 +242,12 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
             }
         }
         if (openingPictures == null) {
+            val selected = matchId?.let { id -> messages.singleOrNull { it.id == id } }
+            (selected ?: messages.getOrNull(latestIndex(messages)))?.let(::openedBody)
             openingPictures = buildMap {
                 for (message in messages) {
                     if (message.accountId == key.accountId && message.threadId == key.threadId && message.folder != "drafts") {
-                        message.pictures?.let { put(message.id, it.version) }
+                        message.pictures?.let { put(message.id, OpeningPicture(message.at, message.folder, it.version)) }
                     }
                 }
             }
@@ -224,7 +273,9 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
 
     // A new arrival can scroll into view by itself. Acknowledging it must not authorize remote images.
     fun openedWith(message: Message) = message.accountId == key.accountId && message.threadId == key.threadId &&
-        message.pictures != null && openingPictures?.get(message.id) == message.pictures.version
+        message.pictures != null && message.pictures.version.isNotBlank() &&
+        (openingPictures?.get(message.id) == OpeningPicture(message.at, message.folder, message.pictures.version) ||
+            openBody(message)?.refreshedVersion == message.pictures.version)
 
     fun clearMatch() { hit = null }
     fun checkMatch(messages: List<Message>) {
@@ -239,12 +290,11 @@ internal class ReplyAnchor(val visit: ThreadVisit, val owner: Account, val sourc
     fun answers(latest: Message) = latest.composeSource == source && visit.hasSeen(latest)
 }
 
-internal class MessageLoad(message: Message) {
-    private val id = message.id
+internal class MessageLoad(message: Message, val automatic: Boolean = false) {
+    private val content = message.readerContent()
     private val revision = message.revision
-    private val at = message.at
     var problem by mutableStateOf<String?>(null)
-    fun matches(message: Message) = message.id == id && message.revision == revision && message.at == at
+    fun matches(message: Message) = message.revision == revision && message.readerContent() == content
 }
 
 internal class ThreadDraftSource(val visit: ThreadVisit, val owner: Account)
@@ -398,6 +448,54 @@ internal class Mailbox(
             else visible && place == Place.Mail && visit === source && source.key.accountId == owner.id &&
                 (filter == null || filter == owner.id) && editor == null && setup == null && labeling == null &&
                 contactPreview == null
+    }
+
+    // Saving outlives the dialog. Settings can cover an open thread without ending its visit.
+    fun setFormatted(prefs: ImagePreferences, formatted: Boolean) {
+        if (prefs.settings?.formatted != formatted) saveFormatting(prefs) { prefs.setFormatted(formatted) }
+    }
+
+    fun allowFormattedSender(prefs: ImagePreferences, message: Message, reading: () -> Boolean = { true }) {
+        val sender = message.formattingOffer() ?: return
+        val source = visit ?: return
+        val body = source.openBody(message)
+        if (place != Place.Mail || opened != ThreadKey(prefs.owner.id, message.threadId) ||
+            message.accountId != prefs.owner.id || messages.singleOrNull { it.id == message.id } != message) return
+        fun selected() = prefs.current() && visit === source && source.openBody(message) === body && reading()
+        saveFormatting(prefs, onRead = { stored ->
+            // Saving the preference may reveal an existing fragment. Only the tapped, still-visible
+            // copy may need a download, including a short letter or a previous failed attempt.
+            val saved = stored.singleOrNull { it.id == message.id }
+            if (!prefs.failed && selected() && saved != null && saved.readerContent() == message.readerContent() &&
+                saved.wantsReaderHtml() && prefs.settings?.formats(saved) == true) {
+                startMessageLoad(source, saved, automatic = false, reading = ::selected, senderRequest = true)
+            }
+        }) {
+            prefs.setFormattedSender(sender, true)
+            if (prefs.failed) notice = Notice("Couldn’t save formatting for this sender.")
+            else if (visit === source) {
+                // Other expanded letters from this sender may now become eligible too.
+                // The preference change itself only requests the one that was tapped.
+                for (shown in messages) {
+                    if (shown.formatSender == sender) source.openBody(shown)?.manualOnly = true
+                }
+            }
+        }
+    }
+
+    fun removeFormattedSender(prefs: ImagePreferences, sender: String) {
+        if (place == Place.Settings && sender in prefs.settings?.formattedSenders.orEmpty()) {
+            saveFormatting(prefs) { prefs.setFormattedSender(sender, false) }
+        }
+    }
+
+    private fun saveFormatting(prefs: ImagePreferences, onRead: ((List<Message>) -> Unit)? = null,
+                               save: suspend () -> Unit) {
+        if (!prefs.current() || prefs.busy || prefs.owner.sample) return
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            save()
+            if (opened?.accountId == prefs.owner.id && account(prefs.owner.id) == prefs.owner) loadThread(onRead = onRead)
+        }
     }
 
     val inboxCounts = InboxCountStore(engine::inboxCounts)
@@ -1341,25 +1439,61 @@ internal class Mailbox(
             (filter == null || filter == owner.id)
     }
 
-    fun loadMessage(source: ThreadVisit, message: Message) {
-        val owner = account(source.key.accountId) ?: return
-        val load = MessageLoad(message)
-        fun current() = scope.isActive && account(owner.id) == owner && canLoadMessage(source, message) &&
-            messages.singleOrNull { it.id == message.id }?.let { load.matches(it) && it.canLoad(owner) } == true
-        if (messageLoader?.isActive == true || !current()) return
+    fun loadMessage(source: ThreadVisit, message: Message, reading: () -> Boolean = { false }) {
+        startMessageLoad(source, message, automatic = false, reading = reading)
+    }
+
+    suspend fun refreshReaderHtml(source: ThreadVisit, message: Message, reading: () -> Boolean) {
+        if (!source.canAutoRefresh(message)) return
+        // A disappearing row cancels only its own request, never a manual download.
+        // Marking the opening message read can change its revision before dispatch.
+        reader?.join()
+        snapshotFlow { messageLoad?.let { it.problem == null } == true }.first { !it }
+        if (messageLoad != null) return
+        val job = startMessageLoad(source, message, automatic = true, reading = reading) ?: return
+        try { job.join() } finally { job.cancel() }
+    }
+
+    private fun startMessageLoad(source: ThreadVisit, message: Message, automatic: Boolean, reading: () -> Boolean,
+                                 senderRequest: Boolean = false): Job? {
+        val owner = account(source.key.accountId) ?: return null
+        val load = MessageLoad(message, automatic)
+        val body = source.openBody(message)
+        fun selected() = scope.isActive && account(owner.id) == owner && canLoadMessage(source, message)
+        fun stillReading() = body != null && source.openBody(message) === body && visible &&
+            contactPreview == null && !changingAddress && reading()
+        fun current() = selected() && messages.singleOrNull { it.id == message.id }?.let {
+            load.matches(it) && it.canLoad(owner) && (!automatic || it.autoRefreshHtml() && stillReading()) &&
+                (!senderRequest || it.wantsReaderHtml() && reading())
+        } == true
+        if (messageLoader?.isActive == true || !current()) return null
+        if (automatic && !source.claimHtmlRefresh(message)) return null
+        if (!automatic && message.wantsReaderHtml()) source.attemptedHtml(message)
         messageLoad = load
-        messageLoader = scope.launch {
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
+                if (automatic && (!engine.imageSettings(owner.id).formats(message) || !current())) return@launch
                 // Authorization serializes each page and rechecks the open message after waiting.
-                host.auth.loadMessage(engine, owner, message, ::current) ?: return@launch
-                if (!isActive || !current()) return@launch
+                val result = host.auth.loadMessage(engine, owner, message, ::current) ?: return@launch
+                if (!isActive || !selected()) return@launch
                 // Another window may already have cached the body. Read it even when changed is zero.
-                loadThread()
-                reload()
+                loadThread { stored ->
+                    if (isActive && messageLoad === load && selected() && stillReading()) {
+                        body?.refreshed(message, result.readerImageVersion, stored)
+                    }
+                }
+                if (!automatic) reload()
                 reader?.join()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                if (isActive && current()) load.problem = when (e.code) {
+                if (!isActive || !current()) return@launch
+                // A permanent error can still update the issue on the saved message.
+                if (message.wantsReaderHtml()) {
+                    loadThread()
+                    reader?.join()
+                    if (messages.singleOrNull { it.id == message.id }?.formattingProblem() != null) return@launch
+                }
+                if (!automatic && isActive && current()) load.problem = when (e.code) {
                     "conflict", "invalid" -> "This message changed. Reopen the thread."
                     "unavailable" -> "The message is unavailable or too large to load."
                     "rateLimited" -> "Provider limit reached. Try again later."
@@ -1371,6 +1505,8 @@ internal class Mailbox(
                 if (messageLoad === load && load.problem == null) messageLoad = null
             }
         }
+        messageLoader = job
+        return job
     }
 
     fun readerUnread(row: Row?) = row?.unread == true || messages.any { it.unread }
@@ -1417,7 +1553,7 @@ internal class Mailbox(
         }.await()
     }
 
-    private fun loadThread(opening: Boolean = false) {
+    private fun loadThread(opening: Boolean = false, onRead: ((List<Message>) -> Unit)? = null) {
         val current = visit ?: return
         val key = current.key
         val owner = account(key.accountId)
@@ -1441,6 +1577,7 @@ internal class Mailbox(
                 val thread = engine.thread(key)
                 if (!isActive || visit !== current) return@launch
                 showMessages(thread)
+                onRead?.invoke(thread)
                 if (opening && sameVisit() && visible && settings.markReadOnOpen && place == Place.Mail &&
                     editor == null && setup == null && labeling == null) {
                     if (markViewedRead(key)) try {

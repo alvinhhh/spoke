@@ -13,6 +13,7 @@ internal sealed partial class Workspace
     // Mailboxes the user opened or closed on the page.
     private readonly Dictionary<string, bool> mailboxFolds = [];
     private Action<string?>? refreshMailboxSettings;
+    private bool rereadAfterSettings;
 
     private static readonly Uri PrivacyPage = new("https://spoke.alvinhua.ng/privacy");
     private static readonly Uri SupportPage = new("https://spoke.alvinhua.ng/support");
@@ -163,7 +164,9 @@ internal sealed partial class Workspace
         Arrange();
         bool returnToMessage = detail && !panes;
         var version = results.FocusVersion;
-        await Load(focus: !returnToMessage);
+        bool reread = rereadAfterSettings;
+        rereadAfterSettings = false;
+        await Load(focus: !returnToMessage, reread: reread);
         if (returnToMessage && version == results.FocusVersion && detail && !panes && MailShown)
             Enter(reading);
     }

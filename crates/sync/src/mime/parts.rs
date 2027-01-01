@@ -299,11 +299,18 @@ struct Leaf<'a> {
     data: &'a [u8],
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum GroupKind {
+    Alternative,
+    Related,
+    Mixed,
+    Other,
+}
+
 enum Node<'a> {
     Leaf(Leaf<'a>),
     Group {
-        versions: bool,
-        related: bool,
+        kind: GroupKind,
         id: Option<String>,
         nodes: Vec<Node<'a>>,
     },
@@ -342,8 +349,14 @@ impl<'a> Node<'a> {
             parts = delimited(entity.body, boundary.trim_end());
         }
         if !parts.is_empty() {
-            let versions = subtype == Some("alternative");
-            let related = subtype == Some("related");
+            let kind = match subtype {
+                Some("alternative") => GroupKind::Alternative,
+                Some("related") => GroupKind::Related,
+                Some("mixed") => GroupKind::Mixed,
+                _ => GroupKind::Other,
+            };
+            let versions = kind == GroupKind::Alternative;
+            let related = kind == GroupKind::Related;
             let start = declared
                 .and_then(|c| c.attribute("start"))
                 .map(|id| bare_id(id.trim()))
@@ -393,12 +406,7 @@ impl<'a> Node<'a> {
                     }
                 }
             }
-            return Ok(Self::Group {
-                versions,
-                related,
-                id,
-                nodes,
-            });
+            return Ok(Self::Group { kind, id, nodes });
         }
         let name = headers.attachment_name();
         let file = (place == Place::Later && name.is_some()) || attached;
@@ -448,19 +456,27 @@ impl<'a> Node<'a> {
     fn text(&self, images: &mut html::Images, show: bool) -> Result<html::Body> {
         match self {
             Self::Leaf(leaf) => leaf.text(images, show),
-            Self::Group {
-                versions: false,
-                nodes,
-                related,
-                ..
-            } => {
+            Self::Group { kind, nodes, .. } if *kind != GroupKind::Alternative => {
+                // Count body parts before suppressing plain text. A separate note
+                // disqualifies a mixed alternative, but attached files do not.
+                let mixed_bodies = nodes
+                    .iter()
+                    .filter(|n| *kind == GroupKind::Mixed && n.shows(|role| role != Role::File))
+                    .take(3)
+                    .count();
+                let keep = show || *kind == GroupKind::Related || mixed_bodies == 1;
                 let mut body = html::Body::default();
                 for node in nodes {
+                    // Inspect images even in versions we won't display.
                     let part = node.text(images, show)?;
-                    // A related group has one root. A mixed group may include
-                    // unrelated messages and cannot supply a plain alternative.
-                    if (show || *related) && (!part.text.trim().is_empty() || part.has_images()) {
-                        body.append(part);
+                    if keep
+                        && (!part.text.trim().is_empty()
+                            || part.has_images()
+                            || part.has_fragment())
+                    {
+                        let footer = mixed_bodies == 2
+                            && matches!(node, Self::Leaf(leaf) if leaf.role == Role::Plain && leaf.mime == "text/plain");
+                        body.append(part, footer);
                     }
                 }
                 Ok(body)
@@ -482,10 +498,12 @@ impl<'a> Node<'a> {
                     let part = node.text(images, show && selected.text.is_empty())?;
                     if !part.text.trim().is_empty() {
                         selected = part;
-                    } else if !selected.has_images() && part.has_images() {
+                    } else if !selected.has_images() && (part.has_images() || part.has_fragment()) {
                         if plain {
                             selected.use_images(part);
-                        } else if selected.text.is_empty() {
+                        } else if selected.text.is_empty()
+                            && (part.has_images() || !selected.has_fragment())
+                        {
                             selected = part;
                         }
                     }

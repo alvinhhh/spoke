@@ -1,3 +1,4 @@
+use super::{Page, fragment};
 use spoke_model::{BodyImage, BodyRun, ImageSource, MAX_BODY_RUNS};
 
 const MAX_IMAGES: usize = 64;
@@ -6,6 +7,8 @@ struct Picture {
     at: usize,
     alt: String,
     source: ImageSource,
+    /// Byte position of the generated image ordinal, before plain-text sorting.
+    slot: Option<usize>,
 }
 
 /// Keep byte offsets until the displayed text is final. A MIME separator, a
@@ -18,6 +21,7 @@ struct Span {
 
 pub struct Body {
     pub text: String,
+    pub(super) fragment: Option<(String, Vec<String>)>,
     pictures: Vec<Picture>,
     /// None discards formatting for the entire message after the limit is hit.
     spans: Option<Vec<Span>>,
@@ -33,6 +37,7 @@ impl Body {
     pub fn plain(text: String) -> Self {
         Self {
             text,
+            fragment: None,
             pictures: Vec::new(),
             spans: Some(Vec::new()),
         }
@@ -46,8 +51,53 @@ impl Body {
         self.pictures.len() < MAX_IMAGES
     }
 
-    pub(super) fn image(&mut self, at: usize, alt: String, source: ImageSource) {
-        self.pictures.push(Picture { at, alt, source });
+    pub(super) fn image(
+        &mut self,
+        at: usize,
+        alt: String,
+        source: ImageSource,
+        slot: Option<usize>,
+    ) {
+        self.pictures.push(Picture {
+            at,
+            alt,
+            source,
+            slot,
+        });
+    }
+
+    pub fn has_fragment(&self) -> bool {
+        self.fragment.is_some()
+    }
+
+    /// Only generated slots can become image references. Sender text resembling
+    /// a placeholder is never searched or replaced.
+    pub fn take_reader_html(&mut self) -> (Option<String>, Vec<String>) {
+        let Some((fragment, targets)) = self.fragment.take() else {
+            return Default::default();
+        };
+        let mut slots: Vec<_> = self
+            .pictures
+            .iter()
+            .enumerate()
+            .filter_map(|(index, picture)| Some((picture.slot?, index)))
+            .collect();
+        if slots.is_empty() {
+            return (Some(fragment), targets);
+        }
+        slots.sort_unstable();
+        let mut out = String::with_capacity(fragment.len() + slots.len() * 2);
+        let mut start = 0;
+        for (end, index) in slots {
+            out.push_str(&fragment[start..end]);
+            out.push_str(&index.to_string());
+            start = end;
+        }
+        out.push_str(&fragment[start..]);
+        if out.len() > super::fragment::MAX_BYTES {
+            return Default::default();
+        }
+        (Some(out), targets)
     }
 
     /// A printed link destination goes before any pending line breaks.
@@ -64,10 +114,18 @@ impl Body {
     /// A plain alternative may mention the same products in the same order.
     /// Only anchor to an unambiguous label. Leave unmatched pictures at the end.
     pub fn use_images(&mut self, other: Self) {
+        let preferred = self.has_fragment();
+        if !preferred {
+            self.fragment = other.fragment;
+        }
         // Avoid repeated scans of multi-megabyte plain alternatives.
         let anchor = self.text.len() <= 256 * 1024;
         let mut cursor = 0;
         for mut picture in other.pictures {
+            if preferred {
+                // A different, preferred alternative supplied the presentation.
+                picture.slot = None;
+            }
             let label = picture.alt.as_str();
             picture.at = self.text.len();
             if anchor && !label.is_empty() {
@@ -126,10 +184,17 @@ impl Body {
         self
     }
 
-    pub fn append(&mut self, other: Self) {
-        if self.text.is_empty() && !self.has_images() {
+    pub fn append(&mut self, other: Self, plain_footer: bool) {
+        if self.text.is_empty() && !self.has_images() && !self.has_fragment() {
             *self = other;
             return;
+        }
+        // Only a trailing plain part can extend a complete fragment without
+        // changing image slots or link targets. Always keep the native body.
+        if let Some((html, _)) = &mut self.fragment
+            && (!plain_footer || !append_footer(html, &other.text))
+        {
+            self.fragment = None;
         }
         if !self.text.is_empty() && !other.text.is_empty() {
             self.text.push('\n');
@@ -185,4 +250,34 @@ impl Body {
         }
         (self.text, runs, images)
     }
+}
+
+fn append_footer(html: &mut String, text: &str) -> bool {
+    if html.len() + text.len() > fragment::MAX_BYTES {
+        return false;
+    }
+    // Use the same character filter and escaping as HTML text nodes. Never
+    // parse plain text as markup or turn its URLs into links.
+    let mut page = Page {
+        fragment: Some(fragment::Fragment::default()),
+        ..Page::default()
+    };
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0
+            && let Some(fragment) = &mut page.fragment
+        {
+            fragment.separator("br");
+        }
+        page.visible_text(line);
+    }
+    let Some((footer, _)) = page.fragment.and_then(fragment::Fragment::finish) else {
+        return false;
+    };
+    if html.len() + "<div></div>".len() + footer.len() > fragment::MAX_BYTES {
+        return false;
+    }
+    html.push_str("<div>");
+    html.push_str(&footer);
+    html.push_str("</div>");
+    true
 }

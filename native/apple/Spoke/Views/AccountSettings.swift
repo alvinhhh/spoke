@@ -221,7 +221,7 @@ struct AccountSettings: View {
                        ? "AI settings…" : "Set up AI…") { panel = .ai }
                 action("Delivery options…") { panel = .tracking }
             }
-            Section("Images") { ReaderImagesSettings(account: account).id(account.id) }
+            Section("Email display") { ReaderImagesSettings(account: account).id(account.id) }
             Section("Inbox") {
                 action("Auto-labels…") { panel = .labels }
                 action("Achievements…") { panel = .achievements }

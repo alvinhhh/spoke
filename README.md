@@ -113,7 +113,7 @@ The **Sent with Spoke** link is on by default. Turn it off in **Delivery** on Ma
 
 ## Images and writing tools
 
-Spoke shows embedded images offline. For [remote images](docs/privacy.md#remote-content-and-read-receipts), choose **Load images once** or save an exception in the message. Remove exceptions in the mailbox's **Images** settings.
+Spoke shows formatted mail and loads [remote images](docs/privacy.md#remote-content-and-read-receipts) when you open a message by default. Each mailbox has separate **Show formatted email** and **Always load remote images** switches. With either switch off, you can allow individual senders. Embedded pictures work offline.
 
 Writing tools are optional. Choose an [on-device model](docs/device-model.md), [local server](docs/endpoints.md#use-a-local-model) or [cloud provider](docs/endpoints.md#use-a-cloud-provider) for each mailbox. On Mac and Windows, you can also use a [ChatGPT plan](docs/chatgpt-api.md) or [draft a reply with Claude Code](docs/handoff-api.md). Review the destination and text before sharing. On iOS and Android, Outlook, IMAP and POP3 can also use a [paired computer](docs/pairing.md).
 

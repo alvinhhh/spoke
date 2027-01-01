@@ -197,8 +197,10 @@ internal sealed partial class Workspace
             e.Handled = first.Focus(FocusState.Keyboard);
         };
         reading.Content = reader;
+        reading.ViewChanged += (_, e) => { if (!e.IsIntermediate) ResumeVisibleLoads(); };
         reading.SizeChanged += (_, _) =>
         {
+            ResumeVisibleLoads();
             // Reflow can move a button onto a new line without changing focus.
             if (!reading.IsLoaded || readerPane.Visibility != Visibility.Visible || ActiveReplies is not { } bar) return;
             foreach (var action in bar.Panel.Children.OfType<Button>())
@@ -469,6 +471,9 @@ internal sealed partial class Workspace
     {
         if (!MailShown || !(panes || detail) || shown?.Thread is not ThreadKey key || !ReadingThread(mail, key)) return;
         RefreshPictures();
+        var opened = shown.Match?.Earlier == true ? Found :
+            reader.Children.OfType<Letter>().LastOrDefault(row => row.Message.Folder != "drafts");
+        if (opened?.RefreshHtml != null) RefreshOpenedHtml(opened);
         var messages = viewed.Take(key);
         if (messages.Length == 0 || !look.MarkReadWhenOpened) return;
         var store = mail;
@@ -1217,11 +1222,32 @@ internal sealed partial class Workspace
         return block;
     }
 
+    private static FrameworkElement ReaderRecipients(Message message)
+    {
+        var to = ReaderMetadata("To " + string.Join(", ", message.To));
+        var details = message.TrackingDetails();
+        if (details.Length == 0) return to;
+
+        var row = new Grid { ColumnSpacing = 8 };
+        row.ColumnDefinitions.Add(new());
+        row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        to.VerticalAlignment = VerticalAlignment.Center;
+        Place(row, to, 0);
+        var info = IconButton("\uE946", "Image privacy details");
+        info.Width = info.Height = 28;
+        info.VerticalAlignment = VerticalAlignment.Top;
+        AutomationProperties.SetAutomationId(info, "ImagePrivacyDetails");
+        AutomationProperties.SetHelpText(info, details);
+        info.Flyout = new Flyout { Content = ReaderMetadata(details) };
+        Place(row, info, 0, 1);
+        return row;
+    }
+
     // Everything below the sender and the time.
     private IEnumerable<UIElement> Details(Letter row, ReaderBody? body = null)
     {
         var message = row.Message;
-        yield return ReaderMetadata("To " + string.Join(", ", message.To));
+        yield return ReaderRecipients(message);
         if (message.Cc.Length > 0) yield return ReaderMetadata("Cc " + string.Join(", ", message.Cc));
         if (message.Bcc is { Length: > 0 } hidden) yield return ReaderMetadata("Bcc " + string.Join(", ", hidden));
         foreach (var note in message.SourceNotes()) yield return ReaderMetadata(note);
@@ -1234,18 +1260,44 @@ internal sealed partial class Workspace
             if (set != null) set.Privacy = privacy;
             yield return privacy;
         }
-        if (set?.Layout.Items.Any(item => item.Remote) == true) yield return OfferImages(row, set);
-        bool canReview;
-        row.Body = set != null ? PictureBody(row, set, out canReview, body) : BodyText(message, composer == null ? row : null, out canReview, body);
+        var formatted = composer != null || message.ReaderHtml == null ? null :
+            body != null && ReferenceEquals(body.Message, message) ? body.Formatted : FormattedBody.Read(message);
+        ReaderLinks? links;
+        if (formatted != null)
+        {
+            links = formatted.Links;
+            var panel = FormattedReader(row, formatted.Blocks, set, links);
+            panel.Margin = BodyMargin;
+            row.Body = panel;
+            if (set != null)
+            {
+                WatchPictureBody(row, set, panel);
+                if (set.Slots.Any(slot => slot.Item.Remote && slot.Waiting)) panel.Children.Insert(0, OfferImages(row, set));
+            }
+            yield return PlainTextToggle(row, panel, set, body);
+        }
+        else
+        {
+            if (composer == null && message.ReaderHtml != null)
+                yield return ReaderMetadata("This layout couldn’t be displayed. Showing plain text.");
+            row.Body = set != null ? PictureBody(row, set, out links, body) : BodyText(message, composer == null ? row : null, out links, body);
+            if (set != null)
+            {
+                WatchPictureBody(row, set, row.Body);
+                if (set.Slots.Any(slot => slot.Item.Remote && slot.Waiting)) yield return OfferImages(row, set);
+            }
+        }
         UpdateHighlight(row);
         yield return row.Body;
         if (composer == null && !sample && shown?.Thread is ThreadKey key && Scope.FirstOrDefault(a => a.Id == key.AccountId) is Account owner)
         {
             if (Mail.CanLoadMessage(owner, key, message)) yield return LoadMessageAction(row, key);
-            else if (Mail.CanFindImages(owner, key, message)) yield return LoadMessageAction(row, key, images: true);
+            else if (Mail.CanRefreshHtml(owner, key, message)) yield return LoadMessageAction(row, key, LoadPart.Formatting);
+            else if (Mail.CanFindImages(owner, key, message)) yield return LoadMessageAction(row, key, LoadPart.Images);
+            if (Mail.FormattingAddress(key, message) is string address) yield return FormatSenderButton(row, key, address);
         }
-        if (composer == null && canReview)
-            yield return ReviewLinksButton(row);
+        if (composer == null && links is { Count: > 0 })
+            yield return ReviewLinksButton(row, links);
         foreach (var attachment in AttachmentRows(message)) yield return attachment;
     }
 
@@ -1324,7 +1376,7 @@ internal sealed partial class Workspace
     // Keep one selectable body. The original shown in a composer has no review actions.
     private TextBlock BodyText(Message message) => BodyText(message, null, out _);
 
-    private TextBlock BodyText(Message message, Letter? row, out bool canReview, ReaderBody? prepared = null)
+    private TextBlock BodyText(Message message, Letter? row, out ReaderLinks? links, ReaderBody? prepared = null)
     {
         var body = Theme.Text("");
         body.IsTextSelectionEnabled = true;
@@ -1334,7 +1386,8 @@ internal sealed partial class Workspace
         body.Margin = BodyMargin;
         Hyperlink? link = null;
         int? previous = null;
-        var parts = ReaderBody.PartsFor(message, row != null, prepared, out canReview);
+        var parts = ReaderBody.PartsFor(message, row != null, prepared, out bool canReview);
+        links = canReview ? new(message) : null;
         foreach (var (text, style, index) in parts)
         {
             if (index == null && style == 0 && text == message.Body)
@@ -1346,7 +1399,7 @@ internal sealed partial class Workspace
             if (index != previous)
             {
                 previous = index;
-                link = index is int i && row != null ? ReviewLink(row, body, message.WebLinks, i) : null;
+                link = index is int i && row != null ? ReviewLink(row, body, links!, i) : null;
                 if (link != null) body.Inlines.Add(link);
             }
             (link?.Inlines ?? body.Inlines).Add(BodyPart(text, style));
@@ -1373,11 +1426,38 @@ internal sealed partial class Workspace
         return run;
     }
 
+    private MatchRange? BodyMatch(Message message) => shown?.Thread is ThreadKey key ? shown.Match?.InBody(key, message) : null;
+
+    // Search offsets describe the canonical text only. Keep the formatted layout
+    // by default and build a contiguous selectable text view on request.
+    private Button PlainTextToggle(Letter row, StackPanel formatted, LetterPictures? pictures, ReaderBody? prepared)
+    {
+        string Label() => BodyMatch(row.Message) == null ? "Show plain text" : "Show match in plain text";
+        Button button = null!;
+        button = Action(Label(), Do(() =>
+        {
+            if (!button.IsLoaded || !row.Children.Contains(button) || row.Body == null || composer != null || dialog != null) return;
+            int at = row.Children.IndexOf(row.Body);
+            if (at < 0) return;
+            bool plain = row.Body == formatted;
+            var next = plain ? (FrameworkElement)BodyText(row.Message, row, out _, prepared) : formatted;
+            row.Pictures = plain ? null : pictures;
+            row.Highlight = null;
+            row.Body = next;
+            row.Children[at] = next;
+            UpdateHighlight(row);
+            button.Content = plain ? "Show formatted email" : Label();
+        }), quiet: true);
+        button.HorizontalAlignment = HorizontalAlignment.Left;
+        AutomationProperties.SetAutomationId(button, "TogglePlainText");
+        return button;
+    }
+
     private void UpdateHighlight(Letter row)
     {
         var highlighters = row.Body is TextBlock plain ? plain.TextHighlighters : (row.Body as RichTextBlock)?.TextHighlighters;
         if (highlighters == null) return;
-        var match = shown?.Thread is ThreadKey key ? shown.Match?.InBody(key, row.Message) : null;
+        var match = BodyMatch(row.Message);
         if (row.Highlight == match) return;
         row.Highlight = match;
         highlighters.Clear();

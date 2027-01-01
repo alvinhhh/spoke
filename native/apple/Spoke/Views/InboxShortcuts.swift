@@ -95,8 +95,12 @@ struct InboxShortcuts {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let key = event.characters?.uppercased() ?? ""
         let menuKey = modifiers == .command && (key == "K" || key == ",")
-        guard !suspended, let context = Self.context(model), !(firstResponder is NSText), !(firstResponder is NSControl),
-              !(firstResponder is NSTextInputClient) else {
+        // Selecting message text keeps AppKit's copy and selection shortcuts.
+        // Commands and Settings are still available from this read-only view.
+        let readerMenuKey = menuKey && ((firstResponder as? LinkedTextView)?.isEditable == false
+                                       || FormattedMail.ownsFocus(firstResponder))
+        let control = firstResponder is NSText || firstResponder is NSControl || firstResponder is NSTextInputClient
+        guard !suspended, let context = Self.context(model), !control || readerMenuKey else {
             navigation.clear()
             // The menu also registers these equivalents. A held ⌘K must not
             // close the palette it just opened, or open it over a search.

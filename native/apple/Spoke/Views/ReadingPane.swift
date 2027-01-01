@@ -1306,6 +1306,7 @@ struct MessageCard: View {
     var onward: SearchJump? = nil
     var collapse: (() -> Void)? = nil
     @State private var showDetails = false
+    @State private var plainText = false
     @ViewBuilder private var matchHeader: some View {
         if let onward {
             let title = Text(onward.back ? "Latest" : "Earlier match")
@@ -1515,7 +1516,24 @@ struct MessageCard: View {
                     if !record.cc.isEmpty { Text("Cc  \(record.cc.joined(separator: ", "))").mailAddressLayout() }
                     Text(record.date.formatted(date: .complete, time: .shortened))
                     ForEach(record.originLabels, id: \.self) { Text(verbatim: $0) }
+                    if (record.suspectedTrackers ?? 0) > 0 {
+                        Label("Possible tracking image blocked", systemImage: "eye.slash")
+                    }
+                    if reviewsLinks, let loadTarget, loadTarget.refreshFormatting, !loadTarget.automaticFormatting {
+                        FormattingRequest(target: loadTarget)
+                    }
+                    if reviewsLinks, record.readerHtml?.isEmpty == false, searchHit == nil {
+                        Button(plainText ? "Show formatted email" : "Show plain text") {
+                            plainText.toggle()
+                        }
+                        .buttonStyle(.plain).foregroundStyle(ComposerStyle.accent)
+                        .accessibilityIdentifier("reader.format.toggle")
+                    }
                 }.font(.callout).foregroundStyle(MailColor.secondary).textSelection(.enabled)
+            }
+            if reviewsLinks, let sender = record.formatSender {
+                AllowSenderFormatting(record: record, sender: sender)
+                    .font(.callout.weight(.medium))
             }
             if record.labels.contains("spoke:body-unavailable") {
                 if let loadTarget {
@@ -1525,14 +1543,14 @@ struct MessageCard: View {
                         .font(.callout).foregroundStyle(MailColor.secondary)
                 }
             }
-            if record.needsImageRefresh, !record.labels.contains("spoke:body-unavailable"), let loadTarget {
+            if let loadTarget, loadTarget.refreshFormatting {
+                FormattingRetry(target: loadTarget)
+            } else if record.needsImageRefresh, !record.labels.contains("spoke:body-unavailable"), let loadTarget {
                 MessageLoadControl(target: loadTarget, hasText: false, refreshImages: true)
             }
-            if (record.suspectedTrackers ?? 0) > 0 {
-                Label("Possible tracking image blocked", systemImage: "eye.slash")
-                    .font(.callout).foregroundStyle(MailColor.secondary)
-            } else if (record.remoteImages ?? 0) > 0 && (record.pictures == nil || !reviewsLinks)
-                        && !(record.needsImageRefresh && loadTarget != nil) {
+            if (record.remoteImages ?? 0) > (record.suspectedTrackers ?? 0)
+                && (record.pictures == nil || !reviewsLinks) && record.readerHtml == nil
+                && !((record.needsImageRefresh || record.needsHtmlRefresh == true) && loadTarget != nil) {
                 Label("Remote images blocked", systemImage: "photo")
                     .font(.callout).foregroundStyle(MailColor.secondary)
             }
@@ -1541,10 +1559,19 @@ struct MessageCard: View {
                     .font(.callout).foregroundStyle(MailColor.secondary)
             }
             let destinations = reviewsLinks ? LinkDestination.all(in: record) : []
+            if reviewsLinks, searchHit != nil, record.readerHtml?.isEmpty == false {
+                Button(plainText ? "Show formatted email" : "Show plain text to see match") {
+                    plainText.toggle()
+                }
+                .buttonStyle(.plain).foregroundStyle(ComposerStyle.accent).font(.callout.weight(.medium))
+                .accessibilityIdentifier("reader.format.toggle")
+            }
             Group {
                 if reviewsLinks, let layout = record.pictures, !layout.items.isEmpty {
-                    MessagePictures(record: record, layout: layout, destinations: destinations, searchHit: searchHit)
+                    MessagePictures(record: record, layout: layout, destinations: destinations, searchHit: searchHit, plain: plainText)
                         .id(layout.version)
+                } else if reviewsLinks, !plainText, record.readerHtml?.isEmpty == false {
+                    ReaderLetter(record: record, destinations: destinations, searchHit: searchHit)
                 } else if destinations.isEmpty {
                     unlinkedBody
                 } else {
@@ -1553,6 +1580,11 @@ struct MessageCard: View {
             }
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    if reviewsLinks, let loadTarget, loadTarget.automaticFormatting {
+                        FormattingRefresh(target: loadTarget).id(loadTarget.contentVersion)
+                    }
+                }
                 #if SPOKE_BENCHMARK
                 .background {
                     if latestInReader, !record.body.isEmpty, !record.labels.contains("spoke:body-unavailable") {
@@ -1568,6 +1600,71 @@ struct MessageCard: View {
             if !visibleLabels.isEmpty {
                 Text(visibleLabels.joined(separator: "  ·  ")).font(.caption).foregroundStyle(MailColor.secondary)
             }
+        }
+    }
+}
+
+/// Upgrade only the old message in view. Offscreen replies, background
+/// selection changes and automatic mailbox refreshes do not start a download.
+private struct FormattingRefresh: View {
+    @Environment(Workspace.self) private var model
+    @Environment(\.scenePhase) private var phase
+    #if os(macOS)
+    @Environment(\.appearsActive) private var windowActive
+    #endif
+    let target: MessageLoad
+    @State private var visible = false
+
+    var body: some View {
+        #if os(macOS)
+        let active = phase == .active && windowActive
+        #else
+        let active = phase == .active
+        #endif
+        let ready = visible && active && model.canRefreshFormatting(target)
+        Color.clear
+            .allowsHitTesting(false)
+            .onGeometryChange(for: Bool.self) { area in
+                ReaderImagePolicy.onScreen(size: area.size, viewport: area.bounds(of: .scrollView))
+            } action: { visible = $0 }
+            .task(id: ready) {
+                guard ready else { return }
+                // Do not hit the provider while arrowing through a list.
+                try? await Task.sleep(for: .milliseconds(250))
+                if !Task.isCancelled { model.refreshFormattingIfNeeded(target) }
+            }
+    }
+}
+
+private struct FormattingRequest: View {
+    @Environment(Workspace.self) private var model
+    let target: MessageLoad
+
+    var body: some View {
+        if target.formattingIssue == nil, model.messageLoadIssue?.target != target {
+            Button(model.loadingMessage == target ? "Loading original…" : "Check for formatted email") {
+                model.loadMessage(target)
+            }
+            .disabled(model.loadingMessage != nil)
+            .buttonStyle(.plain).foregroundStyle(ComposerStyle.accent)
+            .accessibilityIdentifier("reader.format.load")
+        }
+    }
+}
+
+private struct FormattingRetry: View {
+    @Environment(Workspace.self) private var model
+    let target: MessageLoad
+
+    var body: some View {
+        let currentIssue = model.messageLoadIssue.flatMap { $0.target == target ? $0.text : nil }
+        if let issue = currentIssue ?? target.formattingIssue {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: issue).foregroundStyle(MailColor.secondary)
+                Button("Retry formatting") { model.loadMessage(target) }
+                    .buttonStyle(.plain).foregroundStyle(ComposerStyle.accent)
+                    .disabled(model.loadingMessage != nil)
+            }.font(.callout)
         }
     }
 }

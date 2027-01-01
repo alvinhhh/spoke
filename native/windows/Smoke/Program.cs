@@ -39,6 +39,7 @@ tests.Add(("Inbox refresh on launch and activation", SyncScheduleTests.Run));
 tests.Add(("offline Microsoft component terms", MicrosoftTermsTests.Run));
 tests.Add(("sidebar preferences", SidebarLayoutTests.Run));
 tests.AddRange(ReaderVisitTests.All);
+tests.AddRange(FormattedBodyTests.All);
 tests.AddRange(SummaryTests.All);
 tests.Add(("unread inbox counts", InboxCountsTests.Run));
 tests.Add(("follow-ups across mailboxes", FollowUpTests.Page));

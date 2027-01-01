@@ -25,6 +25,48 @@ final class MessageLinksTests: XCTestCase {
         return !LinkDestination.all(in: message(body, links: [link(url, host: host, in: body)])).isEmpty
     }
 
+    func testAnHTMLOnlyLinkIsBoundToItsSlotAndExactMessageVersion() throws {
+        var receipt = message("See attached receipt.", links: nil)
+        receipt.readerHtml = #"<a data-spoke-link="7"><strong>View receipt</strong></a>"#
+        receipt.contentVersion = "first"
+        receipt.formattedLinks = [FormattedLink(slot: 7, host: "press.example.com", url: brief)]
+        let review = try XCTUnwrap(LinkReview(receipt))
+        let destination = try XCTUnwrap(review.destinations.first)
+        XCTAssertEqual(destination.formattedSlot, 7)
+        XCTAssertTrue(destination.occurrences.isEmpty)
+        XCTAssertEqual(review.destination(for: review.identifier(for: destination)), destination)
+        let key = MailKey(accountId: receipt.accountId, threadId: receipt.threadId)
+        XCTAssertEqual(review.confirmed(destination, in: [receipt], selection: key), destination)
+        receipt.contentVersion = "replacement"
+        XCTAssertNil(review.confirmed(destination, in: [receipt], selection: key))
+        receipt.contentVersion = "first"
+        receipt.formattedLinks = [FormattedLink(slot: 7, host: "press.example.com", url: "https://press.example.com/changed")]
+        XCTAssertNil(review.confirmed(destination, in: [receipt], selection: key))
+        receipt.readerHtml = nil
+        XCTAssertNil(LinkReview(receipt))
+    }
+
+    func testFormattedLinkReviewRejectsAmbiguousSlotsAndKeepsRealTextRanges() throws {
+        var receipt = message(brief, links: [link(brief, in: brief)])
+        receipt.readerHtml = #"<a data-spoke-link="4">Review</a>"#
+        receipt.contentVersion = "first"
+        let target = FormattedLink(slot: 4, host: "press.example.com", url: brief)
+        receipt.formattedLinks = [target]
+        let combined = LinkDestination.all(in: receipt)
+        XCTAssertEqual(combined.count, 1)
+        XCTAssertEqual(combined.first?.formattedSlot, 4)
+        XCTAssertEqual(combined.first?.occurrences, [0])
+        for links in [[target, target], [FormattedLink(slot: 4, host: "other.example.org", url: brief)],
+                      [FormattedLink(slot: 0, host: "press.example.com", url: brief)],
+                      [FormattedLink(slot: 4, host: "press.example.com", url: "https://a@press.example.com/b")]] {
+            receipt.formattedLinks = links
+            let plain = LinkDestination.all(in: receipt)
+            XCTAssertEqual(plain.count, 1)
+            XCTAssertEqual(plain.first?.occurrences, [0])
+            XCTAssertNil(plain.first?.formattedSlot)
+        }
+    }
+
     func testScreenReaderCanDistinguishTwoDestinationsAtTheSameHost() throws {
         let second = "https://press.example.com/preview"
         let body = brief + " " + second

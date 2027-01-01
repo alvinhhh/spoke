@@ -396,6 +396,39 @@ final class InboxShortcutTests: XCTestCase {
         XCTAssertTrue(mail.marked.isEmpty)
     }
 
+    func testSelectedMessageTextKeepsMenuShortcutsAndNativeSelection() throws {
+        let mail = inbox()
+        mail.readerPresented = true
+        let body = LinkedTextView.reader()
+        body.string = "Please keep this sentence."
+        let selection = NSRange(location: 7, length: 4)
+        body.setSelectedRange(selection)
+        let monitor = KeyMonitor.Events()
+        monitor.model = mail
+
+        for event in try [key("c", flags: .command), key("a", flags: .command),
+                          key("\u{f701}", code: 125), key("e"), key("\u{7f}", code: 51, flags: .command)] {
+            XCTAssertTrue(monitor.handle(event, firstResponder: body) === event)
+        }
+        XCTAssertEqual(body.selectedRange(), selection)
+        XCTAssertTrue(mail.marked.isEmpty)
+        XCTAssertNil(monitor.handle(try key("k", flags: .command), firstResponder: body))
+        XCTAssertEqual(mail.sheet, .commands)
+        mail.sheet = nil
+        XCTAssertNil(monitor.handle(try key(",", flags: .command), firstResponder: body))
+        XCTAssertEqual(mail.sheet, .options)
+        mail.sheet = nil
+
+        for responder in [NSTextView(), NSTextField()] as [NSResponder] {
+            XCTAssertNil(monitor.handle(try key("k", flags: .command), firstResponder: responder))
+            XCTAssertNil(monitor.handle(try key(",", flags: .command), firstResponder: responder))
+            XCTAssertNil(mail.sheet)
+        }
+        mail.editingSearch = true
+        XCTAssertNil(monitor.handle(try key("k", flags: .command), firstResponder: body))
+        XCTAssertNil(mail.sheet)
+    }
+
     func testMenuEquivalentsDoNotReopenOrDismissWhileHeld() throws {
         let mail = inbox()
         let monitor = KeyMonitor.Events()

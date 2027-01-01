@@ -1,5 +1,4 @@
-//! Reads HTML as plain text in one pass. No document is built, so broken markup
-//! cannot grow, and nothing is loaded or run.
+//! Read canonical text and an optional inert fragment from the same token stream.
 use super::{newlines, reorders};
 use crate::{Error, Result};
 use mail_parser::decoders::{charsets::map::charset_decoder, html::add_html_token};
@@ -8,6 +7,7 @@ use std::borrow::Cow;
 use url::Url;
 
 mod body;
+mod fragment;
 mod images;
 pub(super) use body::Body;
 pub(super) use images::Images;
@@ -21,7 +21,13 @@ const MAX_LINK: usize = 8192;
 /// Characters that could end or disguise a link in plain text.
 const LINK: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>');
 
-const ATTRIBUTES: [&str; 13] = [
+const ATTRIBUTES: [&str; 19] = [
+    "align",
+    "bgcolor",
+    "color",
+    "colspan",
+    "rowspan",
+    "valign",
     "alt",
     "aria-hidden",
     "aria-label",
@@ -61,9 +67,9 @@ fn tiny(value: &str) -> bool {
 }
 
 fn small_image(tag: &Tag, style: &str) -> bool {
-    // Table cells can expand to fit their contents, even with width=1.
+    // Table boxes expand to fit their contents, even with height=1.
     // The tokenizer maps th to td. Still honor explicit limits and opacity.
-    let flexible = tag.name == "td";
+    let flexible = matches!(tag.name.as_str(), "table" | "tbody" | "tr" | "td");
     (!flexible
         && ["width", "height"]
             .iter()
@@ -119,14 +125,19 @@ pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Bod
     let mut reader = Reader { rest: &html };
     let mut page = Page {
         suppress_images: truncated,
+        fragment: (!truncated).then(fragment::Fragment::default),
         ..Page::default()
     };
     let mut fallback = Page::default();
     while let Some(token) = reader.next() {
         match token {
             Token::Text(text) => {
-                if show {
-                    page.text(&decode(text, true));
+                if show || page.fragment.is_some() {
+                    let text = decode(text, true);
+                    if show {
+                        page.text(&text);
+                    }
+                    page.visible_text(&text);
                 }
             }
             Token::End(name) => page.end(&name),
@@ -156,6 +167,9 @@ pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Bod
                                 page.text(text);
                             }
                         }
+                        if name != "textarea" {
+                            page.visible_text(text);
+                        }
                     }
                     _ => {}
                 }
@@ -163,9 +177,11 @@ pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Bod
         }
     }
     page.end_link();
+    page.truncate(0);
     if !fallback.body.text.is_empty() && page.body.text.trim().is_empty() {
-        return Ok(fallback.body.trimmed());
+        page.body = fallback.body;
     }
+    page.body.fragment = page.fragment.and_then(fragment::Fragment::finish);
     Ok(page.body.trimmed())
 }
 
@@ -181,6 +197,8 @@ enum Token<'a> {
 
 struct Tag<'a> {
     name: String,
+    /// Preserve heading levels and table header semantics before normalization.
+    presentation: Option<&'static str>,
     values: [Option<&'a str>; ATTRIBUTES.len()],
     /// Written as `<name/>`, which only SVG and MathML treat as complete.
     closed: bool,
@@ -274,7 +292,8 @@ impl<'a> Reader<'a> {
             .find(|c: char| space(c) || matches!(c, '/' | '>'))?;
         let name = self.take(end).chars().take(MAX_NAME).collect::<String>();
         // Elements that behave the same here share a name.
-        let name = match name.to_ascii_lowercase().as_str() {
+        let original = name.to_ascii_lowercase();
+        let name = match original.as_str() {
             "h2" | "h3" | "h4" | "h5" | "h6" => "h1",
             "listing" => "pre",
             "dt" => "dd",
@@ -285,6 +304,7 @@ impl<'a> Reader<'a> {
         .to_owned();
         let mut tag = Tag {
             name,
+            presentation: fragment::element(&original),
             values: [None; ATTRIBUTES.len()],
             closed: false,
         };
@@ -360,6 +380,9 @@ enum Gap {
 
 struct Element {
     name: String,
+    presentation: Option<&'static str>,
+    omit: bool,
+    tiny_text: bool,
     style: u8,
     hidden: bool,
     conceals_images: bool,
@@ -383,6 +406,7 @@ struct Link {
 #[derive(Default)]
 struct Page {
     body: Body,
+    fragment: Option<fragment::Fragment>,
     gap: Gap,
     open: Vec<Element>,
     /// How many open elements hide their contents, keep white space or are foreign.
@@ -410,14 +434,19 @@ impl Page {
         let style = inline_style(tag);
         let hidden = tag.hidden(&style);
         let shown = !hidden && self.hidden == 0;
+        let small = small_image(tag, &style);
+        let omit = !shown
+            || self.in_head
+            || self.open.last().is_some_and(|e| e.omit)
+            || small
+            || fragment::omit(tag, &style);
         if matches!(name, "img" | "source")
             || (name == "input"
                 && tag
                     .get("type")
                     .is_some_and(|s| s.eq_ignore_ascii_case("image")))
         {
-            let concealed =
-                !shown || small_image(tag, &style) || self.open.iter().any(|e| e.conceals_images);
+            let concealed = !shown || small || self.open.iter().any(|e| e.conceals_images);
             let suspicious = images.inspect(tag, concealed);
             if !concealed && name != "source" {
                 if name == "img"
@@ -428,13 +457,28 @@ impl Page {
                     && let Some(source) = images.source(tag)
                 {
                     let alt = images::alt(tag);
+                    let slot = self
+                        .fragment
+                        .as_mut()
+                        .filter(|_| !omit)
+                        .and_then(|f| f.image(tag, &style, &alt));
                     if render {
                         fallback.space(Gap::Line);
-                        fallback
-                            .body
-                            .image(fallback.image_offset(), alt.clone(), source.clone());
+                        fallback.body.image(
+                            fallback.image_offset(),
+                            alt.clone(),
+                            source.clone(),
+                            slot,
+                        );
                     }
-                    self.body.image(self.image_offset(), alt, source);
+                    self.body.image(self.image_offset(), alt, source, slot);
+                } else if name == "img" && !omit && !suspicious && !self.suppress_images {
+                    // Keep visible image links usable even when the graphic
+                    // itself is not a supported HTTPS or inline image.
+                    let alt = images::alt(tag);
+                    if !alt.is_empty() && !fragment::url_label(&alt) {
+                        self.visible_text(&alt);
+                    }
                 }
                 if render {
                     self.image(tag, suspicious, fallback);
@@ -451,7 +495,10 @@ impl Page {
             }
             "html" | "body" => {
                 self.in_head = false;
-                self.suppress_images |= hidden || small_image(tag, &style);
+                self.suppress_images |= hidden || small;
+                if self.suppress_images || fragment::omit(tag, &style) {
+                    self.fragment = None;
+                }
                 return;
             }
             // Browsers ignore these outside a table.
@@ -460,6 +507,9 @@ impl Page {
             }
             "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
             | "param" | "source" | "track" | "wbr" => {
+                if !omit && let Some(fragment) = &mut self.fragment {
+                    fragment.separator(name);
+                }
                 if shown && render {
                     self.empty(tag);
                 }
@@ -472,12 +522,36 @@ impl Page {
             return;
         }
         if self.open.len() < MAX_DEPTH {
+            if self.open.len() >= fragment::MAX_DEPTH {
+                self.fragment = None;
+            }
+            let tiny_text = fragment::tiny_text(&style)
+                .unwrap_or_else(|| self.open.last().is_some_and(|e| e.tiny_text));
+            let mut presentation = tag
+                .presentation
+                .filter(|&tag| !omit && !(tiny_text && tag == "span"));
+            if let Some(fragment) = &mut self.fragment {
+                if name == "a" && !omit {
+                    if self.open.iter().any(|e| e.presentation == Some("a")) {
+                        // A table boundary prevented the implied close. Nested
+                        // anchors would let the renderer reassign their labels.
+                        self.fragment = None;
+                    } else {
+                        presentation = fragment.open_link(tag);
+                    }
+                } else if let Some(name) = presentation {
+                    fragment.open(name, tag, &style);
+                }
+            }
             let pre = matches!(name, "plaintext" | "pre" | "textarea" | "xmp");
             self.hidden += usize::from(hidden);
             self.pre += usize::from(pre);
             self.foreign += usize::from(foreign);
             self.open.push(Element {
                 name: name.into(),
+                presentation,
+                omit,
+                tiny_text,
                 style: match name {
                     "b" | "strong" => 1,
                     "i" | "em" => 2,
@@ -487,7 +561,7 @@ impl Page {
                     _ => 0,
                 },
                 hidden,
-                conceals_images: name == "noscript" || small_image(tag, &style),
+                conceals_images: name == "noscript" || small,
                 pre,
                 foreign,
                 scope: scope(name),
@@ -593,6 +667,34 @@ impl Page {
 
     fn remove(&mut self, n: usize) {
         let e = self.open.remove(n);
+        if let Some(name) = e.presentation
+            && let Some(fragment) = &mut self.fragment
+        {
+            let inner = self.open[n..].iter().filter_map(|e| e.presentation);
+            if inner.clone().next().is_none() {
+                fragment.close(name);
+            } else if name == "a"
+                || inner.clone().any(|tag| {
+                    matches!(
+                        tag,
+                        "a" | "table" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot"
+                    )
+                })
+            {
+                // Never repair a tree by moving a label across a link or a cell.
+                self.fragment = None;
+            } else {
+                // Split an overlapping inline style around a paragraph instead
+                // of discarding the whole letter for one misplaced end tag.
+                for tag in inner.clone().rev() {
+                    fragment.close(tag);
+                }
+                fragment.close(name);
+                for tag in inner {
+                    fragment.reopen(tag);
+                }
+            }
+        }
         self.hidden -= usize::from(e.hidden);
         self.pre -= usize::from(e.pre);
         self.foreign -= usize::from(e.foreign);

@@ -66,8 +66,18 @@ pub struct ReaderMessage {
     pub attachment_info: Vec<Option<AttachmentInfo>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub web_links: Vec<links::WebLink>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub formatted_links: Vec<links::FormattedLink>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pictures: Option<PictureLayout>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_html_refresh: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_request_html: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_refresh_issue: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_sender: Option<String>,
 }
 
 impl ReaderMessage {
@@ -78,6 +88,10 @@ impl ReaderMessage {
         // Leave cached versions of messages without an app declaration intact.
         if let Some(app) = mail.sent_with {
             hash.update(json(&app)?);
+        }
+        if let Some(html) = &mail.reader_html {
+            hash.update(json(html)?);
+            hash.update(json(&mail.html_targets)?);
         }
         hash.update(json(&(
             &mail.account_id,
@@ -273,6 +287,10 @@ fn store_message(
         if mail.attachments == prior.attachments {
             mail.body_images.clone_from(&prior.body_images);
             mail.images_scanned = prior.images_scanned;
+            mail.reader_html.clone_from(&prior.reader_html);
+            mail.html_targets.clone_from(&prior.html_targets);
+            mail.html_version = prior.html_version;
+            mail.html_deferred = prior.html_deferred;
         }
         mail.from.clone_from(&prior.from);
         mail.to.clone_from(&prior.to);
@@ -1026,13 +1044,96 @@ impl Mailbox {
             .collect()
     }
 
+    pub fn reader_formatted(&self) -> Result<bool> {
+        Ok(self.get("readerFormatted")?.unwrap_or(true))
+    }
+
+    pub fn set_reader_formatted(&self, formatted: bool) -> Result<()> {
+        self.set("readerFormatted", &formatted)
+    }
+
+    pub fn formatted_senders(&self) -> Result<BTreeSet<String>> {
+        Ok(self.get("readerFormattedSenders")?.unwrap_or_default())
+    }
+
+    pub fn set_formatted_sender(&self, sender: &str, allowed: bool) -> Result<()> {
+        let sender = crate::rules::address(sender)?;
+        let mut senders = self.formatted_senders()?;
+        if allowed {
+            senders.insert(sender);
+        } else {
+            senders.remove(&sender);
+        }
+        self.set("readerFormattedSenders", &senders)
+    }
+
+    /// The placement version can change independently of the provider revision.
+    /// Return it while still holding the lock that installed the requested copy.
+    pub fn reader_image_version(&self, uid: &str) -> Result<Option<String>> {
+        let message = self.message(uid)?;
+        if message.body_images.is_empty() {
+            return Ok(None);
+        }
+        let info = self.file_info(&message)?;
+        Ok(self
+            .picture_layout(&message, &info)?
+            .map(|layout| layout.version))
+    }
+
+    pub fn record_format_failure(&self, mail: &Message, reason: &str) -> Result<()> {
+        let version = ReaderMessage::content_version(mail)?;
+        self.db.execute(
+            "INSERT INTO format_failures(uid,revision,version,reason) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(uid) DO UPDATE SET revision=excluded.revision,version=excluded.version,
+             reason=excluded.reason",
+            params![mail.id, mail.revision, version, reason],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn reader_message(&self, mut message: Message) -> Result<ReaderMessage> {
         let attachment_info = self.file_info(&message)?;
         let pictures = self.picture_layout(&message, &attachment_info)?;
+        let content_version = ReaderMessage::content_version(&message)?;
+        let available =
+            !message.is_unsent() && !message.labels.iter().any(|s| s == "spoke:body-unavailable");
+        let legacy = !self.account.sample && message.can_request_html();
+        let mut formatted = available && (message.reader_html.is_some() || legacy);
+        let mut format_sender = None;
+        if formatted && !self.reader_formatted()? {
+            let sender = crate::rules::address(&message.from).ok();
+            let allowed = self.formatted_senders()?;
+            formatted = sender.as_ref().is_some_and(|s| allowed.contains(s));
+            if !formatted {
+                format_sender = sender;
+            }
+        }
+        if !formatted {
+            message.reader_html = None;
+        }
+        let targets = std::mem::take(&mut message.html_targets);
+        let formatted_links = if message.reader_html.is_some() {
+            links::in_fragment(targets)
+        } else {
+            Vec::new()
+        };
+        let html_refresh_issue = if formatted && legacy {
+            self.db
+                .prepare_cached("SELECT reason FROM format_failures WHERE uid=?1 AND version=?2")?
+                .query_row(params![message.id, content_version], |row| row.get(0))
+                .optional()?
+        } else {
+            None
+        };
         message.body_images.clear();
         Ok(ReaderMessage {
+            html_refresh_issue,
             pictures,
-            content_version: ReaderMessage::content_version(&message)?,
+            formatted_links,
+            format_sender,
+            content_version,
+            needs_html_refresh: formatted && legacy && message.needs_html_refresh(),
+            can_request_html: formatted && legacy,
             can_reply_all: false,
             compose_version: None,
             web_links: if message.folder == "drafts"

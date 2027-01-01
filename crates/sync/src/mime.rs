@@ -211,7 +211,8 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
     }
     let mail = parts::Entity::message(raw)?;
     let mut images = html::Images::default();
-    let (body, attachments) = mail.content(&mut images)?;
+    let (mut body, attachments) = mail.content(&mut images)?;
+    let (reader_html, html_targets) = body.take_reader_html();
     let (body, body_runs, body_images) = body.finish();
     let receipt_requested = mail.receipt_requested;
     let auto_submitted = mail.auto_submitted;
@@ -245,6 +246,10 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
         body,
         body_runs,
         body_images,
+        reader_html,
+        html_targets,
+        html_version: Some(spoke_model::READER_HTML_VERSION),
+        html_deferred: false,
         images_scanned: images.remote > 0 || !attachments.is_empty(),
         attachments,
         remote_images: images.remote,
@@ -568,19 +573,23 @@ fn check_pixel(src: &str) -> Result<()> {
 fn escape(html: &mut String, text: &str, plain: usize) -> Result<()> {
     // Stop expansion before a large draft can allocate several times the MIME limit.
     for c in text.chars() {
-        match c {
-            '&' => html.push_str("&amp;"),
-            '<' => html.push_str("&lt;"),
-            '>' => html.push_str("&gt;"),
-            '"' => html.push_str("&quot;"),
-            '\'' => html.push_str("&#39;"),
-            _ => html.push(c),
-        }
+        escape_char(html, c);
         if html.len() + plain > MAX_MIME {
             return Err(Error::TooLarge);
         }
     }
     Ok(())
+}
+
+fn escape_char(html: &mut String, c: char) {
+    match c {
+        '&' => html.push_str("&amp;"),
+        '<' => html.push_str("&lt;"),
+        '>' => html.push_str("&gt;"),
+        '"' => html.push_str("&quot;"),
+        '\'' => html.push_str("&#39;"),
+        _ => html.push(c),
+    }
 }
 
 /// The HTML version of a plain body. `after` is the text below the footer, if it has one.

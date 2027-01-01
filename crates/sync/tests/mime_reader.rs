@@ -1,0 +1,398 @@
+use spoke_model::{ImageSource, Message};
+use spoke_sync::parse_mime;
+
+fn parse(raw: &str) -> Message {
+    let message = parse_mime(raw.as_bytes()).unwrap();
+    assert_eq!(message.html_version, Some(spoke_model::READER_HTML_VERSION));
+    message
+}
+
+fn html(body: &str) -> String {
+    format!("Content-Type: text/html; charset=utf-8\r\n\r\n{body}")
+}
+
+fn group(kind: &str, boundary: &str, parts: &[&str]) -> String {
+    let mut raw = format!("Content-Type: multipart/{kind}; boundary={boundary}\r\n\r\n");
+    for part in parts {
+        raw.push_str(&format!("--{boundary}\r\n{part}\r\n"));
+    }
+    format!("{raw}--{boundary}--\r\n")
+}
+
+const PLAIN: &str = "Content-Type: text/plain\r\n\r\nOpen in browser.";
+
+#[test]
+fn receipt_preserves_nested_tables_and_logo_beside_a_poor_plain_alternative() {
+    let page = html(concat!(
+        "<html><body><table bgcolor='#F5F5F5'><tr><td align=center>",
+        "<img src=cid:logo width=240 style='width:120px;height:32px' alt='Studio &amp; Co'>",
+        "<h2 style='color:#123456;font-size:24px'>Order confirmed</h2>",
+        "<table><thead><tr><th>Item<th>Qty<th>Price</thead><tbody>",
+        "<tr><td>Green tea<td align=right>2<td>$18.00",
+        "<tr><td colspan=2 style='font-weight:700;padding:8px 12px'>Total<td>$18.00",
+        "</tbody></table></td></tr></table></body></html>",
+    ));
+    let related = group(
+        "related",
+        "r",
+        &[
+            &page,
+            "Content-Type: image/png\r\nContent-ID: <logo>\r\nContent-Disposition: inline\r\n\r\nPNG",
+        ],
+    );
+    let message = parse(&group("alternative", "a", &[PLAIN, &related]));
+    assert_eq!(message.body, "Open in browser.");
+    assert!(message.body_runs.is_empty());
+    assert_eq!(message.body_images.len(), 1);
+    assert_eq!(message.body_images[0].source, ImageSource::Attachment(0));
+    let fragment = message.reader_html.unwrap();
+    assert_eq!(fragment.matches("<table").count(), 2);
+    assert_eq!(fragment.matches("</table>").count(), 2);
+    for part in [
+        r##"<table style="background-color:#f5f5f5;"><tr><td style="text-align:center;">"##,
+        r#"<img src="spoke-image://local/0" alt="Studio &amp; Co" width="120" height="32">"#,
+        r##"<h2 style="color:#123456;font-size:24px;">Order confirmed</h2>"##,
+        "<thead><tr><th>Item</th><th>Qty</th><th>Price</th></tr></thead>",
+        r#"<td>Green tea</td><td style="text-align:right;">2</td><td>$18.00</td>"#,
+        r#"<td colspan="2" style="font-weight:700;padding:8px 12px;">Total</td>"#,
+    ] {
+        assert!(fragment.contains(part), "{fragment}");
+    }
+}
+
+#[test]
+fn formatting_survives_without_images_and_links_stay_native() {
+    let page = html(concat!(
+        "<h3>Notes</h3><p>A <strong>bold</strong> <em>word</em><br>",
+        "<a href='https://shop.example.org/order'>Check status</a></p>",
+        "<hr><blockquote><ol><li>First<li>Second</ol></blockquote>",
+        "<pre>  text\n  &lt;code&gt;</pre>",
+    ));
+    let message = parse(&page);
+    assert!(
+        message
+            .body
+            .contains("Check status <https://shop.example.org/order>")
+    );
+    assert!(!message.body_runs.is_empty());
+    assert_eq!(message.html_targets, ["https://shop.example.org/order"]);
+    let fragment = message.reader_html.unwrap();
+    assert_eq!(
+        fragment,
+        concat!(
+            "<h3>Notes</h3><p>A <strong>bold</strong> <em>word</em><br>",
+            r#"<a data-spoke-link="0">Check status</a></p>"#,
+            "<hr><blockquote><ol><li>First</li><li>Second</li></ol></blockquote>",
+            "<pre>  text\n  &lt;code&gt;</pre>",
+        )
+    );
+    let related = group("related", "r", &[&page]);
+    let alternative = parse(&group("alternative", "a", &[PLAIN, &related]));
+    assert_eq!(alternative.reader_html.unwrap(), fragment);
+    assert_eq!(alternative.html_targets, message.html_targets);
+    assert_eq!(alternative.body, "Open in browser.");
+    assert!(parse(PLAIN).reader_html.is_none());
+}
+
+#[test]
+fn only_visible_children_claim_slots_and_exact_decoded_targets_repeat() {
+    let message = parse(&html(concat!(
+        "<head><a href='https://example.org/head'>head</a></head><body>",
+        "<a href='https://example.org/empty'></a>",
+        "<a href='https://example.org/hidden'><i hidden>hidden</i></a>",
+        "<a href='https://example.org/small' style='font-size:0'>small</a>",
+        "<a href='https://example.org/missing'><img src='cid:missing'></a>",
+        "<a href='https://Shop.example.org/A%2fb?x=1&amp;y=2' data-spoke-link='76'>",
+        "<strong>Order</strong></a>",
+        "<blockquote><a href='https://example.org'>Quote</a></blockquote>",
+        "<a href='https://Shop.example.org/A%2fb?x=1&#38;y=2'>Again</a></body>",
+    )));
+    assert_eq!(
+        message.html_targets,
+        [
+            "https://Shop.example.org/A%2fb?x=1&y=2",
+            "https://example.org"
+        ]
+    );
+    assert_eq!(
+        message.reader_html.unwrap(),
+        concat!(
+            r#"<a data-spoke-link="0"><strong>Order</strong></a>"#,
+            r#"<blockquote><a data-spoke-link="1">Quote</a></blockquote>"#,
+            r#"<a data-spoke-link="0">Again</a>"#,
+        )
+    );
+    assert!(message.body.contains("Quote <https://example.org/>"));
+}
+
+#[test]
+fn unsupported_or_ambiguous_links_leave_their_contents_inert() {
+    for href in [
+        "",
+        "/path",
+        "//shop.example.org",
+        "https:///shop.example.org",
+        "http://shop.example.org",
+        "HTTPS://shop.example.org",
+        "mailto:a@example.org",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "https://u:p@shop.example.org",
+        "https://@shop.example.org",
+        "https://a.example.org&#64;shop.example.org",
+        "https://shop.example.org:443/path",
+        "https://shop.example.org:8443",
+        "https://shop.example.org:/",
+        "https://shop.example.org#other",
+        "https://shop.example.org/a&#35;b",
+        "https://shop.example.org\\@example.org",
+        "https://%73hop.example.org",
+        "https://shop.example.org/é",
+        " https://shop.example.org",
+        "https://shop.example.org ",
+        "https://shop.example.org/a b",
+        "https://shop.example.org/a&#9;b",
+        "https://shop.example.org/&#127;",
+        "https://shop.example.org/&#10;",
+    ] {
+        let message = parse(&html(&format!(
+            "<a href='{href}' data-spoke-link='0'><em>Read</em></a><a>More</a>"
+        )));
+        assert!(message.html_targets.is_empty(), "{href}");
+        assert_eq!(message.reader_html.unwrap(), "<em>Read</em>More", "{href}");
+    }
+}
+
+#[test]
+fn target_limits_count_decoded_bytes_and_distinct_visible_destinations() {
+    let prefix = "https://shop.example.org/";
+    let full = format!("{prefix}{}", "x".repeat(2048 - prefix.len() - 1));
+    let mut page = format!("<a href='{full}&amp;x'>Too long</a><a href='{full}&amp;'>Full</a>");
+    for i in 1..=32 {
+        page.push_str(&format!("<a href='{prefix}{i}'>{i}</a>"));
+    }
+    page.push_str(&format!("<a href='{prefix}1'>Again</a>"));
+    let message = parse(&html(&page));
+    assert_eq!(message.html_targets.len(), 32);
+    assert_eq!(message.html_targets[0], format!("{full}&"));
+    assert_eq!(message.html_targets[31], format!("{prefix}31"));
+    let fragment = message.reader_html.unwrap();
+    assert!(fragment.starts_with(r#"Too long<a data-spoke-link="0">Full</a>"#));
+    assert!(
+        fragment.ends_with(r#"<a data-spoke-link="31">31</a>32<a data-spoke-link="1">Again</a>"#)
+    );
+}
+
+#[test]
+fn sender_markup_never_supplies_resources_or_active_syntax() {
+    let message = parse(&html(concat!(
+        "<head><title>secret</title><base href='//evil.example.org/'>",
+        "<link rel=stylesheet href='evil.css'><meta http-equiv=refresh content='0;url=evil'>",
+        "<style>@import 'evil.css';</style></head><body onload='evil()'>",
+        "<script>secret()</script><template>secret</template><iframe>secret</iframe>",
+        "<svg><text>secret</text></svg><math><mi>secret</mi></math>",
+        "<form><input value=secret><textarea>secret</textarea><button>secret</button></form>",
+        "<p hidden>secret</p><span aria-hidden=true>secret</span>",
+        "<div style='display:/**/none!important'>secret</div>",
+        "<div style='max-height:0;overflow:hidden'>secret</div>",
+        "<p style='opacity:0'>secret</p><span style='font-size:0'>secret</span>",
+        "<img src='//cdn.example.org/pixel.gif' alt=secret>",
+        "<img src='//cdn.example.org/logo' width=1 alt=secret>",
+        "<img src='data:text/html,secret'><img src='spoke-image://local/0'>",
+        "<a href='javascript:evil()'>Label</a>",
+        "<p class='evil' id='evil' onclick='evil()' style='background:url(//evil);",
+        "color:#123456&quot; onload=&quot;evil; padding:2px URL(evil);",
+        "font-size:var(--evil); margin:-50px;text-align:right'>",
+        "&lt;script&gt; &amp; &#34; &#39; &#x202e;clean</p>",
+        "<img src='//cdn.example.org/receipt.jpg' srcset='//cdn.example.org/other 2x' ",
+        "alt='&quot;&gt;&lt;img &amp; &#39;' onerror='evil()' width='50&quot;evil'></body>",
+    )));
+    assert_eq!((message.remote_images, message.suspected_trackers), (3, 2));
+    assert_eq!(message.body_images.len(), 1);
+    assert_eq!(
+        message.reader_html.unwrap(),
+        concat!(
+            r#"Label<p style="text-align:right;">&lt;script&gt; &amp; &quot; &#39; clean</p>"#,
+            r#"<img src="spoke-image://local/0" alt="&quot;&gt;&lt;img &amp; &#39;">"#,
+        )
+    );
+}
+
+#[test]
+fn image_slots_follow_the_final_plain_label_sort() {
+    let page = html(concat!(
+        "<a href='https://shop.example.org/item'><span>",
+        "<img src='//cdn.example.org/unmatched' alt='Unmatched'></span></a>",
+        "<a href='http://shop.example.org/other'>",
+        "<img src='//cdn.example.org/order' alt='Open'>",
+        "</a><p>spoke-image://local/0</p>",
+    ));
+    let message = parse(&group("alternative", "a", &[PLAIN, &page]));
+    assert_eq!(message.body_images[0].alt, "Open");
+    assert_eq!(message.body_images[1].alt, "Unmatched");
+    assert_eq!(message.html_targets, ["https://shop.example.org/item"]);
+    assert_eq!(message.body, "Open in browser.");
+    assert_eq!(
+        message.reader_html.unwrap(),
+        concat!(
+            r#"<a data-spoke-link="0"><span>"#,
+            r#"<img src="spoke-image://local/1" alt="Unmatched"></span></a>"#,
+            r#"<img src="spoke-image://local/0" alt="Open">"#,
+            "<p>spoke-image://local/0</p>",
+        )
+    );
+}
+
+#[test]
+fn image_only_fallback_keeps_slots_but_mixed_parts_use_the_complete_native_body() {
+    let page = html("<img src='//cdn.example.org/tea' alt='Tea'><img src='//cdn.example.org/bag'>");
+    let message = parse(&page);
+    assert_eq!(message.body, "Tea");
+    assert_eq!(
+        message.reader_html.unwrap(),
+        concat!(
+            r#"<img src="spoke-image://local/0" alt="Tea">"#,
+            r#"<img src="spoke-image://local/1" alt="">"#,
+        )
+    );
+    let message = parse(&group(
+        "mixed",
+        "m",
+        &[PLAIN, &page, &html("<p>Another part</p>")],
+    ));
+    assert_eq!(message.body, "Open in browser.\nTea\nAnother part");
+    assert_eq!(message.body_images.len(), 2);
+    assert!(message.reader_html.is_none());
+}
+
+#[test]
+fn limits_apply_to_escaped_utf8_and_final_image_numbers_without_clipping_text() {
+    const LIMIT: usize = 512 * 1024;
+    let full = "🍵".repeat(LIMIT / 4);
+    assert_eq!(parse(&html(&full)).reader_html.unwrap().len(), LIMIT);
+    let message = parse(&html(&format!("{full}x")));
+    assert!(message.reader_html.is_none());
+    assert_eq!(message.body.len(), LIMIT + 1);
+    let message = parse(&html(&"&".repeat(LIMIT / 5 + 1)));
+    assert!(message.reader_html.is_none());
+    assert_eq!(message.body.len(), LIMIT / 5 + 1);
+    let nested = format!("{}Visible", "<div>".repeat(65));
+    let message = parse(&html(&nested));
+    assert!(message.reader_html.is_none());
+    assert_eq!(message.body, "Visible");
+    let images = format!(
+        "<a href='https://shop.example.org/item'>{}</a>",
+        "<img src='//cdn.example.org/item'>".repeat(65)
+    );
+    let message = parse(&html(&images));
+    assert_eq!(message.body_images.len(), 64);
+    assert_eq!(message.html_targets, ["https://shop.example.org/item"]);
+    let fragment = message.reader_html.unwrap();
+    assert_eq!(fragment.matches("<img ").count(), 64);
+    assert!(fragment.contains("spoke-image://local/63\""));
+    let overflow = format!("{}{images}", "x".repeat(LIMIT + 1 - fragment.len()));
+    let message = parse(&html(&overflow));
+    assert!(message.reader_html.is_none());
+    assert!(message.html_targets.is_empty());
+}
+
+#[test]
+fn discarded_fragments_lose_their_targets() {
+    let link = "<a href='https://shop.example.org/item'>Item</a>";
+    let truncated = html(&format!("{link}{}", "<br>".repeat(100_000)));
+    for raw in [
+        group("alternative", "a", &[PLAIN, &truncated]),
+        group("mixed", "m", &[&html(link), &html("A separate note")]),
+        html(&format!("{link}{}", "<div>".repeat(65))),
+    ] {
+        let message = parse(&raw);
+        assert!(message.reader_html.is_none());
+        assert!(message.html_targets.is_empty());
+    }
+}
+
+#[test]
+fn visible_form_text_and_flexible_receipt_rows_survive_without_controls() {
+    let message = parse(&html(concat!(
+        "<p>Thanks</p><form method=post action='https://submit.example.org'>",
+        "<table style='height:1px'><tbody width=1><tr height=1>",
+        "<td style='font-size:0'>preview<div style='font:italic 700 16px/1.4 Arial'>Total $18.00</div>",
+        "<img src='//cdn.example.org/logo-transparent.png' width=200>",
+        "<input value='secret'><button>Submit</button></td></tr>",
+        "<tr style='max-height:0'><td>hidden<img src='//cdn.example.org/track-order.png'></td></tr>",
+        "</tbody></table></form>"
+    )));
+    let fragment = message.reader_html.unwrap();
+    assert!(
+        fragment.contains(r#"<div style="font-size:16px;">Total $18.00</div>"#),
+        "{fragment}"
+    );
+    assert!(fragment.contains("spoke-image://local/0"));
+    assert_eq!(message.body_images.len(), 1);
+    assert_eq!(message.suspected_trackers, 1);
+    for absent in ["secret", "Submit", "<form", "preview", "hidden", "https:"] {
+        assert!(!fragment.contains(absent), "{fragment}");
+    }
+}
+
+#[test]
+fn a_blocked_image_can_keep_its_action_without_exposing_a_target() {
+    let message = parse(&html(concat!(
+        "<a href='https://shop.example.org/order'><img src='http://cdn.example.org/b.png' ",
+        "alt='Track &amp; trace &lt;order&gt;'></a>",
+        "<img src='http://cdn.example.org/pixel.gif' alt='secret'>",
+        "<img src='http://cdn.example.org/b.png' alt='https://other.example.org'>"
+    )));
+    assert!(message.body_images.is_empty());
+    assert_eq!(message.html_targets, ["https://shop.example.org/order"]);
+    assert_eq!(
+        message.reader_html.unwrap(),
+        r#"<a data-spoke-link="0">Track &amp; trace &lt;order&gt;</a>"#
+    );
+}
+
+#[test]
+fn misplaced_emphasis_does_not_flatten_a_whole_receipt() {
+    let message = parse(&html(concat!(
+        "<strong><p>Total</strong> $18.00</p>",
+        "<table><tr><td>Notebook</td><td>1</td></tr></table>"
+    )));
+    assert_eq!(
+        message.reader_html.unwrap(),
+        "<strong><p>Total</p></strong><p> $18.00</p><table><tr><td>Notebook</td><td>1</td></tr></table>"
+    );
+}
+
+#[test]
+fn zero_size_layouts_keep_logos_and_cells_that_restore_text_size() {
+    let message = parse(&html(concat!(
+        "<div style='font-size:0'>preheader",
+        "<img src='//cdn.example.org/logo' width='160' style='max-width:80px' ",
+        "alt='https://cdn.example.org/private'>",
+        "<span style='font-size:16px'>Invoice</span></div>",
+    )));
+    assert_eq!(
+        message.reader_html.unwrap(),
+        concat!(
+            r#"<div><img src="spoke-image://local/0" alt="" width="80">"#,
+            r#"<span style="font-size:16px;">Invoice</span></div>"#,
+        )
+    );
+}
+
+#[test]
+fn preferred_html_does_not_bind_an_older_alternatives_images() {
+    let earlier = html(concat!(
+        "<a href='https://shop.example.org/earlier'>",
+        "<img src='//cdn.example.org/earlier' alt='Open'></a>",
+    ));
+    let preferred = html("<p><a href='https://shop.example.org/new'>Updated receipt</a></p>");
+    let message = parse(&group("alternative", "a", &[PLAIN, &earlier, &preferred]));
+    assert_eq!(
+        message.reader_html.as_deref(),
+        Some(r#"<p><a data-spoke-link="0">Updated receipt</a></p>"#)
+    );
+    assert_eq!(message.html_targets, ["https://shop.example.org/new"]);
+    assert_eq!(message.body_images.len(), 1);
+    assert_eq!(message.body, "Open in browser.");
+}

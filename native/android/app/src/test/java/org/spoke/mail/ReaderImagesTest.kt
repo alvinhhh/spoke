@@ -87,13 +87,75 @@ class ReaderImagesTest {
     }
 
     @Test fun largeImagesAreRejectedOrSubsampledBeforeAllocation() {
-        assertNull(imageSample(Int.MAX_VALUE, Int.MAX_VALUE, 1))
-        assertNull(imageSample(0, 40, 1))
-        assertNull(imageSample(8000, 8000, 1))
-        assertEquals(1, imageSample(1024, 1024, 1))
-        assertEquals(4, imageSample(4096, 4096, 1))
-        assertEquals(8, imageSample(1024, 1024, 64))
-        assertEquals(16, imageSample(16384, 1, 1))
+        assertNull(imageSample(Int.MAX_VALUE, Int.MAX_VALUE))
+        assertNull(imageSample(0, 40))
+        assertNull(imageSample(8000, 8000))
+        assertNull(imageSample(1, 1, available = 3))
+        assertEquals(1, imageSample(1024, 1024))
+        assertEquals(4, imageSample(4096, 4096))
+        assertEquals(2, imageSample(1280, 1280, available = Int.MAX_VALUE))
+        assertEquals(16, imageSample(16384, 1))
+    }
+
+    @Test fun headingPhotoKeepsFullResolutionBeforeOrAfterTinyIcons() {
+        for (photo in listOf(0, 20, 39)) {
+            var available = 12 * 1024 * 1024
+            repeat(40) { i ->
+                val (w, h) = if (i == photo) 1200 to 600 else if (i % 2 == 0) 32 to 32 else 1 to 1
+                assertEquals(1, imageSample(w, h, 40 - i, available))
+                available -= 4 * w * h
+            }
+            assertTrue(available > 0)
+        }
+    }
+
+    @Test fun tallTicketsKeepDetailWithinThePixelAndHeightLimits() {
+        assertEquals(1, imageSample(480, 2100))
+        assertEquals(2, imageSample(960, 4200))
+        assertEquals(1, imageSample(256, 4096))
+        assertEquals(2, imageSample(200, 4097))
+        assertEquals(2, imageSample(512, 2049))
+    }
+
+    @Test fun laterPicturesShareSpaceLeftByOtherMessages() {
+        val available = 4 * 128 * 128 * 40
+        assertEquals(4 * 128 * 128, imageByteLimit(40, available))
+        assertEquals(8, imageSample(1024, 1024, 40, available))
+        assertEquals(1, imageSample(1024, 1024, 40))
+        assertNull(imageSample(1, 1, available = 0))
+    }
+
+    @Test fun thumbnailsShareTheRetainedBudgetWithoutExceedingTheDecodeCeiling() {
+        for (count in 1..64) {
+            for ((width, height) in listOf(192 to 192, 600 to 200, 777 to 333, 1280 to 1280, 3001 to 2001, 4096 to 8192)) {
+                var available = 12 * 1024 * 1024
+                for (remaining in count downTo 1) {
+                    val limit = imageByteLimit(remaining, available)
+                    val sample = requireNotNull(imageSample(width, height, remaining, available))
+                    val w = (width + sample - 1) / sample
+                    val h = (height + sample - 1) / sample
+                    if (width == 192 || width == 600 && count <= 24) assertEquals(1, sample)
+                    assertTrue(w <= 1280 && h <= 4096 && w * h <= 1024 * 1024)
+                    assertTrue(4 * w * h <= limit)
+                    available -= 4 * w * h
+                    assertTrue(available >= (remaining - 1) * 192 * 192 * 4)
+                }
+            }
+        }
+    }
+
+    @Test fun logoAndThumbnailWidthsAreLogicalAndLoadingReservesDeclaredAspect() {
+        val html = """<img src="spoke-image://local/0" alt="Tea &amp; Co." width="600" height="200">"""
+        val logo = requireNotNull(parseReaderHtml(html, setOf(0))).blocks.single() as ReaderBlock.Picture
+        assertEquals("Tea & Co.", logo.alt)
+        assertEquals(PictureSize(318f, 106f), pictureSize(318f, logo, null, null))
+        assertEquals(PictureSize(318f, 106f), pictureSize(318f, logo, 150, 50))
+        assertEquals(PictureSize(318f, 106f), pictureSize(318f, null, 600, 200))
+        val thumbnail = logo.copy(width = 84, height = null)
+        assertNull(pictureSize(318f, thumbnail, null, null))
+        assertEquals(PictureSize(84f, 56f), pictureSize(318f, thumbnail, 75, 50))
+        assertEquals(PictureSize(20f, 20f), pictureSize(318f, null, 20, 20))
+        assertEquals(PictureSize(105f, 420f), pictureSize(318f, logo, 200, 800))
     }
 
     @Test fun versionedRequestsNeverSendImageSourcesOrTrustAnArbitrarySender() = runBlocking {

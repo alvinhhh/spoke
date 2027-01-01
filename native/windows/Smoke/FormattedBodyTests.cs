@@ -1,0 +1,410 @@
+using Spoke.Desktop;
+using static Spoke.Desktop.FormattedBody;
+using static Spoke.Smoke.Expect;
+
+namespace Spoke.Smoke;
+
+internal static class FormattedBodyTests
+{
+    internal static readonly (string Name, Func<Task> Run)[] All =
+    [
+        ("native receipt layout, emphasis and image slots", Receipt),
+        ("receipt gutters, amounts and blank lines", Spacing),
+        ("long wrapped receipts and layout limits", LongReceipt),
+        ("formatted receipt links review text and pictures", Review),
+        ("formatted receipt links reject ambiguous slots and addresses", InertLinks),
+        ("formatted receipt links require the displayed revision", CurrentLinks),
+        ("unreadable or unsafe fragments keep the text", Invalid),
+        ("formatted reader legacy open and reload", Legacy),
+        ("refreshed receipt images stay with the opened version", HydratedImages),
+        ("saved receipt formatting failures need a manual retry", RefreshIssues),
+        ("formatting rules use only eligible senders", Sender)
+    ];
+
+    private static Message Letter(object? html, bool legacy = false, object? formattedLinks = null, object? webLinks = null,
+        string body = "Text receipt", string? htmlRefreshIssue = null, string? formatSender = null, bool canRequestHtml = false) =>
+        Wire.Decode<Message>(Wire.Encode(new { ok = true, data = new
+        {
+            accountId = "a", threadId = "t", id = "m", revision = "r", folder = "inbox",
+            labels = Array.Empty<string>(), attachments = Array.Empty<object>(), body, formattedLinks, webLinks,
+            readerHtml = html, needsHtmlRefresh = legacy, htmlRefreshIssue, formatSender, canRequestHtml,
+            pictures = new { version = "v", items = new[]
+            {
+                new { offset = 0, alt = "Logo", remote = false }, new { offset = 4, alt = "Photo", remote = true }
+            } }
+        } }));
+
+    private static Task Receipt()
+    {
+        var defaults = Wire.Decode<ReaderImageSettings>("""{"ok":true,"data":{"always":true,"formatted":true,"senders":[]}}""");
+        That(defaults is { Always: true, Formatted: true, Senders: [] }, "New mailboxes enable independent image and formatting settings");
+        var message = Letter("""
+            <h1>Order &amp; pickup</h1>
+            <p>Paid <strong>today</strong><br><em>Thank you</em></p>
+            <table><thead><tr><th colspan="2">Receipt</th></tr></thead>
+            <tbody><tr><td rowspan="2"><img src="spoke-image://local/1" alt="Photo" width="80" height="60"></td>
+            <td><table><tr><td>Tea</td><td style="text-align:right;font-weight:700;">$4</td></tr></table></td></tr>
+            <tr><td>Total &lt; $5</td></tr></tbody></table>
+            <hr><ol><li><p>Collect</p></li><li>Enjoy</li></ol><img src="spoke-image://local/0" alt="Logo">
+            """);
+        var prepared = ReaderMessages.Prepare([message with { Id = "older" }, message], _ => false);
+        That(prepared.BodyAt(0) == null && prepared.BodyAt(1)?.Formatted != null, "Only the displayed message is prepared");
+        var blocks = prepared.BodyAt(1)!.Formatted!.Blocks;
+        That(blocks is [Paragraph { Style.Heading: 1, Parts: [{ Text: "Order & pickup" }] },
+            Paragraph { Parts: [{ Text: "Paid " }, { Text: "today", Style.Flags: BodyRun.Bold }] },
+            Paragraph { Parts: [{ Text: "Thank you", Style.Flags: BodyRun.Italic }] },
+            Table { Rows: 3, Columns: 2 }, Rule, Paragraph { Parts: [{ Text: "1. " }, { Text: "Collect" }] },
+            Paragraph { Parts: [{ Text: "2. " }, { Text: "Enjoy" }] }, Picture { Index: 0 }],
+            "Text is decoded once, without executing markup or losing the original picture order");
+        var cells = ((Table)blocks[3]).Cells;
+        That(cells is [{ Columns: 2 }, { Rows: 2, Content: [Picture { Index: 1, Width: 80, Height: 60 }] },
+            { Column: 1, Content: [Table { Columns: 2 }] }, { Row: 2, Column: 1, Content: [Paragraph { Parts: [{ Text: "Total < $5" }] }] }],
+            "Nested tables stay in their cell and a rowspan reserves the next column");
+        var price = ((Table)cells[2].Content.Single()).Cells[1];
+        That(price.Content is [Paragraph { Style: { Align: "right", Flags: BodyRun.Bold }, Parts: [{ Text: "$4" }] }],
+            "Prices retain alignment and emphasis");
+        That(Read(message with { ReaderHtml = null }) == null && Read(message with { Folder = "drafts" }) == null &&
+            Read(message with { Labels = ["spoke:body-unavailable"] }) == null, "Plain text, drafts and placeholders stay on the text path");
+        That(!Wire.Encode(message).Contains("readerHtml") && !message.ToString().Contains("pickup"), "Reader markup stays out of requests and logs");
+        return Task.CompletedTask;
+    }
+
+    private static Task Spacing()
+    {
+        var layout = Read(Letter("""
+            <table><tr><td>&#160;</td><td>Before<br><br>After<div><br></div>Signature</td><td><br></td></tr></table>
+            <table><tr><th colspan="5">Receipt</th></tr>
+            <tr><td rowspan="2"></td><td>Large breakfast assortment</td><td></td><td>$10.20</td><td></td></tr>
+            <tr><td colspan="2">Delivery</td><td colspan="2">$2.50</td></tr>
+            <tr><td colspan="3">Total</td><td>$12.70</td><td></td></tr></table>
+            """))!;
+        That(layout.Blocks is [Paragraph { Parts: [{ Text: "Before" }] }, Blank, Paragraph { Parts: [{ Text: "After" }] },
+            Blank, Paragraph { Parts: [{ Text: "Signature" }] }, Table { Columns: 2, Rows: 4 }],
+            "Remove empty padding beside content and retain intentional blank lines");
+        var table = (Table)layout.Blocks[^1];
+        That(table.Cells is [{ Column: 0, Columns: 2 }, { Column: 0 }, { Column: 1 },
+            { Column: 0, Columns: 1 }, { Column: 1, Columns: 1 }, { Column: 0, Columns: 1 }, { Column: 1 }] &&
+            table.CompactWidths() is [0, > 0 and < 120], "Spans cross removed gutters and prices do not get half the page");
+        That(Read(Letter("<table><tr><td></td><td>Tea</td></tr><tr><td><img src=\"spoke-image://local/0\"></td><td></td></tr></table>"))
+            ?.Blocks is [Table { Columns: 2, Cells: [{ Column: 1 }, { Column: 0, Content: [Picture] }] }],
+            "A column containing only a picture still counts");
+        That(Read(Letter("Start" + string.Concat(Enumerable.Repeat("<br>", 8200)) + "End"))?.Blocks is
+            [Paragraph, Blank, Blank, Blank, Paragraph], "Limit a run of breaks without dropping the surrounding text");
+        return Task.CompletedTask;
+    }
+
+    private static Task LongReceipt()
+    {
+        string rows = string.Concat(Enumerable.Range(1, 180).Select(i => $"""
+            <tr><td></td><td><div><strong><span>Item {i}</span></strong></div>
+            <div><span><em>Breakfast</em></span></div><div><span><small>Pickup</small></span></div></td>
+            <td><div><b><span>1</span></b></div></td><td><div><strong><span>$5.00</span></strong></div></td><td></td></tr>
+            """));
+        string html = $"<table>{rows}</table>";
+        for (int i = 0; i < 12; i++) html = $"<table><tbody><tr><td>{html}</td></tr></tbody></table>";
+        var receipt = Read(Letter(html));
+        That(receipt?.Blocks is [Table { Rows: 180, Columns: 3, Cells.Count: 540 } table] &&
+            table.Cells[^3].Content is [Paragraph { Parts: [{ Text: "Item 180" }] }, ..] &&
+            table.Cells[^1].Content is [Paragraph { Parts: [{ Text: "$5.00" }] }],
+            "Keep the final price and item across deep single-column wrappers and thousands of formatting tags");
+        html = "Inside";
+        for (int i = 0; i < 11; i++) html = $"<table><tr><td>{html}</td><td>Side</td></tr></table>";
+        That(Read(Letter(html)) == null, "Nested multi-column grids have a separate layout depth limit");
+        return Task.CompletedTask;
+    }
+
+    private const string Host = "orders.example.org", Url = "https://orders.example.org/collect?order=7&shop=2";
+    private const string Anchor = """<a data-spoke-link="0">Collect</a>""";
+    private static FormattedLink Target(int slot, string url = Url, string host = Host) => new(slot, host, url);
+
+    private static Task Review()
+    {
+        const string html = """
+            <p>Order <a data-spoke-link="0">not available</a> <a data-spoke-link="2">View <b>receipt</b></a>.</p>
+            <table><tr><td><a data-spoke-link="31"><img src="spoke-image://local/1" alt="Photo"></a></td>
+            <td><a data-spoke-link="2">Again</a></td></tr></table>
+            """;
+        var message = Letter(html, formattedLinks: new[] { Target(2), Target(31, Url + "1") });
+        var layout = ReaderMessages.Prepare([message], _ => false).BodyAt(0)!.Formatted!;
+        That(layout.Blocks is [Paragraph { Parts: [{ Text: "Order " }, { Text: "not available", Style.LinkIndex: null },
+            { Text: " " }, { Text: "View ", Style.LinkIndex: 0 }, { Text: "receipt", Style: { LinkIndex: 0, Flags: BodyRun.Bold } },
+            { Text: ".", Style.LinkIndex: null }] },
+            Table { Cells: [{ Content: [Picture { Index: 1, LinkIndex: 1 }] },
+                { Content: [Paragraph { Parts: [{ Text: "Again", Style.LinkIndex: 0 }] }] }] }],
+            "Keep sparse slots, runs, table cells and image ordinals distinct");
+        That(layout.Links.Count == 2 && layout.Links.Resolve(message, message, 0)?.OriginalString == Url &&
+            layout.Links.Resolve(message, message, 1)?.OriginalString == Url + "1" && !MessageLinks.CanReview(message) &&
+            !message.Body.Contains(Url) && !Wire.Encode(message).Contains("formattedLinks") &&
+            !message.FormattedLinks[0].ToString().Contains(Host), "Review only the supplied destinations without leaking them");
+
+        var both = Letter(html, formattedLinks: new[] { Target(2), Target(31, Url + "1") },
+            webLinks: new[] { new WebLink(0, Url.Length + 1, Host, Url + "1") }, body: Url + "1");
+        var merged = Read(both)!.Links;
+        That(merged.Count == 2 && merged.IndexFor(31) == 0 && merged.IndexFor(2) == 1 &&
+            merged.Resolve(both, both, 0)?.OriginalString == Url + "1" && merged.Resolve(both, both, 1)?.OriginalString == Url,
+            "Shared URLs retain their plain review index even when formatted order differs");
+        var mismatch = both with { Body = Url + "12" };
+        That(!MessageLinks.CanReview(mismatch) && MessageLinks.ReaderParts(mismatch, true).All(p => p.LinkIndex == null) &&
+            Read(mismatch)!.Links.IndexFor(31) == 1, "A formatted destination cannot authorize a plain prefix");
+        return Task.CompletedTask;
+    }
+
+    private static Task InertLinks()
+    {
+        static void Inert(string html, object? field)
+        {
+            var message = Letter("<p>Before</p>" + html + "<p>After</p>", formattedLinks: field);
+            var layout = Read(message);
+            That(layout != null && layout.Links.Count == 0 && layout.Links.Resolve(message, message, 0) == null &&
+                layout.Blocks.OfType<Paragraph>().SelectMany(p => p.Parts).All(p => p.Style.LinkIndex == null) &&
+                layout.Blocks is [Paragraph { Parts: [{ Text: "Before" }] }, .., Paragraph { Parts: [{ Text: "After" }] }],
+                "Invalid destinations leave the receipt visible and inert");
+        }
+        foreach (object? field in new object?[] { null, 7, new object?[] { null }, new[] { new { host = Host, url = Url } },
+            new[] { new { slot = "0", host = Host, url = Url } }, new[] { Target(-1) }, new[] { Target(32) }, new[] { Target(1) },
+            new[] { Target(0), Target(0, Url + "1") }, new[] { Target(0), Target(1) }, new[] { Target(0, Url, "wrong.example.org") },
+            new[] { Target(0, "https://router.local/a", "router.local") }, new[] { Target(0, "https://127.0.0.1/", "127.0.0.1") },
+            new[] { Target(0, "https://orders.example.org:443/") }, new[] { Target(0, "https://orders.example.org/a/%2e./b") },
+            new[] { Target(0, "http://orders.example.org") }, new[] { Target(0, "https://@orders.example.org") },
+            new[] { Target(0, Url + "%zz") }, new[] { Target(0, null!) }, new[] { Target(0, Url, null!) } })
+            Inert(Anchor, field);
+        foreach (var slot in new[] { "", "-1", "+0", "00", " 0", "0 ", "32", "&#48;", "999999999999999999" })
+            Inert(Anchor.Replace("0", slot), new[] { Target(0) });
+        var second = Anchor.Replace("0", "1");
+        Inert(second + Anchor, new[] { Target(0), Target(1, Url + "1") });
+        Inert(Anchor + second, new[] { Target(1, Url + "1"), Target(0) });
+        Inert(Anchor.Replace("Collect", second), new[] { Target(0), Target(1) });
+        Inert(Anchor.Replace("Collect", " "), new[] { Target(0) });
+        Inert("<a>Collect</a>", new[] { Target(0) });
+        return Task.CompletedTask;
+    }
+
+    private static Task CurrentLinks()
+    {
+        Message Decode(string url = Url) => Letter(Anchor, formattedLinks: new[] { Target(0, url) });
+        var message = Decode();
+        var links = Read(message)!.Links;
+        var fresh = Decode();
+        var flagged = fresh with { Revision = "s", Starred = true };
+        That(links.Resolve(message, fresh, 0)?.OriginalString == Url && links.Resolve(flagged, flagged, 0)?.OriginalString == Url &&
+            links.Resolve(message, fresh, -1) == null && links.Resolve(message, fresh, 1) == null, "Check ordinals and bind to the click revision");
+        foreach (var changed in new[] { flagged, Decode(Url + "1"), fresh with { AccountId = "b" }, fresh with { ThreadId = "x" },
+            fresh with { Id = "n" }, fresh with { Body = "Other" }, fresh with { ReaderHtml = Anchor + "!" },
+            fresh with { Pictures = null }, fresh with { FormattedLinks = default }, fresh with { Labels = ["spoke:body-unavailable"] },
+            fresh with { Folder = "drafts" } })
+            That(links.Resolve(message, changed, 0) == null, "Do not copy or launch a stale destination");
+        return Task.CompletedTask;
+    }
+
+    private static Task Invalid()
+    {
+        foreach (object? html in new object?[]
+        {
+            null, 7, new { value = "wrong" }, "<p>", "<script>bad</script>", "<a href=\"https://example.org\">open</a>",
+            "<!DOCTYPE x [<!ENTITY x SYSTEM 'file:///never'>]><p>&x;</p>", "<p onclick=\"bad\">text</p>",
+            "<img src=\"https://example.org/p.png\">", "<img src=\"data:image/png;base64,AA==\">",
+            "<img src=\"spoke-image://local/2\">", "<img src=\"spoke-image://local/1?x\">",
+            "<img src=\"spoke-image://local/01\">", "<img src=\"spoke-image://local/0\"><img src=\"spoke-image://local/0\">",
+            string.Concat(Enumerable.Repeat("<div>", 70)) + "x" + string.Concat(Enumerable.Repeat("</div>", 70)),
+            string.Concat(Enumerable.Repeat("<br>", 65536)) + "x", string.Concat(Enumerable.Repeat("<p>x</p>", 4097)),
+            new string('é', 256 * 1024 + 1)
+        })
+        {
+            var message = Letter(html);
+            That(Read(message) == null && message.Body == "Text receipt", "Malformed or over-budget content falls back to text");
+        }
+        That(Letter(new string('é', 256 * 1024)).ReaderHtml != null, "The size limit counts UTF-8 bytes inclusively");
+        That(Read(Letter("<img src=\"spoke-image://local/0\">") with { Pictures = null }) == null, "No image without a valid manifest");
+        That(Read(Letter("<p>&lt;img src=&quot;https://example.org&quot;&gt;</p>"))?.Blocks is
+            [Paragraph { Parts: [{ Text: "<img src=\"https://example.org\">" }] }], "Escaped markup remains literal text");
+        return Task.CompletedTask;
+    }
+
+    private static async Task Legacy()
+    {
+        var account = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        var key = new ThreadKey("a", "t");
+        var old = Letter(null, true) with { ImagesScanned = true };
+        That(Mail.CanRefreshHtml(account, key, old) && !Mail.CanFindImages(account, key, old), "A cached layout may still lack formatting");
+        foreach (var item in new[] { old with { AccountId = "other" }, old with { Folder = "drafts" }, old with { Revision = "" },
+            old with { NeedsHtmlRefresh = false }, old with { ReaderHtml = "present" }, old with { Labels = ["spoke:body-unavailable"] } })
+            That(!Mail.CanRefreshHtml(account, key, item), "Only a complete eligible message can request formatting");
+        That(!Mail.CanRefreshHtml(account with { Sample = true }, key, old), "Sample mail stays offline");
+        int calls = 0;
+        await using var mail = new Mail(new Script().On("loadMessage", request =>
+        {
+            calls++;
+            That(request.GetProperty("messageId").GetString() == "m" && request.GetProperty("messageRevision").GetString() == "r",
+                "Load only the opened revision");
+            return new { more = false, changed = 1 };
+        }));
+        var visit = new ReaderVisit();
+        visit.Start(key);
+        visit.Loaded(key, [old]);
+        var here = ConversationVisit.Of(mail, key, new SearchSession(), visit)!;
+        That(!visit.RequestHtml(here, old), "Automatic selection is never a download");
+        visit.Open(key);
+        That(visit.RequestHtml(here, old) && !visit.RequestHtml(here, old), "One explicit open, one pending request");
+        visit.Take(key);
+        That(visit.PendingHtml(here, old) == MessageLoadReason.Automatic && visit.PendingHtml(here with { Selection = 1 }, old) == null &&
+            visit.PendingHtml(here, old with { Revision = "changed" }) == null &&
+            !visit.BeginHtml(here, old with { Id = "late" }, MessageLoadReason.Automatic),
+            "Deferring for visibility preserves only the opened copy");
+        That(visit.BeginHtml(here, old, MessageLoadReason.Automatic) && !visit.BeginHtml(here, old, MessageLoadReason.Automatic),
+            "Spend the attempt only at download time");
+        var other = old with { Id = "other", ContentVersion = "same-content" };
+        visit.Loaded(key, [old, other]);
+        That(!visit.RequestHtml(here, other) && !visit.RequestHtml(here, old, expanded: true), "No sweep or loop on refresh or refold");
+        That(visit.RequestHtml(here, other, expanded: true), "Opening a folded letter is explicit");
+        That(visit.PendingHtml(here, other with { Revision = "flag-change" }) == MessageLoadReason.Automatic &&
+            visit.PendingHtml(here, other with { ContentVersion = "new-content" }) == null,
+            "Only a flag change can carry the pending request to a different revision");
+        await mail.LoadMessage(account, key, old, "synthetic");
+        await Fails("conflict", () => mail.LoadMessage(account, key, old with { NeedsHtmlRefresh = false }, "synthetic"));
+        That(calls == 1, "No second operation");
+
+        var shortCopy = Letter(null, canRequestHtml: true) with { Pictures = null };
+        visit.Start(key);
+        visit.Open(key);
+        visit.Loaded(key, [shortCopy]);
+        here = ConversationVisit.Of(mail, key, new SearchSession(), visit)!;
+        That(Mail.CanRefreshHtml(account, key, shortCopy) && !Wire.Encode(shortCopy).Contains("canRequestHtml") &&
+            !visit.RequestHtml(here, shortCopy) && !visit.RequestHtml(here, shortCopy, expanded: true) &&
+            !visit.BeginHtml(here, shortCopy, MessageLoadReason.Automatic) &&
+            visit.BeginHtml(here, shortCopy, MessageLoadReason.Manual) && visit.Hydrating(here, shortCopy) != null,
+            "A short legacy alternative allows a manual request only");
+        await mail.LoadMessage(account, key, shortCopy, "synthetic");
+        That(calls == 2, "One explicit download with no sender setting change");
+    }
+
+    private static async Task HydratedImages()
+    {
+        var key = new ThreadKey("a", "t");
+        var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        var old = Letter(null, true) with { Pictures = null };
+        var fresh = Letter("<p>Receipt</p>") with { Revision = "new" };
+        var neighbor = fresh with { Id = "neighbor" };
+        await using var store = new Mail(new Script().On("loadMessage", request =>
+        {
+            That(request.GetProperty("messageId").GetString() == old.Id, "Fetch the requested UID");
+            return new { changed = 1, more = false, readerImageVersion = "v" };
+        }));
+        await using var otherStore = new Mail(new Script());
+        var reader = new ReaderVisit();
+        var results = new SearchSession();
+        ConversationVisit Here() => ConversationVisit.Of(store, key, results, reader)!;
+        reader.Start(key);
+        reader.Loaded(key, [old]);
+        That(reader.Hydrating(Here(), old) == null, "A list preview cannot pass on an open");
+        reader.Open(key);
+        That(reader.RequestHtml(Here(), old) && reader.BeginHtml(Here(), old, MessageLoadReason.Automatic),
+            "The opened receipt needs formatting");
+        reader.Take(key);
+        var origin = Here();
+        var request = reader.Hydrating(origin, old)!;
+        var version = (await store.LoadMessage(owner, key, old, "synthetic")).ReaderImageVersion;
+        reader.RememberHydrated(request, Here(), version);
+        That(version == "v" && !reader.IncludeHydrated(Here(), fresh), "Wait for the reread");
+        reader.Loaded(key, [fresh, neighbor]);
+        foreach (var wrong in new[] { origin with { Store = otherStore }, origin with { List = 1 }, origin with { Selection = 1 },
+            origin with { Thread = new("a", "other") }, origin with { Thread = new("b", "t") } })
+            That(!reader.IncludeHydrated(wrong, fresh), "A different workspace, list or selection cannot inherit the open");
+        foreach (var wrong in new[] { neighbor, fresh with { AccountId = "b" }, fresh with { ThreadId = "other" },
+            fresh with { Pictures = null }, fresh with { Pictures = fresh.Pictures! with { Version = "V" } } })
+            That(!reader.IncludeHydrated(Here(), wrong), "Require the exact account, thread, UID and layout");
+        var images = new PictureRequest();
+        That(!images.Sends(new(true, false), true, active: false) && !reader.Includes(key, fresh) &&
+            reader.IncludeHydrated(Here(), fresh) && reader.Includes(key, fresh) && !reader.Includes(key, neighbor),
+            "After focus loss only the late matching receipt joins the open on return");
+        reader.Start(key);
+        reader.Open(key);
+        reader.Loaded(key, [old]);
+        request = reader.Hydrating(Here(), old)!;
+        reader.Loaded(key, [fresh, neighbor]);
+        foreach (var wrong in new string?[] { null, "", "V", "v " })
+        {
+            reader.RememberHydrated(request, Here(), wrong);
+            That(!reader.IncludeHydrated(Here(), fresh), "No fallback when the engine omits or changes the version");
+        }
+        reader.RememberHydrated(request, Here(), version);
+        That(reader.IncludeHydrated(Here(), fresh) && !reader.Includes(key, neighbor), "The local read may finish first");
+        bool Sends(ReaderImagePolicy? policy, bool active = true) =>
+            images.Sends(policy, reader.Reads(key) && reader.Includes(key, fresh), active);
+        That(Sends(new(true, false)) && !Sends(null) && !Sends(new(false, false)) && !Sends(new(true, true)) &&
+            !Sends(new(true, false), false), "The active window and automatic image policy still apply");
+        var replaced = fresh with { Pictures = fresh.Pictures! with { Version = "next" } };
+        reader.Loaded(key, [replaced]);
+        That(!reader.Includes(key, replaced) && !reader.IncludeHydrated(Here(), fresh),
+            "A later replacement stays blocked and the superseded layout cannot be readmitted");
+        reader.Cancel();
+        reader.RememberHydrated(request, Here(), version);
+        That(!reader.IncludeHydrated(Here(), fresh), "Leaving ends the request");
+        reader.Start(key);
+        reader.Open(key);
+        reader.Loaded(key, [old]);
+        reader.Loaded(key, [fresh]);
+        reader.RememberHydrated(request, Here(), version);
+        That(!reader.IncludeHydrated(Here(), fresh) && !reader.Includes(key, fresh),
+            "Reopening the same conversation cannot adopt the earlier result");
+    }
+
+    private static async Task RefreshIssues()
+    {
+        var key = new ThreadKey("a", "t");
+        var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        int retries = 0;
+        await using var store = new Mail(new Script().On("loadMessage", _ =>
+        {
+            retries++;
+            return new { more = false, changed = 0 };
+        }));
+        foreach (var (issue, reason) in new[] { ("notFound", "found"), ("tooLarge", "too large"), ("unavailable", "unavailable") })
+        {
+            var old = Letter(null, true, htmlRefreshIssue: issue);
+            var reader = new ReaderVisit();
+            reader.Start(key);
+            reader.Open(key);
+            reader.Loaded(key, [old]);
+            That(old.Body == "Text receipt" && Mail.HtmlRefreshReason(old.HtmlRefreshIssue).Contains(reason) &&
+                !Wire.Encode(old).Contains("htmlRefreshIssue"), "Keep the saved text and explain the failure locally");
+            var here = ConversationVisit.Of(store, key, new SearchSession(), reader);
+            That(!reader.RequestHtml(here, old) && !reader.RequestHtml(here, old, expanded: true) &&
+                Mail.CanRefreshHtml(owner, key, old), "Neither open nor expansion retries a permanent failure");
+            That((await store.LoadMessage(owner, key, old, "synthetic")).ReaderImageVersion == null,
+                "A manual retry is allowed, with no implied picture version");
+        }
+        That(retries == 3, "One manual request per issue");
+    }
+
+    private static async Task Sender()
+    {
+        var key = new ThreadKey("a", "t");
+        const string address = "Orders+Tea@example.org";
+        var message = Letter(null, formatSender: address) with { Pictures = null, From = "other@example.org" };
+        That(Mail.FormattingAddress(key, message) == address && !Wire.Encode(message).Contains(address),
+            "Keep the exact eligible address even without pictures");
+        foreach (var wrong in new[] { message with { FormatSender = null }, message with { FormatSender = " " },
+            message with { AccountId = "b" }, message with { ThreadId = "other" }, message with { ReaderHtml = "<p>Ready</p>" },
+            message with { Folder = "drafts" }, message with { Labels = ["spoke:body-unavailable"] } })
+            That(Mail.FormattingAddress(key, wrong) == null, "No exception offered for unrelated, incomplete or already formatted mail");
+        await using var store = new Mail(new Script());
+        var reader = new ReaderVisit();
+        reader.Start(key);
+        reader.Open(key);
+        reader.Loaded(key, [message]);
+        var here = ConversationVisit.Of(store, key, new SearchSession(), reader)!;
+        That(reader.RequestHtml(here, message, senderRule: true) && reader.PendingHtml(here, message) == null,
+            "Wait for the rule to expose the saved layout or download eligibility");
+        var eligible = message with { FormatSender = null, CanRequestHtml = true };
+        var neighbor = eligible with { Id = "other" };
+        reader.Loaded(key, [eligible, neighbor]);
+        That(reader.PendingHtml(here, eligible) == MessageLoadReason.SenderRule && reader.PendingHtml(here, neighbor) == null &&
+            reader.PendingHtml(here, eligible with { Revision = "different" }) == null &&
+            !reader.BeginHtml(here, neighbor, MessageLoadReason.SenderRule) &&
+            reader.BeginHtml(here, eligible, MessageLoadReason.SenderRule) && !reader.BeginHtml(here, eligible, MessageLoadReason.SenderRule),
+            "A rule opens only the clicked letter, even if neither copy has strong formatting hints");
+        That(reader.RequestHtml(here, message, senderRule: true), "Another click can use a cached layout");
+        reader.Loaded(key, [eligible with { ReaderHtml = "<p>Cached</p>" }]);
+        That(!reader.HasPendingHtml, "A cached layout needs no provider request");
+    }
+}

@@ -7,7 +7,7 @@ const FROM: &str = "billing@northwind.example";
 
 struct App {
     engine: Engine,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl App {
@@ -15,11 +15,25 @@ impl App {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(dir.path(), &[23; 32]).unwrap();
         engine.execute(Request::Sample).unwrap();
-        let app = Self { engine, _dir: dir };
+        let app = Self { engine, dir };
         for id in ["work", "personal"] {
             app.deliver(id, URL, FROM);
         }
         app
+    }
+
+    fn reopen(self) -> Self {
+        let Self { engine, dir } = self;
+        drop(engine);
+        let engine = Engine::open(dir.path(), &[23; 32]).unwrap();
+        Self { engine, dir }
+    }
+
+    fn disable(&self, account: &str) {
+        let status = self
+            .act(account, json!({"action":"setMailbox","always":false}))
+            .unwrap();
+        assert_eq!(status["always"], false);
     }
 
     fn deliver(&self, id: &str, url: &str, from: &str) {
@@ -35,6 +49,10 @@ impl App {
             from: from.into(),
             at: 123456,
             body: "📦 Delivery".into(),
+            reader_html: Some(r#"<p>📦 <a data-spoke-link="0">Delivery</a></p>"#.into()),
+            html_version: Some(spoke_model::READER_HTML_VERSION),
+            html_deferred: false,
+            html_targets: vec!["https://receipts.example.com/check".into()],
             attachments: vec![Attachment {
                 name: "photo.gif".into(),
                 mime: "image/gif".into(),
@@ -126,8 +144,161 @@ impl App {
 }
 
 #[test]
+fn formatting_exceptions_follow_one_sender_without_changing_image_permissions() {
+    let app = App::new();
+    let receipt = |app: &App, account: &str| {
+        app.engine
+            .execute(Request::Thread {
+                account_id: account.into(),
+                thread_id: "order".into(),
+            })
+            .unwrap()[0]
+            .clone()
+    };
+    let original = receipt(&app, "work");
+    assert!(
+        original["readerHtml"]
+            .as_str()
+            .unwrap()
+            .contains("Delivery")
+    );
+    assert!(original.get("htmlTargets").is_none());
+    assert_eq!(original["formattedLinks"][0]["slot"], 0);
+    assert_eq!(
+        original["formattedLinks"][0]["host"],
+        "receipts.example.com"
+    );
+    assert!(original.get("formatSender").is_none());
+    app.disable("work");
+    for mailbox in ["work", "personal"] {
+        app.act(mailbox, json!({"action":"setFormatted","formatted":false}))
+            .unwrap();
+    }
+    let plain = receipt(&app, "work");
+    for key in ["readerHtml", "formattedLinks", "htmlTargets"] {
+        assert!(plain.get(key).is_none());
+    }
+    assert_eq!(plain["formatSender"], FROM);
+    for key in ["body", "contentVersion", "pictures", "attachmentInfo"] {
+        assert_eq!(plain[key], original[key]);
+    }
+    let permit = |sender: &str, allowed: bool| {
+        json!({
+            "action": "setFormattedSender", "sender": sender, "allowed": allowed,
+        })
+    };
+    assert!(app.act("work", permit("@northwind.example", true)).is_err());
+    let status = app
+        .act("work", permit(&FROM.to_ascii_uppercase(), true))
+        .unwrap();
+    assert_eq!(
+        status,
+        json!({"formatted":false,"always":false,"senders":[],"formattedSenders":[FROM]})
+    );
+    let app = app.reopen();
+    assert_eq!(receipt(&app, "work"), original);
+    assert!(receipt(&app, "personal").get("readerHtml").is_none());
+    let policy =
+        json!({"action":"policy","messageId":"receipt","version":original["pictures"]["version"]});
+    assert_eq!(app.act("work", policy).unwrap()["allowed"], false);
+    app.deliver("work", URL, "other@northwind.example");
+    assert!(receipt(&app, "work").get("readerHtml").is_none());
+    app.deliver("work", URL, FROM);
+    let status = app.act("work", permit(FROM, false)).unwrap();
+    assert!(status.get("formattedSenders").is_none());
+    assert_eq!(receipt(&app, "work"), plain);
+}
+
+#[test]
+fn ordinary_images_load_by_default_until_the_mailbox_opts_out() {
+    let app = App::new();
+    let cancel = Cancel::default();
+    let version = &app.layout("work")["version"];
+    let policy = json!({"action":"policy","messageId":"receipt","version":version});
+    assert_eq!(
+        app.act("work", json!({"action":"status"})).unwrap(),
+        json!({"always":true,"formatted":true,"senders":[]})
+    );
+    assert_eq!(
+        app.act("work", policy.clone()).unwrap(),
+        json!({"allowed":true,"onceOnly":false})
+    );
+    assert_eq!(
+        app.load("work", version, false, &cancel, || {}).unwrap(),
+        json!({"data":STANDARD.encode(IMAGE)})
+    );
+    assert_eq!(
+        app.load("work", version, false, &cancel, || app.disable("work")),
+        Err(Error::Denied)
+    );
+
+    let app = app.reopen();
+    assert_eq!(
+        app.act("work", json!({"action":"status"})).unwrap(),
+        json!({"always":false,"formatted":true,"senders":[]})
+    );
+    assert_eq!(
+        app.act("work", policy).unwrap(),
+        json!({"allowed":false,"onceOnly":false})
+    );
+    assert_eq!(
+        app.load("work", version, false, &cancel, || panic!("opted out")),
+        Err(Error::Denied)
+    );
+    let other = &app.layout("personal")["version"];
+    assert!(app.load("personal", other, false, &cancel, || {}).is_ok());
+}
+
+#[test]
+fn stored_switch_without_sites_is_respected_and_malformed_settings_fail_closed() {
+    let app = App::new();
+    let version = &app.layout("work")["version"];
+    let cancel = Cancel::default();
+    for (stored, valid) in [
+        (json!({"always":false}), true),
+        (json!({}), false),
+        (json!({"always":"false"}), false),
+        (json!({"always":true,"sites":null}), false),
+    ] {
+        {
+            let state = app.engine.lock().unwrap();
+            state
+                .store
+                .mailbox("work")
+                .unwrap()
+                .set(SETTINGS, &stored)
+                .unwrap();
+        }
+        let status = app.act("work", json!({"action":"status"}));
+        if valid {
+            assert_eq!(
+                status.unwrap(),
+                json!({"always":false,"formatted":true,"senders":[]})
+            );
+        } else {
+            assert!(status.is_err());
+        }
+        assert!(
+            app.load("work", version, false, &cancel, || panic!(
+                "unexpected fetch"
+            ))
+            .is_err()
+        );
+        let state = app.engine.lock().unwrap();
+        let saved = state
+            .store
+            .mailbox("work")
+            .unwrap()
+            .get::<Value>(SETTINGS)
+            .unwrap();
+        assert_eq!(saved, Some(stored));
+    }
+}
+
+#[test]
 fn embedded_works_offline_and_once_never_grants_future_access() {
     let app = App::new();
+    app.disable("work");
     let version = &app.layout("work")["version"];
     let cancel = Cancel::default();
     let data = app
@@ -146,7 +317,7 @@ fn embedded_works_offline_and_once_never_grants_future_access() {
     assert_eq!(denied(), Err(Error::Denied));
     assert_eq!(
         app.act("work", json!({"action":"status"})).unwrap(),
-        json!({"always":false,"senders":[]})
+        json!({"always":false,"formatted":true,"senders":[]})
     );
     assert!(
         app.act(
@@ -167,12 +338,19 @@ fn embedded_works_offline_and_once_never_grants_future_access() {
 #[test]
 fn persistent_permissions_are_scoped_and_revocation_discards_in_flight_data() {
     let app = App::new();
+    app.disable("work");
+    app.disable("personal");
     let version = &app.layout("work")["version"];
     let other = &app.layout("personal")["version"];
     let cancel = Cancel::default();
     let allow = json!({"action":"allowSender","messageId":"receipt","version":version});
     assert!(app.act("personal", allow.clone()).is_err());
     assert_eq!(app.act("work", allow).unwrap()["senders"], json!([FROM]));
+    let app = app.reopen();
+    assert_eq!(
+        app.act("work", json!({"action":"status"})).unwrap(),
+        json!({"always":false,"formatted":true,"senders":[FROM]})
+    );
     assert!(app.load("work", version, false, &cancel, || {}).is_ok());
     assert_eq!(
         app.load("personal", other, false, &cancel, || panic!()),
@@ -183,6 +361,11 @@ fn persistent_permissions_are_scoped_and_revocation_discards_in_flight_data() {
             app.act("work", json!({"action":"removeSender","sender":FROM}))
                 .unwrap();
         }),
+        Err(Error::Denied)
+    );
+    let app = app.reopen();
+    assert_eq!(
+        app.load("work", version, false, &cancel, || panic!("removed sender")),
         Err(Error::Denied)
     );
     app.act("work", json!({"action":"setMailbox","always":true}))
@@ -205,16 +388,18 @@ fn persistent_permissions_are_scoped_and_revocation_discards_in_flight_data() {
 fn cancelled_and_replaced_message_images_are_never_published() {
     let app = App::new();
     let version = &app.layout("work")["version"];
-    let cancel = Cancel::default();
-    assert_eq!(
-        app.load("work", version, true, &cancel, || cancel
-            .store(true, Ordering::Release)),
-        Err(Error::Cancelled)
-    );
-    assert_eq!(
-        app.load("work", version, true, &cancel, || panic!()),
-        Err(Error::Cancelled)
-    );
+    for once in [false, true] {
+        let cancel = Cancel::default();
+        assert_eq!(
+            app.load("work", version, once, &cancel, || cancel
+                .store(true, Ordering::Release)),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(
+            app.load("work", version, once, &cancel, || panic!()),
+            Err(Error::Cancelled)
+        );
+    }
     let cancel = Cancel::default();
     assert!(
         app.load("work", version, true, &cancel, || {
@@ -288,6 +473,7 @@ fn saved_choices_do_not_apply_to_junk_or_trash_even_if_a_move_races_a_fetch() {
 #[test]
 fn matching_from_does_not_grant_new_sites_or_ports() {
     let app = App::new();
+    app.disable("work");
     let cancel = Cancel::default();
     let version = &app.layout("work")["version"];
     app.act(
@@ -326,7 +512,16 @@ fn matching_from_does_not_grant_new_sites_or_ports() {
         .is_err()
     );
     let status = app.act("work", json!({"action":"status"})).unwrap();
-    assert_eq!(status, json!({"always":false,"senders":[FROM]}));
+    assert_eq!(
+        status,
+        json!({"always":false,"formatted":true,"senders":[FROM]})
+    );
+    app.deliver("work", URL, "other@northwind.example");
+    let other = &app.layout("work")["version"];
+    assert_eq!(
+        app.load("work", other, false, &cancel, || panic!("different sender")),
+        Err(Error::Denied)
+    );
 }
 
 #[test]

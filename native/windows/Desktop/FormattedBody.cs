@@ -1,0 +1,355 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
+
+namespace Spoke.Desktop;
+
+// Only the core's regenerated fragment is accepted. The layout contains text, numbers and
+// picture and link ordinals. No markup, resource address or sender-supplied type reaches WinUI.
+internal sealed class FormattedBody
+{
+    internal readonly record struct Style(int Flags, int Size, string Align, bool Preserve = false,
+        bool Underline = false, bool Strike = false, int Heading = 0, int Indent = 0, int? LinkIndex = null);
+    internal abstract record Block;
+    internal sealed record Span(string Text, Style Style);
+    internal sealed record Paragraph(List<Span> Parts, Style Style) : Block;
+    internal sealed record Picture(int Index, int Width, int Height, string Align, int? LinkIndex) : Block;
+    internal sealed record Rule : Block;
+    internal sealed record Blank : Block;
+    internal sealed record Cell(int Row, int Column, int Rows, int Columns, List<Block> Content);
+    internal sealed record Table(int Rows, int Columns, List<Cell> Cells) : Block
+    {
+        // Short labels, quantities, thumbnails and prices can use their natural width.
+        // Leave at least one flexible track for descriptions and spanning headings.
+        internal int[] CompactWidths()
+        {
+            var widths = new int[Columns];
+            var labels = new bool[Columns];
+            foreach (var cell in Cells.Where(c => c.Columns == 1))
+            {
+                foreach (var block in cell.Content)
+                {
+                    if (block is Paragraph text && text.Style.Align != "right" &&
+                        text.Parts.Any(part => part.Text.Any(char.IsLetter)))
+                        labels[cell.Column] = true;
+                    int width = block switch
+                    {
+                        Paragraph p => 12 + p.Style.Indent * 12 + p.Parts.Sum(part => part.Text.Length * part.Style.Size * 2 / 3),
+                        Picture picture => picture.Width,
+                        Blank => 0,
+                        _ => 180
+                    };
+                    widths[cell.Column] = Math.Max(widths[cell.Column], width);
+                }
+            }
+            if (widths.All(w => w is > 0 and < 180))
+            {
+                int flexible = 0;
+                for (int i = 1; i < Columns; i++)
+                    if (labels[i] != labels[flexible] ? labels[i] : widths[i] > widths[flexible]) flexible = i;
+                widths[flexible] = 0;
+            }
+            return [.. widths.Select(w => w >= 180 ? 0 : w)];
+        }
+    }
+
+    private static readonly Regex Voids = new("<(br|hr|img [^<>]*)>", RegexOptions.NonBacktracking);
+    private static readonly Regex Spaces = new(@"[ \r\n\t]+", RegexOptions.NonBacktracking);
+    private readonly HashSet<int> placed = [];
+    private readonly int pictures;
+    private bool visible;
+    internal List<Block> Blocks { get; } = [];
+
+    internal ReaderLinks Links { get; }
+
+    private FormattedBody(Message message, uint slots)
+    {
+        pictures = message.ReaderPictures()?.Items.Length ?? 0;
+        Links = new(message, slots);
+    }
+
+    internal static FormattedBody? Read(Message message)
+    {
+        if (message.ReaderHtml is not { Length: > 0 } html || string.IsNullOrWhiteSpace(message.Folder) ||
+            message.Folder.Equals("drafts", StringComparison.OrdinalIgnoreCase) ||
+            message.Folder.Equals("outbox", StringComparison.OrdinalIgnoreCase) ||
+            message.Labels?.Contains("spoke:body-unavailable") == true) return null;
+        try
+        {
+            // Rust escapes text and attributes and balances every tag except the three void elements.
+            var root = new XElement("div");
+            var parent = root;
+            using var xml = XmlReader.Create(new StringReader(Voids.Replace(html, "<$1/>")), new XmlReaderSettings
+            {
+                ConformanceLevel = ConformanceLevel.Fragment, DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null
+            });
+            int nodes = 0;
+            while (xml.Read())
+            {
+                if (++nodes > 65536 || xml.Depth > 64 || xml.NamespaceURI.Length != 0) return null;
+                switch (xml.NodeType)
+                {
+                    case XmlNodeType.Element:
+                        var tag = xml.Name;
+                        if (tag is not ("a" or "div" or "p" or "span" or "h1" or "h2" or "h3" or "h4" or "h5" or "h6" or
+                            "blockquote" or "ul" or "ol" or "li" or "dl" or "dt" or "dd" or "pre" or "code" or "kbd" or
+                            "samp" or "b" or "strong" or "i" or "em" or "s" or "del" or "u" or "sub" or "sup" or "small" or
+                            "table" or "caption" or "thead" or "tbody" or "tfoot" or "tr" or "td" or "th" or "br" or "hr" or "img")) return null;
+                        var element = new XElement(tag);
+                        while (xml.MoveToNextAttribute())
+                        {
+                            if (tag == "a" ? xml.Name != "data-spoke-link" :
+                                tag == "img" ? xml.Name is not ("src" or "alt" or "width" or "height") :
+                                xml.Name != "style" && !(tag is "td" or "th" && xml.Name is "colspan" or "rowspan")) return null;
+                            element.SetAttributeValue(xml.Name, xml.Value);
+                        }
+                        xml.MoveToElement();
+                        parent.Add(element);
+                        if (!xml.IsEmptyElement) parent = element;
+                        break;
+                    case XmlNodeType.EndElement:
+                        parent = parent.Parent!;
+                        break;
+                    case XmlNodeType.Text or XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace:
+                        parent.Add(new XText(xml.Value));
+                        break;
+                    default: return null;
+                }
+            }
+            var body = new FormattedBody(message, LinkSlots(root, html));
+            body.Flow(root, new(0, 15, "left"), body.Blocks);
+            // Formatting tags and wrapper tables cost little once flattened. Bound
+            // the actual native layout separately from the input document.
+            int remaining = 8192;
+            CheckLayout(body.Blocks, 0, ref remaining);
+            return body.visible ? body : null;
+        }
+        catch (Exception e) when (e is XmlException or InvalidDataException) { return null; }
+    }
+
+    private static void CheckLayout(List<Block> blocks, int depth, ref int remaining)
+    {
+        if (depth > 10) throw new InvalidDataException();
+        foreach (var block in blocks)
+        {
+            remaining -= block switch
+            {
+                Paragraph p => 1 + p.Parts.Count,
+                Table t => 1 + t.Rows + t.Columns + t.Cells.Count,
+                _ => 1
+            };
+            if (remaining < 0) throw new InvalidDataException();
+            if (block is Table table)
+                foreach (var cell in table.Cells) CheckLayout(cell.Content, depth + 1, ref remaining);
+        }
+    }
+
+    // First occurrences follow the core's target order. Repeated anchors may
+    // reuse a slot. A malformed mapping leaves all of the label content inert.
+    private static uint LinkSlots(XElement root, string html)
+    {
+        uint slots = 0;
+        int previous = -1, offset = 0;
+        foreach (var anchor in root.Descendants("a"))
+        {
+            string? value = (string?)anchor.Attribute("data-spoke-link");
+            if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int slot) ||
+                slot is < 0 or >= 32 || value != slot.ToString(CultureInfo.InvariantCulture) ||
+                anchor.Ancestors("a").Any() || (!anchor.Descendants("img").Any() && string.IsNullOrWhiteSpace(anchor.Value)))
+                return 0;
+            // XmlReader decodes character references. Require literal decimal digits on the wire too.
+            offset = html.IndexOf("<a", offset, StringComparison.Ordinal);
+            if (offset < 0 || !html.AsSpan(offset).StartsWith($"<a data-spoke-link=\"{value}\">", StringComparison.Ordinal))
+                return 0;
+            offset += 2;
+            if ((slots & (1u << slot)) != 0) continue;
+            if (slot <= previous) return 0;
+            slots |= 1u << slot;
+            previous = slot;
+        }
+        return slots;
+    }
+
+    // Keep the system palette and spacing so text stays legible in dark and high contrast themes.
+    private Style Apply(XElement element, Style style)
+    {
+        string tag = element.Name.LocalName;
+        style = tag switch
+        {
+            "a" => style with { LinkIndex = int.TryParse((string?)element.Attribute("data-spoke-link"),
+                NumberStyles.None, CultureInfo.InvariantCulture, out int slot) ? Links.IndexFor(slot) : null },
+            "h1" or "h2" or "h3" or "h4" or "h5" or "h6" => style with
+                { Flags = style.Flags | BodyRun.Bold, Heading = tag[1] - '0', Size = Math.Max(16, 28 - 3 * (tag[1] - '0')) },
+            "b" or "strong" or "th" or "dt" => style with { Flags = style.Flags | BodyRun.Bold },
+            "em" or "i" => style with { Flags = style.Flags | BodyRun.Italic },
+            "pre" or "code" or "kbd" or "samp" => style with { Flags = style.Flags | BodyRun.Monospace, Preserve = tag == "pre" || style.Preserve },
+            "blockquote" or "dd" or "ol" or "ul" => style with { Indent = Math.Min(4, style.Indent + 1) },
+            "s" or "del" => style with { Strike = true },
+            "u" => style with { Underline = true },
+            "small" or "sub" or "sup" => style with { Size = 13 },
+            _ => style
+        };
+        if (element.Attribute("style") is not { } css) return style;
+        foreach (string property in css.Value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            int split = property.IndexOf(':');
+            if (split < 0) continue;
+            string value = property[(split + 1)..].Trim();
+            style = (property[..split].Trim(), value) switch
+            {
+                ("text-align", "left" or "center" or "right" or "justify") => style with { Align = value },
+                ("font-weight", "bold" or "600" or "700" or "800" or "900") => style with { Flags = style.Flags | BodyRun.Bold },
+                ("font-weight", "normal" or "400" or "500") => style with { Flags = style.Flags & ~BodyRun.Bold },
+                ("font-style", "italic") => style with { Flags = style.Flags | BodyRun.Italic },
+                ("text-decoration", "underline") => style with { Underline = true },
+                ("text-decoration", "line-through") => style with { Strike = true },
+                ("white-space", "pre-wrap" or "pre-line") => style with { Preserve = true },
+                ("font-size", _) when value.EndsWith("px", StringComparison.Ordinal) &&
+                    int.TryParse(value.AsSpan(0, value.Length - 2), NumberStyles.None, CultureInfo.InvariantCulture, out int size)
+                    => style with { Size = Math.Clamp(size, 12, 40) },
+                _ => style
+            };
+        }
+        return style;
+    }
+
+    private static int Number(XElement element, string key, int fallback, int limit) =>
+        int.TryParse((string?)element.Attribute(key), NumberStyles.None, CultureInfo.InvariantCulture, out int n)
+            ? Math.Clamp(n, 1, limit) : fallback;
+
+    private void Flow(XElement container, Style inherited, List<Block> blocks)
+    {
+        Paragraph? line = null;
+        void Text(string text, Style style)
+        {
+            if (!style.Preserve)
+            {
+                text = Spaces.Replace(text, " ");
+                if (line == null || line.Parts[^1].Text.EndsWith(' ')) text = text.TrimStart(' ');
+            }
+            if (text.Length == 0) return;
+            if (line == null) blocks.Add(line = new([], style));
+            line.Parts.Add(new(text, style));
+            visible |= !string.IsNullOrWhiteSpace(text);
+        }
+
+        void Visit(XElement parent, Style parentStyle)
+        {
+            int item = 0;
+            foreach (var node in parent.Nodes())
+            {
+                if (node is XText text) { Text(text.Value, parentStyle); continue; }
+                var element = (XElement)node;
+                string tag = element.Name.LocalName;
+                var style = Apply(element, parentStyle);
+                if (tag is "a" or "span" or "b" or "strong" or "i" or "em" or "u" or "s" or "del" or "small" or "sup" or "sub" or "code" or "kbd" or "samp")
+                {
+                    Visit(element, style);
+                    continue;
+                }
+                if (tag == "br")
+                {
+                    if (line == null && !(blocks is [.., Blank, Blank, Blank])) blocks.Add(new Blank());
+                    line = null;
+                    continue;
+                }
+                // A paragraph inside a list item shares its first line with the marker.
+                if (!(tag is "div" or "p" && parent.Name == "li" && line?.Parts.Count == 1)) line = null;
+                switch (tag)
+                {
+                    case "hr": blocks.Add(new Rule()); break;
+                    case "img":
+                        const string prefix = "spoke-image://local/";
+                        string? source = (string?)element.Attribute("src");
+                        if (element.Nodes().Any() || source == null || !source.StartsWith(prefix, StringComparison.Ordinal) ||
+                            !int.TryParse(source.AsSpan(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out int index) ||
+                            index >= pictures || source != prefix + index.ToString(CultureInfo.InvariantCulture) || !placed.Add(index))
+                            throw new InvalidDataException();
+                        blocks.Add(new Picture(index, Number(element, "width", 1024, 1024), Number(element, "height", 1024, 1024), style.Align, style.LinkIndex));
+                        visible = true;
+                        break;
+                    case "table":
+                        Grid(element, style, blocks);
+                        break;
+                    default:
+                        if (tag == "li") Text(parent.Name == "ol" ? $"{++item}. " : "• ", style);
+                        Visit(element, style);
+                        line = null;
+                        break;
+                }
+            }
+        }
+        Visit(container, inherited);
+    }
+
+    private void Grid(XElement table, Style style, List<Block> blocks)
+    {
+        // A rowspan reserves its columns in subsequent rows, including across row groups.
+        int[] until = new int[32];
+        int row = 0, width = 0;
+        List<Cell> cells = [];
+        void Rows(XElement section, Style group)
+        {
+            foreach (var node in section.Nodes())
+            {
+                if (node is XText gap && string.IsNullOrWhiteSpace(gap.Value)) continue;
+                if (node is not XElement child) throw new InvalidDataException();
+                var next = Apply(child, group);
+                switch (child.Name.LocalName)
+                {
+                    case "caption": Flow(child, next, blocks); break;
+                    case "thead" or "tbody" or "tfoot": Rows(child, next); break;
+                    case "tr":
+                        int col = 0;
+                        foreach (var entry in child.Nodes())
+                        {
+                            if (entry is XText space && string.IsNullOrWhiteSpace(space.Value)) continue;
+                            if (entry is not XElement cell || cell.Name.LocalName is not ("td" or "th")) throw new InvalidDataException();
+                            int across = Number(cell, "colspan", 1, 16), down = Number(cell, "rowspan", 1, 16);
+                            while (col < until.Length && until[col] > row) col++;
+                            if (col + across > until.Length) throw new InvalidDataException();
+                            for (int i = col; i < col + across; i++)
+                            {
+                                if (until[i] > row) throw new InvalidDataException();
+                                until[i] = row + down;
+                            }
+                            var content = new List<Block>();
+                            Flow(cell, Apply(cell, next), content);
+                            cells.Add(new(row, col, down, across, content));
+                            col += across;
+                            width = Math.Max(width, col);
+                        }
+                        row++;
+                        break;
+                    default: throw new InvalidDataException();
+                }
+            }
+        }
+        Rows(table, style);
+        // Resolve rowspans before removing gutters. A heading across the entire
+        // table should not keep the empty padding cells beside its body.
+        static bool Empty(Block block) => block is Blank ||
+            block is Paragraph p && p.Parts.All(part => string.IsNullOrWhiteSpace(part.Text));
+        var keep = Enumerable.Repeat(true, width).ToArray();
+        foreach (var cell in cells)
+            if (cell.Content.All(Empty)) Array.Fill(keep, false, cell.Column, cell.Columns);
+        cells.RemoveAll(cell => cell.Content.All(Empty));
+        if (cells.Count == 0) return;
+        foreach (var cell in cells.OrderBy(c => c.Columns))
+            if (!keep.AsSpan(cell.Column, cell.Columns).Contains(true))
+                Array.Fill(keep, true, cell.Column, cell.Columns);
+
+        var offsets = new int[width + 1];
+        for (int i = 0; i < width; i++) offsets[i + 1] = offsets[i] + (keep[i] ? 1 : 0);
+        if (offsets[width] == 1)
+        {
+            foreach (var cell in cells) blocks.AddRange(cell.Content);
+            return;
+        }
+        blocks.Add(new Table(Math.Max(row, until.Max()), offsets[width], [.. cells.Select(cell => cell with
+        {
+            Column = offsets[cell.Column], Columns = offsets[cell.Column + cell.Columns] - offsets[cell.Column]
+        })]));
+    }
+}

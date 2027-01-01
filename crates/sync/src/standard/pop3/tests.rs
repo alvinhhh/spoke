@@ -267,6 +267,7 @@ fn a_session_reads_without_changing_the_maildrop() {
         sender_name: "Lee".into(),
         subject: "First".into(),
         body: "Hi\n.\n..\n".into(),
+        html_version: Some(spoke_model::READER_HTML_VERSION),
         at: NOON,
         unread: true,
         folder: "inbox".into(),

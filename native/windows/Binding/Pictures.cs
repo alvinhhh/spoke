@@ -44,6 +44,8 @@ internal sealed class MessagePicturesConverter : JsonConverter<MessagePictures>
 
 public sealed record ReaderImageSettings([property: JsonRequired] bool Always, [property: JsonRequired] string[] Senders)
 {
+    public bool Formatted { get; init; } = true;
+    public string[] FormattedSenders { get; init; } = [];
     public override string ToString() => "ReaderImageSettings(<redacted>)";
 }
 
@@ -68,6 +70,7 @@ public sealed class PictureRequest
     public bool Loads(ReaderImagePolicy? policy, bool opened) => Once || policy?.LoadsByItself == true && (lasting || opened);
     // Checked again right before each remote request. A request waits while the person is in another window.
     public bool Sends(ReaderImagePolicy? policy, bool opened, bool active) => active && Loads(policy, opened);
+    public bool OffersLoad(ReaderImagePolicy? policy, bool opened) => policy != null && !Loads(policy, opened);
     // A failed policy read can keep displayed images but cannot authorize a new fetch.
     public bool Keeps(ReaderImagePolicy? policy) => Once || policy is not { LoadsByItself: false };
 }
@@ -134,10 +137,11 @@ public readonly record struct PictureFit(int Width, int Height, int PixelWidth, 
     public long Bytes => 4L * PixelWidth * PixelHeight;
 
     // Null for a picture that is too large to decode, however small its file is.
-    public static PictureFit? For(uint width, uint height, double scale)
+    public static PictureFit? For(uint width, uint height, double scale, int maxWidth = MostWidth, int maxHeight = MostHeight)
     {
         if (width is 0 or > MostSide || height is 0 or > MostSide || (long)width * height > MostPixels) return null;
-        double shrink = Math.Min(1, Math.Min((double)MostWidth / width, (double)MostHeight / height));
+        double shrink = Math.Min(1, Math.Min((double)Math.Clamp(maxWidth, 1, MostWidth) / width,
+            (double)Math.Clamp(maxHeight, 1, MostHeight) / height));
         double detail = Math.Min(1, shrink * (double.IsFinite(scale) ? Math.Clamp(scale, 1, 2) : 1));
         static int Side(uint side, double by) => Math.Max(1, (int)Math.Round(side * by));
         return new(Side(width, shrink), Side(height, shrink), Side(width, detail), Side(height, detail));
@@ -177,6 +181,10 @@ public sealed partial class Mail
     }
     public Task<ReaderImageSettings> AlwaysLoadImages(string accountId, bool always) =>
         Call<ReaderImageSettings>(new { op = "readerImages", accountId, action = "setMailbox", always }, lane: edits);
+    public Task<ReaderImageSettings> SetFormatted(string accountId, bool formatted) =>
+        Call<ReaderImageSettings>(new { op = "readerImages", accountId, action = "setFormatted", formatted }, lane: edits);
+    public Task<ReaderImageSettings> SetFormattedSender(string accountId, string sender, bool allowed) =>
+        Call<ReaderImageSettings>(new { op = "readerImages", accountId, action = "setFormattedSender", sender, allowed }, lane: edits);
     // The engine takes the address and the sites from the message itself.
     public Task<ReaderImageSettings> AllowImageSender(Message message)
     {

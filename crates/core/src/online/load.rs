@@ -13,7 +13,9 @@ enum Destination {
 // that one original again, without deleting or re-syncing an entire mailbox.
 fn needs_download(mail: &Message) -> bool {
     spoke_sync::body_unavailable(mail)
-        || (!mail.images_scanned
+        || mail.can_request_html()
+        || (!mail.id.starts_with("smtp-copy:")
+            && !mail.images_scanned
             && mail.body_images.is_empty()
             && (mail.remote_images > mail.suspected_trackers
                 || mail.attachments.iter().any(|a| {
@@ -134,7 +136,19 @@ impl Engine {
         check(cancel)?;
         let result = match response {
             Err(Remote::WindowClosed) => Err(Error::Offline),
-            Err(Remote::TooLarge | Remote::NotFound) => Err(Error::Unavailable),
+            Err(err @ (Remote::TooLarge | Remote::NotFound)) => {
+                let prior = selected(m, target, uid, revision)?;
+                if prior.can_request_html() && !spoke_sync::body_unavailable(&prior) {
+                    let reason = if matches!(err, Remote::TooLarge) {
+                        "tooLarge"
+                    } else {
+                        "notFound"
+                    };
+                    m.record_format_failure(&prior, reason)?;
+                    state.changed(vec![target.clone()]);
+                }
+                Err(Error::Unavailable)
+            }
             Err(error) => Err(error.into()),
             Ok(mut mail) => {
                 let prior = selected(m, target, uid, revision)?;
@@ -154,12 +168,17 @@ impl Engine {
                     return Err(Error::Conflict);
                 }
                 if spoke_sync::body_unavailable(&mail) {
+                    if prior.can_request_html() && !spoke_sync::body_unavailable(&prior) {
+                        m.record_format_failure(&prior, "unavailable")?;
+                        state.changed(vec![target.clone()]);
+                    }
                     return Err(Error::Unavailable);
                 }
                 if !spoke_sync::body_unavailable(&prior) {
                     // The provider may return a stale folder or flag snapshot.
                     // Preserve the local triage state when enriching a cached body.
                     mail.images_scanned = true;
+                    mail.html_version = Some(spoke_model::READER_HTML_VERSION);
                     mail.starred = prior.starred;
                     mail.unread = prior.unread;
                     mail.labels = prior.labels;
@@ -179,8 +198,12 @@ impl Engine {
                     return Err(Error::Conflict);
                 }
                 let keys = touched.iter().map(|tid| key(m, tid)).collect();
+                let mut response = json!({"more": false, "changed": touched.len()});
+                if let Some(version) = m.reader_image_version(uid)? {
+                    response["readerImageVersion"] = Value::String(version);
+                }
                 state.changed(keys);
-                Ok(json!({"more": false, "changed": touched.len()}))
+                Ok(response)
             }
         };
         record_result(&mut state, id, &generation, &result)?;

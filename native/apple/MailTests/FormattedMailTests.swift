@@ -1,0 +1,416 @@
+import AppKit
+import WebKit
+import XCTest
+@testable import Spoke
+
+final class FormattedMailTests: XCTestCase {
+    private let receipt = #"""
+    <h2>Paper Shop</h2>
+    <table><tr><td>
+      <table><caption>Receipt 104</caption>
+        <thead><tr><th>Item</th><th style="text-align:right">Amount</th></tr></thead>
+        <tbody><tr><td>Handbound notebook with a long reference ABCDEFGHIJKLMN0123456789</td>
+          <td style="text-align:right">$14.50</td></tr></tbody>
+      </table>
+    </td></tr></table>
+    <p style="font-size:14px;color:#304979">Pickup instructions</p>
+    <ul><li>Bring the receipt and ask for the stationery counter on the second floor.</li></ul>
+    <img src="spoke-image://local/3" alt="Notebook" width="120" height="60">
+    """#
+
+    @MainActor
+    private final class Page {
+        let controller = LetterController()
+        let view: LetterWebView
+        let window: NSWindow
+        var height: CGFloat = 0
+        var failures = 0
+
+        init(_ fragment: String, links: Set<Int> = []) {
+            view = controller.makeView(fragment: fragment, links: links)
+            window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 285, height: 32),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+            window.contentView = view
+            controller.onHeight = { [weak self] in self?.height = $0 }
+            controller.onFailure = { [weak self] in self?.failures += 1 }
+            controller.update(pictures: [], dark: false, pointSize: 16)
+        }
+
+        func close() {
+            controller.stop()
+            window.contentView = nil
+        }
+
+        func check(_ body: String) async throws -> Bool {
+            try await view.callAsyncJavaScript(body, contentWorld: .defaultClient) as? Bool == true
+        }
+
+        func wait(_ ready: () async throws -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(12)
+            while try await !ready() {
+                guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+
+        func loaded() async throws {
+            try await wait { height > 0 || failures > 0 }
+            XCTAssertEqual(failures, 0)
+            XCTAssertGreaterThan(height, 0)
+        }
+    }
+
+    @MainActor
+    func testNestedReceiptReflowsAndRespondsToAppearanceAndType() async throws {
+        let page = Page(receipt)
+        defer { page.close() }
+        try await page.loaded()
+        let narrow = page.height
+        let intact = try await page.check("""
+            const main = document.querySelector('main');
+            return main.scrollWidth <= main.clientWidth && main.querySelectorAll('table').length === 2
+                && main.innerText.includes('$14.50') && main.querySelector('caption').innerText === 'Receipt 104'
+                && getComputedStyle(main.querySelector('tbody td[style]')).textAlign === 'right'
+                && getComputedStyle(document.body).color === 'rgb(32, 33, 37)';
+            """)
+        XCTAssertTrue(intact)
+        page.window.setContentSize(NSSize(width: 720, height: narrow))
+        try await page.wait { page.height < narrow }
+        let wide = page.height
+        page.controller.update(pictures: [], dark: true, pointSize: 24)
+        try await page.wait { page.height > wide }
+        let dark = try await page.check("""
+            return document.documentElement.classList.contains('dark')
+                && getComputedStyle(document.body).color === 'rgb(244, 244, 245)'
+                && getComputedStyle(document.body).fontSize === '24px'
+                && document.documentElement.scrollWidth <= innerWidth;
+            """)
+        XCTAssertTrue(dark)
+        XCTAssertEqual(page.failures, 0)
+    }
+
+    @MainActor
+    private func picture(_ width: Int, height: Int = 20, index: Int = 3) throws -> ReaderPicture {
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+        return ReaderPicture(index: index, item: .init(offset: 0, alt: "Notebook", remote: true), bitmap: bitmap)
+    }
+
+    @MainActor
+    func testReceiptBannersAndColumnsFitBeforeAndAfterLoadingAndResizing() async throws {
+        let page = Page("""
+            <table><tr><td style="padding:12px">
+              <table><tr><td><img src="spoke-image://local/0" alt="Paper Shop" width="600" height="200"></td></tr></table>
+              <table>
+                <tr><td colspan="3"><img src="spoke-image://local/1" width="100%"></td></tr>
+                <tr><td><code>\(String(repeating: "PS104ABC", count: 12))</code></td>
+                  <td>24</td><td style="text-align:right"><strong>$1,024.00</strong></td></tr>
+              </table>
+              <table><tr><td><img src="spoke-image://local/2" width="300" height="300" alt="Notebook"></td>
+                <td><p>Handbound notebook with refill pages</p>
+                    <span>https://example.invalid/\(String(repeating: "catalog", count: 12))</span></td></tr></table>
+              <table><tr><td>Journal</td><td>24</td><td>$1,024.00</td><td>$2,048.00</td></tr></table>
+            </td></tr></table>
+            """)
+        defer { page.close() }
+        try await page.loaded()
+        let pictures = try [picture(1200, height: 400, index: 0), picture(1200, height: 300, index: 1),
+                            picture(300, height: 300, index: 2)]
+        for loaded in [false, true] {
+            if loaded {
+                page.controller.update(pictures: pictures, dark: false, pointSize: 16)
+                try await page.wait {
+                    try await page.check("""
+                        return document.images.length === 3 && [...document.images].every(i => !i.hidden && i.naturalWidth);
+                        """)
+                }
+            }
+            for width in [285, 348, 500, 648, 285] {
+                page.window.setContentSize(NSSize(width: width, height: 64))
+                try await page.wait {
+                    try await page.check("""
+                        const main = document.querySelector('main');
+                        return innerWidth === \(width) &&
+                            Math.ceil(Math.max(main.scrollHeight, main.getBoundingClientRect().height)) === \(page.height);
+                        """)
+                }
+                let context = "width \(width), loaded \(loaded)"
+                let fits = try await page.check("""
+                    const main = document.querySelector('main');
+                    const range = document.createRange();
+                    range.selectNodeContents(main);
+                    return main.scrollWidth <= main.clientWidth &&
+                        [...range.getClientRects()].every(r => r.left >= -1 && r.right <= innerWidth + 1);
+                    """)
+                XCTAssertTrue(fits, context)
+                let columns = try await page.check("""
+                    const lines = selector => {
+                      const range = document.createRange();
+                      range.selectNodeContents(document.querySelector(selector));
+                      return range.getClientRects().length;
+                    };
+                    return lines('strong') === 1 && lines('code') > 1 && lines('p+span') > 1
+                        && document.querySelector('p').offsetWidth > innerWidth * .5;
+                    """)
+                XCTAssertTrue(columns, context)
+                if loaded {
+                    let scaled = try await page.check("""
+                        const [banner, wide, thumbnail] = [...document.images].map(i => i.getBoundingClientRect());
+                        const available = document.images[0].closest('td').clientWidth;
+                        return Math.abs(banner.width - Math.min(600, available)) <= 1 &&
+                            Math.abs(wide.width - available) <= 1 && thumbnail.width >= 40 &&
+                            thumbnail.width <= Math.min(196, innerWidth * .3) + 1 &&
+                            Math.abs(banner.height - banner.width / 3) <= 1 &&
+                            Math.abs(wide.height - wide.width / 4) <= 1 && Math.abs(thumbnail.width - thumbnail.height) <= 1;
+                        """)
+                    XCTAssertTrue(scaled, context)
+                }
+            }
+        }
+        page.controller.update(pictures: pictures, dark: true, pointSize: 24)
+        try await page.wait {
+            try await page.check("return getComputedStyle(document.body).fontSize === '24px';")
+        }
+        let largeTypeFits = try await page.check("""
+            const main = document.querySelector('main');
+            return innerWidth === 285 && main.scrollWidth <= main.clientWidth && main.innerText.includes('$2,048.00');
+            """)
+        XCTAssertTrue(largeTypeFits)
+        XCTAssertEqual(page.failures, 0)
+    }
+
+    @MainActor
+    func testLayoutGuttersDoNotShrinkNestedBannersOrTallTickets() async throws {
+        let page = Page(#"""
+            <table><tr><td>&nbsp;</td><td>
+              <table><tr><td><img src="spoke-image://local/0" width="600" alt="Ticket"></td></tr></table>
+            </td><td> </td></tr></table>
+            <table><tr><td><img src="spoke-image://local/1" width="288" alt="Front"></td>
+              <td><img src="spoke-image://local/2" width="288" alt="Back"></td></tr></table>
+            """#)
+        defer { page.close() }
+        page.window.setContentSize(NSSize(width: 665, height: 64))
+        page.controller.update(pictures: try [picture(600, height: 3000, index: 0),
+                                               picture(288, height: 220, index: 1),
+                                               picture(288, height: 220, index: 2)], dark: false, pointSize: 16)
+        try await page.loaded()
+        try await page.wait {
+            try await page.check("return document.images.length === 3 && [...document.images].every(i => !i.hidden);")
+        }
+        let fits = try await page.check("""
+            const [ticket, front, back] = [...document.images].map(i => i.getBoundingClientRect());
+            return ticket.width >= 580 && ticket.height >= 2900 &&
+                front.width > 240 && back.width > 240 && back.right <= innerWidth + 1;
+            """)
+        XCTAssertTrue(fits)
+    }
+
+    @MainActor
+    func testStatementKeepsHeadingsWithValuesAtPhoneWidths() async throws {
+        let page = Page("""
+            <table><tr><th>Item</th><th>Qty</th><th>Unit price</th><th>Total</th></tr>
+              <tr><td>Linen notebook</td><td>2</td><td>USD 16.00</td><td>USD 32.00</td></tr></table>
+            """)
+        defer { page.close() }
+        try await page.loaded()
+        let compact = try await page.check("""
+            const cells = document.querySelectorAll('tr.line td');
+            return cells.length === 4 && getComputedStyle(cells[0]).display === 'grid' &&
+                cells[3].dataset.label === 'Total' && cells[3].textContent === 'USD 32.00' &&
+                cells[3].offsetTop > cells[0].offsetTop && document.body.scrollWidth <= innerWidth;
+            """)
+        XCTAssertTrue(compact)
+        page.window.setContentSize(NSSize(width: 730, height: 80))
+        try await page.wait {
+            try await page.check("""
+                const cells = document.querySelectorAll('tr.line td');
+                return getComputedStyle(cells[0]).display === 'table-cell' && cells[0].offsetTop === cells[3].offsetTop;
+                """)
+        }
+    }
+
+    @MainActor
+    func testShortReceiptHeadingsStayTogetherAtLargeType() async throws {
+        let page = Page("""
+            <table><tr><th>Item</th><th style="text-align:right">Amount</th></tr>
+              <tr><td>Linen notebook with a dot grid, refillable cover and pen loop</td>
+              <td style="text-align:right">$32.00</td></tr>
+            </table>
+            """)
+        defer { page.close() }
+        page.window.setContentSize(NSSize(width: 320, height: 64))
+        page.controller.update(pictures: [], dark: true, pointSize: 24)
+        try await page.loaded()
+        let intact = try await page.check("""
+            const main = document.querySelector('main');
+            return main.scrollWidth <= main.clientWidth &&
+                [...main.querySelectorAll('th, td:last-child')].every(cell => {
+                    const range = new Range();
+                    range.selectNodeContents(cell.querySelector('span') || cell);
+                    return range.getClientRects().length === 1;
+                });
+            """)
+        XCTAssertTrue(intact)
+    }
+
+    @MainActor
+    func testBlockedAndRevokedPicturesLeaveOnlyReadableLabels() async throws {
+        let page = Page(#"""
+            <img src="spoke-image://local/0" width="600" height="400">
+            <img src="spoke-image://local/1" width="600" height="400" alt=" ">
+            <img src="spoke-image://local/2" width="24" height="12" alt="Paper Shop pickup instructions">
+            """#)
+        defer { page.close() }
+        try await page.loaded()
+        let compact = page.height
+        XCTAssertLessThan(compact, 160)
+        for load in [false, true] {
+            if load {
+                page.controller.update(pictures: try [picture(600, height: 400, index: 0)], dark: false, pointSize: 16)
+                try await page.wait { page.height > compact + 150 }
+                page.controller.update(pictures: [], dark: false, pointSize: 16)
+                try await page.wait { page.height == compact }
+            }
+            let readable = try await page.check("""
+                const [first, second, last] = document.querySelectorAll('.picture');
+                const label = last.firstElementChild;
+                return !document.images.length && !first.offsetHeight && !second.offsetHeight &&
+                    label.innerText === 'Paper Shop pickup instructions' && label.clientWidth >= 80 &&
+                    label.clientHeight > 20 && label.scrollWidth <= label.clientWidth && label.scrollHeight <= label.clientHeight;
+                """)
+            XCTAssertTrue(readable)
+        }
+        XCTAssertEqual(page.failures, 0)
+    }
+
+    @MainActor
+    func testDecodedPicturesReplaceAndRevokeWithoutLosingSelection() async throws {
+        let page = Page(receipt)
+        defer { page.close() }
+        try await page.loaded()
+        let height = page.height
+        let pending = try await page.check("""
+            getSelection().selectAllChildren(document.querySelector('h2'));
+            return !document.images.length && document.querySelector('.picture').innerText === 'Notebook';
+            """)
+        XCTAssertTrue(pending)
+        for width in [40, 80] {
+            page.controller.update(pictures: try [picture(16, index: 0), picture(width)], dark: false, pointSize: 16)
+            try await page.wait {
+                try await page.check("""
+                    const img = document.images[0];
+                    return document.images.length === 1 && !img.hidden && img.naturalWidth === \(width)
+                        && img.src.startsWith('spoke-image://local/') && img.alt === 'Notebook';
+                    """)
+            }
+            XCTAssertEqual(page.height, height)
+        }
+        page.controller.update(pictures: [], dark: false, pointSize: 16)
+        try await page.wait {
+            try await page.check("""
+                return !document.images.length && document.querySelector('.picture').innerText === 'Notebook'
+                    && getSelection().toString() === 'Paper Shop';
+                """)
+        }
+        XCTAssertEqual(page.height, height)
+        XCTAssertEqual(page.failures, 0)
+    }
+
+    @MainActor
+    func testOnlyValidatedLinkSlotsCanAskTheNativeReaderToReview() async throws {
+        let page = Page(#"""
+            <a data-spoke-link="9"><strong>Review invoice</strong><img src="spoke-image://local/3" alt="Notebook"></a>
+            <a data-spoke-link="0">Unavailable</a>
+            """#, links: [9])
+        defer { page.close() }
+        var reviewed: [Int] = []
+        page.controller.onLink = { reviewed.append($0) }
+        try await page.loaded()
+        let inert = try await page.check("""
+            const labels = document.querySelectorAll('[role=link]');
+            labels[0].click();
+            return labels.length === 1 && labels[0].tabIndex === 0
+                && labels[0].querySelector('strong')?.innerText === 'Review invoice'
+                && labels[0].querySelector('.picture') !== null
+                && document.querySelector('main').innerText.includes('Unavailable')
+                && !document.querySelector('a, [href], [data-spoke-link]');
+            """)
+        XCTAssertTrue(inert)
+        // Exercise the isolated app message handler separately from a DOM click.
+        let sent = try await page.check("""
+            for (const value of ['link:0','link:09','link:99','link:9']) {
+              window.webkit.messageHandlers.letter.postMessage(value);
+            }
+            return true;
+            """)
+        XCTAssertTrue(sent)
+        try await page.wait { !reviewed.isEmpty }
+        XCTAssertEqual(reviewed, [9])
+        XCTAssertEqual(page.view.url?.absoluteString, "about:blank")
+    }
+
+    @MainActor
+    func testShellDisablesPageScriptsPreviewsResourcesAndNavigation() async throws {
+        let page = Page(#"""
+            <p onclick="document.title='bad'" style="background-image:url('data:image/png,blocked')">Receipt</p>
+            """#)
+        defer { page.close() }
+        try await page.loaded()
+        let config = page.view.configuration
+        XCTAssertFalse(config.websiteDataStore.isPersistent)
+        XCTAssertFalse(config.defaultWebpagePreferences.allowsContentJavaScript)
+        XCTAssertFalse(config.preferences.javaScriptCanOpenWindowsAutomatically)
+        XCTAssertFalse(page.view.allowsLinkPreview)
+        XCTAssertFalse(page.view.canBecomeKeyView)
+        XCTAssertTrue(FormattedMail.ownsFocus(page.view))
+        let inert = try await page.check("""
+            const p = document.querySelector('p');
+            const csp = document.querySelector('meta[http-equiv="Content-Security-Policy"]').content;
+            return !p.hasAttribute('onclick') && getComputedStyle(p).backgroundImage === 'none'
+                && !document.querySelector('a,form,script,iframe,link,img')
+                && csp.includes("default-src 'none'") && csp.includes("img-src spoke-image:")
+                && csp.includes("form-action 'none'") && csp.includes("script-src 'none'");
+            """)
+        XCTAssertTrue(inert)
+        let blocked = try await page.check("""
+            return await new Promise(resolve => {
+              const test = new Image();
+              test.onload = () => resolve(false);
+              test.onerror = () => resolve(true);
+              test.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+            });
+            """)
+        XCTAssertTrue(blocked)
+        let url = try XCTUnwrap(URL(string: "data:text/html,unapproved"))
+        page.view.load(URLRequest(url: url))
+        try await page.wait { !page.view.isLoading }
+        let original = try await page.check("return document.querySelector('main')?.innerText === 'Receipt';")
+        XCTAssertTrue(original)
+        XCTAssertEqual(page.failures, 0)
+    }
+
+    @MainActor
+    func testUnexpectedElementsOversizedLettersAndProcessExitFailOnce() async throws {
+        for fragment in [#"<a href="about:blank">Receipt</a>"#, "<form><input></form>",
+                         #"<img src="data:image/png,unexpected">"#,
+                         String(repeating: #"<img src="spoke-image://local/0">"#, count: 2),
+                         String(repeating: "x", count: LetterController.maxBytes + 1),
+                         String(repeating: "<p>Receipt</p>", count: 1800)] {
+            let page = Page(fragment)
+            defer { page.close() }
+            try await page.wait { page.failures > 0 || page.height > 0 }
+            XCTAssertEqual(page.failures, 1)
+            XCTAssertEqual(page.height, 0)
+        }
+        let page = Page(receipt)
+        defer { page.close() }
+        try await page.loaded()
+        page.height = 0
+        page.controller.webViewWebContentProcessDidTerminate(page.view)
+        try await page.loaded()
+        XCTAssertEqual(page.failures, 0)
+        page.controller.webViewWebContentProcessDidTerminate(page.view)
+        XCTAssertEqual(page.failures, 1)
+    }
+}

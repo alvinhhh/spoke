@@ -102,6 +102,9 @@ pub enum SendingApp {
     Thunderbird,
 }
 
+/// Increment when changes to the reader can recover previously lost content.
+pub const READER_HTML_VERSION: u16 = 1;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Message {
@@ -123,6 +126,20 @@ pub struct Message {
     pub body_runs: Vec<BodyRun>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_images: Vec<BodyImage>,
+    /// Inert presentation rebuilt from the HTML alternative. The canonical body
+    /// remains the source for replies, indexing and message comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_html: Option<String>,
+    /// HTTPS candidates referenced by number in the presentation. Readers
+    /// receive only the destinations eligible for their native review sheet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub html_targets: Vec<String>,
+    /// Absent in older, text-only cache entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_version: Option<u16>,
+    /// The HTML was present but would have displaced a body or file on its page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub html_deferred: bool,
     /// Older cached messages may have image counts but no placement information.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub images_scanned: bool,
@@ -159,6 +176,25 @@ pub struct InboxRevision {
 impl Message {
     pub fn is_unsent(&self) -> bool {
         self.folder.eq_ignore_ascii_case("drafts") || self.folder.eq_ignore_ascii_case("outbox")
+    }
+
+    /// An older cache may contain only a short text alternative. Permit an
+    /// explicit request for the original even without a hint that it was HTML.
+    pub fn can_request_html(&self) -> bool {
+        (self.html_deferred || self.html_version.is_none_or(|v| v < READER_HTML_VERSION))
+            && !self.is_unsent()
+            && !self.id.starts_with("smtp-copy:")
+    }
+
+    /// Avoid automatically re-fetching ordinary plain letters on upgrade.
+    pub fn needs_html_refresh(&self) -> bool {
+        self.can_request_html()
+            && (self.html_deferred
+                || self.reader_html.is_some()
+                || self.remote_images != 0
+                || !self.body_images.is_empty()
+                || !self.body_runs.is_empty()
+                || self.body.contains("\n\n\n\n"))
     }
 }
 

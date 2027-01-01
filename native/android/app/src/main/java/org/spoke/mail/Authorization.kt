@@ -219,7 +219,7 @@ internal class Authorization(
         receive(engine, account, needed) { engine.checkReplies(account, it) }
 
     suspend fun loadMessage(engine: Engine, account: Account, message: Message, needed: () -> Boolean) =
-        receive(engine, account, { message.canLoad(account) && needed() }) { engine.loadMessage(account, message, it) }
+        receive(engine, account, { message.canLoad(account) && needed() }) { engine.loadMessage(account, message, it, needed) }
 
     /** A reminder or an open message can disappear while waiting for the lock or for a silent sign-in. */
     private suspend fun receive(engine: Engine, account: Account, needed: suspend () -> Boolean,

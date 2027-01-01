@@ -27,6 +27,13 @@ pub enum Command {
     SetMailbox {
         always: bool,
     },
+    SetFormatted {
+        formatted: bool,
+    },
+    SetFormattedSender {
+        sender: String,
+        allowed: bool,
+    },
     AllowSender {
         message_id: String,
         version: String,
@@ -43,7 +50,7 @@ pub enum Command {
     },
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Preferences {
     always: bool,
     #[serde(default)]
@@ -51,8 +58,14 @@ struct Preferences {
 }
 
 impl Preferences {
-    fn status(&self) -> Value {
-        json!({"always": self.always, "senders": self.sites.keys().collect::<Vec<_>>()})
+    fn status(&self, m: &Mailbox) -> Result<Value> {
+        let mut status = json!({"always": self.always, "formatted": m.reader_formatted()?,
+            "senders": self.sites.keys().collect::<Vec<_>>()});
+        let senders = m.formatted_senders()?;
+        if !senders.is_empty() {
+            status["formattedSenders"] = json!(senders);
+        }
+        Ok(status)
     }
 
     fn permits(&self, context: &PictureContext) -> bool {
@@ -68,7 +81,11 @@ impl Preferences {
 }
 
 fn preferences(m: &Mailbox) -> Result<Preferences> {
-    Ok(m.get(SETTINGS)?.unwrap_or_default())
+    // Only an absent setting opts in. Stored preferences must include a valid switch.
+    Ok(m.get(SETTINGS)?.unwrap_or(Preferences {
+        always: true,
+        sites: BTreeMap::new(),
+    }))
 }
 
 fn authorize(m: &Mailbox, context: &PictureContext, once: bool) -> Result<()> {
@@ -87,7 +104,7 @@ impl Engine {
         cancel: &Cancel,
         fetch: impl FnOnce(&str) -> spoke_sync::Result<Vec<u8>>,
     ) -> Result<Value> {
-        let state = self.lock()?;
+        let mut state = self.lock()?;
         check(cancel)?;
         let m = state.store.mailbox(account)?;
         if let Command::Load {
@@ -125,7 +142,19 @@ impl Engine {
         }
         let mut prefs = preferences(m)?;
         match command {
-            Command::Status => return Ok(prefs.status()),
+            Command::Status => return prefs.status(m),
+            Command::SetFormatted { formatted } => {
+                m.set_reader_formatted(formatted)?;
+                let status = prefs.status(m)?;
+                state.changed(vec![]);
+                return Ok(status);
+            }
+            Command::SetFormattedSender { sender, allowed } => {
+                m.set_formatted_sender(&sender, allowed)?;
+                let status = prefs.status(m)?;
+                state.changed(vec![]);
+                return Ok(status);
+            }
             Command::Policy {
                 message_id,
                 version,
@@ -145,7 +174,11 @@ impl Engine {
                     return Err(Error::Denied);
                 }
                 let sender = context.sender.ok_or(Error::Invalid)?;
-                prefs.sites.insert(sender, context.origins);
+                prefs
+                    .sites
+                    .entry(sender)
+                    .or_default()
+                    .extend(context.origins);
             }
             Command::RemoveSender { sender } => {
                 prefs.sites.remove(&sender);
@@ -153,6 +186,6 @@ impl Engine {
             Command::Load { .. } => unreachable!(),
         }
         m.set(SETTINGS, &prefs)?;
-        Ok(prefs.status())
+        prefs.status(m)
     }
 }

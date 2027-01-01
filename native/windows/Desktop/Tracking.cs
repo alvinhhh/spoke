@@ -6,7 +6,7 @@ using Microsoft.UI.Xaml.Controls;
 namespace Spoke.Desktop;
 
 // Read receipts, tracked images and the “Sent with Spoke” link in mail that goes out.
-// Remote images in received mail stay blocked whatever is chosen here.
+// Received mail uses the separate image policy in Reading.
 internal sealed partial class Workspace
 {
     private const string LoadLimits = "A load doesn’t show who opened the message or whether it was read. " +

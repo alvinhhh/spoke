@@ -92,6 +92,10 @@ impl Mailbox {
             &mail.body_images,
             files,
         ))?);
+        if let Some(html) = &mail.reader_html {
+            hash.update(json(html)?);
+            hash.update(json(&mail.html_targets)?);
+        }
         hash.update(mail.body.as_bytes());
         Ok(Some(PictureLayout {
             version: hex(&hash.finalize()),

@@ -1,5 +1,5 @@
-//! Select literal web addresses from the same inert text that a reader sees.
-//! No lookups, rewritten URLs, labels from markup or data from other messages.
+//! Select web addresses for native review. Plain links must match the visible
+//! text. Formatted links use inert slots and never navigate inside the letter.
 use serde::Serialize;
 use url::{Host, Url};
 
@@ -19,6 +19,27 @@ pub struct WebLink {
     /// Further occurrences share the same destination in the review list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub repeats: Vec<usize>,
+}
+
+#[derive(Serialize)]
+pub struct FormattedLink {
+    pub slot: usize,
+    pub host: String,
+    pub url: String,
+}
+
+pub fn in_fragment(targets: Vec<String>) -> Vec<FormattedLink> {
+    if targets.len() > MAX_LINKS {
+        return Vec::new();
+    }
+    targets
+        .into_iter()
+        .enumerate()
+        .filter_map(|(slot, url)| {
+            let host = public_host(&url)?;
+            Some(FormattedLink { slot, host, url })
+        })
+        .collect()
 }
 
 /// Keep the authority and path unambiguous across Foundation, URI and System.Uri.

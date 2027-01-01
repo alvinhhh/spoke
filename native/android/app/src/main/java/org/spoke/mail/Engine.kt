@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import androidx.compose.runtime.snapshots.Snapshot
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -20,8 +21,8 @@ private const val DRAFT_PAGE_SIZE = 200
 
 internal fun Message.canLoad(account: Account) =
     !account.sample && accountId == account.id && accountId.isNotBlank() && threadId.isNotBlank() && id.isNotBlank() &&
-        folder.isNotBlank() && folder != "drafts" &&
-        ("spoke:body-unavailable" in labels || needsImageRefresh()) &&
+        folder.isNotBlank() && !isUnsent &&
+        ("spoke:body-unavailable" in labels || needsImageRefresh() || wantsReaderHtml()) &&
         (revision.isNotBlank() || account.provider.standard && revision.isEmpty())
 
 /** Enforce the wire limit in Unicode scalars, even for a malformed response. */
@@ -223,6 +224,12 @@ internal class Engine internal constructor(
     }
     suspend fun setMailboxImages(accountId: String, always: Boolean) = request<ImageSettings>("readerImages", edits) {
         account(accountId); put("action", "setMailbox"); put("always", always)
+    }
+    suspend fun setFormatted(accountId: String, formatted: Boolean) = request<ImageSettings>("readerImages", edits) {
+        account(accountId); put("action", "setFormatted"); put("formatted", formatted)
+    }
+    suspend fun setFormattedSender(accountId: String, sender: String, allowed: Boolean) = request<ImageSettings>("readerImages", edits) {
+        account(accountId); put("action", "setFormattedSender"); put("sender", sender); put("allowed", allowed)
     }
     suspend fun allowImageSender(message: Message) = request<ImageSettings>("readerImages", edits) {
         val pictures = message.pictures ?: throw MailError("conflict")
@@ -619,13 +626,18 @@ internal class Engine internal constructor(
     suspend fun checkReplies(mailbox: Account, credential: String) = request<SyncResult>("checkReplies", refresh) {
         receiveFrom(mailbox, credential)
     }
-    suspend fun loadMessage(mailbox: Account, message: Message, credential: String) = request<SyncResult>("loadMessage", refresh) {
-        if (!message.canLoad(mailbox)) throw MailError("conflict")
-        receiveFrom(mailbox, credential)
-        put("threadId", message.threadId)
-        put("messageId", message.id)
-        put("messageRevision", message.revision)
-    }
+    suspend fun loadMessage(mailbox: Account, message: Message, credential: String, needed: () -> Boolean = { true }) =
+        request<SyncResult>("loadMessage", refresh, eligible = {
+            // A viewport or account can change while waiting for the engine's refresh lane.
+            val snapshot = Snapshot.takeSnapshot()
+            try { snapshot.enter { needed() } } finally { snapshot.dispose() }
+        }) {
+            if (!message.canLoad(mailbox)) throw MailError("conflict")
+            receiveFrom(mailbox, credential)
+            put("threadId", message.threadId)
+            put("messageId", message.id)
+            put("messageRevision", message.revision)
+        }
     /** What this device knows about an address. Nothing is sent anywhere. */
     suspend fun mailSettings(email: String) = request<MailSettings>("mailSettings") { put("email", email) }
     private fun JsonObjectBuilder.appPassword(passwords: ServerPasswords) {

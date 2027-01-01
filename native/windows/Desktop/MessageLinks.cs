@@ -12,9 +12,8 @@ namespace Spoke.Desktop;
 
 internal sealed partial class Workspace
 {
-    private Button ReviewLinksButton(Letter row)
+    private Button ReviewLinksButton(Letter row, ReaderLinks links)
     {
-        var links = row.Message.WebLinks;
         string label = links.Count == 1 ? links[0].Host : $"Review {links.Count} links";
         var icon = Theme.Icon("\uE71B");
         icon.VerticalAlignment = VerticalAlignment.Center;
@@ -27,7 +26,7 @@ internal sealed partial class Workspace
         Place(face, icon, 0);
         Place(face, text, 0, 1);
         Button button = null!;
-        button = Action(label, () => ReviewLinks(row, button), quiet: true);
+        button = Action(label, () => ReviewLinks(row, button, links), quiet: true);
         button.Style = Theme.Get<Style>(Theme.Subtle);
         button.Content = face;
         button.HorizontalAlignment = HorizontalAlignment.Left;
@@ -41,17 +40,14 @@ internal sealed partial class Workspace
         return button;
     }
 
-    private Hyperlink ReviewLink(Letter row, FrameworkElement body, MessageLinks links, int index)
+    private Hyperlink ReviewLink(Letter row, FrameworkElement body, ReaderLinks links, int index)
     {
         var link = links[index];
         var inline = new Hyperlink { IsTabStop = true };
         AutomationProperties.SetName(inline, $"Review link {index + 1} to {link.Host}");
         AutomationProperties.SetHelpText(inline, link.Url);
         ToolTipService.SetToolTip(inline, $"Review link to {link.Host}\n{link.Url}");
-        inline.Click += async (_, _) =>
-        {
-            if (links.Equals(row.Message.WebLinks)) await ReviewLinks(row, body, (inline, index));
-        };
+        inline.Click += async (_, _) => await ReviewLinks(row, body, links, index, inline);
         return inline;
     }
 
@@ -62,7 +58,7 @@ internal sealed partial class Workspace
         _ => null
     };
 
-    private async Task ReviewLinks(Letter row, FrameworkElement opener, (Hyperlink Link, int Index)? target = null)
+    private async Task ReviewLinks(Letter row, FrameworkElement opener, ReaderLinks links, int? target = null, Hyperlink? inline = null)
     {
         // A flag refresh can preserve the button and text selection but change the revision.
         // Review the version on screen at click time and check it again for each action.
@@ -75,14 +71,21 @@ internal sealed partial class Workspace
             (!panes || list.SelectedItems.Count == 1 && Selected?.Key == shown?.Key) &&
             results.Matches(store, accounts, AccountId, Query) && Scope.Any(a => a.Id == reviewed.AccountId) &&
             shown?.Thread is ThreadKey key && key.AccountId == reviewed.AccountId && key.ThreadId == reviewed.ThreadId;
-        bool Here() => SameReader() && opener.IsLoaded && row.Children.Contains(opener) &&
-            (target == null || row.Body == opener && BodyInlines(opener)?.Contains(target.Value.Link) == true) &&
-            (reader.Children.Contains(row) || row.Parent is History history && reader.Children.Contains(history) && history.Children.Contains(row));
-        if (dialog != null || !Here()) return;
-        var indices = MessageLinks.ReviewIndices(reviewed, target?.Index);
-        if (indices.Length == 0) return;
+        bool Here()
+        {
+            if (!SameReader() || !opener.IsLoaded || !(reader.Children.Contains(row) ||
+                row.Parent is History history && reader.Children.Contains(history) && history.Children.Contains(row))) return false;
+            if (target == null) return row.Children.Contains(opener);
+            if (inline != null && BodyInlines(opener)?.Contains(inline) != true) return false;
+            // Formatted paragraphs and picture buttons can sit inside nested table cells.
+            for (FrameworkElement? element = opener; element != null; element = element.Parent as FrameworkElement)
+                if (element == row.Body) return row.Children.Contains(element);
+            return false;
+        }
+        if (dialog != null || !Here() || !links.Matches(reviewed) || links.Count == 0 ||
+            target is int at && (uint)at >= links.Count) return;
+        int[] indices = target is int selected ? [selected] : [.. Enumerable.Range(0, links.Count)];
 
-        var links = reviewed.WebLinks;
         var warning = Theme.Text("Opening a link can tell the sender you visited it.", Theme.Secondary);
         warning.TextWrapping = TextWrapping.Wrap;
         var entries = Column(18, warning);
@@ -141,7 +144,7 @@ internal sealed partial class Workspace
             {
                 if (!active || dialog != form || opening) return;
                 if (!Here()) { form.Hide(); return; }
-                if (MessageLinks.Resolve(reviewed, row.Message, index) is not Uri destination)
+                if (links.Resolve(reviewed, row.Message, index) is not Uri destination)
                 {
                     Report("The message changed. Close this window and review the links again.");
                     return;
@@ -198,7 +201,7 @@ internal sealed partial class Workspace
         if (Here())
         {
             if (opener is Button button) Enter(button);
-            else if (dialog == null && target is { } source && !source.Link.Focus(FocusState.Programmatic)) Enter(reading);
+            else if (dialog == null && inline != null && !inline.Focus(FocusState.Programmatic)) Enter(reading);
         }
         else if (SameReader() && !HasFocus(reader)) Enter(reading);
     }

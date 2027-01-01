@@ -67,11 +67,16 @@ internal static class BodyTests
     private static Task Notices()
     {
         var older = Read(new { body = "" });
-        That(older is { RemoteImages: 0, SuspectedTrackers: 0, ReceiptRequested: false } && older.PrivacyNotice() == "",
+        That(older is { RemoteImages: 0, SuspectedTrackers: 0, ReceiptRequested: false } &&
+            older.PrivacyNotice() == "" && older.TrackingDetails() == "",
             "No notices for older messages");
         var incoming = Read(new { body = "Hi", remoteImages = 2, suspectedTrackers = 1, receiptRequested = true });
-        That(incoming.PrivacyNotice() == "2 remote images blocked. 1 possible tracker. Read receipt requested. Spoke won’t send one automatically.",
-            "Distinguish suspected trackers from blocked images and a request from a receipt");
+        That(incoming.TrackingDetails() == "1 possible tracking image blocked." &&
+            incoming.PrivacyNotice() == "1 remote image blocked. Read receipt requested. Spoke won’t send one automatically.",
+            "Keep the tracker count in details and the image and receipt notices visible");
+        var trackers = older with { RemoteImages = 2, SuspectedTrackers = 2 };
+        That(trackers.PrivacyNotice() == "" && trackers.TrackingDetails() == "2 possible tracking images blocked.",
+            "Trackers alone leave no inline notice");
         That((older with { RemoteImages = 1 }).PrivacyNotice() == "1 remote image blocked.", "An image alone says nothing about tracking");
         That((older with { ReceiptRequested = true }).PrivacyNotice() == "Read receipt requested. Spoke won’t send one automatically.",
             "Receipt requests don’t require images");

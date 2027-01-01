@@ -256,7 +256,7 @@ final class TabletKeyView: UIView {
         guard uncovered, focusedControl == nil else { return false }
         responder = nil
         UIApplication.shared.sendAction(#selector(UIResponder.reportToTabletKeys(_:)), to: nil, from: self, for: nil)
-        if responder is UIKeyInput {
+        if responder is UIKeyInput && !FormattedMail.canYieldKeyboard(responder) {
             // Read-only message text may give up the keyboard, but not a selection.
             guard let text = responder as? UITextView, !text.isEditable, text.selectedRange.length == 0 else { return false }
         }

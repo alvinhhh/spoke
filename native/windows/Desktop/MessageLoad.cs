@@ -7,20 +7,58 @@ namespace Spoke.Desktop;
 
 internal sealed partial class Workspace
 {
-    private StackPanel LoadMessageAction(Letter row, ThreadKey key, bool images = false)
+    private enum LoadPart { Body, Images, Formatting }
+
+    private ConversationVisit? ReaderLocation() => ConversationVisit.Of(mail, Conversation, results, viewed);
+
+    private void RefreshOpenedHtml(Letter row, bool expanded = false)
     {
+        if (row.RefreshHtml != null && viewed.RequestHtml(ReaderLocation(), row.Message, expanded)) ResumeHtml();
+    }
+
+    private void ResumeHtml()
+    {
+        if (!viewed.HasPendingHtml || !PicturesActive) return;
+        // Wait until the reader has restored the scroll position after an open or a local reread.
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (!viewed.HasPendingHtml || !PicturesActive || !MailShown || composer != null || dialog != null) return;
+            var here = ReaderLocation();
+            foreach (var row in Letters.ToArray())
+                if (row.RefreshHtml is { } fetch && viewed.PendingHtml(here, row.Message) is { } reason && VisibleLetter(row))
+                    _ = Run(() => fetch(reason));
+        });
+    }
+
+    private bool VisibleLetter(Letter row)
+    {
+        if (!PicturesActive || readerPane.Visibility != Visibility.Visible || !row.IsLoaded ||
+            row.ActualHeight <= 0 || reading.ViewportHeight <= 0 || (panes && !ReaderMatchesSelection)) return false;
+        double top = row.TransformToVisual(reading).TransformPoint(default).Y;
+        return top < reading.ViewportHeight && top + row.ActualHeight > 0;
+    }
+
+    private StackPanel LoadMessageAction(Letter row, ThreadKey key, LoadPart part = LoadPart.Body)
+    {
+        bool images = part == LoadPart.Images, formatted = part == LoadPart.Formatting, busy = false;
         var problem = Theme.Text("", Theme.Secondary);
         problem.TextWrapping = TextWrapping.Wrap;
         AutomationProperties.SetLiveSetting(problem, AutomationLiveSetting.Polite);
-        SetNote(problem, "");
-        // Mail stored by an earlier version is read again only when asked, and still without loading anything remote.
-        string label = images ? "Find images" : "Load message";
-        bool Needed(Account owner, Message message) =>
+        string issue = formatted ? Mail.HtmlRefreshReason(row.Message.HtmlRefreshIssue) : "";
+        SetNote(problem, issue);
+        if (formatted) AutomationProperties.SetAutomationId(problem, "FormattedEmailStatus");
+        string label = issue.Length > 0 ? "Retry formatting" : formatted ? "Load formatted email" : images ? "Find images" : "Load message";
+        bool Needed(Account owner, Message message) => formatted ? Mail.CanRefreshHtml(owner, key, message) :
             images ? Mail.CanFindImages(owner, key, message) : Mail.CanLoadMessage(owner, key, message);
         var panel = Column(4);
         Button button = null!;
-        button = Action(label, FetchBody, quiet: true);
-        AutomationProperties.SetAutomationId(button, images ? "FindImages" : "LoadMessage");
+        button = Action(label, () => FetchBody(MessageLoadReason.Manual), quiet: true);
+        if (formatted)
+        {
+            row.RefreshHtml = FetchBody;
+            button.Loaded += (_, _) => ResumeHtml();
+        }
+        AutomationProperties.SetAutomationId(button, formatted ? "LoadFormattedEmail" : images ? "FindImages" : "LoadMessage");
         AutomationProperties.SetHelpText(button, "Message from " + Sender(row.Message));
         if (images) ToolTipService.SetToolTip(button, "Download this message again to show where its images go");
         AutomationProperties.SetLiveSetting(button, AutomationLiveSetting.Polite);
@@ -28,41 +66,67 @@ internal sealed partial class Workspace
         panel.Children.Add(problem);
         return panel;
 
-        async Task FetchBody()
+        async Task FetchBody(MessageLoadReason reason)
         {
+            if (busy) return;
+            bool automatic = reason == MessageLoadReason.Automatic;
             var store = mail;
             var access = auth;
             var message = row.Message;
             var owner = Scope.FirstOrDefault(a => a.Id == key.AccountId);
             if (owner == null || !Needed(owner, message)) return;
-            var visit = (results.Generation, results.SelectionVersion);
+            var visit = ReaderLocation();
+            var hydration = formatted ? viewed.Hydrating(visit, message) : null;
             using var request = CancellationTokenSource.CreateLinkedTokenSource(work.Token);
             var ct = request.Token;
             void Left(object sender, RoutedEventArgs args) => request.Cancel();
-            bool Current() => !closing && !ct.IsCancellationRequested && store == mail && !sample && MailShown &&
-                dialog == null && composer == null && (panes || detail) && shown?.Thread == key && Conversation == key &&
-                visit == (results.Generation, results.SelectionVersion) && results.Matches(store, accounts, AccountId, Query) &&
-                Scope.Any(a => ReferenceEquals(a, owner)) && button.IsLoaded && row.Children.Contains(panel) &&
+            bool SameVisit() => !closing && store == mail && !sample && MailShown && dialog == null && composer == null &&
+                (panes || detail) && shown?.Thread == key && visit?.Thread == key && visit == ReaderLocation() &&
+                results.Matches(store, accounts, AccountId, Query) && Scope.Any(a => ReferenceEquals(a, owner));
+            bool Displayed() => !ct.IsCancellationRequested && SameVisit() && button.IsLoaded && row.Children.Contains(panel) &&
                 (reader.Children.Contains(row) || reader.Children.OfType<History>().Any(history => history.Children.Contains(row))) &&
-                row.Message.Id == message.Id &&
-                row.Message.Revision == message.Revision && Needed(owner, row.Message);
+                row.Message.Id == message.Id && Needed(owner, row.Message);
+            bool Current() => row.Message.Revision == message.Revision && Displayed() && (!formatted || VisibleLetter(row));
+            // A flag update or focus loss need not prevent a local reread.
+            bool Reread() => formatted ? Displayed() : Current();
 
             if (!Current()) return;
+            busy = true;
             button.Unloaded += Left;
             SetNote(problem, "");
-            button.Content = images ? "Finding images…" : "Loading message…";
+            button.Content = formatted ? "Loading formatted email…" : images ? "Finding images…" : "Loading message…";
             try
             {
                 var secret = await Task.Run(() => access.Secret(owner, ct), ct);
+                // Marking read may have finished while credentials were being retrieved.
+                // A matching content version identifies the same copy across flag changes.
+                if (formatted && !string.IsNullOrWhiteSpace(message.ContentVersion) && message.ContentVersion == row.Message.ContentVersion)
+                    message = row.Message;
                 if (!Current()) return;
-                await store.LoadMessage(owner, key, message, secret, ct);
+                if (formatted && !viewed.BeginHtml(visit, message, reason)) return;
+                SyncPage result;
+                try { result = await store.LoadMessage(owner, key, message, secret, ct); }
+                catch (MailException e) when (formatted && e.Code is "notFound" or "tooLarge" or "unavailable")
+                {
+                    // The engine records permanent failures on the saved copy. Reread it even for an automatic attempt.
+                    if (Current()) SetNote(problem, Mail.HtmlRefreshReason(e.Code));
+                    await pages.RefreshWhenIdle(Reread, () => Load(reread: true));
+                    return;
+                }
+                if (hydration != null) viewed.RememberHydrated(hydration, ReaderLocation(), result.ReaderImageVersion);
                 // Another read may already have cached the body. Reread even when changed is zero.
-                await pages.RefreshWhenIdle(Current, () => Load(reread: true));
+                await pages.RefreshWhenIdle(Reread, () => Load(reread: true));
+                // An overlapping read can replace the body first, unloading the old button and canceling its token.
+                if (hydration != null && SameVisit() && PicturesActive && readerPane.Visibility == Visibility.Visible &&
+                    Letters.FirstOrDefault(letter => letter.Message.Id == message.Id) is { Pictures: { } pictures } fresh &&
+                    viewed.IncludeHydrated(ReaderLocation(), fresh.Message))
+                    await LoadPictures(fresh, pictures);
                 if (images && Current()) SetNote(problem, "No images were found in this message.");
+                if (formatted && !automatic && Current()) SetNote(problem, issue.Length > 0 ? issue : "Only plain text is available.");
             }
             catch (Exception e)
             {
-                if (Current()) SetNote(problem, e switch
+                if (!automatic && Current()) SetNote(problem, e switch
                 {
                     MailException { Code: "conflict" } => "This message changed. Reopen the conversation.",
                     MailException { Code: "unavailable" or "tooLarge" } => "The full message is unavailable or too large to load.",
@@ -72,6 +136,7 @@ internal sealed partial class Workspace
             }
             finally
             {
+                busy = false;
                 button.Unloaded -= Left;
                 button.Content = label;
             }

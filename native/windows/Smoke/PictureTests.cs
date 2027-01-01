@@ -124,8 +124,13 @@ internal static class PictureTests
     private static Task Notices()
     {
         var message = Read(null) with { RemoteImages = 3, SuspectedTrackers = 1 };
-        That(message.PrivacyNotice() == "3 remote images blocked. 1 possible tracker.", "Nothing is loaded at first");
-        That(message.PrivacyNotice(2) == "1 remote image blocked. 1 possible tracker.", "The tracker stays blocked and named");
+        That(message.PrivacyNotice() == "2 remote images blocked.", "Only ordinary remote images count toward the inline notice");
+        That(message.PrivacyNotice(2) == "" && message.TrackingDetails() == "1 possible tracking image blocked.",
+            "The tracker stays in details after the other images load");
+        That(message.PrivacyNotice(1, pending: 1) == "",
+            "Do not warn about images still awaiting permission or automatic loading");
+        That((message with { ReceiptRequested = true }).PrivacyNotice(2) == "Read receipt requested. Spoke won’t send one automatically.",
+            "Loading images keeps the read receipt request visible");
         That((message with { SuspectedTrackers = 0 }).PrivacyNotice(3) == "", "Nothing is left to say");
         return Task.CompletedTask;
     }
@@ -140,6 +145,12 @@ internal static class PictureTests
         That(PictureFit.For(0, 5, 1) == null && PictureFit.For(16385, 1, 1) == null && PictureFit.For(uint.MaxValue, uint.MaxValue, 1) == null &&
             PictureFit.For(6000, 6000, 1) == null, "Refuse a picture that is too large to decode");
         That(PictureFit.For(760, 1000, 1)!.Value.Bytes == 760 * 1000 * 4, "Four bytes a pixel");
+        var thumbnail = PictureFit.For(4000, 3000, 3, 80, 60);
+        That(thumbnail is PictureFit fit && fit == new PictureFit(80, 60, 160, 120) && fit.Bytes * 20 < 2 * 1024 * 1024,
+            "Twenty declared receipt thumbnails decode at display density within the shared budget");
+        That(PictureFit.For(1000, 4000, 2, 80, 24) == new PictureFit(6, 24, 12, 48) &&
+            PictureFit.For(6000, 6000, 1, 24, 24) == null && PictureFit.For(3040, 1000, 2, 9999, 9999) == PictureFit.For(3040, 1000, 2),
+            "Declared bounds keep aspect ratio and cannot bypass source or display limits");
 
         var memory = new PictureBudget(100);
         That(memory.TryTake(60) && !memory.TryTake(41) && memory.TryTake(40) && !memory.TryTake(1), "Decoded pictures share one limit");
@@ -158,11 +169,26 @@ internal static class PictureTests
             {
                 "load" => new { data = Convert.ToBase64String([1, 2, 3]) },
                 "policy" => new { allowed = true, onceOnly = false },
+                "setFormatted" => new { always = false, formatted = false, senders = new[] { "sam@example.org" } },
+                "setFormattedSender" => new
+                {
+                    always = false, formatted = false, senders = new[] { "sam@example.org" },
+                    formattedSenders = request.GetProperty("allowed").GetBoolean() ? new[] { "Orders+Tea@example.org" } : Array.Empty<string>()
+                },
                 _ => new { always = false, senders = new[] { "sam@example.org" } }
             };
         }));
         var message = Read(Layout((0, "", false), (0, "", true)));
-        That(await mail.ReaderImages("a") is { Always: false, Senders: ["sam@example.org"] }, "Settings list what was allowed");
+        That(await mail.ReaderImages("a") is { Always: false, Formatted: true, Senders: ["sam@example.org"], FormattedSenders: [] },
+            "Older settings have no formatting exceptions");
+        That(await mail.SetFormatted("a", false) is { Always: false, Formatted: false, Senders: ["sam@example.org"] },
+            "Changing formatting preserves the image preference and sender list");
+        That(await mail.SetFormattedSender("a", "Orders+Tea@example.org", true) is
+            { Always: false, Formatted: false, Senders: ["sam@example.org"], FormattedSenders: ["Orders+Tea@example.org"] },
+            "Formatting one sender grants no image permission");
+        That(await mail.SetFormattedSender("a", "Orders+Tea@example.org", false) is
+            { Always: false, Formatted: false, Senders: ["sam@example.org"], FormattedSenders: [] },
+            "Removing a formatting rule leaves image permissions alone");
         That((await mail.ImagePolicy(message)).LoadsByItself, "The engine decides for the message");
         await mail.AlwaysLoadImages("a", true);
         await mail.AllowImageSender(message);
@@ -174,6 +200,9 @@ internal static class PictureTests
         string[] expected =
         [
             """{"op":"readerImages","accountId":"a","action":"status"}""",
+            """{"op":"readerImages","accountId":"a","action":"setFormatted","formatted":false}""",
+            """{"op":"readerImages","accountId":"a","action":"setFormattedSender","sender":"Orders+Tea@example.org","allowed":true}""",
+            """{"op":"readerImages","accountId":"a","action":"setFormattedSender","sender":"Orders+Tea@example.org","allowed":false}""",
             """{"op":"readerImages","accountId":"a","action":"policy","messageId":"m","version":"v1"}""",
             """{"op":"readerImages","accountId":"a","action":"setMailbox","always":true}""",
             """{"op":"readerImages","accountId":"a","action":"allowSender","messageId":"m","version":"v1"}""",
@@ -215,6 +244,8 @@ internal static class PictureTests
         var request = new PictureRequest();
         That(!request.Loads(null, true) && !request.Loads(blocked, true) && !request.Loads(junk, true), "Opening a message is no permission");
         That(!request.Loads(allowed, false) && request.Loads(allowed, true), "An allowed message that is only selected waits until it is opened");
+        That(!request.OffersLoad(null, true) && !request.OffersLoad(allowed, true) && request.OffersLoad(allowed, false) &&
+            request.OffersLoad(blocked, true) && request.OffersLoad(junk, true), "Offer a choice only after policy and only when needed");
 
         request.AskOnce();
         That(new[] { null, blocked, allowed, junk }.All(policy => request.Loads(policy, false) && request.Keeps(policy)),
@@ -462,15 +493,17 @@ internal static class PictureTests
     {
         await using var store = await Store.Sample();
         var mail = store.Mail;
-        That(await mail.ReaderImages("work") is { Always: false, Senders: [] }, "Nothing remote is allowed at first");
-        That((await mail.AlwaysLoadImages("work", true)).Always, "Turn it on for one mailbox");
+        That(await mail.ReaderImages("work") is { Always: true, Formatted: true, Senders: [] }, "New mailboxes show formatting and ordinary images");
+        That(await mail.AlwaysLoadImages("work", false) is { Always: false, Formatted: true }, "Opt out of images alone");
+        That(await mail.SetFormatted("work", false) is { Always: false, Formatted: false }, "Opt out of formatting separately");
         await store.Restart();
         mail = store.Mail;
-        That((await mail.ReaderImages("work")).Always, "The choice is stored");
+        That(await mail.ReaderImages("work") is { Always: false, Formatted: false }, "Both choices survive restart");
         foreach (var other in store.Accounts.Where(a => a.Id != "work"))
-            That(!(await mail.ReaderImages(other.Id)).Always, "Other mailboxes keep their own");
-        That(await mail.RemoveImageSender("work", "nobody@example.org") is { Always: true, Senders: [] }, "Removing an unknown sender changes nothing");
-        That(await mail.AlwaysLoadImages("work", false) is { Always: false }, "Turn it off again");
+            That(await mail.ReaderImages(other.Id) is { Always: true, Formatted: true }, "Other mailboxes keep their defaults");
+        That(await mail.RemoveImageSender("work", "nobody@example.org") is { Always: false, Formatted: false, Senders: [] },
+            "Removing an unknown sender changes nothing");
+        That(await mail.SetFormatted("work", true) is { Always: false, Formatted: true }, "Formatting alone does not allow images");
         // A layout from another version of a message must never load or allow anything.
         var made = Read(Layout((0, "", true))) with { AccountId = "work", Id = "missing" };
         bool answered = true;

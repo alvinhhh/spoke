@@ -99,6 +99,7 @@ impl Case {
             message.unread = true;
         }
         message.body = "Renewal due Friday. https://example.org/notice".into();
+        message.html_version = Some(spoke_model::READER_HTML_VERSION);
         if standard {
             message.thread_id.clear();
         }
@@ -291,6 +292,7 @@ fn a_user_can_refresh_image_metadata_once_without_losing_local_triage() {
     ] {
         let case = Case::new(provider);
         let mut old = case.full.clone();
+        old.html_version = None;
         old.remote_images = 2;
         old.suspected_trackers = 1;
         case.read(&Cancel::default(), || Ok(old.clone())).unwrap();
@@ -318,6 +320,133 @@ fn a_user_can_refresh_image_metadata_once_without_losing_local_triage() {
             .read(&Cancel::default(), || panic!("unexpected re-download"))
             .unwrap();
         assert_eq!(response["changed"], 0);
+    }
+}
+
+#[test]
+fn plain_legacy_mail_can_be_checked_once_without_automatic_downloads() {
+    let case = Case::new(Provider::Graph);
+    let mut plain = case.full.clone();
+    plain.body = "Order 41, $18.00".into();
+    plain.images_scanned = true;
+    plain.html_version = None;
+    case.read(&Cancel::default(), || Ok(plain.clone())).unwrap();
+    let reader = || {
+        let state = case.engine.lock().unwrap();
+        let m = state.store.mailbox(&case.target.account_id).unwrap();
+        m.reader_thread(&case.target.thread_id).unwrap().remove(0)
+    };
+    assert!(!reader().needs_html_refresh);
+    assert!(reader().can_request_html);
+    let mut replacement = plain;
+    replacement.reader_html =
+        Some("<table><tr><td>Order 41</td><td>$18.00</td></tr></table>".into());
+    case.read(&Cancel::default(), || Ok(replacement)).unwrap();
+    assert!(reader().message.reader_html.is_some());
+    assert!(!reader().can_request_html);
+    case.read(&Cancel::default(), || panic!("unexpected second download"))
+        .unwrap();
+}
+
+#[test]
+fn flag_changes_do_not_retry_permanent_formatting_failures() {
+    let case = Case::new(Provider::Gmail);
+    let mut old = case.full.clone();
+    old.html_version = None;
+    old.remote_images = 1;
+    case.read(&Cancel::default(), || Ok(old.clone())).unwrap();
+    assert!(
+        case.read(&Cancel::default(), || Err(Remote::TooLarge))
+            .is_err()
+    );
+    let mut state = case.engine.lock().unwrap();
+    let m = state.store.mailbox_mut(&case.target.account_id).unwrap();
+    old.revision = "22".into();
+    old.starred = !old.starred;
+    old.unread = !old.unread;
+    let read = |mailbox: &spoke_store::Mailbox| {
+        mailbox
+            .reader_thread(&case.target.thread_id)
+            .unwrap()
+            .remove(0)
+    };
+    m.apply(
+        &Page {
+            messages: vec![old.clone()],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let changed = read(m);
+    assert_eq!(changed.message.revision, "22");
+    assert_eq!(changed.html_refresh_issue.as_deref(), Some("tooLarge"));
+    old.revision = "23".into();
+    old.body.push_str(" New attachment details.");
+    m.apply(
+        &Page {
+            messages: vec![old],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(read(m).html_refresh_issue, None);
+}
+
+#[test]
+fn cached_receipts_keep_their_text_until_the_original_is_available() {
+    for (error, reason) in [
+        (Remote::NotFound, Some("notFound")),
+        (Remote::TooLarge, Some("tooLarge")),
+        (Remote::Server, None),
+        (Remote::Offline, None),
+    ] {
+        let case = Case::new(Provider::Gmail);
+        let mut old = case.full.clone();
+        old.html_version = None;
+        old.remote_images = 1;
+        old.suspected_trackers = 1;
+        old.images_scanned = true;
+        old.starred = true;
+        old.labels = vec!["Orders".into()];
+        case.read(&Cancel::default(), || Ok(old.clone())).unwrap();
+        let reader = || {
+            let state = case.engine.lock().unwrap();
+            let m = state.store.mailbox(&case.target.account_id).unwrap();
+            assert_eq!(
+                m.get::<Value>("sync").unwrap(),
+                Some(json!({"next":"older"}))
+            );
+            m.reader_thread(&case.target.thread_id).unwrap().remove(0)
+        };
+        assert!(reader().needs_html_refresh);
+        assert!(case.read(&Cancel::default(), || Err(error)).is_err());
+        let failed = reader();
+        assert_eq!(failed.html_refresh_issue.as_deref(), reason);
+        assert!(failed.needs_html_refresh);
+        assert_eq!(failed.message.body, old.body);
+        let mut updated = case.full.clone();
+        updated.reader_html = Some("<p>Renewal due Friday.</p>".into());
+        updated.body_images = vec![spoke_model::BodyImage {
+            offset: 0,
+            alt: "Receipt".into(),
+            source: spoke_model::ImageSource::Remote("https://images.example/receipt.png".into()),
+        }];
+        let result = case.read(&Cancel::default(), || Ok(updated)).unwrap();
+        assert_eq!(result["changed"], 1);
+        let refreshed = reader();
+        assert_eq!(
+            result["readerImageVersion"],
+            refreshed.pictures.unwrap().version
+        );
+        assert!(refreshed.message.reader_html.is_some());
+        assert!(refreshed.message.starred);
+        assert_eq!(refreshed.message.labels, old.labels);
+        assert_eq!(refreshed.html_refresh_issue, None);
+        assert!(!refreshed.needs_html_refresh);
+        case.read(&Cancel::default(), || panic!("already hydrated"))
+            .unwrap();
     }
 }
 

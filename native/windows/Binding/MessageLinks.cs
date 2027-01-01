@@ -34,25 +34,41 @@ public sealed record WebLink([property: JsonRequired] int Start, [property: Json
 
     internal Uri? Destination(string body)
     {
+        if (Length is <= 0 or > 2048 || Url == null || Length != Url.Length || !WholeLiteral(body, Start)) return null;
+        return Address(Host, Url);
+    }
+
+    internal static Uri? Address(string host, string url)
+    {
         const string scheme = "https://";
-        if (Length is <= 0 or > 2048 || Url == null || Length != Url.Length || !WholeLiteral(body, Start) ||
-            !Url.StartsWith(scheme, StringComparison.OrdinalIgnoreCase) ||
-            Url.Any(c => c is < '!' or > '~' or '\\') || Host is not { Length: >= 4 and <= 253 }) return null;
+        if (url is not { Length: <= 2048 } || !url.StartsWith(scheme, StringComparison.Ordinal) ||
+            url.Any(c => c is < '!' or > '~' or '\\') || host is not { Length: >= 4 and <= 253 }) return null;
 
         // Uri folds default ports and may hide empty user info. Check the literal authority too.
-        var authority = Url.AsSpan(scheme.Length);
+        var authority = url.AsSpan(scheme.Length);
         int end = authority.IndexOfAny('/', '?', '#');
         if (end >= 0) authority = authority[..end];
-        if (!authority.Equals(Host, StringComparison.OrdinalIgnoreCase)) return null;
-        var labels = Host.Split('.');
-        if (labels.Length < 2 || labels[^1].Length < 2 || !labels[^1].All(char.IsAsciiLetterLower)) return null;
+        if (!authority.Equals(host, StringComparison.OrdinalIgnoreCase)) return null;
+        var labels = host.Split('.');
+        if (labels.Length < 2 || labels[^1].Length < 2 || !labels[^1].All(char.IsAsciiLetterLower) ||
+            labels[^1] is "localhost" or "local" or "internal" or "home" or "lan" or "arpa" or "onion" or "invalid") return null;
         foreach (var label in labels)
             if (label.Length is 0 or > 63 || label[0] == '-' || label[^1] == '-' ||
                 label.Any(c => !char.IsAsciiLetterLower(c) && !char.IsAsciiDigit(c) && c != '-')) return null;
 
-        return Uri.TryCreate(Url, UriKind.Absolute, out var uri) && uri.IsWellFormedOriginalString() &&
+        // A normalized path can point somewhere other than the literal address on screen.
+        var path = url.AsSpan(scheme.Length + host.Length);
+        int query = path.IndexOfAny('?', '#');
+        if (query >= 0) path = path[..query];
+        foreach (var range in path.Split('/'))
+        {
+            var segment = path[range];
+            if (segment.Length is > 0 and <= 6 && segment.IndexOfAny('.', '%') >= 0 &&
+                segment.ToString().Replace("%2e", ".", StringComparison.OrdinalIgnoreCase) is "." or "..") return null;
+        }
+        return Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsWellFormedOriginalString() &&
             uri.Scheme == Uri.UriSchemeHttps && uri.HostNameType == UriHostNameType.Dns &&
-            uri.Host == Host && uri.IdnHost == Host && uri.UserInfo.Length == 0 && uri.IsDefaultPort ? uri : null;
+            uri.Host == host && uri.IdnHost == host && uri.UserInfo.Length == 0 && uri.IsDefaultPort ? uri : null;
     }
 }
 
@@ -163,12 +179,15 @@ public readonly struct MessageLinks : IEquatable<MessageLinks>
         }
     }
 
+    internal static bool Eligible(Message message) => message.Body != null &&
+        message.Folder != "drafts" && message.Labels?.Contains("spoke:body-unavailable") != true &&
+        !string.IsNullOrWhiteSpace(message.Id) && !string.IsNullOrWhiteSpace(message.AccountId) &&
+        !string.IsNullOrWhiteSpace(message.ThreadId) && !string.IsNullOrWhiteSpace(message.Revision);
+
     private static (Uri Destination, List<Occurrence> Ranges)? Validate(Message message, int index)
     {
-        if (message.WebLinks.items is not { Length: > 0 and <= Limit } links || (uint)index >= links.Length || message.Body == null ||
-            message.Folder == "drafts" || message.Labels?.Contains("spoke:body-unavailable") == true ||
-            string.IsNullOrWhiteSpace(message.Id) || string.IsNullOrWhiteSpace(message.AccountId) ||
-            string.IsNullOrWhiteSpace(message.ThreadId) || string.IsNullOrWhiteSpace(message.Revision)) return null;
+        if (message.WebLinks.items is not { Length: > 0 and <= Limit } links || (uint)index >= links.Length ||
+            !Eligible(message)) return null;
         var distinct = new HashSet<string>(StringComparer.Ordinal);
         List<Occurrence> ranges = new(links.Length);
         Uri? selected = null;
@@ -202,11 +221,13 @@ public readonly struct MessageLinks : IEquatable<MessageLinks>
         return (selected!, ranges);
     }
 
+    internal static bool SameSource(Message reviewed, Message current) =>
+        reviewed.AccountId == current.AccountId && reviewed.ThreadId == current.ThreadId && reviewed.Id == current.Id &&
+        reviewed.Revision == current.Revision && reviewed.Body == current.Body && reviewed.WebLinks.Equals(current.WebLinks);
+
     public static Uri? Resolve(Message reviewed, Message current, int index)
     {
-        if (reviewed.AccountId != current.AccountId ||
-            reviewed.ThreadId != current.ThreadId || reviewed.Id != current.Id || reviewed.Revision != current.Revision ||
-            reviewed.Body != current.Body || !reviewed.WebLinks.Equals(current.WebLinks)) return null;
+        if (!SameSource(reviewed, current)) return null;
         return Validate(current, index)?.Destination;
     }
 }

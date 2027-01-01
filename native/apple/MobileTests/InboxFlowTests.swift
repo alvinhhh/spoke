@@ -1755,6 +1755,25 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testClosingSearchReturnsToTheNextConversationIfTheFirstVisibleOneWasFiled() async throws {
+        try await withInbox { mail, _ in
+            let engine = try XCTUnwrap(mail.engine)
+            let first = try XCTUnwrap(mail.rows.dropFirst().first)
+            let next = try XCTUnwrap(mail.rows.dropFirst(2).first)
+            mail.trackVisibleRow(first.id, offset: -12)
+            mail.search("spokeabsentmail")
+            try await settle(mail)
+            XCTAssertTrue(mail.rows.isEmpty)
+            try await engine.perform(.init(op: "mutate", keys: [first.id], action: .archive))
+            mail.closeSearch()
+            try await settle(mail)
+            XCTAssertFalse(mail.rows.contains { $0.id == first.id })
+            XCTAssertEqual(mail.restoreScroll, next.id)
+            XCTAssertEqual(mail.restoreOffset, 0)
+            XCTAssertNil(mail.selection)
+        }
+    }
+
     func testChoosingAnAccountBeforeTypingKeepsTheOriginalReadingPosition() async throws {
         try await withInbox { mail, _ in
             mail.loading = false

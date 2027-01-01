@@ -1031,7 +1031,40 @@ final class Workspace {
 
     @ObservationIgnored private var previousSearchFocus: MailRow?
     @ObservationIgnored private var previousPageSize = 0
-    #if os(iOS)
+    var showingInbox: Bool { folder == .inbox && query.isEmpty && !filteringSearch }
+    // Keep the next row too. Filing the visible conversation or receiving a
+    // reply in it while searching should not send the reader back to the top.
+    @ObservationIgnored private var inboxAnchors: [MailWindow.Anchor] = []
+
+    private func returnKey(_ original: MailKey?) -> MailKey? {
+        guard showingInbox, !inboxAnchors.isEmpty else { return original }
+        return inboxAnchors.first { anchor in
+            rows.contains { $0.id == anchor.id && $0.at == anchor.at }
+        }?.id ?? rows.first { $0.at < inboxAnchors[0].at }?.id ?? rows.last?.id
+    }
+
+    #if os(macOS)
+    // The list can be several screens away from the open conversation.
+    // A search with no results destroys its scroll view.
+    struct InboxPlace {
+        let key: MailKey
+        let offset: CGFloat
+        let arrivals: InboxArrivals
+        var atTop = false
+    }
+    @ObservationIgnored var inboxPlace: InboxPlace?
+    @ObservationIgnored private var inboxBeforeSearch: InboxPlace?
+
+    func takeInboxPlace() -> InboxPlace? {
+        guard showingInbox, !rows.isEmpty, let place = inboxBeforeSearch else { return nil }
+        inboxBeforeSearch = nil
+        defer { inboxAnchors.removeAll() }
+        // The last New mail jump can leave the selection pages below the top.
+        if place.atTop { return .init(key: rows[0].id, offset: 0, arrivals: InboxArrivals(), atTop: true) }
+        guard let key = returnKey(place.key) else { return nil }
+        return key == place.key ? place : InboxPlace(key: key, offset: 0, arrivals: place.arrivals)
+    }
+    #elseif os(iOS)
     @ObservationIgnored private var previousReading: MailRow?
     @ObservationIgnored var firstVisible: MailKey?
     @ObservationIgnored private(set) var visibleOffset: CGFloat = 0
@@ -1045,7 +1078,6 @@ final class Workspace {
     }
     private var arrivals = InboxArrivals()
 
-    private var showingInbox: Bool { folder == .inbox && query.isEmpty && !filteringSearch }
     var newMailAbove: Bool { showingInbox && arrivals.pending && !rows.isEmpty }
 
     func trackVisibleRow(_ key: MailKey, offset: CGFloat, index: Int? = nil) {
@@ -1072,7 +1104,7 @@ final class Workspace {
         // Search clears its results before the original Inbox finishes loading.
         let returning = previousPageSize > 0
         if returning && rows.isEmpty { return }
-        let visible = returning ? previousSearchFocus?.id : firstVisible
+        let visible = returning ? returnKey(previousSearchFocus?.id) : firstVisible
         // A reply can promote the row we were reading. Only the previous
         // list tells us whether we were already at the top before a refresh.
         let atTop = visible == nil || (!returning && visible == previous.first?.id)
@@ -1535,7 +1567,11 @@ final class Workspace {
         searchOrigin = nil
         previousSearchFocus = nil
         previousPageSize = 0
-        #if os(iOS)
+        inboxAnchors.removeAll()
+        #if os(macOS)
+        inboxPlace = nil
+        inboxBeforeSearch = nil
+        #elseif os(iOS)
         previousReading = nil
         #endif
     }
@@ -1716,9 +1752,16 @@ final class Workspace {
         previousOffset = visibleOffset
         previousSearchFocus = folder == .inbox && firstVisible == rows.first?.id ? nil
             : firstVisible.flatMap { key in rows.first { $0.id == key } }
+        let visible = previousSearchFocus?.id
         #else
         previousSearchFocus = selectedRow
+        inboxBeforeSearch = showingInbox ? inboxPlace : nil
+        let visible = inboxBeforeSearch.flatMap { $0.atTop ? nil : $0.key }
         #endif
+        inboxAnchors.removeAll()
+        if showingInbox, let visible, let index = rows.firstIndex(where: { $0.id == visible }) {
+            inboxAnchors = rows[index...].prefix(2).map { .init(id: $0.id, at: $0.at) }
+        }
     }
 
     func search(_ input: String) {
@@ -1801,9 +1844,12 @@ final class Workspace {
             retain = reading
         }
         #endif
+        let bottom = returning ? inboxAnchors.last : nil
+        let anchor = bottom.flatMap { $0.at < (retain?.at ?? .max) ? $0 : nil }
         let request = MailWindow(accountId: accountId, view: folder, query: query,
                                  visible: returning ? max(previousPageSize, rows.count) : rows.count,
-                                 adding: adding, retaining: retain, marked: markedRows, dueOnly: dueOnly, reveal: reveal)
+                                 adding: adding, retaining: retain, marked: markedRows, dueOnly: dueOnly,
+                                 reveal: reveal ?? anchor)
         let deadline: ContinuousClock.Instant? = searchChange && !query.isEmpty ? .now.advanced(by: .milliseconds(15)) : nil
         // A refresh can replace the debounced read. Keep the provider request
         // with the query until the first usable local result arrives.
@@ -1876,9 +1922,9 @@ final class Workspace {
                 }
                 if returning {
                     #if os(iOS)
-                    if selectionVersion == focusVersion, let key = previousSearchFocus?.id,
+                    if selectionVersion == focusVersion, let key = returnKey(previousSearchFocus?.id),
                        key != rows.first?.id, rows.contains(where: { $0.id == key }) {
-                        restoreOffset = previousOffset
+                        restoreOffset = key == previousSearchFocus?.id ? previousOffset : 0
                         restoreScroll = key
                     }
                     if showsSplitReader, selectionVersion == focusVersion, selection == nil,
@@ -1886,6 +1932,12 @@ final class Workspace {
                         open(key)
                     }
                     previousReading = nil
+                    inboxAnchors.removeAll()
+                    #else
+                    if rows.isEmpty || selectionVersion != focusVersion {
+                        inboxBeforeSearch = nil
+                        inboxAnchors.removeAll()
+                    }
                     #endif
                     previousSearchFocus = nil
                     previousPageSize = 0

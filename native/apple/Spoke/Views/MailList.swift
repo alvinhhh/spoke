@@ -241,11 +241,37 @@ struct MailList: View {
             }
         }
         #elseif os(macOS)
+        // Keep these observers alive when a search has no matching rows.
+        .onChange(of: model.rows.first?.id) { _, first in
+            // Let new mail enter at the top without pulling someone back
+            // to the first page when they have scrolled into older mail.
+            if splitAtTop { splitPosition = first.map(InboxEntry.ID.heading) }
+        }
+        .onChange(of: model.selection, initial: true) {
+            guard let key = model.selection else {
+                splitPosition = nil
+                return
+            }
+            splitPosition = model.rows.first?.id == key ? .heading(key) : .conversation(key)
+        }
         .onChange(of: splitInbox, initial: true) { _, inbox in
-            let moved = arrivals.update(accountId: inbox.accountId, rows: inbox.rows, atTop: inbox.atTop)
-            if arrivals.pending, let key = splitAnchor.key, !moved.contains(key), !arrivals.keys.contains(key),
+            let place = model.takeInboxPlace()
+            if let place {
+                arrivals = place.arrivals
+                splitAnchor.key = place.key
+                splitAnchor.restoring = place.atTop ? nil : place.key
+                splitPosition = place.atTop ? .heading(place.key) : .conversation(place.key)
+            }
+            if let target = splitAnchor.restoring, !inbox.rows.contains(where: { $0.id == target }) {
+                splitAnchor.restoring = nil
+            }
+            // SwiftUI reports the top of a new scroll view before it restores the target.
+            let atTop = splitAnchor.restoring == nil && inbox.atTop
+            let moved = arrivals.update(accountId: inbox.accountId, rows: inbox.rows, atTop: atTop)
+            if let key = splitAnchor.key, !moved.contains(key), !arrivals.contains(key),
                let index = inbox.rows.firstIndex(where: { $0.id == key }) {
                 arrivals.reached(index)
+                model.inboxPlace = .init(key: key, offset: 0, arrivals: arrivals, atTop: atTop)
             }
         }
         #endif
@@ -254,7 +280,8 @@ struct MailList: View {
     @ViewBuilder
     private func inboxViewport<Rows: View>(@ViewBuilder rows: () -> Rows) -> some View {
         #if os(macOS)
-        let lastSelected = model.rows.count > 1 && model.rows.last?.id == model.selection
+        let restoring = if case .conversation(let key) = splitPosition { key != model.selection } else { false }
+        let lastSelected = !restoring && model.rows.count > 1 && model.rows.last?.id == model.selection
         // Mounting a long List inside the resizable split view can reenter
         // AppKit's row delegate while it is still measuring the first page.
         let viewport = ScrollView {
@@ -266,9 +293,10 @@ struct MailList: View {
                 .frame(maxWidth: .infinity)
         }
         if #available(macOS 15.0, *) {
-            viewport.modifier(SplitScroll(target: splitPosition, lastSelected: lastSelected, more: model.more))
+            viewport.modifier(SplitScroll(target: splitPosition, lastSelected: lastSelected, more: model.more,
+                                          restoring: restoring))
         } else {
-            viewport.scrollPosition(id: $splitPosition, anchor: lastSelected ? .bottom : nil)
+            viewport.scrollPosition(id: $splitPosition, anchor: restoring ? .top : lastSelected ? .bottom : nil)
         }
         #else
         List(content: rows)
@@ -327,10 +355,16 @@ struct MailList: View {
                             guard rect.minY <= 0, rect.maxY > 0, rect.height > 0 else { return nil }
                             return Int((proxy.bounds(of: .scrollView)?.height ?? 0) / rect.height)
                         } action: { capacity in
-                            if let capacity, case .conversation(let key) = entry.id {
+                            if let capacity, case .conversation(let key) = entry.id, model.showingInbox {
+                                if let target = splitAnchor.restoring {
+                                    // A short last page may not allow top alignment.
+                                    guard target == key || (!splitAtTop && entry.index > 0) else { return }
+                                    splitAnchor.restoring = nil
+                                }
                                 splitAnchor.key = key
                                 splitAnchor.visibleRows = capacity
                                 if arrivals.reachedAny(entry.index) { arrivals.reached(entry.index) }
+                                model.inboxPlace = .init(key: key, offset: 0, arrivals: arrivals, atTop: splitAtTop)
                             }
                         }
                 }
@@ -346,9 +380,13 @@ struct MailList: View {
                 if arrivals.pending && !splitAtTop {
                     NewMailButton {
                         guard let next = arrivals.target(visibleRows: splitAnchor.visibleRows) else { return }
+                        // Search can replace this list before SwiftUI reports
+                        // the destination row's frame. Remember the jump now.
+                        splitAnchor.key = next.key
+                        if next.index > 0 { arrivals.reached(next.index) }
+                        model.inboxPlace = .init(key: next.key, offset: 0, arrivals: arrivals, atTop: next.index == 0)
                         if next.index > 0 {
                             scroll.scrollTo(InboxEntry.ID.conversation(next.key), anchor: .top)
-                            arrivals.reached(next.index)
                             return
                         }
                         let top = InboxEntry.ID.heading(next.key)
@@ -365,18 +403,6 @@ struct MailList: View {
             .onGeometryChange(for: SplitActionLayout.self) { proxy in
                 SplitActionLayout(listWidth: proxy.size.width)
             } action: { quickActions = $0 }
-            .onChange(of: model.rows.first?.id) { _, first in
-                // Let new mail enter at the top without pulling someone back
-                // to the first page when they have scrolled into older mail.
-                if splitAtTop { splitPosition = first.map(InboxEntry.ID.heading) }
-            }
-            .onChange(of: model.selection, initial: true) {
-                guard let key = model.selection else {
-                    splitPosition = nil
-                    return
-                }
-                splitPosition = model.rows.first?.id == key ? .heading(key) : .conversation(key)
-            }
             #endif
             #if SPOKE_BENCHMARK
             .onChange(of: model.benchmarkVictim) {
@@ -573,6 +599,7 @@ struct MailList: View {
     // Scrolling only needs to update the anchor, not redraw the Inbox.
     private final class SplitAnchor {
         var key: MailKey?
+        var restoring: MailKey?
         var visibleRows = 1
     }
 
@@ -583,8 +610,7 @@ struct MailList: View {
     }
 
     private var splitInbox: SplitInbox {
-        let inbox = model.folder == .inbox && model.query.isEmpty
-        return SplitInbox(accountId: model.accountId, rows: inbox ? model.rows : [], atTop: splitAtTop)
+        SplitInbox(accountId: model.accountId, rows: model.showingInbox ? model.rows : [], atTop: splitAtTop)
     }
 
     private func activateSplitRow(_ row: MailRow, command: SwipeCommand? = nil) {
@@ -799,6 +825,7 @@ private struct SplitScroll: ViewModifier {
     let target: InboxEntry.ID?
     let lastSelected: Bool
     let more: Bool
+    let restoring: Bool
     @State private var position = ScrollPosition(idType: InboxEntry.ID.self)
 
     func body(content: Content) -> some View {
@@ -826,7 +853,7 @@ private struct SplitScroll: ViewModifier {
                 case .conversation where lastSelected && !more:
                     position.scrollTo(edge: .bottom)
                 case .conversation:
-                    position.scrollTo(id: target, anchor: lastSelected ? .bottom : nil)
+                    position.scrollTo(id: target, anchor: restoring ? .top : lastSelected ? .bottom : nil)
                 }
             }
     }

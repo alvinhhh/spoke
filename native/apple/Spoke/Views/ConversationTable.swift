@@ -343,7 +343,7 @@ private struct InboxViewport: NSViewRepresentable {
     let query: String
     let locale: Locale
     let now: Date
-    var showingInbox: Bool { folder == .inbox && query.isEmpty }
+    let showingInbox: Bool
     #if SPOKE_BENCHMARK
     let victim: MailKey?
     #endif
@@ -364,6 +364,7 @@ private struct InboxViewport: NSViewRepresentable {
         selecting = model.selecting
         canFile = model.canFileConversations
         editingSearch = model.editingSearch
+        showingInbox = model.showingInbox
         more = model.more
         query = model.query
         #if SPOKE_BENCHMARK
@@ -697,9 +698,11 @@ private final class InboxScroll: NSScrollView {
         // Midnight changes the headings. A due follow-up can also move between groups.
         let changed = previous?.rows != page.rows
         var moved = Set<MailKey>()
-        if changed || previous?.accountId != page.accountId || previous?.showingInbox != page.showingInbox {
+        let place = page.showingInbox ? page.model.takeInboxPlace() : nil
+        if let place { arrivals = place.arrivals }
+        if place != nil || changed || previous?.accountId != page.accountId || previous?.showingInbox != page.showingInbox {
             moved = arrivals.update(accountId: page.accountId, rows: page.showingInbox ? page.rows : [],
-                                    atTop: contentView.bounds.minY <= 0)
+                                    atTop: place == nil && contentView.bounds.minY <= 0)
         }
         let rowsChanged = changed || previous?.now != page.now
         let layout: InboxLayout
@@ -714,7 +717,12 @@ private final class InboxScroll: NSScrollView {
         let size = NSSize(width: width, height: max(contentView.bounds.height, layout.height + footerHeight + 28))
         if document.frame.size != size { document.setFrameSize(size) }
         var reveal: CGFloat?
-        if let previous, previous.query != page.query || previous.folder != page.folder {
+        if place?.atTop == true {
+            reveal = 0
+        } else if let place, let index = page.rows.firstIndex(where: { $0.id == place.key }),
+           let day = layout.days.firstIndex(where: { $0.rows.indices.contains(index) }) {
+            reveal = layout.origin(of: index, day: day) - layout.heading - place.offset * layout.height(of: index)
+        } else if let previous, previous.query != page.query || previous.folder != page.folder {
             reveal = 0
         } else if previous?.selection != page.selection || previous?.accountId != page.accountId,
                   let selection = page.selection, let index = page.rows.firstIndex(where: { $0.id == selection }) {
@@ -744,10 +752,16 @@ private final class InboxScroll: NSScrollView {
         displayedLayout = layout
         let rect = contentView.bounds
         renderedBounds = rect
-        if arrivals.pending {
+        if page.showingInbox {
             let day = layout.day(at: rect.minY)
-            if layout.days.indices.contains(day) {
-                arrivals.reached(layout.visibleRows(day: day, in: rect).lowerBound)
+            if rect.minY <= 0 {
+                arrivals.reached(0)
+                page.model.inboxPlace = page.rows.first.map { .init(key: $0.id, offset: 0, arrivals: arrivals, atTop: true) }
+            } else if layout.days.indices.contains(day),
+                      let index = layout.visibleRows(day: day, in: rect).first {
+                arrivals.reached(index)
+                let offset = (layout.origin(of: index, day: day) - rect.minY - layout.heading) / layout.height(of: index)
+                page.model.inboxPlace = .init(key: page.rows[index].id, offset: offset, arrivals: arrivals)
             }
         }
         render(page, layout: layout, columns: columns, rect: rect, footerHeight: footerHeight)

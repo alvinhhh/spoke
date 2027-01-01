@@ -22,6 +22,8 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 // WorkManager can be unavailable after a change is already saved. Keep
 // foreground mail and Undo independent of background scheduling.
@@ -1140,33 +1142,112 @@ internal class Mailbox(
 
     // Saved searches
 
-    var searches by mutableStateOf(emptyList<SavedSearch>()); private set
-    private fun loadSearches() = work {
-        searches = accounts.flatMap { account -> engine.searches(account.id).map { Triple(it.key, it.value, account.id) } }
-            .groupBy({ it.first to it.second }, { it.third })
-            .map { (search, ids) -> SavedSearch(search.first, search.second, ids.toSet()) }.sortedBy { it.name.lowercase() }
+    private class SavedList(accounts: List<Account>) {
+        val owners = accounts.associateBy { it.id }
+        var rows by mutableStateOf(emptyList<SavedSearch>())
     }
-    fun saveSearch(name: String) {
-        val text = terms
-        val covered = filter?.let(::listOf) ?: accounts.map { it.id }
-        work {
-            for (id in covered) engine.saveSearch(id, name.trim(), text)
-            loadSearches(); notice = Notice("Search saved")
+    private var saved by mutableStateOf(SavedList(emptyList()))
+    private val searchEdits = Mutex()
+    private fun SavedList.current() = this === saved && owners.size == accounts.size &&
+        accounts.all { owners[it.id] === it }
+    val searches get() = if (saved.current()) saved.rows else emptyList()
+    val searchSavedHere get() = searches.any { search ->
+        search.query == terms && (filter?.let { it in search.accounts } ?: (search.accounts == saved.owners.keys))
+    }
+    fun savedScope(search: SavedSearch) = search.accounts.singleOrNull()?.let(::listAccountName) ?: "All accounts"
+    private val searchNameTaken = "Name in use. Choose another name."
+    fun savedSearchNameProblem(name: String) = searchNameTaken.takeIf {
+        searches.any { it.name == name && it.query != terms && (filter == null || filter in it.accounts) }
+    }
+
+    private fun loadSearches() {
+        saved = SavedList(accounts)
+        updateSearches()
+    }
+
+    // Keep a slow read from replacing a newer edit. Reconnecting invalidates old rows and Undo.
+    private fun updateSearches(list: SavedList = saved, edit: suspend SavedList.() -> Unit = {}): Job = work {
+        searchEdits.withLock {
+            if (!list.current()) return@withLock
+            var editError: String? = null
+            try { list.edit() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (!list.current()) return@withLock
+                // A write may have succeeded in only some mailboxes. Read back what was saved.
+                list.rows = emptyList()
+                editError = e.description()
+                notice = Notice(editError)
+            }
+            try { list.readSearches() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (!list.current()) return@withLock
+                list.rows = emptyList()
+                notice = Notice(editError ?: e.description(), "Retry") { updateSearches(list) }
+            }
         }
     }
-    fun deleteSearch(search: SavedSearch) = work {
-        for (id in search.accounts) engine.saveSearch(id, search.name, null)
-        loadSearches()
-        notice = Notice("“${search.name}” deleted", "Undo") {
-            work { for (id in search.accounts) engine.saveSearch(id, search.name, search.query); loadSearches() }
+    private suspend fun SavedList.readSearches() {
+        val groups = owners.keys.flatMap { id ->
+            if (!current()) return
+            engine.searches(id).map { Triple(it.key, it.value, id) }
+        }.groupBy({ it.first to it.second }, { it.third })
+        if (!current()) return
+        // Only a complete set can use the unified filter. Every other choice names one mailbox.
+        rows = groups.flatMap { (search, ids) ->
+            val scope = ids.toSet()
+            if (scope == owners.keys) listOf(SavedSearch(search.first, search.second, scope))
+            else ids.map { SavedSearch(search.first, search.second, setOf(it)) }
+        }.sortedBy { it.name.lowercase() }
+    }
+    fun saveSearch(name: String) {
+        val search = SavedSearch(name.trim(), terms, filter?.let(::setOf) ?: saved.owners.keys)
+        updateSearches {
+            if (writeSearch(search, conflict = searchNameTaken)) notice = Notice("Search saved")
+        }
+    }
+    // Names are the storage keys. Check all targets under the lock before changing any of them.
+    private suspend fun SavedList.writeSearch(search: SavedSearch, delete: Boolean = false,
+                                               conflict: String = "This saved search has changed."): Boolean {
+        val pending = mutableListOf<String>()
+        val expected = if (delete) search.query else null
+        for (id in search.accounts) {
+            if (!current() || id !in owners) return false
+            val stored = engine.searches(id)[search.name]
+            if (!current()) return false
+            if (!delete && stored == search.query) continue
+            if (stored != expected) {
+                notice = Notice(conflict)
+                return false
+            }
+            pending += id
+        }
+        for (id in pending) {
+            if (!current()) return false
+            engine.saveSearch(id, search.name, if (delete) null else search.query)
+        }
+        return current()
+    }
+    fun deleteSearch(search: SavedSearch): Job {
+        // Check identity on tap. Another queued edit may rebuild unchanged rows before this one runs.
+        val fromCurrentList = searches.any { it === search }
+        return updateSearches {
+            if (!fromCurrentList || search !in rows || !writeSearch(search, delete = true)) return@updateSearches
+            val list = this
+            notice = Notice("“${search.name}” deleted from ${savedScope(search)}", "Undo") {
+                updateSearches(list) { writeSearch(search) }
+            }
         }
     }
     fun run(search: SavedSearch) {
+        if (searches.none { it === search }) return
+        val owner = search.accounts.singleOrNull()
         if (searching) keepSearchOrigin() else forgetSearchOrigin()
         stopProvider()
-        if (filter != search.accounts.singleOrNull()) closeThread() else { visit?.clearMatch(); clearCompose() }
+        if (filter != owner) closeThread() else { visit?.clearMatch(); clearCompose() }
         senderEdit = null
-        selectAccount(search.accounts.singleOrNull()); searchInput = TextFieldValue(search.query, TextRange(search.query.length))
+        selectAccount(owner); searchInput = TextFieldValue(search.query, TextRange(search.query.length))
         updateDraftView()
         restart()
     }

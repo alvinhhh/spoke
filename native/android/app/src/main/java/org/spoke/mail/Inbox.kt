@@ -1153,8 +1153,10 @@ private class Filters(vm: Mailbox) {
         val label = Modifier.padding(horizontal = Edge).padding(top = 16.dp, bottom = 4.dp)
         if (vm.searches.isNotEmpty()) Heading("Saved searches", label)
         vm.searches.forEach { search ->
-            Line(search.name, detail = search.query.takeIf { it != search.name }, trailing = {
-                Action(Icons.Outlined.Delete, "Delete ${search.name}", Modifier.offset(x = 12.dp)) { vm.deleteSearch(search) }
+            val scope = vm.savedScope(search)
+            val detail = if (search.query == search.name) scope else "$scope · ${search.query}"
+            Line(search.name, detail = detail, trailing = {
+                Action(Icons.Outlined.Delete, "Delete ${search.name} from $scope", Modifier.offset(x = 12.dp)) { vm.deleteSearch(search) }
             }) { vm.run(search) }
         }
         Heading("Filters", label)
@@ -1171,7 +1173,7 @@ private class Filters(vm: Mailbox) {
     FlowRow(Modifier.fillMaxWidth().padding(horizontal = ListEdge), horizontalArrangement = Arrangement.spacedBy(8.dp),
         itemVerticalAlignment = Alignment.CenterVertically) {
         if (vm.searching && vm.selected == null && vm.senderEdit == null) QuickFilters(vm)
-        if (vm.listProblem == null && vm.searches.none { it.query == vm.terms }) {
+        if (vm.listProblem == null && !vm.searchSavedHere) {
             TextButton(onClick = { naming = true }, colors = colors) {
                 Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
@@ -1189,7 +1191,8 @@ private class Filters(vm: Mailbox) {
             }) { Text(action) }
         }
     }
-    if (naming) TextPrompt("Save search", "Name", "Save", vm.terms, dismiss = { naming = false }) { vm.saveSearch(it) }
+    if (naming) TextPrompt("Save search", "Name", "Save", vm.terms, problem = vm::savedSearchNameProblem,
+        dismiss = { naming = false }) { vm.saveSearch(it) }
 }
 
 // Selection

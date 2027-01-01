@@ -12,6 +12,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonPrimitive
@@ -177,6 +178,94 @@ class AccountSwitcherTest {
             rule.onNodeWithContentDescription("Close search").performClick()
             switcher.assert(hasStateDescription("Northwind"))
             assertEquals(listOf("work", "personal"), online())
+        }
+    }
+
+    private fun installSavedSearches(sharedDomain: Boolean = false) {
+        val fake = host.fake.install()
+        if (sharedDomain) fake.accounts.replaceAll { it.copy(email = "alex.${it.id}.receipts@northwind.example") }
+        fake.accounts += Account("third", Provider.gmail, "alex@studio.example", "Studio", emptyList(), "", true)
+        runBlocking {
+            for (owner in fake.accounts) {
+                if (owner.id != "third") host.engine.saveSearch(owner.id, "Quotes", "quote")
+                host.engine.saveSearch(owner.id, "Invoices", "invoice")
+            }
+            host.engine.saveSearch("work", "Proofs", "Proofs")
+        }
+    }
+
+    @Test fun savedSearchRowsAndDeleteActionsIdentifyTheSameMailbox() {
+        installSavedSearches()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNodeWithContentDescription("Search").performClick()
+            fun saved(name: String, detail: String) = rule.onNode(hasText(name) and hasText(detail) and hasClickAction())
+            saved("Invoices", "All accounts · invoice").assertIsDisplayed()
+            rule.onNodeWithContentDescription("Delete Invoices from All accounts").assertIsDisplayed()
+            saved("Proofs", "Work").assertIsDisplayed()
+            rule.onNodeWithContentDescription("Delete Proofs from Work").assertIsDisplayed()
+            val work = saved("Quotes", "Work · quote")
+            val personal = saved("Quotes", "Personal · quote")
+            work.assertIsDisplayed()
+            personal.assertIsDisplayed()
+            rule.onAllNodes(hasText("Quotes") and hasClickAction()).assertCountEquals(2)
+            rule.onNodeWithContentDescription("Delete Quotes from Work").performClick()
+            work.assertDoesNotExist()
+            personal.assertIsDisplayed()
+            rule.onNodeWithContentDescription("Delete Quotes from Personal").assertIsDisplayed()
+            rule.onNode(hasText("Undo") and hasClickAction()).performClick()
+            work.assertIsDisplayed()
+            personal.performClick()
+            query.assertTextEquals("quote").assert(hasStateDescription("Personal"))
+            rule.onNodeWithText("Save search").assertDoesNotExist()
+            scope.performClick()
+            row("alex@studio.example").performClick()
+            query.assertTextEquals("quote").assert(hasStateDescription("Studio"))
+            rule.onNode(hasText("Save search") and hasClickAction()).assertIsDisplayed()
+            rule.onNodeWithContentDescription("Clear search").performClick()
+            saved("Invoices", "All accounts · invoice").performClick()
+            query.assertTextEquals("invoice").assert(hasStateDescription("All accounts"))
+            rule.onNodeWithText("Save search").assertDoesNotExist()
+            assertTrue(host.fake.operations("remoteSearch").isEmpty())
+        }
+    }
+
+    @Test fun savedSearchNameConflictKeepsTheDialogOpenForAnotherName() {
+        installSavedSearches()
+        runBlocking { host.engine.saveSearch("personal", "Quotes", "estimate") }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("ceramics")
+            ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            rule.onNode(hasText("Save search") and hasClickAction()).performClick()
+            val name = rule.onNode(sheet and hasSetTextAction())
+            val save = rule.onNode(sheet and hasText("Save") and hasClickAction())
+            name.performTextReplacement(" Quotes ")
+            rule.onNodeWithText("Name in use. Choose another name.").assertIsDisplayed()
+            save.assertIsNotEnabled()
+            name.performTextReplacement("Pottery")
+            save.assertIsEnabled().performClick()
+            query.assertTextEquals("ceramics")
+            rule.onNodeWithContentDescription("Clear search").performClick()
+            rule.onNode(hasText("Pottery") and hasText("All accounts · ceramics")).assertIsDisplayed()
+            rule.onNode(hasText("Quotes") and hasText("Work · quote")).assertIsDisplayed()
+            rule.onNode(hasText("Quotes") and hasText("Personal · estimate")).assertIsDisplayed()
+        }
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-night-mdpi")
+    @Test fun savedSearchCopiesUseFullAddressesForSharedDomainsAtLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        installSavedSearches(sharedDomain = true)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNodeWithContentDescription("Search").performClick()
+            for (id in listOf("personal", "work")) {
+                val address = "alex.$id.receipts@northwind.example"
+                rule.onNodeWithContentDescription("Delete Quotes from $address").performScrollTo().assertIsDisplayed()
+                rule.onNode(hasText("Quotes") and hasText("$address · quote") and hasClickAction())
+                    .performScrollTo().assertIsDisplayed().performClick()
+                query.assertTextEquals("quote").assert(hasStateDescription(address))
+                rule.onNodeWithContentDescription("Clear search").performClick()
+            }
         }
     }
 

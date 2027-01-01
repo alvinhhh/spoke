@@ -89,7 +89,7 @@ final class PostSignInRefreshTests: XCTestCase {
         // signIn(keepInbox:) needs the provider to verify the address, so stand in
         // for its return: the new sign-in is saved, then it makes this same call.
         provider.signIn = .new
-        mail.refresh(only: [target.id])
+        mail.refreshAfterSignIn(target)
         XCTAssertEqual(provider.reads, [.init(account: target.id, signIn: .old)],
                        "The old page is still in flight")
 

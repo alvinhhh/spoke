@@ -1353,7 +1353,7 @@ final class Workspace {
                     // Reauthorizing another inbox must leave the current view and search alone.
                     guard existing.id == account.id, existing.provider == account.provider,
                           isCurrent(account), !account.sample else { throw MailFailure(code: "wrongAccount") }
-                    refresh(only: [account.id])
+                    refreshAfterSignIn(account)
                 } else {
                     sheet = nil
                     navigate(.inbox, account: account.id)
@@ -3497,6 +3497,10 @@ extension Workspace {
         try? await loadSideLists()
     }
 
+    func refreshAfterSignIn(_ account: MailAccount) {
+        refresh(only: [account.id], intent: .inboxes([account.id]))
+    }
+
     enum RefreshIntent {
         case manual, automatic
         case inboxes(Set<String>)
@@ -3522,12 +3526,12 @@ extension Workspace {
         var initial = active.filter { !paused.contains($0.id) }
         guard !initial.isEmpty else { return }
         if !background {
-            // A refresh of one Gmail account can be the return from sign-in.
-            // A page started with the old credentials cannot satisfy that request.
-            for account in initial where account.provider == .graph ||
-                    (requested != nil && account.provider == .gmail) {
+            // A page started before sign-in can't check the new credentials.
+            // Repeated taps on Gmail's Refresh can still share the current read.
+            for account in initial where account.provider == .graph || account.provider == .gmail {
                 switch intent {
                 case .automatic: continue
+                case .manual where account.provider != .graph: continue
                 case .inboxes(let ids) where !ids.contains(account.id): continue
                 default: pendingInboxChecks[account.id] = RefreshTarget(account)
                 }

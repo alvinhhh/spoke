@@ -139,6 +139,25 @@ internal static class PaletteTests
             That(!FilingSelection.Matches([original, outside], [changed, outside]), "reject a stale filing selection");
         That(!FilingSelection.Matches([outside], [outside with { Folder = "trash" }]) &&
             !FilingSelection.Matches([original, outside], [original]), "reject a moved or missing conversation");
+        var position = SearchPosition.Capture(original, null, 76)!;
+        var other = original with { AccountId = "home" };
+        That(SearchPosition.Capture(original, "home", 76) == null &&
+            SearchPosition.Capture(original, "work", 76) == position && position.Top == 76,
+            "narrowing search can only keep a message from the chosen mailbox");
+        That(position.Restore([other.Key, original.Key], true) is [var restored] && restored == original.Key &&
+            position.Restore([other.Key], true) == null && position.Restore([original.Key], false) == null,
+            "a moved selection, a missing thread or another account wins over going back");
+        var visits = new SearchSession();
+        var returning = new SearchReturn(position, visits, 12, 25);
+        That(returning.Pending(12, 25, null) == position && returning.Pending(12, 25, "work") == position &&
+            returning.Pending(12, 25, "home") == null, "keep a pending return across a reload of the same mailbox");
+        That(returning.Pending(13, 25, null) == null && returning.Pending(12, 26, null) == null,
+            "a key or scroll during the pending return wins over the previous selection");
+        visits.SelectionChanged(cleared: true);
+        That(returning.Pending(12, 25, null) == null, "do not restore a cleared selection after a resize");
+        var afterSearch = new SelectionWindow(position);
+        That(afterSearch.NeedsMore([Item(4, 101), other]) && !afterSearch.NeedsMore([original]),
+            "a new arrival can push the original conversation past the first page");
         var window = new SelectionWindow([Item(1, 100), Item(2, 99), Item(3, 98)], false);
         That(window.NeedsMore([Item(3, 123), Item(1, 100)]) &&
             !window.NeedsMore([Item(2, 99), Item(4, 98)]), "a reply that moves the oldest selection does not hide its neighbor");

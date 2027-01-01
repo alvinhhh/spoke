@@ -8,7 +8,7 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     private readonly Grid finder = new() { ColumnSpacing = 4, Visibility = Visibility.Collapsed };
-    private readonly AutoSuggestBox search = new() { PlaceholderText = "Search all mail", UpdateTextOnSelect = false };
+    private readonly AutoSuggestBox search = new() { UpdateTextOnSelect = false };
     private readonly MenuFlyout searches = new();
     private readonly ToggleMenuFlyoutItem relatedSearch = new() { Text = "Include related results" };
     private QuerySlot online => results.Provider;
@@ -17,6 +17,8 @@ internal sealed partial class Workspace
     private bool providerBusy;
     private Dictionary<string, string> saved = [];
     private bool searching, settingQuery;
+    private SearchPosition? beforeSearch;
+    private SearchReturn? returningFromSearch;
     private bool composing;
 
     // AutoSuggestBox can publish the last edit after Escape has already
@@ -24,9 +26,16 @@ internal sealed partial class Workspace
     private string Query => searching ? search.Text.Trim() : "";
     private (Mail Store, Account[] Accounts, string? Id) SearchMailbox => (mail, accounts, AccountId);
 
+    private void UpdateSearchScope()
+    {
+        var hint = SearchSession.Hint(accounts, AccountId);
+        if (search.PlaceholderText == hint) return;
+        search.PlaceholderText = hint;
+        AutomationProperties.SetName(search, hint);
+    }
+
     private Grid BuildSearch()
     {
-        AutomationProperties.SetName(search, "Search all mail");
         search.VerticalAlignment = VerticalAlignment.Center;
         // An IME can leave the last syllable uncommitted during a long pause.
         // Search the visible text locally, but keep suggestions and remote search off until commit.
@@ -108,12 +117,23 @@ internal sealed partial class Workspace
                 ? Load() : Task.CompletedTask));
     }
 
+    private SearchPosition? SelectedPosition(string? account)
+    {
+        if (!results.Matches(mail, accounts, AccountId, Query)) return null;
+        if (list.SelectedItems.Count == 0) return returningFromSearch?.Pending(navigationInput, listInput, account);
+        if (list.SelectedItems.Count != 1 || Selected is not Entry { Source: Row row } selected) return null;
+        return SearchPosition.Capture(row, account, RowTop(selected, visible: true));
+    }
+
     private void Searching(bool on)
     {
         results.CancelFocus();
+        if (!on) beforeSearch = null;
+        else if (!searching && place.Kind == Kind.Mail) beforeSearch = SelectedPosition(AccountId);
         if (on && !searching && search.Text.Length > 0) search.Text = "";
         searching = on;
-        if (!on)
+        if (on) UpdateSearchScope();
+        else
         {
             composing = false;
             online.Cancel();
@@ -149,8 +169,9 @@ internal sealed partial class Workspace
 
     private async Task CloseSearch()
     {
+        var previous = results.InMailbox(mail, accounts, AccountId) ? beforeSearch : null;
         Searching(false);
-        await Load(reset: true, focus: true);
+        await Load(reset: true, focus: true, position: previous);
     }
 
     private async Task Find(string query, bool edit = false, Func<bool>? current = null)

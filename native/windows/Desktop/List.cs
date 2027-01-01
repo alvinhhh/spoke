@@ -71,6 +71,7 @@ internal sealed partial class Workspace
     // Measure once per set of accounts so different scripts share the same column.
     private void RefreshLabels()
     {
+        if (searching) UpdateSearchScope();
         labels = Mailboxes.Labels(accounts);
         compactLabels = Mailboxes.CompactLabels(labels);
         mailboxEmails = accounts.ToDictionary(a => a.Id, a => a.Email);
@@ -531,6 +532,7 @@ internal sealed partial class Workspace
     {
         bool mailboxChanged = !results.InMailbox(mail, accounts, AccountId);
         if (!results.Select(mail, accounts, AccountId, Query, reset)) return false;
+        returningFromSearch = null;
         arrivals.Reset();
         newMail.Visibility = Visibility.Collapsed;
         sidebarThread = null;
@@ -538,7 +540,11 @@ internal sealed partial class Workspace
         endPositioning?.Invoke();
         archived = null;
         restoring = null;
-        if (mailboxChanged) SetSearches([]);
+        if (mailboxChanged)
+        {
+            beforeSearch = null;
+            SetSearches([]);
+        }
         // Returning to the inbox must also reset WinUI's current group,
         // scroll anchor and focused row. Reuse the view only while editing.
         if (reset || mailboxChanged || days.Count > 0) Clear(reset || mailboxChanged);
@@ -575,7 +581,7 @@ internal sealed partial class Workspace
     }
 
     private async Task<bool> Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null,
-        bool focus = false, int added = 0, ThreadKey? jump = null)
+        bool focus = false, int added = 0, ThreadKey? jump = null, SearchPosition? position = null)
     {
         if (closing || mail == null) return false;
         bool replaced = PrepareResults(reset);
@@ -584,6 +590,11 @@ internal sealed partial class Workspace
         if (replaced && jump != null) results.SelectionChanged(cleared: true);
         long selection = results.SelectionVersion;
         var input = navigationInput;
+        var scroll = listInput;
+        if (position != null)
+            returningFromSearch = new(position, results, input, scroll);
+        else if (!append && restore == null && jump == null)
+            position = returningFromSearch?.Pending(input, scroll, AccountId);
         ThreadKey[]? PendingRestore() => sidebarThread != null && input != navigationInput
             ? null : results.RestoreSelection(selection, restore);
         if (focus) results.RequestFocus(searching, windowInput);
@@ -625,7 +636,8 @@ internal sealed partial class Workspace
             int count = append ? 50 : SelectionWindow.RefreshCount(nextOffset, added, more.Visibility == Visibility.Visible,
                 current == Inbox ? restore : null);
             var follow = current.Kind == Kind.Reminders && restore is [var target] ? target : null;
-            var selectionWindow = !append && restore == null && list.SelectedItems.Count > 1
+            var selectionWindow = position != null ? new SelectionWindow(position) :
+                !append && restore == null && list.SelectedItems.Count > 1
                 ? new SelectionWindow(list.SelectedItems.OfType<Entry>().Where(entry => entry.Thread != sidebarThread)
                     .Select(entry => entry.Source).OfType<Row>(),
                     current.Kind == Kind.Reminders)
@@ -668,6 +680,10 @@ internal sealed partial class Workspace
             // Only Poll advances the change cursor. A new list page does not
             // refresh an open conversation or invalidate a prepared reply.
             restore = PendingRestore();
+            if (position != null)
+                restore = position.Restore(entries.Select(entry => entry.Thread),
+                    returningFromSearch?.Pending(navigationInput, listInput, AccountId) == position);
+            returningFromSearch = null;
             if (sidebarThread != null && restore != null)
                 restore = SelectionWindow.VisibleRestore(restore, entries.Select(entry => entry.Thread));
             if (!append && restore == null) KeepViewedRow(entries);
@@ -712,7 +728,12 @@ internal sealed partial class Workspace
                 FocusList(append ? Rows.ElementAtOrDefault(known) : null);
             if (results.TakeInitialPosition(days.Count != 0) && !append && restore == null)
                 StartResults();
-            if (restore != null && Selected is Entry restored) list.ScrollIntoView(restored);
+            if (restore != null && Selected is Entry restored)
+            {
+                if (!panes && position?.Top is double topY && restored.Thread == position.Key)
+                    HoldRow(restored, topY, restoreFocus: requested);
+                else list.ScrollIntoView(restored);
+            }
             // An open message stays open when its row leaves the list. A delivery state moves on by itself.
             if (shown is Entry before && Rows.FirstOrDefault(r => r.Key == before.Key) is Entry now)
             {

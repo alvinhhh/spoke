@@ -589,10 +589,10 @@ internal class Mailbox(
         // Mail that has left the list also leaves the selection.
         if (chosen.isNotEmpty()) selected = chosen.filterTo(mutableSetOf()) { it in visible }.ifEmpty { null }
     }
-    private fun restart(wait: Long = 0) {
+    private fun restart(wait: Long = 0, count: Int = PAGE) {
         if (otherNotice === backInInbox) otherNotice = null
         openedUnread = null
-        window = PAGE; loadedPage = null; selected = null; listProblem = null; reload(wait)
+        window = count; loadedPage = null; selected = null; listProblem = null; reload(wait)
     }
 
     fun refresh() { reload(); sync.refresh(filter) }
@@ -651,24 +651,36 @@ internal class Mailbox(
         }
     }
 
+    /** Folder links follow the permanent account. A notification or explicit choice supplies its own. */
+    fun chooseFolder(view: Folder) = choose(folderAccount, view)
+
     fun choose(account: String?, view: Folder = folder) {
+        forgetSearchOrigin()
         stopProvider()
         place = Place.Mail; selectAccount(account); folder = view; unreadOnly = false; searchInput = TextFieldValue(); searching = false; senderEdit = null
         updateDraftView()
         closeThread(); restart()
     }
     /** Shows one account or all of them, and keeps the view and the search. */
-    fun narrow(account: String?) {
+    fun narrow(account: String?, forSearch: Boolean = false) {
+        if (forSearch) {
+            if (!searching || account == filter || (account != null && this.account(account) == null)) return
+            keepSearchOrigin()
+        } else forgetSearchOrigin()
         stopProvider(clearDescription = account != filter)
         selectAccount(account); updateDraftView(); closeThread(); restart()
     }
     /** Switches the inbox between unread and all mail. The account and an open thread stay. */
     fun toggleUnread() {
         if (place != Place.Mail || folder != Folder.inbox || searching) return
+        forgetSearchOrigin()
         unreadOnly = !unreadOnly
         restart()
     }
-    fun show(next: Place) {
+    /** A folder link follows the permanent mailbox. A reply's Outbox link follows the open thread. */
+    fun showBox(next: Place) = show(next, folderAccount)
+    fun show(next: Place) = show(next, filter)
+    private fun show(next: Place, account: String?) {
         selected = null
         if (next == Place.Settings) {
             if (place != next) reconnectProblem = null
@@ -676,7 +688,7 @@ internal class Mailbox(
             clearCompose()
             if (place != next) beneath = place
             accounts.filterNot { it.sample }.forEach { work { sync.reread(it.id) } }
-        } else { closeSearch(); closeThread() }
+        } else { finishSearch(account); closeThread() }
         place = next
         updateDraftView(refresh = next == Place.Drafts || next == Place.Outbox)
     }
@@ -700,11 +712,66 @@ internal class Mailbox(
         }
     }
 
-    fun openSearch() { searching = true; selected = null }
+    private class SearchOrigin(val owner: Account?, val folder: Folder, val window: Int, var position: MailPosition?)
+    private var beforeSearch by mutableStateOf<SearchOrigin?>(null)
+    var returnPosition: MailPosition? = null; private set
+
+    // The same ID may now refer to a newly connected account.
+    private val searchOrigin get() = beforeSearch?.takeIf {
+        it.folder == folder && (it.owner == null || account(it.owner.id) === it.owner)
+    }
+    val folderAccount: String? get() {
+        val origin = searchOrigin
+        return if (origin != null) origin.owner?.id else filter?.takeIf { account(it) != null }
+    }
+
+    private fun forgetSearchOrigin() {
+        beforeSearch = null
+        returnPosition = null
+    }
+
+    private fun keepSearchOrigin() {
+        // A permanent switch during search replaces the original mailbox and starts at the top.
+        if (beforeSearch == null) beforeSearch = SearchOrigin(filter?.let(::account), folder, PAGE, MailPosition(null, 0, 0))
+    }
+
+    fun rememberSearchPosition(read: () -> MailPosition) {
+        val origin = beforeSearch ?: return
+        if (origin.position == null) origin.position = read()
+    }
+
+    fun takeReturnPosition() = returnPosition.also { returnPosition = null }
+
+    fun openSearch() {
+        if (!searching) {
+            beforeSearch = SearchOrigin(filter?.let(::account), folder, window, returnPosition)
+            returnPosition = null
+        }
+        searching = true
+        selected = null
+    }
     fun closeSearch() {
+        val target = folderAccount
+        if (target != filter) closeThread()
+        finishSearch(target, searchOrigin)
+    }
+
+    private fun finishSearch(target: String?, origin: SearchOrigin? = null) {
+        beforeSearch = null
+        returnPosition = origin?.position
+        val switched = target != filter
+        val count = origin?.window ?: PAGE
+        val searched = terms.isNotEmpty()
         searching = false
-        writing.search.clear()
-        if (query.isNotEmpty()) search("", 0)
+        selected = null
+        senderEdit = null
+        stopProvider()
+        searchInput = TextFieldValue()
+        if (switched) {
+            selectAccount(target)
+            updateDraftView()
+        } else if (searched) visit?.clearMatch()
+        if (switched || searched || count > window) restart(count = count)
     }
     // Losing focus can deliver a final selection or composition event for the old field.
     fun editSearch(previous: String, next: String) = editSearch(previous, TextFieldValue(next, TextRange(next.length)))
@@ -1095,6 +1162,7 @@ internal class Mailbox(
         }
     }
     fun run(search: SavedSearch) {
+        if (searching) keepSearchOrigin() else forgetSearchOrigin()
         stopProvider()
         if (filter != search.accounts.singleOrNull()) closeThread() else { visit?.clearMatch(); clearCompose() }
         senderEdit = null
@@ -1510,6 +1578,8 @@ internal class Mailbox(
     var outboxLoaded by mutableStateOf(false); private set
     val shownDrafts get() = drafts.filter { filter == null || it.accountId == filter }
     val shownOutbox get() = outbox.filter { filter == null || it.accountId == filter }
+    val draftCount get() = folderAccount?.let { id -> drafts.count { it.accountId == id } } ?: drafts.size
+    val outboxCount get() = folderAccount?.let { id -> outbox.count { it.accountId == id } } ?: outbox.size
     /** Messages in any mailbox that will not go out without a decision. */
     val stuck get() = outbox.count {
         it.state == "failed" || it.state == "uncertain" ||

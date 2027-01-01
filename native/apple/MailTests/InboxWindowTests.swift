@@ -5400,9 +5400,9 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
-    private func accountWindow(_ mail: Workspace, size: CGSize,
+    private func accountWindow(_ mail: Workspace, size: CGSize, forSearch: Bool = false,
                                report: @escaping @MainActor ([String: CGRect]) -> Void) -> NSWindow {
-        let controller = NSHostingController(rootView: DesktopAccountChooser().environment(mail)
+        let controller = NSHostingController(rootView: DesktopAccountChooser(forSearch: forSearch).environment(mail)
             .frame(width: size.width, height: size.height, alignment: .top)
             .background(MailColor.raised)
             .coordinateSpace(name: "contentWindow")
@@ -5424,6 +5424,192 @@ final class InboxWindowTests: XCTestCase {
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
             characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
         window.sendEvent(event)
+    }
+
+    func testSearchAccountPickerPreservesTheQueryAndWaitsForAnExplicitOnlineSearch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        var calls = [String]()
+        mail.readProviderPage = { account, _, request in
+            calls.append(account.id)
+            XCTAssertEqual(request.query, "800")
+            throw MailFailure(code: "offline")
+        }
+        mail.accounts.append(searchAccount("outlook", .graph))
+        mail.navigate(.all, account: "work", search: "800")
+        try await ready { !mail.fetching && !mail.rows.isEmpty }
+        mail.marked = [try XCTUnwrap(mail.selection)]
+        var controls = [String: CGRect]()
+        let chooser = accountWindow(mail, size: CGSize(width: 320, height: 400), forSearch: true) { controls = $0 }
+        defer { chooser.close() }
+        try await ready { controls["sidebar.account.0"]?.isEmpty == false }
+        let all = try XCTUnwrap(controls["sidebar.account.0"])
+        try chooser.clickContent(all.midX, all.midY)
+        try await ready { mail.accountId == nil && !mail.fetching }
+        XCTAssertEqual(mail.folder, .all)
+        XCTAssertEqual(mail.query, "800")
+        XCTAssertTrue(mail.marked.isEmpty)
+        XCTAssertTrue(mail.rows.contains { $0.accountId == "work" })
+        XCTAssertEqual(mail.onlineControls, [.search])
+        mail.reload()
+        try await ready { !mail.fetching }
+        XCTAssertEqual(mail.providerSearch, .idle)
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertEqual(mail.onlineControls, [.search])
+        mail.search("800 is:unread")
+        try await ready { !mail.fetching }
+        XCTAssertEqual(mail.providerSearch, .idle)
+        XCTAssertEqual(mail.onlineControls, [.search])
+        mail.search("800")
+        try await ready { !mail.fetching }
+        XCTAssertTrue(calls.isEmpty)
+        mail.remoteSearch()
+        XCTAssertEqual(mail.activeOnlineControl, .search)
+        try await ready { mail.providerSearch == .interrupted }
+        XCTAssertEqual(calls, ["outlook"])
+        XCTAssertEqual(mail.onlineControls, [.retry])
+        mail.chooseSearchAccount("work")
+        try await ready { !mail.fetching && !mail.rows.isEmpty }
+        XCTAssertEqual(mail.query, "800")
+        XCTAssertTrue(mail.onlineControls.isEmpty)
+        XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "work" })
+        mail.chooseAccount("personal")
+        XCTAssertTrue(mail.query.isEmpty)
+        await mail.engine?.shutdown()
+    }
+
+    func testTemporarySearchChangesResultsButKeepsTheFolderBadges() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let all: InboxCounts = try await engine.call(.init(op: "inboxCounts"))
+        let work: InboxCounts = try await engine.call(.init(op: "inboxCounts", accountId: "work"))
+        XCTAssertNotEqual(all, work)
+        mail.search("800")
+        mail.chooseSearchAccount("work")
+        try await ready { !mail.fetching && !mail.rows.isEmpty }
+        XCTAssertEqual(mail.accountId, "work")
+        XCTAssertNil(mail.sidebarAccountId)
+
+        var counts: InboxCounts?
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 84),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: CountProbe { counts = $0 }
+            .modifier(InboxCountSource()).environment(mail))
+        window.orderForLayout()
+        defer { window.close() }
+        try await ready { counts != nil }
+        XCTAssertEqual(counts, all)
+        mail.chooseAccount("work")
+        try await ready { !mail.fetching && counts == work }
+        XCTAssertEqual(mail.sidebarAccountId, "work")
+        XCTAssertTrue(mail.query.isEmpty)
+        XCTAssertFalse(mail.filteringSearch)
+        await engine.shutdown()
+    }
+
+    func testSearchMailboxControlInTheSplitHeaderReturnsToTheOriginalThreadOnEscape() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let suite = "Spoke.SearchPicker." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        settings.set(true, forKey: "readerBesideList")
+        settings.set(false, forKey: "showMailboxSidebar")
+        var controls = [String: CGRect]()
+        let (window, _) = inboxWindow(mail, settings: settings) { controls = $0 }
+        defer { window.close() }
+        let original = try XCTUnwrap(mail.rows.last { $0.accountId == "personal" })
+        mail.open(original.id)
+        try await ready { mail.selection == original.id && !mail.messages.isEmpty }
+        mail.searchFocus = true
+        try await ready { mail.editingSearch && controls["mail.search.account"]?.isEmpty == false }
+        XCTAssertTrue(mail.query.isEmpty)
+        mail.chooseSearchAccount("work")
+        mail.search("800")
+        try await ready { !mail.fetching && !mail.rows.isEmpty && !mail.messages.isEmpty }
+        let scope = try XCTUnwrap(controls["mail.search.account"])
+        XCTAssertTrue(try XCTUnwrap(window.contentView).bounds.contains(scope))
+        XCTAssertGreaterThanOrEqual(scope.width, 24)
+        XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "work" })
+        mail.escapeSearch()
+        try await ready { !mail.fetching && controls["mail.search.account"] == nil }
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.selection, original.id)
+        XCTAssertEqual(Set(mail.rows.map(\.accountId)), ["work", "personal"])
+        await mail.engine?.shutdown()
+    }
+
+    func testClearingAndRetypingDoesNotSearchAnotherMailbox() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.accounts.append(searchAccount("outlook", .graph))
+        mail.accounts.append(searchAccount("gmail", .gmail))
+        var calls = [String]()
+        mail.readProviderPage = { account, _, _ in
+            calls.append(account.id)
+            throw MailFailure(code: "offline")
+        }
+        mail.search("invoice")
+        mail.chooseSearchAccount("outlook")
+        mail.search("")
+        try await ready { !mail.fetching }
+        XCTAssertEqual(mail.accountId, "outlook")
+        XCTAssertTrue(mail.onlineControls.isEmpty)
+        mail.search("receipt")
+        try await ready { !mail.fetching }
+        XCTAssertEqual(mail.accountId, "outlook")
+        XCTAssertEqual(mail.onlineControls, [.search])
+        XCTAssertEqual(mail.providerSearch, .idle)
+        XCTAssertTrue(calls.isEmpty)
+        mail.escapeSearch()
+        try await ready { !mail.fetching }
+        XCTAssertNil(mail.accountId)
+        await mail.engine?.shutdown()
+    }
+
+    func testChangingFoldersAfterSearchingOneMailboxReturnsToTheOriginalScope() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let original = try XCTUnwrap(mail.rows.last { $0.accountId == "personal" })
+        mail.open(original.id)
+        try await ready { !mail.messages.isEmpty }
+        mail.search("800")
+        mail.chooseSearchAccount("work")
+        try await ready { !mail.fetching }
+        MailCommand.inbox.run(in: mail)
+        try await ready { !mail.fetching }
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.selection, original.id)
+        mail.search("Maya")
+        mail.chooseSearchAccount("work")
+        MailCommand.sent.run(in: mail)
+        try await ready { !mail.fetching }
+        XCTAssertEqual(mail.folder, .sent)
+        XCTAssertNil(mail.accountId)
+        XCTAssertTrue(mail.query.isEmpty)
+        await mail.engine?.shutdown()
+    }
+
+    func testCloseSearchCannotRestoreAReplacedMailbox() {
+        let mail = Workspace()
+        mail.accounts = [searchAccount("a", .gmail), searchAccount("b", .graph)]
+        mail.loading = false
+        mail.connected = true
+        mail.navigate(.inbox, account: "a", search: "quote")
+        mail.chooseSearchAccount("b")
+        XCTAssertEqual(mail.accountId, "b")
+        mail.accounts[0] = searchAccount("a", .graph)
+        mail.escapeSearch()
+        XCTAssertEqual(mail.accountId, "b")
+        XCTAssertTrue(mail.query.isEmpty)
     }
 
     func testDesktopAccountPickerKeepsBothAddressesAndChangesScope() async throws {

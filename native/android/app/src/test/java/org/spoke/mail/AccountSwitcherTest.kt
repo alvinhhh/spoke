@@ -1,11 +1,20 @@
 package org.spoke.mail
 
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -14,6 +23,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -22,8 +32,16 @@ class AccountSwitcherTest {
     @get:Rule val rule = createEmptyComposeRule()
     private val host get() = (RuntimeEnvironment.getApplication() as TestApp).host
     private val switcher get() = rule.onNodeWithContentDescription("Switch account")
+    private val scope get() = rule.onNodeWithContentDescription("Search accounts")
+    private val query get() = rule.onNode(hasSetTextAction())
     private val sheet = hasAnyAncestor(isDialog())
     private fun row(address: String) = rule.onNode(sheet and hasText(address) and hasClickAction())
+    private fun sidebar(title: String) = rule.onNode(hasText(title) and hasClickAction() and
+        hasAnyAncestor(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, "Mailboxes")))
+    private fun inboxCount(count: Int) {
+        host.fake.answers["inboxCounts"] = Json.encodeToJsonElement(InboxCounts(count, 0, 0, 0, 0, false))
+    }
+    private fun countAccounts() = host.fake.operations("inboxCounts").map { it["accountId"]?.jsonPrimitive?.content }
 
     private fun connect(work: String, personal: String) {
         host.settings = Settings(sample = false)
@@ -31,6 +49,498 @@ class AccountSwitcherTest {
         host.fake.accounts.replaceAll { it.copy(email = if (it.id == "work") work else personal) }
         host.ledger.microsoft.secrets["work"] = "test-work"
         host.microsoft.kept += "test-work"
+    }
+
+    @Test fun searchChecksOnlyOutlookAndOnlyChangesScopeWhenAnAccountIsChosen() {
+        val work = "alex@northwind.example"
+        val personal = "alex@harbor.example"
+        connect(work, personal)
+        host.fake.inboxCheckedAt["work"] = NOW - 3600
+        val pulls = mutableListOf<String>()
+        host.fake.sync = { id ->
+            pulls += id
+            SyncResult(false, 0)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("quote is:unread")
+            query.performTextInputSelection(TextRange(3))
+            scope.assert(hasStateDescription("All accounts")).assertHasClickAction()
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+                .performTouchInput { click() }
+            row("All accounts").assertIsSelected()
+            fun checked() = row(work).fetchSemanticsNode().config[SemanticsProperties.Text]
+                .single { it.text.startsWith("Inbox checked ") }.text
+            val previous = checked()
+            row(work).assertIsNotSelected()
+            row(personal).assertIsNotSelected()
+            pulls.clear()
+            val gate = CompletableDeferred<Unit>()
+            host.microsoft.beforeSilent = { gate.await() }
+            host.fake.sync = { id ->
+                pulls += id
+                host.fake.inboxCheckedAt[id] = NOW
+                SyncResult(false, 0)
+            }
+            val refresh = rule.onNodeWithContentDescription("Refresh Northwind")
+            refresh.assertIsEnabled().performTouchInput { click() }
+            rule.onNodeWithContentDescription("Refreshing Northwind").assertIsNotEnabled()
+            row("All accounts").assertIsSelected()
+            activity.onActivity { gate.complete(Unit) }
+            refresh.assertIsEnabled()
+            assertEquals(listOf("work"), pulls)
+            assertNotEquals(previous, checked())
+            row(work).assertIsNotSelected()
+            row(personal).performTouchInput { click() }
+            query.assertIsFocused().assertTextEquals("quote is:unread").assert(hasStateDescription("Harbor"))
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(3)))
+            scope.assert(hasStateDescription("Harbor")).performClick()
+            row(personal).assertIsSelected()
+            refresh.performClick()
+            row(personal).assertIsSelected()
+            rule.onNode(sheet and SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+                .performSemanticsAction(SemanticsActions.Dismiss)
+            query.assertIsFocused().assertTextEquals("quote is:unread").assert(hasStateDescription("Harbor"))
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(3)))
+            scope.performClick()
+            row("All accounts").performClick()
+            query.assertIsFocused().assert(hasStateDescription("All accounts")).performTextInput("X")
+            query.assertTextEquals("quoXte is:unread")
+            assertEquals(listOf("work", "work"), pulls)
+            assertNull(host.microsoft.asked)
+        }
+    }
+
+    @Test fun searchInOneConnectedAccountCanCheckWithoutSwitchingOrClearingTheQuery() {
+        connect("alex@northwind.example", "alex@harbor.example")
+        host.fake.accounts.removeAll { it.id != "work" }
+        host.fake.messages.removeAll { it.accountId != "work" }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                vm.choose("work", Folder.sent)
+            }
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("quote")
+            scope.assert(hasStateDescription("Northwind")).performClick()
+            row("All accounts").assertDoesNotExist()
+            rule.onNodeWithContentDescription("Refresh Northwind").assertIsEnabled().performClick()
+            row("alex@northwind.example").assertIsSelected().performClick()
+            query.assertIsFocused().assertTextEquals("quote")
+            rule.onNodeWithContentDescription("Close search").performClick()
+            rule.waitForIdle()
+            assertFalse(vm.searching)
+            assertEquals("work" to Folder.sent, vm.filter to vm.folder)
+        }
+    }
+
+    @Test fun switchingSearchAccountsNeedsAnotherTapToSearchOnline() {
+        val work = "alex@northwind.example"
+        val personal = "alex@harbor.example"
+        connect(work, personal)
+        val fake = host.fake
+        fake.incomplete = true
+        fake.answers["remoteSearch"] = Json.parseToJsonElement("""{"more":true,"changed":0,"incomplete":true}""")
+        fun online() = fake.operations("remoteSearch").map { it.getValue("accountId").jsonPrimitive.content }
+        val searchOnline = rule.onNode(hasText("Search mail not on this device") and hasClickAction())
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            switcher.performClick()
+            row(work).performClick()
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("invoice")
+            query.performTextInputSelection(TextRange(2))
+            ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            searchOnline.assertIsDisplayed().performClick()
+            rule.onNode(hasText("Find more online") and hasClickAction()).assertIsDisplayed()
+            assertEquals(listOf("work"), online())
+
+            scope.performClick()
+            row(personal).performClick()
+            ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            query.assertTextEquals("invoice").assert(hasStateDescription("Harbor"))
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(2)))
+            assertEquals("personal", fake.operations("list").last().getValue("accountId").jsonPrimitive.content)
+            assertEquals(listOf("work"), online())
+            searchOnline.assertIsDisplayed().performClick()
+            rule.waitForIdle()
+            assertEquals(listOf("work", "personal"), online())
+            activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.saveSearch("Harbor invoices") }
+            rule.onNodeWithContentDescription("Clear search").performClick()
+            scope.performClick()
+            row(work).performClick()
+            rule.onNode(hasText("Harbor invoices") and hasClickAction()).performClick()
+            query.assertTextEquals("invoice").assert(hasStateDescription("Harbor"))
+            searchOnline.assertIsDisplayed()
+            assertEquals(listOf("work", "personal"), online())
+            rule.onNodeWithContentDescription("Close search").performClick()
+            switcher.assert(hasStateDescription("Northwind"))
+            assertEquals(listOf("work", "personal"), online())
+        }
+    }
+
+    private fun checkSearchTargets() {
+        val controls = listOf(scope, query) + listOf("Close search", "Clear search", "Add a filter")
+            .map { rule.onNodeWithContentDescription(it) }
+        val bounds = controls.map { it.assertIsDisplayed().fetchSemanticsNode().touchBoundsInRoot }
+        val minimum = with(rule.density) { 48.dp.toPx() } - 1
+        bounds.forEachIndexed { index, area ->
+            assertTrue("Small search target at $area", area.width >= minimum && area.height >= minimum)
+            for (other in bounds.take(index)) assertFalse("Overlapping search targets $area and $other", area.overlaps(other))
+        }
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun searchAddressCanPanWithoutOpeningTheSheetOrMovingTheCaret() = checkAddress(1f)
+
+    @Config(qualifiers = "w320dp-h640dp-night-mdpi")
+    @Test fun searchAddressAndActionsStaySeparateAtLargeText() = checkAddress(2f)
+
+    private fun checkAddress(scale: Float) {
+        RuntimeEnvironment.setFontScale(scale)
+        val work = "alex.print.proofs@northwind.example"
+        connect(work, "alex.studio.orders@northwind.example")
+        ActivityScenario.launch(MainActivity::class.java).use {
+            switcher.performClick()
+            row(work).performScrollTo().performClick()
+            rule.onNodeWithContentDescription("Search").performClick()
+            val start = query.fetchSemanticsNode().boundsInRoot.left
+            query.performTextInput("proof is:unread")
+            assertEquals(start, query.fetchSemanticsNode().boundsInRoot.left, 1f)
+            query.performTextInputSelection(TextRange(3))
+            checkSearchTargets()
+            scope.assert(hasStateDescription(work))
+            val label = rule.onNode(hasText(work) and
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange), useUnmergedTree = true)
+            val scroll = label.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange]
+            assertEquals(0f, scroll.value())
+            label.performTouchInput { swipeLeft() }
+            rule.waitForIdle()
+            assertTrue(scroll.value() > 0)
+            row(work).assertDoesNotExist()
+            query.assertIsFocused().assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(3)))
+            label.performTouchInput { click() }
+            row(work).performScrollTo().assertIsSelected()
+            val refresh = rule.onNodeWithContentDescription("Refresh $work").performScrollTo().assertIsDisplayed()
+            val select = row(work).fetchSemanticsNode().touchBoundsInRoot
+            val check = refresh.fetchSemanticsNode().touchBoundsInRoot
+            assertTrue(select.right <= check.left)
+            row("All accounts").performScrollTo().performClick()
+            checkSearchTargets()
+            val all = rule.onNodeWithText("All accounts", useUnmergedTree = true).fetchSemanticsNode()
+            assertEquals(0f, all.config[SemanticsProperties.HorizontalScrollAxisRange].maxValue())
+            query.assertIsFocused().performTextInput("X")
+            query.assertTextEquals("proXof is:unread")
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
+    @Test fun searchAccountsOpenByKeyboardBesideTheWideSidebar() {
+        connect("alex@northwind.example", "alex@harbor.example")
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("quote")
+            rule.onNodeWithContentDescription("Mailboxes").assertIsDisplayed()
+            checkSearchTargets()
+            activity.onActivity { it.window.decorView.requestFocusFromTouch() }
+            scope.performSemanticsAction(SemanticsActions.RequestFocus) { assertTrue(it()) }
+            scope.performKeyInput { pressKey(Key.Enter) }
+            row("alex@northwind.example").performClick()
+            query.assertTextEquals("quote").assert(hasStateDescription("Northwind"))
+            rule.onNodeWithContentDescription("Mailboxes").assertIsDisplayed().performClick()
+            row("alex@harbor.example").performClick()
+            query.assertTextEquals("quote").assert(hasStateDescription("Harbor"))
+            rule.onNodeWithContentDescription("Close search").performClick()
+            switcher.assert(hasStateDescription("Harbor"))
+        }
+    }
+
+    @Test fun searchKeepsSignInSeparateFromNarrowingAndRefreshing() {
+        val work = "alex@northwind.example"
+        connect(work, "alex@harbor.example")
+        host.microsoft.beforeSilent = { if (host.microsoft.asked == null) throw MailError("unauthorized") }
+        host.microsoft.asking = { Grant("work", "test-work") }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            switcher.performClick()
+            row("alex@harbor.example").performClick()
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("quote")
+            query.performTextInputSelection(TextRange(2, 4))
+            scope.performClick()
+            row(work).assertIsNotSelected().assert(hasText("Sign-in expired"))
+            rule.onNodeWithContentDescription("Refresh Northwind").assertDoesNotExist()
+            assertNull(host.microsoft.asked)
+            rule.onNodeWithContentDescription("Sign in again to Northwind").performClick()
+            rule.waitForIdle()
+            assertEquals(work, host.microsoft.asked)
+            query.assertIsFocused().assertTextEquals("quote").assert(hasStateDescription("Harbor"))
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(2, 4)))
+        }
+    }
+
+    @Test fun searchHonorsAReadPauseWithoutDisablingTheOtherMailbox() {
+        connect("alex@northwind.example", "alex@harbor.example")
+        host.fake.sync = { id -> SyncResult(false, 0, resumeAt = if (id == "work") NOW + 120 else null) }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNodeWithContentDescription("Search").performClick()
+            scope.performClick()
+            rule.onNodeWithContentDescription("Refresh Northwind").assertIsNotEnabled()
+            rule.onNodeWithContentDescription("Refresh Harbor").assertIsEnabled()
+            row("alex@northwind.example").performClick()
+            query.assertIsFocused().assert(hasStateDescription("Northwind"))
+        }
+    }
+
+    @Test fun searchInSampleMailCanNarrowWithoutOfferingRefresh() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("quote")
+            scope.performClick()
+            rule.onAllNodes(sheet and hasContentDescription("Refresh", substring = true)).assertCountEquals(0)
+            row("alex@northwind.example").performClick()
+            query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+            assertTrue(host.fake.operations("sync").isEmpty())
+        }
+    }
+
+    @Config(qualifiers = "w1400dp-h860dp-land-mdpi")
+    @Test fun sidebarBadgeChangesOnlyWhenTheTemporarySearchAccountIsChosenPermanently() {
+        inboxCount(9)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            sidebar("Inbox").assert(hasStateDescription("9 unread conversations"))
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("quote")
+            inboxCount(2)
+            scope.performClick()
+            row("alex@northwind.example").performClick()
+            query.assert(hasStateDescription("Work"))
+            sidebar("Inbox").assert(hasStateDescription("9 unread conversations"))
+            rule.onNodeWithContentDescription("Mailboxes").performClick()
+            row("Inbox").assert(hasStateDescription("9 unread conversations"))
+            row("alex@northwind.example").performClick()
+            query.assert(hasStateDescription("Work"))
+            sidebar("Inbox").assert(hasStateDescription("2 unread conversations"))
+            assertEquals(listOf(null, "work"), countAccounts())
+            sidebar("Inbox").performClick()
+            switcher.assert(hasStateDescription("Work"))
+        }
+    }
+
+    @Config(qualifiers = "w1400dp-h860dp-land-mdpi")
+    @Test fun sidebarInboxLeavesTemporarySearchScopeAndShowsBothAccounts() =
+        checkFolderFromSearch(Folder.inbox)
+
+    @Config(qualifiers = "w1400dp-h860dp-land-mdpi")
+    @Test fun sidebarDoneLeavesTemporarySearchScopeAndKeepsTheChosenFolder() =
+        checkFolderFromSearch(Folder.archive)
+
+    @Config(qualifiers = "w1400dp-h860dp-land-mdpi")
+    @Test fun mailboxesSheetSentLeavesTemporarySearchScopeAndKeepsTheChosenFolder() =
+        checkFolderFromSearch(Folder.sent, fromSheet = true)
+
+    private fun checkFolderFromSearch(folder: Folder, fromSheet: Boolean = false) {
+        inboxCount(9)
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("quote")
+            scope.performClick()
+            row("alex@northwind.example").performClick()
+            query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+            sidebar("Inbox").assert(hasStateDescription("9 unread conversations"))
+            assertEquals(listOf(null), countAccounts())
+            if (fromSheet) {
+                rule.onNodeWithContentDescription("Mailboxes").performClick()
+                row("All accounts").assertIsSelected()
+                row("alex@northwind.example").assertIsNotSelected()
+                row(folder.title).performScrollTo().performClick()
+            } else sidebar(folder.title).performClick()
+            rule.waitForIdle()
+            activity.onActivity {
+                val vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                assertFalse(vm.searching)
+                assertEquals(folder, vm.folder)
+                assertNull(vm.filter)
+                if (folder == Folder.inbox) assertEquals(setOf("work", "personal"), vm.page!!.rows.map { it.accountId }.toSet())
+            }
+            switcher.assert(hasStateDescription("All accounts"))
+        }
+    }
+
+    @Config(qualifiers = "w1400dp-h860dp-land-mdpi")
+    @Test fun sidebarDraftsShowsBothAccountsDuringTemporaryWorkSearch() =
+        checkBoxFromSearch(Place.Drafts)
+
+    @Config(qualifiers = "w1400dp-h860dp-land-mdpi")
+    @Test fun mailboxesSheetOutboxShowsBothAccountsDuringTemporaryWorkSearch() =
+        checkBoxFromSearch(Place.Outbox)
+
+    @Test fun queuedReplyFromASearchResultOpensOnlyItsOwnOutbox() =
+        checkBoxFromSearch(Place.Outbox, fromThread = true)
+
+    private fun checkBoxFromSearch(destination: Place, fromThread: Boolean = false) {
+        val fake = host.fake.install()
+        for (account in fake.accounts) {
+            val id = account.id
+            fake.drafts["draft-$id"] = Draft("draft-$id", id, subject = "Draft $id", revision = 1)
+            fake.outbox[id] = Outbox(id, id, "Scheduled $id", NOW + 7200, "queued", "send-$id",
+                if (id == "work") "quote" else null)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("quote")
+            scope.performClick()
+            row("alex@northwind.example").performClick()
+            query.assert(hasStateDescription("Work"))
+            if (fromThread) {
+                rule.onNode(hasText("Revised quote", substring = true) and hasClickAction()).performClick()
+                rule.onNode(hasText("Reply in Outbox") and hasClickAction()).performClick()
+            } else {
+                sidebar("Drafts").assert(hasText("2"))
+                sidebar("Outbox").assert(hasText("2"))
+                if (destination == Place.Drafts) sidebar("Drafts").performClick()
+                else {
+                    rule.onNodeWithContentDescription("Mailboxes").performClick()
+                    row("Drafts").assert(hasText("2"))
+                    row("Outbox").assert(hasText("2")).performClick()
+                }
+            }
+            rule.waitForIdle()
+            val expected = if (fromThread) "work" else null
+            lateinit var vm: Mailbox
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                assertEquals(destination, vm.place)
+                assertFalse(vm.searching)
+                assertEquals(expected, vm.filter)
+                val accounts = if (destination == Place.Drafts) vm.shownDrafts.map { draft -> draft.accountId }
+                    else vm.shownOutbox.map { item -> item.accountId }
+                assertEquals(if (fromThread) setOf("work") else setOf("work", "personal"), accounts.toSet())
+                it.onBackPressedDispatcher.onBackPressed()
+            }
+            rule.waitForIdle()
+            assertEquals(Place.Mail, vm.place)
+            assertEquals(expected to Folder.inbox, vm.filter to vm.folder)
+            assertNull(vm.returnPosition)
+        }
+    }
+
+    @Test fun closeSearchRestoresTheScrolledUnifiedInboxAfterClearingTheQuery() =
+        checkSearchReturn(SearchCase.Clear, unified = true)
+
+    @Test fun backFromSearchRestoresTheScrolledAccountAndFolder() =
+        checkSearchReturn(SearchCase.Switch, unified = false)
+
+    @Test fun closeSearchRestoresTheScrolledInboxWithoutChangingAccounts() =
+        checkSearchReturn(SearchCase.Unchanged, unified = true)
+
+    @Test fun closeSearchRestoresTheSameRowAfterMailArrivesAndTheActivityIsRecreated() =
+        checkSearchReturn(SearchCase.Arrival, unified = true)
+
+    @Test fun retryAfterClosingSearchRestoresTheScrolledAccountAndFolder() =
+        checkSearchReturn(SearchCase.Retry, unified = false)
+
+    @Test fun backFromAnOpenedSearchResultKeepsTheTemporaryScopeUntilTheNextBack() =
+        checkSearchReturn(SearchCase.Reader, unified = false)
+
+    @Test fun backFromASavedSearchRestoresTheScrolledAccountAndFolder() =
+        checkSearchReturn(SearchCase.Saved, unified = false)
+
+    private enum class SearchCase { Unchanged, Switch, Clear, Arrival, Retry, Reader, Saved }
+
+    private fun checkSearchReturn(action: SearchCase, unified: Boolean) {
+        val account = if (unified) null else "personal"
+        val folder = if (unified) Folder.inbox else Folder.sent
+        val fake = host.fake.install()
+        val original = fake.messages.first { it.accountId == "personal" && it.folder == "inbox" }
+        val work = fake.messages.first { it.accountId == "work" && it.folder == "inbox" && it.threadId == "quote" }
+        fake.messages.clear()
+        fake.messages += work
+        fake.messages += (1..120).map { index ->
+            original.copy(id = "m$index", threadId = "t$index", subject = "Order $index",
+                at = NOW - index, folder = folder.name)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                if (action == SearchCase.Saved) {
+                    vm.choose("work")
+                    vm.search("quote", 0)
+                    vm.saveSearch("Work quotes")
+                }
+                vm.choose(account, folder)
+            }
+            rule.waitForIdle()
+            activity.onActivity { vm.more() }
+            rule.waitForIdle()
+            val list = rule.onNode(hasScrollToIndexAction())
+            list.performScrollToIndex(64)
+            list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 31f) }
+            rule.waitForIdle()
+            val subject = vm.page!!.rows[63].subject
+            val anchor = rule.onNode(hasText(subject) and hasClickAction())
+            val top = anchor.assertIsDisplayed().getUnclippedBoundsInRoot().top
+            assertTrue(top < list.getBoundsInRoot().top)
+
+            rule.onNodeWithContentDescription("Search").performClick()
+            query.performTextInput("quote")
+            if (action != SearchCase.Unchanged) {
+                scope.performClick()
+                row("alex@northwind.example").performClick()
+                query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+            }
+            if (action == SearchCase.Clear) {
+                rule.onNodeWithContentDescription("Clear search").performClick()
+                query.assertIsFocused().assert(hasStateDescription("Work"))
+                assertTrue(vm.searching)
+                assertTrue(vm.query.isEmpty())
+                assertEquals("work", vm.filter)
+            }
+            if (action == SearchCase.Saved) {
+                rule.onNodeWithContentDescription("Clear search").performClick()
+                scope.performClick()
+                row("All accounts").performClick()
+                rule.onNode(hasText("Work quotes") and hasClickAction()).performClick()
+                query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+                assertEquals(setOf("work"), vm.searches.single().accounts)
+            }
+            if (action == SearchCase.Arrival) {
+                fake.messages += original.copy(id = "new", threadId = "new", subject = "Arrival", at = NOW + 1)
+                activity.recreate()
+                query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+            }
+            if (action == SearchCase.Reader) {
+                query.performTextInputSelection(TextRange(3))
+                ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+                rule.onNode(hasText(work.subject, substring = true) and hasClickAction()).performClick()
+                rule.waitForIdle()
+                assertEquals(ThreadKey("work", "quote"), vm.opened)
+                activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+                query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+                    .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(3)))
+                assertNull(vm.opened)
+                assertTrue(vm.searching)
+            }
+            if (action == SearchCase.Retry) fake.failures["list"] = "storage"
+            if (unified) rule.onNodeWithContentDescription("Close search").performClick()
+            else activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            rule.waitForIdle()
+            assertFalse(vm.searching)
+            assertEquals(account to folder, vm.filter to vm.folder)
+            assertNull(vm.selected)
+            if (action == SearchCase.Retry) {
+                assertEquals("storage", vm.listProblem)
+                assertNull(vm.page)
+                fake.failures.remove("list")
+                rule.onNode(hasText("Try again") and hasClickAction()).performClick()
+                rule.waitForIdle()
+            }
+            assertEquals(top, anchor.assertIsDisplayed().getUnclippedBoundsInRoot().top)
+            assertNull(vm.returnPosition)
+        }
     }
 
     @Test fun theActiveProviderFollowsTheMailboxAndClearsForAllAccounts() {

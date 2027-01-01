@@ -630,7 +630,7 @@ struct SavedSearches: View {
                 ForEach(model.savedSearches.keys.sorted(), id: \.self) { key in
                     HStack {
                         Button(key) {
-                            model.navigate(.all, account: model.accountId, search: model.savedSearches[key] ?? "")
+                            if let filter = model.savedSearches[key] { model.openSavedSearch(filter) }
                             model.sheet = nil
                         }
                         Spacer()

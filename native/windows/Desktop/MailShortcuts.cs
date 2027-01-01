@@ -192,6 +192,29 @@ internal sealed record LoadedSelection(int Loaded, ThreadKey[] Keys)
         loaded == Loaded && rows.Take(Keys.Length).SequenceEqual(Keys);
 }
 
+// Keep just the identity, sort order and screen position of a single conversation.
+// A mailbox switch can keep a matching result, but never a row from another account.
+internal sealed record SearchPosition(ThreadKey Key, long At, bool Related, double? Top)
+{
+    internal static SearchPosition? Capture(Row row, string? account, double? top) =>
+        account == null || row.AccountId == account ? new(row.Key, row.At, row.Related, top) : null;
+
+    internal ThreadKey[]? Restore(IEnumerable<ThreadKey?> visible, bool current) =>
+        current && visible.Contains(Key) ? [Key] : null;
+}
+
+// A resize or a refresh can replace the in-flight page after the list has
+// already been cleared. Only carry the position through that same visit.
+internal sealed class SearchReturn(SearchPosition position, SearchSession results, long navigation, long scroll)
+{
+    private readonly long generation = results.Generation, selection = results.SelectionVersion;
+
+    internal SearchPosition? Pending(long input, long list, string? account) =>
+        results.Generation == generation && results.SelectionVersion == selection &&
+        input == navigation && list == scroll && (account == null || account == position.Key.AccountId)
+            ? position : null;
+}
+
 // New messages can move selected threads off the loaded page. Retain only
 // their keys and ordering values while the replacement list is fetched.
 internal sealed class SelectionWindow
@@ -199,6 +222,11 @@ internal sealed class SelectionWindow
     private readonly bool followUps;
     private readonly Dictionary<ThreadKey, (long At, bool Related)> pending = [];
     private readonly HashSet<ThreadKey> boundaries = [];
+
+    internal SelectionWindow(SearchPosition position)
+    {
+        pending[position.Key] = (position.At, position.Related);
+    }
 
     public SelectionWindow(IEnumerable<Row> selected, bool followUps)
     {

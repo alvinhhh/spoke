@@ -411,6 +411,21 @@ internal static class ContractTests
         await using var replacement = new Mail(new Script());
         var search = new SearchSession();
         Account[] accounts = [Work, Home];
+        That(SearchSession.Hint(accounts, null) == "Search all accounts" &&
+            SearchSession.Hint(accounts, Work.Id) == "Search sam@work.example" &&
+            SearchSession.Hint(accounts, Home.Id) == "Search sam@home.example",
+            "The field identifies the selected mailbox even when display names match");
+        Account[] shared = [Work, Home with { Email = Work.Email, Name = "Studio" }];
+        That(SearchSession.Hint(shared, Home.Id) == "Search sam@work.example (Studio)",
+            "A name distinguishes two accounts with the same address");
+        shared[1] = shared[1] with { Name = Work.Email };
+        That(SearchSession.Hint(shared, Work.Id) == "Search sam@work.example (Outlook)" &&
+            SearchSession.Hint(shared, Home.Id) == "Search sam@work.example (Gmail)",
+            "The hint uses the provider from the mailbox menu when names are ambiguous");
+        shared[1] = shared[1] with { Provider = Work.Provider };
+        That(SearchSession.Hint(shared, Work.Id) == "Search sam@work.example (1)" &&
+            SearchSession.Hint(shared, Home.Id) == "Search sam@work.example (2)",
+            "An email-only name does not repeat the address or make the mailboxes indistinguishable");
         That(search.Select(store, accounts, Work.Id, "quote"), "First page");
         var saved = search.Saved.Start();
         var server = search.Provider.Start();
@@ -476,6 +491,8 @@ internal static class ContractTests
         search.Select(store, accounts, Home.Id, "quote");
         That(local.IsCancellationRequested && submitted.IsCancellationRequested && saved.IsCancellationRequested,
             "A mailbox switch during the local lookup cancels Enter and the old suggestions");
+        That(search.Matches(store, accounts, Home.Id, "quote") && search.Provider.IsIdle,
+            "Switching mailboxes keeps the query local until another submission");
         search.Pages.Finish(local);
         search.Provider.Finish(submitted);
         search.Saved.Finish(saved);
@@ -487,6 +504,13 @@ internal static class ContractTests
         search.Select(store, accounts, null, "quote");
         That(!search.Matches(store, [Work], null, "quote") && !search.Matches(replacement, accounts, null, "quote"),
             "All mailboxes, a single mailbox and a replacement store can all have null account IDs");
+        var unified = search.Provider.Start();
+        Account[] remaining = [Work];
+        search.Select(store, remaining, null, "quote");
+        That(SearchSession.Hint(remaining, null) == "Search sam@work.example" &&
+            search.Matches(store, remaining, null, "quote") && unified.IsCancellationRequested && search.Provider.IsIdle,
+            "Removing a mailbox names the remaining account and keeps the same query local");
+        search.Provider.Finish(unified);
     }
 
     private static async Task ErrorMessages()

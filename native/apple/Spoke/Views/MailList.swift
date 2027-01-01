@@ -213,8 +213,17 @@ struct MailList: View {
             }
         }
         .onChange(of: searchOpen, initial: true) { model.editingSearch = searchOpen }
-        .onChange(of: model.accountId) { search = false; searchOpen = false }
-        .onChange(of: model.folder) { search = false; searchOpen = false }
+        .onChange(of: model.accountId) {
+            if model.filteringSearch {
+                searchOpen = true
+            } else {
+                search = false
+                searchOpen = false
+            }
+        }
+        .onChange(of: model.folder) {
+            if !model.filteringSearch { search = false; searchOpen = false }
+        }
         .onChange(of: model.searchFocus, initial: true) {
             if model.searchFocus {
                 searchOpen = true

@@ -75,17 +75,17 @@ internal fun mailLayout(width: Dp): MailLayout {
                 SidebarLink(title, icon, rail, vm.place == Place.Mail && vm.folder == folder && !vm.searching,
                     unread = counts?.forFolder(folder),
                     partialInbox = rail && folder == Folder.inbox && counts?.incomplete == true) {
-                    vm.choose(vm.filter, folder)
+                    vm.chooseFolder(folder)
                 }
             }
             FolderLink(Folder.inbox, Icons.Outlined.Email)
             FolderLink(Folder.starred, Icons.Outlined.Star)
             FolderLink(Folder.snoozed, Symbols.Snooze)
-            SidebarLink("Drafts", Icons.Outlined.Edit, rail, vm.place == Place.Drafts, vm.shownDrafts.size) {
-                vm.show(Place.Drafts)
+            SidebarLink("Drafts", Icons.Outlined.Edit, rail, vm.place == Place.Drafts, vm.draftCount) {
+                vm.showBox(Place.Drafts)
             }
-            SidebarLink("Outbox", OutboxIcon, rail, vm.place == Place.Outbox, vm.shownOutbox.size) {
-                vm.show(Place.Outbox)
+            SidebarLink("Outbox", OutboxIcon, rail, vm.place == Place.Outbox, vm.outboxCount) {
+                vm.showBox(Place.Outbox)
             }
             FolderLink(Folder.sent, Icons.AutoMirrored.Outlined.Send)
             FolderLink(Folder.archive, if (rail) Symbols.Archive else Icons.Outlined.CheckCircle)

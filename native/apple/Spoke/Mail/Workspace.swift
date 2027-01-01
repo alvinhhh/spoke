@@ -128,6 +128,7 @@ final class Workspace {
     var accounts: [MailAccount] = [] {
         didSet {
             syncRecovery.keep(accounts)
+            if let account = searchOrigin?.account, !isCurrent(account) { forgetSearchOrigin() }
             if let id = syncSettingsAccount, !accounts.contains(where: { $0.id == id }) {
                 syncSettingsAccount = nil
             }
@@ -457,9 +458,10 @@ final class Workspace {
         var incomplete = false
     }
     private var onlinePages = [MailAccount: OnlinePage]()
-    @ObservationIgnored private var pendingProviderSearch = false
+    private enum OnlineStart { case none, afterLocalResults, onRequest }
+    private var onlineStart = OnlineStart.none
     @ObservationIgnored var readProviderPage: ProviderPage?
-    enum SearchControl: Hashable { case more, retry }
+    enum SearchControl: Hashable { case search, more, retry }
     private struct OnlineRequest {
         let controls: [SearchControl]
         let active: SearchControl?
@@ -469,6 +471,7 @@ final class Workspace {
     var onlineControls: [SearchControl] {
         // Preserve the same controls through all per-account state changes.
         if let onlineRequest { return onlineRequest.controls }
+        if onlineStart == .onRequest && !query.isEmpty && !onlineAccounts.isEmpty { return [.search] }
         var result = [SearchControl]()
         if hasMoreOnline { result.append(.more) }
         if providerSearch == .interrupted { result.append(.retry) }
@@ -757,9 +760,13 @@ final class Workspace {
     var searchEscapeTitle: String { queryBeforeSuggestion == nil ? "Close search" : "Back to previous search" }
 
     func escapeSearch() {
-        let original = queryBeforeSuggestion
-        search(original ?? "")
-        searchFocus = original != nil
+        if let original = queryBeforeSuggestion {
+            search(original)
+            searchFocus = true
+        } else {
+            closeSearch()
+            searchFocus = false
+        }
     }
 
     /// Leave one layer at a time. In split view the reader is always visible.
@@ -772,7 +779,7 @@ final class Workspace {
             clearMarks()
         } else if readerPresented && !showsSplitReader {
             readerPresented = false
-        } else if !query.isEmpty {
+        } else if !query.isEmpty || filteringSearch {
             escapeSearch()
         } else if folder == .unreadInbox {
             navigate(.inbox, account: accountId)
@@ -954,6 +961,25 @@ final class Workspace {
             closeFollowUpTime()
         }
     }
+    // No origin means a normal mailbox switch. A nil account inside an origin
+    // represents the combined inbox, including its original scroll position.
+    private struct SearchOrigin {
+        let account: MailAccount?
+        let folder: MailView
+        let dueOnly: Bool
+    }
+    private var searchOrigin: SearchOrigin?
+    var filteringSearch: Bool { searchOrigin != nil }
+
+    // Folder buttons and their badges belong to the account outside search.
+    // A nil account in the saved location means All accounts.
+    var folderAccountId: String? {
+        if let origin = searchOrigin { return origin.account?.id }
+        return accountId
+    }
+
+    var folderDraftCount: Int { folderAccountId == accountId ? drafts.count : 0 }
+    var folderOutbox: [MailQueue] { folderAccountId == accountId ? outbox : [] }
     @ObservationIgnored private var previousSearchFocus: MailRow?
     @ObservationIgnored private var previousPageSize = 0
     #if os(iOS)
@@ -1275,12 +1301,12 @@ final class Workspace {
     }
 
     var inDrafts: Bool { sheet == .drafts || activeDraftOrigin != nil }
-    var sidebarAccountId: String? { activeDraftOrigin?.account ?? (sheet == .drafts ? listAccount : accountId) }
+    var sidebarAccountId: String? { activeDraftOrigin?.account ?? (sheet == .drafts ? listAccount : folderAccountId) }
 
     var canChooseAccount: Bool { canChangeAccount && browsingMailboxes }
 
     func chooseAccount(_ id: String?) {
-        guard canChooseAccount, id != sidebarAccountId,
+        guard canChooseAccount, id != sidebarAccountId || filteringSearch,
               id == nil || accounts.contains(where: { $0.id == id }) else { return }
         if sheet == .drafts {
             replyListAccount = nil
@@ -1372,6 +1398,72 @@ final class Workspace {
 
     private(set) var dueOnly = false
 
+    var canChooseSearchAccount: Bool {
+        canChangeAccount && sheet == nil && (editingSearch || filteringSearch || !query.isEmpty)
+    }
+
+    // The picker inside search keeps the words but starts with local mail.
+    // Switching mailboxes must never forward the old query to another provider.
+    func chooseSearchAccount(_ id: String?) {
+        guard canChooseSearchAccount, id != accountId,
+              id == nil || accounts.contains(where: { $0.id == id }) else { return }
+        if !filteringSearch {
+            if query.isEmpty { rememberSearchPosition() }
+            searchOrigin = SearchOrigin(account: selectedAccount, folder: folder, dueOnly: dueOnly)
+        }
+        replaceSearch(query, account: id)
+    }
+
+    private func forgetSearchOrigin() {
+        searchOrigin = nil
+        previousSearchFocus = nil
+        previousPageSize = 0
+        #if os(iOS)
+        previousReading = nil
+        #endif
+    }
+
+    private func selectMailbox(_ id: String?) {
+        guard accountId != id else { return }
+        clearNotice()
+        drafts = []
+        moreDrafts = false
+        outbox = []
+        delivery = [:]
+        savedSearches = [:]
+        accountId = id
+    }
+
+    // The folder bar and its keyboard shortcuts leave the search, without
+    // turning a temporary search filter into a permanent account switch.
+    func openFolder(_ view: MailView) {
+        if let origin = searchOrigin {
+            if view == origin.folder && !origin.dueOnly { closeSearch() }
+            else { navigate(view, account: origin.account?.id) }
+        } else if view == folder && !dueOnly && !query.isEmpty {
+            closeSearch()
+        } else {
+            navigate(view, account: accountId)
+        }
+    }
+
+    func openMailboxSheet(_ destination: Screen) {
+        if filteringSearch { closeSearch() }
+        sheet = destination
+    }
+
+    func openSavedSearch(_ filter: String) {
+        guard !filter.isEmpty else { return }
+        if filteringSearch {
+            folder = .all
+            dueOnly = false
+            resetOnlineSearch()
+            replaceSearch(filter, account: accountId)
+        } else {
+            navigate(.all, account: accountId, search: filter)
+        }
+    }
+
     func navigate(_ view: MailView, account: String?, search: String = "", dueOnly: Bool = false,
                   reveal: MailWindow.Anchor? = nil) {
         self.dueOnly = dueOnly
@@ -1379,25 +1471,15 @@ final class Workspace {
         pendingEnd = nil
         departing.removeAll()
         if replyListAccount != nil { sheet = nil; replyListAccount = nil }
-        if accountId != account {
-            clearNotice()
-            drafts = []
-            moreDrafts = false
-            outbox = []
-            delivery = [:]
-            savedSearches = [:]
-        }
         preparationTask?.cancel()
         preparedReplies.removeAll()
-        previousSearchFocus = nil
-        previousPageSize = 0
+        forgetSearchOrigin()
         #if os(iOS)
         firstVisible = nil
-        previousReading = nil
         restoreScroll = nil
         #endif
         folder = view
-        accountId = account
+        selectMailbox(account)
         query = search
         resetOnlineSearch()
         selecting = false
@@ -1501,20 +1583,36 @@ final class Workspace {
         }
     }
 
+    private func rememberSearchPosition() {
+        previousPageSize = rows.count
+        #if os(iOS)
+        previousReading = showsSplitReader ? selectedRow : nil
+        previousSearchFocus = firstVisible.flatMap { key in rows.first { $0.id == key } }
+        #else
+        previousSearchFocus = selectedRow
+        #endif
+    }
+
     func search(_ input: String) {
         guard query != input else { return }
+        if query.isEmpty && !filteringSearch { rememberSearchPosition() }
+        replaceSearch(input, account: accountId)
+    }
+
+    // Deleting the last character may just mean the user is retyping.
+    // Only closing search should restore the original mailbox.
+    func closeSearch() {
+        guard let origin = searchOrigin else { search(""); return }
+        searchOrigin = nil
+        folder = origin.folder
+        dueOnly = origin.dueOnly
+        replaceSearch("", account: origin.account?.id)
+    }
+
+    private func replaceSearch(_ input: String, account: String?) {
         scopeGeneration &+= 1
         pendingEnd = nil
         if !departing.isEmpty { departing.removeAll() }
-        if query.isEmpty {
-            previousPageSize = rows.count
-            #if os(iOS)
-            previousReading = showsSplitReader ? selectedRow : nil
-            previousSearchFocus = firstVisible.flatMap { key in rows.first { $0.id == key } }
-            #else
-            previousSearchFocus = selectedRow
-            #endif
-        }
         #if os(iOS)
         firstVisible = nil
         restoreScroll = nil
@@ -1522,14 +1620,20 @@ final class Workspace {
         readerPresented = false
         mobileThread = false
         preparationTask?.cancel()
+        if accountId != account {
+            preparedReplies.removeAll()
+            selectMailbox(account)
+            Task { try? await loadSideLists() }
+        }
         query = input
+        if filteringSearch && !input.isEmpty { onlineStart = .onRequest }
         summary = nil
         threadTask?.cancel()
         if selecting || !marked.isEmpty { clearMarks() }
         selection = nil
         if !messages.isEmpty { messages = [] }
         if !rows.isEmpty { rows = [] }
-        let anchor = input.isEmpty ? previousSearchFocus?.id : nil
+        let anchor = input.isEmpty && !filteringSearch ? previousSearchFocus?.id : nil
         reload(searchChange: true, focus: anchor)
     }
 
@@ -1556,7 +1660,7 @@ final class Workspace {
         guard let engine, !accounts.isEmpty else { rows = []; fetching = false; return }
         let expected = sequence
         let focusVersion = selectionVersion
-        let returning = query.isEmpty && previousPageSize > 0 && adding == nil
+        let returning = query.isEmpty && !filteringSearch && previousPageSize > 0 && adding == nil
         var retain = selectedRow ?? (returning ? previousSearchFocus : nil)
         // Online hits can sort ahead of the entire visible window, including
         // marked rows and the scroll anchor. Keep its oldest hit in range.
@@ -1575,7 +1679,9 @@ final class Workspace {
         let deadline: ContinuousClock.Instant? = searchChange && !query.isEmpty ? .now.advanced(by: .milliseconds(15)) : nil
         // A refresh can replace the debounced read. Keep the provider request
         // with the query until the first usable local result arrives.
-        if searchChange { pendingProviderSearch = !query.isEmpty && !isSample }
+        if searchChange && onlineStart != .onRequest {
+            onlineStart = !query.isEmpty && !isSample ? .afterLocalResults : .none
+        }
         if !fetching { fetching = true }
         let finish: @MainActor @Sendable (Result<MailPage, Error>) -> Void = { [weak self] response in
             guard let self else { return }
@@ -1677,8 +1783,8 @@ final class Workspace {
                     if !candidates.isEmpty { open(candidates[min(preferred ?? 0, candidates.count - 1)].id) }
                 }
                 #endif
-                if pendingProviderSearch {
-                    pendingProviderSearch = false
+                if onlineStart == .afterLocalResults {
+                    onlineStart = .none
                     if onlinePages.isEmpty { remoteSearch() }
                 }
                 prepareReplies()
@@ -3443,7 +3549,7 @@ extension Workspace {
         #if os(macOS)
         queryBeforeSuggestion = nil
         #endif
-        pendingProviderSearch = false
+        onlineStart = .none
         canTryRelated = false
         shorterQuery = nil
         remoteTask?.cancel()
@@ -3487,7 +3593,8 @@ extension Workspace {
         guard !targets.isEmpty, let engine, !removingAccount, !changingAddress else { return }
         let filter = query
         let scope = scopeGeneration
-        onlineRequest = OnlineRequest(controls: controls, active: controls.isEmpty ? nil : more ? .more : .retry)
+        onlineStart = .none
+        onlineRequest = OnlineRequest(controls: controls, active: more ? .more : controls.first { $0 != .more })
         remoteTask = Task {
             if !more {
                 do { try await Task.sleep(for: .milliseconds(300)) } catch { return }

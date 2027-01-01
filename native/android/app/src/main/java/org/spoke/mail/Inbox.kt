@@ -65,6 +65,8 @@ internal fun Clock.inboxSections(rows: List<Row>, now: Long) = rows.groupBy { ro
     if (row.related) "Related · $date" else date
 }
 
+internal class MailPosition(val key: Any?, val index: Int, val offset: Int)
+
 /** Keep the reader's place across arrivals, opening a thread and Undo. */
 internal class HeldPlace(private val list: LazyListState) {
     private data class Spot(val key: Any, val offset: Int)
@@ -90,6 +92,15 @@ internal class HeldPlace(private val list: LazyListState) {
 
     private fun spot() = list.layoutInfo.visibleItemsInfo.find { it.index == list.firstVisibleItemIndex }
         ?.let { Spot(it.key, list.firstVisibleItemScrollOffset) }
+
+    fun position() = MailPosition(spot()?.key, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset)
+
+    fun restore(position: MailPosition, items: List<Any>, lead: Int) {
+        // New mail and sync notices can move the original row while searching.
+        val index = items.indexOf(position.key)
+        val target = if (index < 0 || (position.index == 0 && position.offset == 0)) position.index else lead + index
+        list.requestScrollToItem(target, position.offset)
+    }
 
     /** Call before the list lays out [next], which follows [lead] other items. Returns whether it went back to a row. */
     fun update(listing: Any, next: List<Any>, lead: Int, inboxHead: Row?, pastHeading: Boolean): Boolean {
@@ -145,9 +156,14 @@ internal class HeldPlace(private val list: LazyListState) {
     if (vm.place == Place.Drafts) ShowReturnedDraft(vm, boxes)
     val filters = remember(vm) { Filters(vm) }
     var shown by rememberSaveable { mutableStateOf(vm.listing.toString()) }
-    LaunchedEffect(vm.listing) {
+    if (vm.searching) SideEffect { vm.rememberSearchPosition(held::position) }
+    val returning = vm.returnPosition != null
+    LaunchedEffect(vm.listing, vm.searching) {
         val current = vm.listing.toString()
-        if (current != shown) { mail.scrollToItem(0); shown = current }
+        if (current != shown) {
+            if (!returning) mail.scrollToItem(0)
+            shown = current
+        }
     }
     val showCompose = !selecting && !vm.searching
     var choosingSender by remember(vm, showCompose, vm.place) { mutableStateOf(false) }
@@ -199,7 +215,8 @@ internal class HeldPlace(private val list: LazyListState) {
 @Composable private fun Rows(vm: Mailbox, list: LazyListState, held: HeldPlace, clock: Clock, split: Boolean,
                              listPadding: PaddingValues, messages: SnackbarHostState, commands: MailCommandMenu,
                              choosingSender: Boolean, recovery: Account?, chooseSender: () -> Unit) {
-    val rows = vm.page?.rows.orEmpty()
+    val page = vm.page
+    val rows = page?.rows.orEmpty()
     val now = vm.minute
     val sections = remember(rows, clock, now) { clock.inboxSections(rows, now) }
     val items = remember(sections) { sections.flatMap { (title, group) -> listOf(sectionKey(title)) + group.map { it.itemKey } } }
@@ -217,7 +234,10 @@ internal class HeldPlace(private val list: LazyListState) {
     val previous = remember { arrayOf(first) }
     SideEffect {
         val restored = held.update(listing, items, lead, inboxHead, pastHeading)
-        if (!restored && previous[0] != first && !list.canScrollBackward) list.requestScrollToItem(0)
+        // Loading placeholders cannot scroll to a row on a later page.
+        val returning = if (page != null) vm.takeReturnPosition() else null
+        if (returning != null) held.restore(returning, items, lead)
+        else if (!restored && previous[0] != first && !list.canScrollBackward) list.requestScrollToItem(0)
         previous[0] = first
     }
     val focus = LocalFocusManager.current
@@ -515,19 +535,26 @@ private fun Account.switcherProvider(name: String): String? {
     return label.takeUnless { it.equals(visible, ignoreCase = true) }
 }
 
-@Composable internal fun AccountChoices(vm: Mailbox, leave: (() -> Unit) -> Unit) {
+@Composable internal fun AccountChoices(vm: Mailbox, forSearch: Boolean = false, leave: (() -> Unit) -> Unit) {
     val clock = rememberClock()
     val activity = LocalActivity.current
+    val selected = if (forSearch) vm.filter else vm.folderAccount
     Column(CellInset) {
-        if (vm.accounts.size > 1) Cell("All accounts", vm.filter == null, account = true) { leave { vm.narrow(null) } }
+        if (vm.accounts.size > 1) Cell("All accounts", selected == null, account = true) { leave { vm.narrow(null, forSearch) } }
         vm.accounts.forEach { account ->
             val name = vm.listAccountName(account.id)
             val provider = account.switcherProvider(name)
-            Cell(name, vm.accounts.size == 1 || vm.filter == account.id,
+            @Composable fun Choice() = Cell(name, vm.accounts.size == 1 || selected == account.id,
                 detail = account.email.takeUnless { it == name }, account = true,
                 status = { AccountInboxStatus(vm, account, clock, provider) }) {
-                leave { if (vm.accounts.size > 1 && vm.account(account.id) != null) vm.narrow(account.id) }
+                leave { if (vm.accounts.size > 1 && vm.account(account.id) === account) vm.narrow(account.id, forSearch) }
             }
+            if (forSearch && !account.sample && vm.sync.health[account.id]?.refreshProblem != "unauthorized") {
+                HStack(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { Choice() }
+                    RefreshSearchAccount(vm, account, name)
+                }
+            } else Choice()
             // Keep the row for switching. Renewing another mailbox leaves the current Inbox selected.
             if (activity != null && vm.canRenewSignIn(account)) {
                 val showName = vm.accounts.size > 1 && name.isNotBlank() && name != account.email
@@ -543,6 +570,21 @@ private fun Account.switcherProvider(name: String): String? {
                     Text(if (showName) "Sign in to $name" else "Sign in again")
                 }
             }
+        }
+    }
+}
+
+/** Checking another Inbox leaves the sheet open and the search in its current account. */
+@Composable private fun RefreshSearchAccount(vm: Mailbox, account: Account, name: String) {
+    val refreshing = account.id in vm.sync.refreshingAccounts
+    val label = if (refreshing) "Refreshing $name" else "Refresh $name"
+    fun ready() = vm.signingIn == null && !vm.removing && !vm.changingAddress && vm.sync.canRefresh(account)
+    Hint(label) {
+        IconButton(onClick = {
+            if (vm.account(account.id) === account && ready()) vm.sync.refreshAccount(account)
+        }, enabled = ready(), modifier = Modifier.semantics { contentDescription = label }) {
+            if (refreshing) CircularProgressIndicator(Modifier.size(20.dp).clearAndSetSemantics {}, strokeWidth = 2.dp)
+            else Icon(Icons.Outlined.Refresh, null, Modifier.size(22.dp))
         }
     }
 }
@@ -578,13 +620,13 @@ private fun Account.switcherProvider(name: String): String? {
 /** Accounts keep their full addresses. Folders and views share the selected account. */
 @Composable internal fun Mailboxes(vm: Mailbox, dismiss: () -> Unit) = Sheet(dismiss) { leave ->
     if (vm.accounts.size > 1) {
-        AccountChoices(vm, leave)
+        AccountChoices(vm, leave = leave)
         HorizontalDivider(Modifier.padding(horizontal = Edge, vertical = 8.dp))
     }
     val counts = visibleInboxCounts(vm)
     @Composable fun Folders(vararg folders: Folder) = folders.forEach { folder ->
         Cell(folder.title, vm.place == Place.Mail && vm.folder == folder, unread = counts?.forFolder(folder)) {
-            leave { vm.choose(vm.filter, folder) }
+            leave { vm.chooseFolder(folder) }
         }
     }
     val label = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 4.dp)
@@ -592,8 +634,8 @@ private fun Account.switcherProvider(name: String): String? {
     Columns({
         Heading("Folders", label)
         Folders(Folder.inbox)
-        Cell("Drafts", vm.place == Place.Drafts, vm.shownDrafts.size) { leave { vm.show(Place.Drafts) } }
-        Cell("Outbox", vm.place == Place.Outbox, vm.shownOutbox.size) { leave { vm.show(Place.Outbox) } }
+        Cell("Drafts", vm.place == Place.Drafts, vm.draftCount) { leave { vm.showBox(Place.Drafts) } }
+        Cell("Outbox", vm.place == Place.Outbox, vm.outboxCount) { leave { vm.showBox(Place.Outbox) } }
         Folders(Folder.sent)
         HorizontalDivider(divider)
         Folders(Folder.archive, Folder.all, Folder.spam, Folder.trash)
@@ -625,7 +667,7 @@ private fun Account.switcherProvider(name: String): String? {
         }
     }
     if (choosing) Sheet({ choosing = false }) { leave ->
-        AccountChoices(vm, leave)
+        AccountChoices(vm, leave = leave)
         if (!vm.sample && vm.signingIn == null) {
             HorizontalDivider(Modifier.padding(horizontal = Edge, vertical = 8.dp))
             Column(CellInset) { Cell("Add account") { leave { choosing = false; vm.connectServers() } } }
@@ -952,6 +994,34 @@ private class Filters(vm: Mailbox) {
     val initial = fields + SearchFlag.entries.map { flag -> Item(flag.title) { vm.toggleSearch(flag) } } + choices
 }
 
+@Composable private fun SearchAccounts(vm: Mailbox, scope: String?, modifier: Modifier = Modifier) {
+    val single = vm.accounts.singleOrNull()?.takeUnless { it.sample }
+    val name = scope ?: single?.let { vm.listAccountName(it.id) } ?: return
+    var choosing by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
+    val target = modifier.padding(start = 4.dp).semantics {
+        contentDescription = "Search accounts"
+        stateDescription = name
+    }
+    if (scope == null) {
+        Hint("Search accounts") {
+            IconButton({ choosing = true }, target) { Icon(Icons.Outlined.AccountCircle, null) }
+        }
+    } else {
+        val ink = MaterialTheme.colorScheme.primary
+        HStack(target.clip(MaterialTheme.shapes.small).clickable(role = Role.Button) { choosing = true }
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            // Keep the disclosure in view when panning a full mailbox address.
+            key(scope) {
+                Text(scope, Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()),
+                    color = ink, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            }
+            Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(16.dp), ink)
+        }
+    }
+    if (choosing) Sheet({ choosing = false }) { leave -> AccountChoices(vm, forSearch = true, leave = leave) }
+}
+
 @Composable private fun SearchField(vm: Mailbox, filters: Filters) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -959,7 +1029,8 @@ private class Filters(vm: Mailbox) {
     // A result names its own account, even when the search includes other accounts.
     val account = vm.filter
     val scope = if (vm.accounts.size > 1) account?.let(vm::listAccountName) ?: "All accounts" else null
-    val inset = if (scope != null && LocalDensity.current.fontScale >= 1.5f) 8.dp else ListEdge
+    val scale = LocalDensity.current.fontScale
+    val inset = if (scope != null) 8.dp else ListEdge
     LaunchedEffect(vm.query) { if (vm.query.isEmpty() || vm.query.endsWith(':')) focus.requestFocus() }
     MailSearchBar(inset) {
         Action(Icons.AutoMirrored.Outlined.ArrowBack, "Close search", onClick = vm::closeSearch)
@@ -967,29 +1038,45 @@ private class Filters(vm: Mailbox) {
         val style = MaterialTheme.typography.bodyLarge
         // The keyboard can send several edits before the next frame.
         var previous = value.text
-        BasicTextField(value, { if (vm.editSearch(previous, it)) previous = it.text },
+        @Composable fun RowScope.Query() = BasicTextField(value, { if (vm.editSearch(previous, it)) previous = it.text },
             Modifier.weight(1f).padding(horizontal = 4.dp).focusRequester(focus).semantics {
                 if (scope != null) stateDescription = scope
             },
             textStyle = style.copy(color = colors.onSurface), singleLine = true, cursorBrush = SolidColor(colors.primary),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions { keyboard?.hide() }) { text ->
-            Column(Modifier.heightIn(min = 52.dp).padding(vertical = 4.dp), Arrangement.Center) {
-                if (scope != null) key(scope) {
-                    // Shared domains use full addresses. Panning the label leaves the query and caret alone.
-                    Box(Modifier.clearAndSetSemantics {}) {
-                        val label = if (account == null) Modifier else Modifier.horizontalScroll(rememberScrollState())
-                        Text(scope, label, colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-                    if (vm.query.isEmpty()) Text("Search all mail", color = colors.onSurfaceVariant, style = style, maxLines = 1)
-                    text()
-                }
+            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
+                if (vm.query.isEmpty()) Text("Search all mail", color = colors.onSurfaceVariant, style = style, maxLines = 1)
+                text()
             }
         }
-        if (vm.query.isNotEmpty()) {
-            Action(Icons.Outlined.Close, "Clear search") { vm.search("", 0) }
-            Overflow(filters.items, "Add a filter", Symbols.Filter)
+        @Composable fun Clear() {
+            if (vm.query.isNotEmpty()) Action(Icons.Outlined.Close, "Clear search") { vm.search("", 0) }
+        }
+        @Composable fun AddFilter() {
+            if (vm.query.isNotEmpty()) Overflow(filters.items, "Add a filter", Symbols.Filter)
+        }
+        BoxWithConstraints(Modifier.weight(1f)) {
+            // Leave space for Clear, Filter and a usable query even before the first keystroke.
+            val scopeWidth = (maxWidth - 96.dp - 56.dp).coerceIn(52.dp, 120.dp)
+            if (scope != null && (scale >= 1.3f || scopeWidth < 20.dp + 72.dp * scale)) {
+                Column {
+                    HStack(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) { SearchAccounts(vm, scope) }
+                        AddFilter()
+                    }
+                    HStack(verticalAlignment = Alignment.CenterVertically) {
+                        Query()
+                        Clear()
+                    }
+                }
+            } else {
+                HStack(verticalAlignment = Alignment.CenterVertically) {
+                    SearchAccounts(vm, scope, Modifier.widthIn(max = scopeWidth))
+                    Query()
+                    Clear()
+                    AddFilter()
+                }
+            }
         }
     }
     // Keep the active field above the keyboard even when the filters scroll away.

@@ -65,7 +65,7 @@ internal class InboxCountStore(private val read: suspend (String?) -> InboxCount
     if (!vm.visible || vm.accounts.isEmpty()) return null
     val store = vm.inboxCounts
     val version = store.version ?: return null
-    val request = InboxCountKey(vm.filter, vm.accounts.map { it.id }, version)
+    val request = InboxCountKey(vm.folderAccount, vm.accounts.map { it.id }, version)
     // produceState alone would retain the previous account's result until the new read finishes.
     return key(store, request) {
         produceState<InboxCounts?>(null) { value = store.load(request) }.value

@@ -20,7 +20,7 @@ struct MobileInboxHeader: View {
 
     var body: some View {
         VStack(spacing: 2) {
-            if searchOpen || !model.query.isEmpty {
+            if searchOpen || !model.query.isEmpty || model.filteringSearch {
                 searchField
                 if search || editingSender {
                     SearchRefinements(editingSender: $editingSender) { search = true }
@@ -51,27 +51,32 @@ struct MobileInboxHeader: View {
             .buttonStyle(.plain).accessibilityIdentifier("search")
             .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 12, style: .continuous))
             .hoverEffect(.highlight)
-            if model.accounts.count > 1 { accountButton }
+            if !model.accounts.isEmpty { accountButton(forSearch: false) }
         }
         .padding(.horizontal, 3)
         .background(MailColor.field, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .padding(.horizontal, MobileInboxMetrics.margin)
     }
 
-    private var accountButton: some View {
+    private func accountButton(forSearch: Bool) -> some View {
         Button { showingAccounts = true } label: {
             AccountBadge(account: model.selectedAccount).touchTarget()
         }
         .buttonStyle(.plain)
         .contentShape(.hoverEffect, Circle())
         .hoverEffect(.highlight)
-        .accessibilityLabel("Switch account")
+        .disabled(forSearch && !model.canChooseSearchAccount)
+        .accessibilityLabel(forSearch ? "Search in" : "Switch account")
         .accessibilityValue(Text(verbatim: MobileAccountName(model.selectedAccount, in: model).spoken))
-        .accessibilityIdentifier("mail.account")
+        .accessibilityIdentifier(forSearch ? "mail.search.account" : "mail.account")
         .popover(isPresented: $showingAccounts, arrowEdge: .top) {
-            MobileAccountChooser { id in
+            MobileAccountChooser(forSearch: forSearch) { id in
                 showingAccounts = false
                 guard id != model.accountId else { return }
+                if forSearch {
+                    model.chooseSearchAccount(id)
+                    return
+                }
                 search = false
                 searchOpen = false
                 model.navigate(model.folder, account: id)
@@ -81,7 +86,7 @@ struct MobileInboxHeader: View {
 
     private var searchField: some View {
         // Keep the same field and focus when the type size changes mid-search.
-        let layout = textSize.isAccessibilitySize
+        let layout = textSize > .xxLarge
             ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 2))
             : AnyLayout(HStackLayout(spacing: 10))
         return layout {
@@ -92,14 +97,19 @@ struct MobileInboxHeader: View {
                     .accessibilityIdentifier("mail.search")
                     .autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.search)
                     .onSubmit { search = false }
-                if !model.query.isEmpty && model.accountId != nil {
-                    Button { model.sheet = .saved } label: { Image(systemName: "bookmark").touchTarget() }
-                        .buttonStyle(.plain).accessibilityLabel("Save search")
+                if !model.accounts.isEmpty {
+                    HStack(spacing: 0) {
+                        if model.accountId != nil && !model.query.isEmpty {
+                            Button { model.sheet = .saved } label: { Image(systemName: "bookmark").touchTarget() }
+                                .buttonStyle(.plain).accessibilityLabel("Save search")
+                        }
+                        accountButton(forSearch: true)
+                    }
                 }
             }
             .padding(.leading, 14).padding(.trailing, 3).frame(minHeight: 50)
             .background(MailColor.field, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            Button("Cancel") { editingSender = false; model.search(""); search = false; searchOpen = false }
+            Button("Cancel") { editingSender = false; model.closeSearch(); search = false; searchOpen = false }
                 .buttonStyle(.plain).touchTarget().fixedSize()
         }
         .padding(.horizontal, MobileInboxMetrics.margin)
@@ -136,11 +146,12 @@ struct MobileAccountName {
 
 struct MobileAccountChooser: View {
     @Environment(\.dismiss) private var dismiss
+    var forSearch = false
     let choose: (String?) -> Void
 
     var body: some View {
         AccountChooserLayout {
-            ScrollView { MobileAccountChoices(choose: choose) }
+            ScrollView { MobileAccountChoices(forSearch: forSearch, choose: choose) }
                 .scrollBounceBehavior(.basedOnSize)
         }
         .presentationBackground(MailColor.raised)
@@ -166,14 +177,29 @@ private struct AccountChooserLayout: Layout {
 struct MobileAccountChoices: View {
     @Environment(Workspace.self) private var model
     @Environment(\.dynamicTypeSize) private var textSize
+    var forSearch = false
     let choose: (String?) -> Void
 
     var body: some View {
         VStack(spacing: 2) {
+            if forSearch {
+                Text("Search in").font(.subheadline.weight(.medium)).foregroundStyle(MailColor.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.vertical, 5).accessibilityAddTraits(.isHeader)
+            }
             choice(nil)
             ForEach(model.accounts) { account in
                 let renew = model.canRenewInbox(account)
-                choice(account, reconnect: renew)
+                HStack(spacing: 2) {
+                    choice(account, reconnect: renew)
+                    if !account.sample && !renew {
+                        Button { model.refresh(only: [account.id]) } label: {
+                            Image(systemName: "arrow.clockwise").touchTarget()
+                        }
+                        .disabled(!model.canRefresh(account))
+                        .accessibilityLabel(Text(verbatim: "Refresh \(account.email)"))
+                    }
+                }
                 if renew {
                     Button { model.renewInbox(account) } label: {
                         Label("Sign in again", systemImage: "person.crop.circle.badge.checkmark")
@@ -242,7 +268,6 @@ private struct MobileInboxTitle: View {
     @Environment(Workspace.self) private var model
     @Environment(\.dynamicTypeSize) private var textSize
 
-    /// With one account there is no account menu, so its name appears here.
     private var scope: String {
         let name = model.accounts.count == 1 ? model.accounts[0].shortName : model.searchScope
         return model.isSample && !model.isDemo ? name + " · Sample mail" : name
@@ -264,7 +289,7 @@ private struct MobileInboxTitle: View {
             if (model.folder == .inbox || model.folder == .unreadInbox) && !model.selecting && model.marked.isEmpty {
                 let filtered = model.folder == .unreadInbox
                 Button {
-                    model.navigate(filtered ? .inbox : .unreadInbox, account: model.accountId)
+                    model.openFolder(filtered ? .inbox : .unreadInbox)
                 } label: {
                     Image(systemName: filtered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                         .foregroundStyle(filtered ? MailColor.accent : MailColor.ink).touchTarget()

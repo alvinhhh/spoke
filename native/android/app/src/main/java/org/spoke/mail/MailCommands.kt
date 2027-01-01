@@ -75,10 +75,10 @@ internal fun Mailbox.acceptsCommands() = (place == Place.Mail || place == Place.
 internal fun Mailbox.goTo(command: MailCommand): Boolean {
     if (!acceptsCommands()) return false
     when (command) {
-        MailCommand.Drafts -> show(Place.Drafts)
-        MailCommand.Outbox -> show(Place.Outbox)
+        MailCommand.Drafts -> showBox(Place.Drafts)
+        MailCommand.Outbox -> showBox(Place.Outbox)
         MailCommand.Settings -> show(Place.Settings)
-        else -> choose(filter, command.folder ?: return false)
+        else -> chooseFolder(command.folder ?: return false)
     }
     return true
 }

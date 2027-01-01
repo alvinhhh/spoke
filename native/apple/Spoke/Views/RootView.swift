@@ -513,11 +513,11 @@ struct Sidebar: View {
                 VStack(alignment: .leading, spacing: 3) {
                     if includesAccounts {
                         DisclosureGroup(isExpanded: $boxes) {
-                            nav("All accounts", icon: "square.stack", selected: model.accountId == nil) {
+                            nav("All accounts", icon: "square.stack", selected: model.folderAccountId == nil) {
                                 choose(.inbox, nil)
                             }
                             ForEach(model.accounts) { a in
-                                line(selected: model.accountId == a.id, action: { choose(.inbox, a.id) }) {
+                                line(selected: model.folderAccountId == a.id, action: { choose(.inbox, a.id) }) {
                                     HStack(spacing: 9) {
                                         Circle().fill(a.color).frame(width: 7, height: 7).frame(width: 18)
                                         VStack(alignment: .leading, spacing: 2) {
@@ -537,8 +537,8 @@ struct Sidebar: View {
                     }
                     header("Mail").padding(.bottom, 4)
                     ForEach([MailView.inbox, .unreadInbox, .starred, .snoozed, .reminders]) { item in location(item) }
-                    nav("Drafts", icon: "doc", count: model.drafts.count) { model.sheet = .drafts }
-                    nav("Outbox", icon: "tray.and.arrow.up", count: model.outbox.count) { model.sheet = .outbox }
+                    nav("Drafts", icon: "doc", count: model.folderDraftCount) { model.openMailboxSheet(.drafts) }
+                    nav("Outbox", icon: "tray.and.arrow.up", count: model.folderOutbox.count) { model.openMailboxSheet(.outbox) }
                     ForEach([MailView.sent, .archive, .trash, .all]) { item in location(item) }
                     DisclosureGroup(isExpanded: $groups) {
                         ForEach([MailView.important, .needsReply, .waiting, .newsletters]) { item in location(item) }
@@ -547,7 +547,10 @@ struct Sidebar: View {
                     if !model.savedSearches.isEmpty {
                         header("Saved searches").padding(.top, 10)
                         ForEach(model.savedSearches.keys.sorted(), id: \.self) { name in
-                            nav(name, icon: "bookmark") { choose(.all, model.accountId, model.savedSearches[name] ?? "") }
+                            nav(name, icon: "bookmark") {
+                                if let filter = model.savedSearches[name] { model.openSavedSearch(filter) }
+                                if isModal { dismiss() }
+                            }
                         }
                     }
                 }.padding(.horizontal, 12).padding(.vertical, 14)
@@ -562,13 +565,16 @@ struct Sidebar: View {
     private func header(_ title: String) -> some View {
         Text(title).font(.caption.weight(.semibold)).foregroundStyle(MailColor.muted).padding(.horizontal, 9)
     }
-    private func choose(_ view: MailView, _ account: String?, _ query: String = "") {
-        model.navigate(view, account: account, search: query)
+    private func choose(_ view: MailView, _ account: String?) {
+        model.navigate(view, account: account)
         if isModal { dismiss() }
     }
     private func location(_ view: MailView) -> some View {
-        nav(view.title, icon: view.icon, selected: model.folder == view && model.query.isEmpty,
-            unread: counts?.label(in: view)) { choose(view, model.accountId) }
+        let selected = model.folder == view && model.query.isEmpty && !model.filteringSearch
+        return nav(view.title, icon: view.icon, selected: selected, unread: counts?.label(in: view)) {
+            model.openFolder(view)
+            if isModal { dismiss() }
+        }
     }
     private func nav(_ text: String, icon: String, selected: Bool = false, count: Int = 0, unread: String? = nil, action: @escaping () -> Void) -> some View {
         line(selected: selected, action: {

@@ -166,7 +166,7 @@ private struct InboxViewMenu: View {
             menu(title: filtered ? MailView.inbox.title : model.heading)
             if filtered || model.folder == .inbox {
                 Button {
-                    model.navigate(filtered ? .inbox : .unreadInbox, account: model.accountId)
+                    model.openFolder(filtered ? .inbox : .unreadInbox)
                 } label: {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 5) {
@@ -196,7 +196,7 @@ private struct InboxViewMenu: View {
         Menu {
             ForEach(Self.splits) { folder in
                 Button {
-                    if model.folder != folder || !model.query.isEmpty { model.navigate(folder, account: model.accountId) }
+                    if model.folder != folder || !model.query.isEmpty || model.filteringSearch { model.openFolder(folder) }
                 } label: {
                     let unread = counts?.label(in: folder).map { "  " + $0 } ?? ""
                     let title = folder.title + unread
@@ -289,6 +289,8 @@ struct DesktopMail: View {
     @State private var readerWidth: CGFloat = 0
     @State private var stackedHeight: CGFloat = 0
     @State private var searchSession: UUID?
+    @State private var choosingSearchAccount = false
+    private var hasSearch: Bool { activatingSearch || !model.query.isEmpty || model.filteringSearch }
     private var activatingSearch: Bool { searchSession != nil }
     private var searching: Bool { activatingSearch && !editingSender }
     @State private var editingSender = false
@@ -425,7 +427,7 @@ struct DesktopMail: View {
             }
         }
         .onChange(of: drafts) { if drafts { leaveSearch() } }
-        .onChange(of: model.accountId) { leaveSearch() }
+        .onChange(of: model.accountId) { if !model.filteringSearch { leaveSearch() } }
         .onChange(of: model.folder) { leaveSearch() }
         .onChange(of: model.selection) { if model.selection == nil { model.readerPresented = false } }
         .onChange(of: split, initial: true) { old, value in
@@ -570,7 +572,6 @@ struct DesktopMail: View {
 
     // Live inside the resizable list so its controls never drift over the message.
     private func listHeader(columns: DesktopColumns, contact: Binding<Bool>) -> some View {
-        let hasSearch = activatingSearch || !model.query.isEmpty
         return HStack(spacing: 4) {
             if hasSearch {
                 searchField(wide: false, fillsPane: true)
@@ -602,7 +603,6 @@ struct DesktopMail: View {
         // The rail moves both sidebar controls into the navigation bar.
         let controls: CGFloat = columns.rail ? 2 * (28 + 5) + columns.navigationInset - 10 : 0
         let width = columns.center - controls
-        let hasSearch = activatingSearch || !model.query.isEmpty
         let inboxViews = mailboxes && !hasSearch && InboxViewMenu.splits.contains(model.folder)
         return HStack(spacing: 5) {
             if columns.rail { sidebarControls }
@@ -672,6 +672,7 @@ struct DesktopMail: View {
 
     private func leaveSearch() {
         editingSender = false
+        choosingSearchAccount = false
         searchSession = nil
         mailboxMenu = false
         model.editingSearch = false
@@ -684,9 +685,31 @@ struct DesktopMail: View {
         searchSession = UUID()
     }
 
+    private var searchAccount: some View {
+        let account = model.selectedAccount
+        let name = account?.inboxAccessibilityName ?? "All accounts"
+        return DesktopAccountButton(searchMenu: $choosingSearchAccount) {
+            HStack(spacing: 2) {
+                if let account, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {
+                    DesktopAccountMark(account: account, mark: mark)
+                } else {
+                    Image(systemName: "person.2").font(.system(size: 12, weight: .medium))
+                        .frame(width: 22, height: 22)
+                }
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundStyle(MailColor.secondary).fixedSize()
+            .frame(height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(QuietButton())
+        .accessibilityValue(Text(verbatim: name))
+        .help(Text(verbatim: "Search in " + name))
+        .desktopIdentifier("mail.search.account")
+    }
+
     private func searchField(wide: Bool, fillsPane: Bool = false) -> some View {
         HStack(spacing: 7) {
-            if activatingSearch || !model.query.isEmpty {
+            if hasSearch {
                 SearchFilterIcon(onApply: activateSearch)
             }
             // An idle text field takes first responder from the inbox at launch.
@@ -695,7 +718,7 @@ struct DesktopMail: View {
                     search: Binding(get: { model.query }, set: { model.search($0) }),
                     submit: leaveSearch, close: { model.escapeSearch(); leaveSearch() },
                     onBlur: { _ in
-                        if session == searchSession && !editingSender { leaveSearch() }
+                        if session == searchSession && !editingSender && !choosingSearchAccount { leaveSearch() }
                     },
                     purpose: .query
                 )
@@ -721,16 +744,17 @@ struct DesktopMail: View {
                 }.buttonStyle(QuietButton()).accessibilityIdentifier("mail.search")
                     .accessibilityLabel(model.query.isEmpty ? "Search" : "Edit search, " + model.query)
             }
-            if !model.query.isEmpty {
-                if model.accountId != nil {
+            if hasSearch && !model.accounts.isEmpty { searchAccount }
+            if !model.query.isEmpty || model.filteringSearch {
+                if model.accountId != nil && !model.query.isEmpty {
                     Button { model.sheet = .saved } label: { Image(systemName: "bookmark") }
                         .buttonStyle(.plain).accessibilityLabel("Save search")
                 }
-                Button { model.search(""); leaveSearch() } label: { Image(systemName: "xmark.circle.fill") }
+                Button { model.closeSearch(); leaveSearch() } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).foregroundStyle(MailColor.secondary).accessibilityLabel("Clear search")
             }
         }
-        .padding(.horizontal, 11).frame(width: fillsPane ? nil : (activatingSearch || !model.query.isEmpty ? 272 : (wide ? 208 : 92)), height: 32)
+        .padding(.horizontal, 11).frame(width: fillsPane ? nil : (hasSearch ? 272 : (wide ? 208 : 92)), height: 32)
         .background(MailColor.field, in: RoundedRectangle(cornerRadius: 10))
         .overlay { RoundedRectangle(cornerRadius: 10).stroke(searching ? MailColor.focus : .clear, lineWidth: 1).allowsHitTesting(false) }
         .contentShape(Rectangle()).onTapGesture {

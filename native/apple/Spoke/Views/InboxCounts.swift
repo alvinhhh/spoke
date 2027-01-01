@@ -50,7 +50,7 @@ struct InboxCountSource: ViewModifier {
         let version: UInt64
     }
     private var scope: Scope {
-        Scope(store: model.engine.map(ObjectIdentifier.init), accounts: model.accounts, accountId: model.accountId)
+        Scope(store: model.engine.map(ObjectIdentifier.init), accounts: model.accounts, accountId: model.folderAccountId)
     }
 
     // Keep one read alive through a burst of changes. Once it completes,

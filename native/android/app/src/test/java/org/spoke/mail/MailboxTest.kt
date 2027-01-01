@@ -363,6 +363,141 @@ class MailboxTest {
         assertEquals(setOf("work"), vm.keys().map { it.accountId }.toSet())
     }
 
+    @Test fun temporarySearchScopeSurvivesClearAndReturnsToUnreadWithoutRestoringSelection() = runTest {
+        val vm = open(testHost())
+        vm.choose("work"); vm.toggleUnread(); runCurrent()
+        val original = vm.keys()
+        vm.toggle(quote)
+        vm.openSearch()
+        assertNull(vm.selected)
+        vm.search("weekend", 0)
+        vm.narrow("personal", forSearch = true)
+        vm.openSearch()
+        vm.narrow(null, forSearch = true)
+        vm.search("", 0); runCurrent()
+        assertTrue(vm.searching)
+        assertNull(vm.filter)
+        vm.toggle(weekend)
+        vm.closeSearch(); runCurrent()
+        assertEquals("work", vm.filter)
+        assertTrue(vm.unreadOnly)
+        assertNull(vm.selected)
+        assertEquals(original, vm.keys())
+    }
+
+    @Test fun temporarySearchScopeNeverReturnsToARemovedOrReplacedOwner() = runTest {
+        for (replace in listOf(false, true)) {
+            val host = testHost()
+            val owners = host.fake.install().accounts.toMutableList()
+            val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), owners) {}
+            vm.choose("personal", Folder.sent); runCurrent()
+            vm.openSearch()
+            vm.rememberSearchPosition { MailPosition("old", 12, 5) }
+            vm.narrow("work", forSearch = true)
+            vm.search("quote", 0); runCurrent()
+            val previous = owners.single { it.id == "personal" }
+            owners.remove(previous)
+            if (replace) owners.add(previous.copy())
+            vm.closeSearch(); runCurrent()
+            assertEquals("work" to Folder.sent, vm.filter to vm.folder)
+            assertNull(vm.returnPosition)
+            assertNull(vm.selected)
+        }
+    }
+
+    @Test fun permanentMailboxChoiceSurvivesLaterTemporaryAndSavedSearchScopes() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        vm.search("quote", 0)
+        vm.narrow("work", forSearch = true)
+        vm.narrow("personal")
+        vm.narrow(null, forSearch = true)
+        vm.rememberSearchPosition { error("The search results are not the previous mailbox") }
+        vm.back(); runCurrent()
+        assertEquals("personal", vm.filter)
+        assertEquals(0, vm.returnPosition?.index)
+        vm.openSearch()
+        vm.narrow("personal")
+        vm.run(SavedSearch("Quotes", "quote", setOf("work"))); runCurrent()
+        assertEquals("work", vm.filter)
+        assertEquals(listOf(quote), vm.keys())
+        vm.run(SavedSearch("Studio", "ceramics", setOf("work", "personal"))); runCurrent()
+        assertNull(vm.filter)
+        assertTrue(weekend in vm.keys())
+        vm.closeSearch(); runCurrent()
+        assertEquals("personal", vm.filter)
+        assertTrue(vm.query.isEmpty())
+    }
+
+    @Test fun draftsCommandFromAResultReturnsToThePermanentInbox() = runTest {
+        checkBoxCommand(MailCommand.Drafts, Place.Drafts)
+    }
+
+    @Test fun outboxCommandFromAResultReturnsToThePermanentInbox() = runTest {
+        checkBoxCommand(MailCommand.Outbox, Place.Outbox)
+    }
+
+    private fun TestScope.checkBoxCommand(command: MailCommand, destination: Place) {
+        val vm = open(testHost())
+        vm.choose("personal", Folder.sent)
+        vm.openSearch()
+        vm.rememberSearchPosition { MailPosition("old", 12, 5) }
+        vm.narrow("work", forSearch = true)
+        vm.search("quote", 0); runCurrent()
+        vm.open(vm.page!!.rows.single { it.key == quote }); runCurrent()
+        assertTrue(vm.goTo(command)); runCurrent()
+        assertEquals("personal" to destination, vm.filter to vm.place)
+        assertFalse(vm.searching)
+        assertNull(vm.returnPosition)
+        assertNull(vm.opened)
+        vm.back(); runCurrent()
+        assertEquals(Place.Mail, vm.place)
+        assertEquals("personal" to Folder.inbox, vm.filter to vm.folder)
+        assertEquals(setOf("personal"), vm.keys().map { it.accountId }.toSet())
+        assertNull(vm.returnPosition)
+    }
+
+    @Test fun folderCommandsFromAnOpenSearchResultUseThePermanentAccount() = runTest {
+        val vm = open(testHost())
+        vm.choose("personal", Folder.inbox)
+        vm.openSearch()
+        vm.narrow("work", forSearch = true)
+        vm.search("quote", 0); runCurrent()
+        vm.open(vm.page!!.rows.single { it.key == quote }); runCurrent()
+        assertTrue(vm.goTo(MailCommand.Archived)); runCurrent()
+        assertFalse(vm.searching)
+        assertNull(vm.opened)
+        assertEquals("personal" to Folder.archive, vm.filter to vm.folder)
+    }
+
+    @Test fun temporarySearchScopeCannotOverrideReminderDraftOrOutboxNavigation() = runTest {
+        val vm = open(testHost())
+        vm.choose("personal", Folder.sent)
+        vm.openSearch()
+        vm.narrow("work", forSearch = true)
+        vm.search("weekend")
+        vm.choose("work", Folder.reminders)
+        vm.narrow("personal", forSearch = true)
+        assertFalse(vm.searching)
+        assertNull(vm.returnPosition)
+        vm.openSearch(); vm.back(); runCurrent()
+        assertEquals("work" to Folder.reminders, vm.filter to vm.folder)
+
+        for (destination in listOf(Place.Drafts, Place.Outbox)) {
+            vm.choose("work")
+            vm.openSearch()
+            vm.narrow("personal", forSearch = true)
+            vm.search("quote")
+            vm.show(destination); runCurrent()
+            assertEquals(destination, vm.place)
+            assertFalse(vm.searching)
+            assertEquals("personal", vm.filter)
+            assertNull(vm.returnPosition)
+            vm.back(); runCurrent()
+            assertEquals("personal" to Folder.inbox, vm.filter to vm.folder)
+        }
+    }
+
     @Test fun unreadInboxFollowsTheAccountAndLeavesOutArchivedAndSnoozedMail() = runTest {
         val host = testHost()
         host.fake.install()

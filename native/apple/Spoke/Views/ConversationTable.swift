@@ -64,6 +64,24 @@ struct InboxDay: View {
     }
 }
 
+private extension Workspace.SearchControl {
+    var title: String {
+        switch self {
+        case .search: "Search online"
+        case .more: "Find more online"
+        case .retry: "Retry online search"
+        }
+    }
+
+    var identifier: String {
+        switch self {
+        case .search: "mail.searchOnline"
+        case .more: "mail.findMoreOnline"
+        case .retry: "mail.retryOnlineSearch"
+        }
+    }
+}
+
 struct CoverageNotice: View {
     @Environment(Workspace.self) private var model
     var body: some View {
@@ -128,14 +146,14 @@ struct CoverageNotice: View {
                     Text("Searching online…").foregroundStyle(MailColor.secondary)
                 }
                 ForEach(controls, id: \.self) { action in
-                    let more = action == .more
                     let busy = model.activeOnlineControl == action
-                    let retry = controls.contains(.more) ? "Retry" : "Retry online search"
-                    Button { model.remoteSearch(more: more) } label: {
-                        Text(busy ? "Searching online…" : more ? "Find more online" : retry).touchTarget()
+                    let label = busy ? "Searching online…" : action.title
+                    let shortRetry = !busy && action == .retry && controls.contains(.more)
+                    Button { model.remoteSearch(more: action == .more) } label: {
+                        Text(shortRetry ? "Retry" : label).touchTarget()
                     }
-                    .accessibilityLabel(busy ? "Searching online…" : more ? "Find more online" : "Retry online search")
-                    .accessibilityIdentifier(more ? "mail.findMoreOnline" : "mail.retryOnlineSearch")
+                    .accessibilityLabel(label)
+                    .accessibilityIdentifier(action.identifier)
                     .disabled(model.providerSearch == .searching && !busy)
                 }
             }

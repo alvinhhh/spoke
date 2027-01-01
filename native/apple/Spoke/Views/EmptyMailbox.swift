@@ -11,7 +11,7 @@ struct EmptyMailbox: View {
             MailPlaceholder(title: model.emptyListTitle, symbol: model.query.isEmpty ? model.folder.icon : "magnifyingglass") {
                 if model.query.isEmpty && model.folder == .unreadInbox {
                     PlaceholderAction("Show Inbox", id: "inbox.showAll") {
-                        model.navigate(.inbox, account: model.accountId)
+                        model.openFolder(.inbox)
                     }
                 } else if !model.query.isEmpty {
                     let flags = MailSearchFlags(model.query)

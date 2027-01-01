@@ -109,7 +109,7 @@ struct MailboxSidebar: View {
                 }
                 .accessibilityIdentifier("sidebar.more")
                 .accessibilityValue(moreExpanded ? "Expanded" : "Collapsed")
-                if moreExpanded || !model.outbox.isEmpty || model.sheet == .outbox { outbox }
+                if moreExpanded || !model.folderOutbox.isEmpty || model.sheet == .outbox { outbox }
                 if moreExpanded || isCurrent(.trash) { mailbox(.trash) }
             }
             if !model.savedSearches.isEmpty {
@@ -194,9 +194,10 @@ struct MailboxSidebar: View {
     }
 
     private var outbox: some View {
-        let blocked = model.outbox.contains { $0.state == "failed" || $0.state == "uncertain" }
+        let items = model.folderOutbox
+        let blocked = items.contains { $0.state == "failed" || $0.state == "uncertain" }
         return row(MailCommand.outbox.spec.0, icon: MailCommand.outbox.spec.1,
-                   count: model.outbox.isEmpty ? nil : String(model.outbox.count), attention: blocked) {
+                   count: items.isEmpty ? nil : String(items.count), attention: blocked) {
             MailCommand.outbox.run(in: model)
         }
         .accessibilityIdentifier("sidebar.outbox")
@@ -204,11 +205,12 @@ struct MailboxSidebar: View {
 
     // The overview holds the first 100 drafts, so a longer list has no exact total.
     private var draftCount: String? {
-        model.drafts.isEmpty ? nil : String(model.drafts.count) + (model.moreDrafts ? "+" : "")
+        let count = model.folderDraftCount
+        return count == 0 ? nil : String(count) + (model.moreDrafts ? "+" : "")
     }
 
     private func isCurrent(_ view: MailView) -> Bool {
-        guard !model.inDrafts, model.query.isEmpty else { return false }
+        guard !model.inDrafts, model.query.isEmpty, !model.filteringSearch else { return false }
         if view == .inbox {
             // The filters above the list belong to Inbox.
             return [.inbox, .unreadInbox, .important, .needsReply, .waiting, .newsletters].contains(model.folder)
@@ -220,10 +222,10 @@ struct MailboxSidebar: View {
         endSearchEditing()
         if model.sheet == .drafts { model.sheet = nil }
         // Returning from a conversation keeps the list, its selection and its scroll position.
-        if model.folder == view && model.query.isEmpty && !model.dueOnly {
+        if model.folder == view && model.query.isEmpty && !model.filteringSearch && !model.dueOnly {
             model.readerPresented = false
         } else {
-            model.navigate(view, account: model.accountId)
+            model.openFolder(view)
         }
     }
 
@@ -258,7 +260,7 @@ struct MailboxSidebar: View {
     private func openSavedSearch(_ filter: String) {
         endSearchEditing()
         if model.sheet == .drafts { model.sheet = nil }
-        model.navigate(.all, account: model.accountId, search: filter)
+        model.openSavedSearch(filter)
     }
 
     private var saved: some View {
@@ -347,24 +349,30 @@ struct MailboxSidebar: View {
 struct DesktopAccountButton<Label: View>: View {
     @Environment(Workspace.self) private var model
     @State private var presented = false
+    var searchMenu: Binding<Bool>?
     @ViewBuilder let label: () -> Label
 
+    private var forSearch: Bool { searchMenu != nil }
+
+    private var enabled: Bool { forSearch ? model.canChooseSearchAccount : model.canChooseAccount }
+
     var body: some View {
+        let menu = searchMenu ?? $presented
         Button {
-            endSearchEditing()
-            presented.toggle()
+            if !forSearch { endSearchEditing() }
+            menu.wrappedValue.toggle()
         } label: { label() }
-        .disabled(!model.canChooseAccount)
-        .accessibilityLabel("Switch account")
-        .popover(isPresented: $presented, arrowEdge: .bottom) {
-            DesktopAccountChooser()
+        .disabled(!enabled)
+        .accessibilityLabel(forSearch ? "Search in" : "Switch account")
+        .popover(isPresented: menu, arrowEdge: .bottom) {
+            DesktopAccountChooser(forSearch: forSearch)
         }
-        .onChange(of: model.canChooseAccount) { if !model.canChooseAccount { presented = false } }
-        .onChange(of: model.sidebarAccountId) { presented = false }
+        .onChange(of: enabled) { if !enabled { menu.wrappedValue = false } }
+        .onChange(of: forSearch ? model.accountId : model.sidebarAccountId) { menu.wrappedValue = false }
     }
 }
 
-private struct DesktopAccountMark: View {
+struct DesktopAccountMark: View {
     let account: MailAccount
     let mark: String
 
@@ -377,6 +385,8 @@ private struct DesktopAccountMark: View {
 }
 
 struct DesktopAccountChooser: View {
+    var forSearch = false
+
     private enum Target: Hashable {
         case account(String?), refresh(String), renew(MailAccount), manage
 
@@ -393,7 +403,7 @@ struct DesktopAccountChooser: View {
     @State private var cursor: Target?
     @State private var hovered: String?
 
-    private var current: Target { .account(model.sidebarAccountId) }
+    private var current: Target { .account(forSearch ? model.accountId : model.sidebarAccountId) }
 
     var body: some View {
         ViewThatFits(in: .vertical) {
@@ -418,6 +428,11 @@ struct DesktopAccountChooser: View {
         let marks = MailAccount.inboxMarks(model.accounts)
         let names = MailAccount.inboxLabels(model.accounts)
         return VStack(spacing: 2) {
+            if forSearch {
+                Text("Search in").font(.subheadline.weight(.medium)).foregroundStyle(MailColor.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.vertical, 5).accessibilityAddTraits(.isHeader)
+            }
             row(.account(nil), title: "All accounts") {
                 Emblem().frame(width: 22, height: 22)
             }
@@ -622,7 +637,7 @@ struct DesktopAccountChooser: View {
         case .account(let id):
             guard model.canChooseAccount else { return }
             dismiss()
-            model.chooseAccount(id)
+            if forSearch { model.chooseSearchAccount(id) } else { model.chooseAccount(id) }
         case .manage:
             guard model.canChooseAccount else { return }
             dismiss()

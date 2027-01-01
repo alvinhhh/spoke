@@ -338,6 +338,39 @@ internal sealed partial class Workspace
                 throw new BenchmarkStop("Initial layout overrode a later scroll.");
             await Do(app.CloseSearch);
             Expect(BenchmarkFixture.Inbox);
+
+            // A result on a later page should survive the trip through Search.
+            await Do(app.Older);
+            var original = app.Rows.ElementAt(54);
+            app.Choose(original);
+            app.FocusList(original);
+            bool AtOriginal() => app.Selected?.Key == original.Key && app.FocusedRow?.Key == original.Key;
+            await Settle(AtOriginal, "selecting an older conversation");
+            await Do(() => app.Find(BenchmarkFixture.Common.Query));
+            Expect(BenchmarkFixture.Common);
+            await Do(async () =>
+            {
+                var returning = app.CloseSearch();
+                // A resize requests another page while the first one is still loading.
+                await Task.WhenAll(returning, app.Load(reread: true));
+            });
+            await Settle(AtOriginal, "returning from search");
+
+            // Changing mailbox can retain a matching conversation, never one from the other account.
+            await Do(() => app.Find(BenchmarkFixture.Common.Query));
+            var hit = app.Rows.ElementAt(6);
+            app.Choose(hit);
+            await Do(() => app.ShowMailbox(hit.Key.Account));
+            await Settle(() => app.Selected?.Key == hit.Key, "narrowing the search");
+            var other = hit.Key.Account == "personal" ? "work" : "personal";
+            await Do(() => app.ShowMailbox(other));
+            if (!app.Rows.Any() || app.Rows.Any(row => row.Key.Account != other) ||
+                (app.Selected is Entry selected && selected.Key.Account != other))
+                throw new BenchmarkStop("Switching mailboxes kept another account’s result.");
+            await Do(app.CloseSearch);
+            await Do(() => app.ShowMailbox(null));
+            await Top();
+            Expect(BenchmarkFixture.Inbox);
         }
 
         // Outside the timed run, change both flags before the list hears
@@ -362,6 +395,19 @@ internal sealed partial class Workspace
                 app.replyButton.Visibility != Visibility.Visible || app.replyButton.Label != app.ReplyLabel(app.Targets))
                 throw new BenchmarkStop("A hidden reader did not refresh its commands after changing panes.");
             await CheckFlags(app.Rows.First(row => row.Key != app.shown?.Key));
+
+            await Do(() => app.Find(BenchmarkFixture.Common.Query));
+            var hit = app.Rows.ElementAt(39);
+            app.Choose(hit);
+            app.FocusList(hit);
+            await Settle(() => app.RowTop(hit, visible: true) != null && app.shown?.Key == hit.Key,
+                "selecting a search result in the reading pane");
+            await Do(() => app.ShowMailbox(hit.Key.Account));
+            await Settle(() => app.Selected is Entry selected && selected.Key == hit.Key &&
+                app.shown?.Key == hit.Key && app.RowTop(selected, visible: true) != null,
+                "keeping the open result visible after narrowing the search");
+            await Do(app.CloseSearch);
+            await Do(() => app.ShowMailbox(null));
         }
 
         private async Task CheckFlags(Entry row)

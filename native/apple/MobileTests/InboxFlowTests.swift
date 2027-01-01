@@ -528,6 +528,35 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testChangingTheSearchMailboxPreservesTextAndClearsUnrelatedSelections() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            mail.search("800")
+            try await settle(mail)
+            let row = try XCTUnwrap(mail.rows.first)
+            mail.marked = [row.id]
+            mail.chooseSearchAccount("missing")
+            XCTAssertNil(mail.accountId)
+            XCTAssertEqual(mail.marked, [row.id])
+            mail.chooseSearchAccount("work")
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "work")
+            XCTAssertEqual(mail.query, "800")
+            XCTAssertTrue(mail.marked.isEmpty)
+            XCTAssertTrue(mail.rows.contains { $0.id == quote })
+            XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "work" })
+            XCTAssertTrue(mail.onlineControls.isEmpty)
+            mail.chooseSearchAccount(nil)
+            try await settle(mail)
+            XCTAssertNil(mail.accountId)
+            XCTAssertEqual(mail.query, "800")
+            mail.closeSearch()
+            try await settle(mail)
+            mail.chooseSearchAccount("personal")
+            XCTAssertNil(mail.accountId)
+        }
+    }
+
     func testAccountSearchMovesCancelBelowTheFieldAtAccessibilitySizes() async throws {
         try await withInbox { mail, _ in
             mail.navigate(.inbox, account: "work")
@@ -537,12 +566,12 @@ final class InboxFlowTests: XCTestCase {
             XCTAssertEqual(mail.accountId, "work")
             XCTAssertFalse(mail.query.isEmpty) // The save button also occupies space.
             for width in [CGFloat(320), 375] {
-                for size in [DynamicTypeSize.large, .accessibility1, .accessibility5] {
+                for size in [DynamicTypeSize.large, .xxLarge, .xxxLarge, .accessibility1, .accessibility5] {
                     let bar = AccountSearch().environment(mail).environment(\.dynamicTypeSize, size)
                     let host = UIHostingController(rootView: bar)
                     let fit = host.sizeThatFits(in: CGSize(width: width, height: 600))
                     XCTAssertLessThanOrEqual(fit.width, width + 1)
-                    if size.isAccessibilitySize {
+                    if size > .xxLarge {
                         XCTAssertGreaterThanOrEqual(fit.height, 50 + 44)
                     } else {
                         XCTAssertLessThan(fit.height, 50 + 44)
@@ -1699,6 +1728,127 @@ final class InboxFlowTests: XCTestCase {
             XCTAssertEqual(mail.restoreScroll, renewal)
             XCTAssertEqual(mail.selection, quote)
             XCTAssertFalse(mail.mobileThread)
+        }
+    }
+
+    func testClosingAccountSearchReturnsToTheCombinedInboxAndItsPlace() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            mail.showsSplitReader = true
+            mail.open(quote)
+            try await settle(mail)
+            mail.firstVisible = renewal
+            mail.search("Maya")
+            try await settle(mail)
+            mail.chooseSearchAccount("personal")
+            try await settle(mail)
+            mail.chooseSearchAccount("work")
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "work")
+            mail.closeSearch()
+            try await settle(mail)
+            XCTAssertNil(mail.accountId)
+            XCTAssertEqual(Set(mail.rows.map(\.accountId)), ["work", "personal"])
+            XCTAssertEqual(mail.restoreScroll, renewal)
+            XCTAssertEqual(mail.selection, quote)
+            XCTAssertFalse(mail.mobileThread)
+        }
+    }
+
+    func testChoosingAnAccountBeforeTypingKeepsTheOriginalReadingPosition() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            mail.showsSplitReader = true
+            mail.open(quote)
+            try await settle(mail)
+            mail.firstVisible = renewal
+            mail.editingSearch = true
+            mail.chooseSearchAccount("work")
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "work")
+            XCTAssertTrue(mail.query.isEmpty)
+            XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "work" })
+            mail.search("Maya")
+            mail.search("")
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "work")
+            XCTAssertTrue(mail.onlineControls.isEmpty)
+            mail.search("800")
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "work")
+            mail.search("")
+            try await settle(mail)
+            mail.closeSearch()
+            try await settle(mail)
+            XCTAssertNil(mail.accountId)
+            XCTAssertEqual(mail.restoreScroll, renewal)
+            XCTAssertEqual(mail.selection, quote)
+        }
+    }
+
+    func testFolderAndSavedSearchKeepTheMailboxChosenBeforeSearching() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            mail.showsSplitReader = true
+            mail.open(quote)
+            try await settle(mail)
+            mail.firstVisible = renewal
+            mail.search("Maya")
+            mail.chooseSearchAccount("work")
+            mail.openSavedSearch("800")
+            try await settle(mail)
+            XCTAssertNil(mail.folderAccountId)
+            XCTAssertEqual(mail.query, "800")
+            XCTAssertEqual(mail.accountId, "work")
+            XCTAssertEqual(mail.folder, .all)
+            XCTAssertTrue(mail.rows.contains { $0.id == quote })
+            mail.openFolder(.inbox)
+            try await settle(mail)
+            XCTAssertNil(mail.accountId)
+            XCTAssertEqual(mail.selection, quote)
+            XCTAssertEqual(mail.restoreScroll, renewal)
+            XCTAssertTrue(mail.query.isEmpty)
+            mail.navigate(.inbox, account: "personal")
+            mail.search("Maya")
+            mail.chooseSearchAccount("work")
+            mail.openFolder(.sent)
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "personal")
+            XCTAssertEqual(mail.folder, .sent)
+            XCTAssertTrue(mail.query.isEmpty)
+            for target in [Workspace.Screen.drafts, .outbox] {
+                mail.search("Maya")
+                mail.chooseSearchAccount("work")
+                XCTAssertEqual(mail.folderAccountId, "personal")
+                XCTAssertEqual(mail.accountId, "work")
+                mail.openMailboxSheet(target)
+                XCTAssertEqual(mail.sheet, target)
+                XCTAssertEqual(mail.accountId, "personal")
+                XCTAssertFalse(mail.filteringSearch)
+                mail.sheet = nil
+                try await settle(mail)
+            }
+        }
+    }
+
+    func testASeparateMailboxChoiceSupersedesTheTemporarySearchFilter() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            mail.navigate(.inbox, account: "personal")
+            try await settle(mail)
+            mail.search("Maya")
+            mail.chooseSearchAccount(nil)
+            XCTAssertNil(mail.accountId)
+            mail.closeSearch()
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "personal")
+            mail.search("Maya")
+            mail.chooseSearchAccount(nil)
+            mail.navigate(.inbox, account: "work")
+            mail.search("800")
+            mail.closeSearch()
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "work")
         }
     }
 

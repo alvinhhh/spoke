@@ -527,12 +527,15 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
     HStack(Modifier.fillMaxWidth().padding(horizontal = inset).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
         .heightIn(min = 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, content = content)
 
+// Search can temporarily select a different mailbox. An unfiltered list has an address only with one account.
+private val Mailbox.headerAccount get() = (filter ?: accounts.singleOrNull()?.id)?.let(::account)
+
 @Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?, commands: MailCommandMenu,
                                   newMail: (() -> Unit)?, compose: @Composable () -> Unit) {
     val mail = vm.place == Place.Mail
     val colors = MaterialTheme.colorScheme
-    val current = vm.accounts.singleOrNull()?.id ?: vm.filter
-    val name = current?.let(vm::listAccountName) ?: "All accounts"
+    val current = vm.headerAccount
+    val name = current?.email ?: "All accounts"
     var preview by remember { mutableStateOf(false) }
     var opens by remember(vm, vm.filter) { mutableStateOf(false) }
     val largeText = LocalDensity.current.fontScale >= 1.3f
@@ -562,17 +565,10 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
         Column(Modifier.weight(1f).then(title).heightIn(min = 48.dp).semantics(mergeDescendants = true) { heading() },
             verticalArrangement = Arrangement.Center) {
             val folder = if (mail) vm.folder.title else vm.place.name
-            if (largeText) {
-                Text(folder, style = MaterialTheme.typography.titleLarge)
-                Text(name, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-            } else {
-                HStack(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(folder, Modifier.alignByBaseline().maxShare(0.6f), style = MaterialTheme.typography.titleLarge,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(name, Modifier.alignByBaseline(), colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
+            Text(folder, style = MaterialTheme.typography.titleLarge,
+                maxLines = if (largeText) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+            Text(name, Modifier.padding(end = 8.dp), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
         }
         if (!mail) AccountSwitch(vm, current, name)
         if (filterable && !largeText) UnreadFilter(vm)
@@ -740,13 +736,18 @@ private fun Account.switcherProvider(name: String): String? {
     InboxCountNote(counts)
 }
 
-@Composable private fun AccountSwitch(vm: Mailbox, current: String?, name: String) {
+@Composable private fun AccountSwitch(vm: Mailbox, current: Account?, name: String) {
     // A successful connection changes the account list and returns to the new inbox.
     var choosing by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
     val action = if (vm.accounts.size > 1) "Switch account" else "Accounts"
-    val provider = current?.let(vm::account)?.switcherProvider(name)
+    val provider = current?.switcherProvider(name)
     val colors = MaterialTheme.colorScheme
-    Hint(if (provider == null) action else "$provider · $name") {
+    val hint = when {
+        current == null -> action
+        provider == null -> name
+        else -> "$provider · $name"
+    }
+    Hint(hint) {
         IconButton(onClick = { choosing = true }, modifier = Modifier.semantics {
             contentDescription = action
             stateDescription = name
@@ -754,7 +755,7 @@ private fun Account.switcherProvider(name: String): String? {
             if (current == null) Icon(Icons.Outlined.AccountCircle, null, Modifier.size(30.dp), colors.onSurfaceVariant)
             else Box(Modifier.size(30.dp).background(colors.secondary, CircleShape)
                 .semantics { if (provider != null) contentDescription = provider }, contentAlignment = Alignment.Center) {
-                Initial(name, colors.onSecondary)
+                Initial(vm.listAccountName(current.id), colors.onSecondary)
             }
         }
     }
@@ -1086,30 +1087,29 @@ private class Filters(vm: Mailbox) {
     val initial = fields + SearchFlag.entries.map { flag -> Item(flag.title) { vm.toggleSearch(flag) } } + choices
 }
 
-@Composable private fun SearchAccounts(vm: Mailbox, scope: String?, modifier: Modifier = Modifier) {
-    val single = vm.accounts.singleOrNull()?.takeUnless { it.sample }
-    val name = scope ?: single?.let { vm.listAccountName(it.id) } ?: return
+@Composable private fun SearchAccounts(vm: Mailbox, scope: String, modifier: Modifier = Modifier) {
     var choosing by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
     val target = modifier.padding(start = 4.dp).semantics {
         contentDescription = "Search accounts"
-        stateDescription = name
+        stateDescription = scope
     }
-    if (scope == null) {
-        Hint("Search accounts") {
-            IconButton({ choosing = true }, target) { Icon(Icons.Outlined.AccountCircle, null) }
-        }
-    } else {
-        val ink = MaterialTheme.colorScheme.primary
-        HStack(target.clip(MaterialTheme.shapes.small).clickable(role = Role.Button) { choosing = true }
-            .sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            // Keep the disclosure in view when panning a full mailbox address.
-            key(scope) {
-                Text(scope, Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()),
-                    color = ink, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+    val ink = MaterialTheme.colorScheme.primary
+    HStack(target.clip(MaterialTheme.shapes.small).clickable(role = Role.Button) { choosing = true }
+        .sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        key(scope) {
+            val scroll = rememberScrollState()
+            BoxWithConstraints(Modifier.weight(1f, fill = false)) {
+                val available = constraints.maxWidth
+                // Show both ends at rest. Keep the full width scrollable so a swipe reveals the middle.
+                Text(scope, Modifier.horizontalScroll(scroll).layout { measurable, bounds ->
+                    val width = measurable.maxIntrinsicWidth(bounds.maxHeight)
+                    val line = measurable.measure(if (scroll.value == 0) bounds.copy(maxWidth = available) else bounds)
+                    layout(maxOf(width, line.width), line.height) { line.placeRelative(0, 0) }
+                }, color = ink, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
             }
-            Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(16.dp), ink)
         }
+        Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(16.dp), ink)
     }
     if (choosing) Sheet({ choosing = false }) { leave -> AccountChoices(vm, forSearch = true, leave = leave) }
 }
@@ -1118,9 +1118,8 @@ private class Filters(vm: Mailbox) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val value = vm.searchInput
-    // A result names its own account, even when the search includes other accounts.
-    val account = vm.filter
-    val scope = if (vm.accounts.size > 1) account?.let(vm::listAccountName) ?: "All accounts" else null
+    // One sample account has neither another mailbox to choose nor a provider to refresh.
+    val scope = if (vm.accounts.singleOrNull()?.sample == true) null else vm.headerAccount?.email ?: "All accounts"
     val scale = LocalDensity.current.fontScale
     val inset = if (scope != null) 8.dp else ListEdge
     LaunchedEffect(vm.query) { if (vm.query.isEmpty() || vm.query.endsWith(':')) focus.requestFocus() }
@@ -1148,13 +1147,13 @@ private class Filters(vm: Mailbox) {
             if (vm.query.isNotEmpty()) Overflow(filters.items, "Add a filter", Symbols.Filter)
         }
         BoxWithConstraints(Modifier.weight(1f)) {
-            // Leave space for Clear, Filter and a usable query even before the first keystroke.
-            val scopeWidth = (maxWidth - 96.dp - 56.dp).coerceIn(52.dp, 120.dp)
-            if (scope != null && (scale >= 1.3f || scopeWidth < 20.dp + 72.dp * scale)) {
+            // Reserve both actions and the field before typing so changing accounts never moves the caret.
+            val scopeWidth = (maxWidth - 96.dp - 72.dp).coerceAtMost(192.dp)
+            if (scope != null && (scale >= 1.3f || scopeWidth < 20.dp + 144.dp * scale)) {
                 Column {
                     HStack(verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.weight(1f)) { SearchAccounts(vm, scope) }
-                        AddFilter()
+                        if (vm.query.isEmpty()) Spacer(Modifier.width(48.dp)) else AddFilter()
                     }
                     HStack(verticalAlignment = Alignment.CenterVertically) {
                         Query()
@@ -1163,7 +1162,7 @@ private class Filters(vm: Mailbox) {
                 }
             } else {
                 HStack(verticalAlignment = Alignment.CenterVertically) {
-                    SearchAccounts(vm, scope, Modifier.widthIn(max = scopeWidth))
+                    if (scope != null) SearchAccounts(vm, scope, Modifier.width(scopeWidth))
                     Query()
                     Clear()
                     AddFilter()

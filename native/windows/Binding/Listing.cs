@@ -237,6 +237,37 @@ public static class Mailboxes
         }
         return result.Values.Distinct(comparer).Count() == result.Count ? result : new(labels);
     }
+
+    // The whole address when it fits, otherwise as much of both ends as possible. The cut moves
+    // off center, or drops the end, if another mailbox would look the same.
+    public static string FitAddress(string address, IEnumerable<string> mailboxes, Func<string, bool> fits)
+    {
+        if (fits(address)) return address;
+        var starts = StringInfo.ParseCombiningCharacters(address);
+        var others = mailboxes.Where(other => !other.Equals(address, StringComparison.OrdinalIgnoreCase))
+            .Select(other => (Text: other, Starts: StringInfo.ParseCombiningCharacters(other))).ToArray();
+        static string Cut(string text, int[] starts, int head, int tail) => head + tail >= starts.Length ? text
+            : text[..starts[head]] + "…" + (tail == 0 ? "" : text[starts[^tail]..]);
+        string Even(int kept) => Cut(address, starts, (kept + 1) / 2, kept / 2);
+
+        int widest = 0;
+        for (int low = 2, high = starts.Length - 1; low <= high;)
+        {
+            int kept = (low + high) / 2;
+            if (fits(Even(kept))) (widest, low) = (kept, kept + 1);
+            else high = kept - 1;
+        }
+        // Not even one character of each end fits, so leave the trimming to the control.
+        if (widest == 0) return address;
+        for (int kept = widest; kept >= 2; kept--)
+            foreach (int head in Enumerable.Range(1, kept).OrderBy(n => Math.Abs(2 * n - kept)).ThenByDescending(n => n))
+            {
+                string text = Cut(address, starts, head, kept - head);
+                if (others.All(other => !Cut(other.Text, other.Starts, head, kept - head).Equals(text, StringComparison.OrdinalIgnoreCase))
+                    && fits(text)) return text;
+            }
+        return Even(widest);
+    }
 }
 
 // Publish all headings of the first page together. Once rows are on screen,

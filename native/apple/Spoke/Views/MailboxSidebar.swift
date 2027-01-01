@@ -122,32 +122,38 @@ struct MailboxSidebar: View {
     // MARK: Accounts
 
     private var accounts: some View {
-        let names = MailAccount.inboxLabels(model.accounts)
-        let account = model.accounts.first { $0.id == model.sidebarAccountId }
+        let account = model.displayedAccount(model.sidebarAccountId)
         let name = account?.inboxAccessibilityName ?? "All accounts"
         let current = account?.pickerProvider(beside: name).map { "\(name), \($0)" } ?? name
-        let label = account.map { names[$0.id] ?? $0.shortName } ?? "All accounts"
+        let label = account.map(model.mailboxName) ?? "All accounts"
         let lastShortcut = min(9, model.accounts.count)
         return DesktopAccountButton {
-            line(label, active: true) {
-                HStack(spacing: 2) {
+            HStack(spacing: 6) {
+                if !rail, let account, !account.sample {
+                    MailboxAddress(address: account.email)
+                        .desktopIdentifier("sidebar.address")
+                } else {
                     if let account, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {
                         DesktopAccountMark(account: account, mark: mark)
-                    } else if rail || account != nil {
-                        symbol("person.crop.circle")
+                    } else if let account {
+                        DesktopAccountMark(account: account, mark: account.email.prefix(1).uppercased())
                     } else {
                         Emblem().frame(width: 22, height: 22).accessibilityHidden(true)
                     }
-                    if rail {
-                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(MailColor.muted)
+                    if !rail {
+                        Text(verbatim: label).font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1).truncationMode(.middle)
                     }
                 }
-                .fixedSize()
-            } trailing: {
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10, weight: .medium)).foregroundStyle(MailColor.muted)
+                if !rail { Spacer(minLength: 0) }
+                Image(systemName: rail ? "chevron.down" : "chevron.up.chevron.down")
+                    .font(.system(size: rail ? 8 : 10, weight: .medium))
+                    .foregroundStyle(MailColor.muted).fixedSize()
             }
+            .padding(.horizontal, rail ? 0 : 7)
+            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+            .foregroundStyle(MailColor.ink)
+            .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
         }
         .buttonStyle(SidebarButton())
@@ -345,6 +351,28 @@ struct MailboxSidebar: View {
     private func symbol(_ name: String, active: Bool = false) -> some View {
         Image(systemName: name).font(.system(size: 13))
             .foregroundStyle(active ? MailColor.accent : MailColor.muted)
+    }
+}
+
+// Keep both parts of the address visible when the sidebar is too narrow for one line.
+private struct MailboxAddress: View {
+    let address: String
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            Text(verbatim: address).fixedSize()
+            if let at = address.lastIndex(of: "@") {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: String(address[..<at]))
+                    Text(verbatim: String(address[at...])).font(.system(size: 12))
+                        .foregroundStyle(MailColor.secondary)
+                }
+            } else {
+                Text(verbatim: address)
+            }
+        }
+        .font(.system(size: 13, weight: .semibold))
+        .lineLimit(1).truncationMode(.middle)
     }
 }
 

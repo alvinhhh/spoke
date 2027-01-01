@@ -1524,6 +1524,19 @@ internal static class ContractTests
         var distinct = Mailboxes.CompactLabels(teams);
         That(teams.All(pair => distinct[pair.Key] == pair.Value),
             "Keep the full labels when two teams would both shorten to accounts and billing, even with different casing");
+
+        static string Fit(string address, int width, params string[] others) => Mailboxes.FitAddress(address, [address, .. others],
+            text => new System.Globalization.StringInfo(text).LengthInTextElements <= width);
+        That(Fit("sam@work.example", 16, "sam@home.example") == "sam@work.example", "Show the whole address when it fits");
+        That(Fit("sam@work.example", 12, "sam@home.example") == "sam@wo…ample", "A narrow sidebar keeps both ends of the address");
+        const string bills = "brightwater-billing-team@example.org", books = "brightwater-accounts-team@example.org";
+        That(Fit(books, 17, bills) == "brightwater-a…org" && Fit(bills, 17, books) == "brightwater-b…org",
+            "The cut moves to keep two similar addresses apart");
+        That(Fit(books, 14, bills) == "brightwater-a…", "Telling two mailboxes apart matters more than the end of the address");
+        That(Fit(books, 6, bills) == "bri…rg" && Fit("sam@work.example", 12, "SAM@work.example") == "sam@wo…ample",
+            "Keep both ends when no cut can tell the mailboxes apart");
+        That(Fit("a1234e\u0301abcdefghi@x.example", 13) == "a1234e\u0301…xample", "An accent stays with its letter");
+        That(Fit("sam@work.example", 0) == "sam@work.example", "With no room at all the control trims the address");
         return Task.CompletedTask;
     }
 

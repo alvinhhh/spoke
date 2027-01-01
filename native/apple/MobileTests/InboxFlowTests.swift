@@ -581,6 +581,26 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testMailboxAddressFitsOnANarrowPhoneAndTracksSearchIndependently() {
+        let mail = Workspace()
+        let address = "a.very.long.mailbox+personal@research-department.example"
+        let work = MailAccount(id: "work", provider: .graph, email: address, name: "Alex",
+                               aliases: [], signature: "", sample: false)
+        mail.accounts = [work]
+        XCTAssertEqual(mail.mailboxHeading, address)
+        XCTAssertEqual(MobileAccountName(mail.displayedAccount(nil), in: mail).address, address)
+        for size in [DynamicTypeSize.large, .xxLarge, .accessibility1, .accessibility5] {
+            let bar = AccountSearch().environment(mail).environment(\.dynamicTypeSize, size)
+            let fit = UIHostingController(rootView: bar).sizeThatFits(in: CGSize(width: 320, height: 800))
+            XCTAssertLessThanOrEqual(fit.width, 321)
+        }
+        mail.accounts.append(MailAccount(id: "home", provider: .gmail, email: "alex@home.example", name: "Alex",
+                                         aliases: [], signature: "", sample: false))
+        XCTAssertEqual(mail.mailboxHeading, "All accounts")
+        mail.accountId = "home"
+        XCTAssertEqual(mail.mailboxHeading, "alex@home.example")
+    }
+
     func testAccountChooserAnnouncesTheAddressOnceAndDistinguishesMatchingNames() {
         let mail = Workspace()
         func account(_ name: String, _ email: String, sample: Bool = false) -> MailAccount {

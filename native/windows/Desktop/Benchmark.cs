@@ -269,6 +269,7 @@ internal sealed partial class Workspace
                 {
                     await CheckSearchPosition();
                     await CheckSavedSearches();
+                    await CheckMailboxAddress();
                     await CheckMenuSelection();
                     CheckQuickActions();
                     await CheckReaderCommands();
@@ -351,7 +352,7 @@ internal sealed partial class Workspace
                 throw new BenchmarkStop("Editing a signature left Settings with an outdated search.");
             await Do(app.CloseSettings);
             await Do(app.CloseSearch);
-            if (app.AccountId != null || app.searching)
+            if (app.AccountId != null || app.searching || app.accountSwitcher.Label.Text != "All accounts")
                 throw new BenchmarkStop("Closing a saved search did not restore All accounts.");
             await Do(() => app.OpenSavedSearch(work));
             if (app.searching) throw new BenchmarkStop("An old suggestion could reopen a closed search.");
@@ -369,6 +370,72 @@ internal sealed partial class Workspace
             Expect(BenchmarkFixture.Inbox);
         }
 
+        // The shown text may leave out the middle of the address, but never lose an end to the control's own trimming.
+        private void CheckAddress(TextBlock label, string address)
+        {
+            app.root.UpdateLayout();
+            var ends = label.Text.Split('…');
+            bool matches = label.Text == address ||
+                ends is [{ Length: > 0 } head, var tail] && address.StartsWith(head, StringComparison.Ordinal) &&
+                address.EndsWith(tail, StringComparison.Ordinal);
+            if (!matches || label.IsTextTrimmed || AutomationProperties.GetName(label) != address)
+                throw new BenchmarkStop("A mailbox label did not show its address.");
+        }
+
+        // The top of the sidebar names the mailbox by its address, never by the short label of a message row.
+        private async Task CheckMailboxAddress()
+        {
+            var both = app.accounts;
+            var work = both.Single(a => a.Id == "work");
+            var button = app.accountSwitcher.Button;
+            var label = app.accountSwitcher.Label;
+            if (!app.MailboxInline) throw new BenchmarkStop("Expected the mailbox sidebar beside the inbox.");
+
+            string Shows(string address)
+            {
+                app.UpdateMailboxScope();
+                CheckAddress(label, address);
+                if (AutomationProperties.GetName(button) != address ||
+                    ToolTipService.GetToolTip(button) as string != $"Switch account · {address}")
+                    throw new BenchmarkStop("The account switcher did not name the whole address.");
+                return label.Text;
+            }
+
+            if (Shows("All accounts") != "All accounts") throw new BenchmarkStop("The combined view lost its name.");
+            await Do(() => app.ShowMailbox("work"));
+            Shows(work.Email);
+            if (app.mailboxNote.Text != "Work · Sample mail" || app.compactLabels["work"] != "Work")
+                throw new BenchmarkStop("The address replaced the sample notice or the short label in message rows.");
+            await Do(() => app.ShowMailbox(null));
+
+            button.Focus(FocusState.Programmatic);
+            try
+            {
+                // One connected mailbox leaves the selection empty.
+                app.ReplaceAccounts([work]);
+                if (app.AccountId != null) throw new BenchmarkStop("A single mailbox needed a selection.");
+                Shows(work.Email);
+
+                // Too long for any sidebar, and alike at both ends.
+                const string books = "brightwater-accounts-team@example.org", bills = "brightwater-billing-team@example.org";
+                app.ReplaceAccounts([.. both.Select(a => a with { Email = a.Id == "work" ? books : bills })]);
+                Shows("All accounts");
+                app.chosen = "work";
+                string first = Shows(books);
+                app.chosen = "personal";
+                if (first == Shows(bills)) throw new BenchmarkStop("Two mailboxes looked the same in the sidebar.");
+                if (!app.HasFocus(button)) throw new BenchmarkStop("Changing the address moved the keyboard focus.");
+            }
+            finally
+            {
+                app.chosen = null;
+                app.ReplaceAccounts(both);
+                app.UpdateMailboxScope();
+            }
+            await Top();
+            Expect(BenchmarkFixture.Inbox);
+        }
+
         private async Task CheckTemporaryMailbox(string name)
         {
             async Task OpenWork()
@@ -377,6 +444,8 @@ internal sealed partial class Workspace
                 await Do(() => app.OpenSavedSearch(app.saved.Single(row => row.Name == name && row.AccountId == "work")));
                 if (!app.searching || !app.FromAllAccounts || app.AccountId != "work")
                     throw new BenchmarkStop("The saved search failed to select Work.");
+                CheckAddress(app.chooserScope, app.Owner("work").Email);
+                CheckAddress(app.accountSwitcher.Label, app.Owner("work").Email);
             }
 
             await OpenWork();

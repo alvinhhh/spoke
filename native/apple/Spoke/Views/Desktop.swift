@@ -462,7 +462,7 @@ struct DesktopMail: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if !mailboxes || columns.rail {
-                    accountButton(model.accounts.first { $0.id == model.sidebarAccountId }?.shortName ?? "All accounts")
+                    accountButton(model.displayedAccount(model.sidebarAccountId).map(model.mailboxName) ?? "All accounts")
                         .desktopIdentifier("drafts.scope")
                         .frame(maxWidth: 170, alignment: .trailing)
                 }
@@ -544,7 +544,7 @@ struct DesktopMail: View {
         }
         .buttonStyle(QuietButton())
         .accessibilityValue(Text(verbatim: title))
-        .help("Switch account  ⌘0–9")
+        .help(Text(verbatim: "Switch account  ⌘0–9\n" + title))
     }
 
     private func mailboxPicker(includesAccounts: Bool) -> some View {
@@ -572,30 +572,40 @@ struct DesktopMail: View {
 
     // Live inside the resizable list so its controls never drift over the message.
     private func listHeader(columns: DesktopColumns, contact: Binding<Bool>) -> some View {
-        return HStack(spacing: 4) {
-            if hasSearch {
-                searchField(wide: false, fillsPane: true)
-            } else {
-                if columns.rail || !mailboxes { mailboxToggle }
-                if mailboxes && InboxViewMenu.splits.contains(model.folder) {
-                    InboxViewMenu()
+        let needsLabel = columns.rail || !mailboxes || (hasSearch && model.accountId != model.sidebarAccountId)
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 4) {
+                if hasSearch {
+                    searchField(wide: false, fillsPane: true)
                 } else {
-                    mailboxPicker(includesAccounts: !mailboxes)
+                    if columns.rail || !mailboxes { mailboxToggle }
+                    if mailboxes && InboxViewMenu.splits.contains(model.folder) {
+                        InboxViewMenu()
+                    } else {
+                        mailboxPicker(includesAccounts: !mailboxes)
+                    }
                 }
-            }
-            InboxActivity()
-            if !hasSearch {
-                Spacer(minLength: 0)
-                if !mailboxes {
-                    icon("Compose  C", "square.and.pencil") { model.compose() }
-                        .accessibilityIdentifier("compose")
+                InboxActivity()
+                if !hasSearch {
+                    Spacer(minLength: 0)
+                    if !mailboxes {
+                        icon("Compose  C", "square.and.pencil") { model.compose() }
+                            .accessibilityIdentifier("compose")
+                    }
+                    icon("Search  /", "magnifyingglass") { MailCommand.search.run(in: model) }
+                        .accessibilityIdentifier("mail.search")
                 }
-                icon("Search  /", "magnifyingglass") { MailCommand.search.run(in: model) }
-                    .accessibilityIdentifier("mail.search")
+                viewOptions(contact)
             }
-            viewOptions(contact)
+            .padding(.leading, max(columns.navigationInset, 16)).padding(.trailing, 12)
+            if needsLabel {
+                let title = model.mailboxHeading
+                Text(verbatim: title).font(.system(size: 12)).foregroundStyle(MailColor.secondary)
+                    .lineLimit(1).truncationMode(.middle).help(Text(verbatim: title))
+                    .padding(.horizontal, 16)
+                    .desktopIdentifier("mail.scope")
+            }
         }
-        .padding(.leading, max(columns.navigationInset, 16)).padding(.trailing, 12)
         .frame(height: DesktopColumns.bar)
     }
 
@@ -623,8 +633,8 @@ struct DesktopMail: View {
                 InboxViewMenu().padding(.leading, min(22, max(10, floor(columns.center * 0.01) + 10)))
             } else {
                 mailboxPicker(includesAccounts: false)
-                if !mailboxes && !hasSearch && (model.accounts.count > 1 || model.selectedAccount != nil) {
-                    accountButton(model.searchScope)
+                if !mailboxes && !hasSearch && !model.accounts.isEmpty {
+                    accountButton(model.mailboxHeading)
                         .fixedSize(horizontal: true, vertical: false)
                         .desktopIdentifier("mail.scope")
                 }
@@ -686,11 +696,12 @@ struct DesktopMail: View {
     }
 
     private var searchAccount: some View {
-        let account = model.selectedAccount
+        let account = model.displayedAccount(model.accountId)
         let name = account?.inboxAccessibilityName ?? "All accounts"
         return DesktopAccountButton(searchMenu: $choosingSearchAccount) {
             HStack(spacing: 2) {
-                if let account, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {
+                if let account {
+                    let mark = MailAccount.inboxMarks(model.accounts)[account.id] ?? account.email.prefix(1).uppercased()
                     DesktopAccountMark(account: account, mark: mark)
                 } else {
                     Image(systemName: "person.2").font(.system(size: 12, weight: .medium))

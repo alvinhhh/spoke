@@ -110,6 +110,7 @@ internal sealed partial class Workspace
         accountSwitcher = MailboxRow(new Button { Flyout = choices }, "All accounts", "\uE8B7", arrow);
         accountSwitcher.Label.FontWeight = FontWeights.SemiBold;
         AutomationProperties.SetHelpText(accountSwitcher.Button, "Switch account");
+        ((Grid)accountSwitcher.Label.Parent).SizeChanged += (_, _) => ShowSidebarAddress();
         var collapse = IconButton("\uE76B", HideMailbox, "Ctrl+B");
         collapse.Width = 32;
         collapse.Click += (_, _) => ToggleMailboxSidebar();
@@ -290,14 +291,28 @@ internal sealed partial class Workspace
 
     private void RefreshMailboxSidebar()
     {
-        var account = accounts.Length == 1 ? accounts[0] : accounts.FirstOrDefault(a => a.Id == AccountId);
-        string address = account?.Email ?? (AccountId == null ? "All accounts" : "Account unavailable");
-        accountSwitcher.Label.Text = account == null ? address : compactLabels.GetValueOrDefault(account.Id, address);
-        accountSwitcher.Icon.Glyph = account == null ? "\uE8B7" : "\uE77B";
+        string address = MailboxAddress;
+        ShowSidebarAddress();
         AutomationProperties.SetName(accountSwitcher.Button, address);
         ToolTipService.SetToolTip(accountSwitcher.Button, $"Switch account · {address}");
         RefreshFolderLinks();
         ShowOutboxCount();
         RefreshInboxCounts();
+    }
+
+    private void ShowSidebarAddress()
+    {
+        bool address = CurrentMailbox != null;
+        var label = accountSwitcher.Label;
+        // An address needs the room of the icon and smaller text to stay readable in the narrowest sidebar.
+        accountSwitcher.Icon.Visibility = Shown(!address);
+        Grid.SetColumn(label, address ? 0 : 1);
+        Grid.SetColumnSpan(label, address ? 2 : 1);
+        if (address) label.FontSize = 12;
+        else label.ClearValue(TextBlock.FontSizeProperty);
+        var content = (Grid)label.Parent;
+        double rest = content.ColumnDefinitions[1].ActualWidth;
+        // Before the first layout there is no width to fit.
+        ShowAddress(label, MailboxAddress, rest > 0 ? content.ColumnDefinitions[0].ActualWidth + content.ColumnSpacing + rest : 0);
     }
 }

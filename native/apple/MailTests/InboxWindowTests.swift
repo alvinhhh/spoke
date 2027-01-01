@@ -6041,6 +6041,47 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertTrue(mail.query.isEmpty)
     }
 
+    func testMailboxHeaderShowsTheAddressAtMinimumSidebarWidth() async throws {
+        let mail = Workspace()
+        mail.connected = true
+        mail.accounts = [searchAccount("alex", .graph)]
+        let size = CGSize(width: 184, height: 596)
+        var controls: [String: CGRect] = [:]
+        let host = NSHostingController(rootView: MailboxSidebar().environment(mail)
+            .frame(width: size.width, height: size.height).background(MailColor.sidebar)
+            .coordinateSpace(name: "contentWindow")
+            .onPreferenceChange(DesktopControlBounds.self) { frames in
+                MainActor.assumeIsolated { controls = frames }
+            })
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        window.setContentSize(size)
+        window.orderForLayout()
+        defer { window.close() }
+        try await ready(waitingFor: "the sidebar") { controls["sidebar.inbox"] != nil }
+        try await record(window, "mailbox-address")
+        let inbox = try XCTUnwrap(controls["sidebar.inbox"])
+        func checkAddress() throws {
+            let address = try XCTUnwrap(controls["sidebar.address"])
+            let button = try XCTUnwrap(controls["sidebar.accounts"])
+            XCTAssertGreaterThan(address.width, 60)
+            XCTAssertLessThanOrEqual(address.maxX, button.maxX)
+            XCTAssertGreaterThanOrEqual(address.minX, button.minX)
+            XCTAssertLessThanOrEqual(address.maxY, inbox.minY)
+        }
+        try checkAddress()
+        let second = searchAccount("alexandra.parker+support", .gmail)
+        mail.accounts.append(second)
+        try await ready { controls["sidebar.address"] == nil }
+        mail.accountId = second.id
+        try await ready { controls["sidebar.address"] != nil }
+        try await record(window, "mailbox-long-address")
+        try checkAddress()
+        XCTAssertEqual(controls["sidebar.inbox"], inbox)
+    }
+
     func testDesktopAccountPickerKeepsBothAddressesAndChangesScope() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

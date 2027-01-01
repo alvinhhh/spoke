@@ -22,6 +22,14 @@ struct MobileInboxHeader: View {
         VStack(spacing: 2) {
             if searchOpen || !model.query.isEmpty || model.filteringSearch {
                 searchField
+                if !model.isSample && !model.accounts.isEmpty {
+                    let scope = model.mailboxHeading
+                    Text(verbatim: scope).font(.footnote).foregroundStyle(MailColor.muted)
+                        .lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, MobileInboxMetrics.margin)
+                        .accessibilityLabel(Text(verbatim: "Search in " + scope))
+                }
                 if search || editingSender {
                     SearchRefinements(editingSender: $editingSender) { search = true }
                 }
@@ -60,14 +68,14 @@ struct MobileInboxHeader: View {
 
     private func accountButton(forSearch: Bool) -> some View {
         Button { showingAccounts = true } label: {
-            AccountBadge(account: model.selectedAccount).touchTarget()
+            AccountBadge(account: model.displayedAccount(model.accountId)).touchTarget()
         }
         .buttonStyle(.plain)
         .contentShape(.hoverEffect, Circle())
         .hoverEffect(.highlight)
         .disabled(forSearch && !model.canChooseSearchAccount)
         .accessibilityLabel(forSearch ? "Search in" : "Switch account")
-        .accessibilityValue(Text(verbatim: MobileAccountName(model.selectedAccount, in: model).spoken))
+        .accessibilityValue(Text(verbatim: MobileAccountName(model.displayedAccount(model.accountId), in: model).spoken))
         .accessibilityIdentifier(forSearch ? "mail.search.account" : "mail.account")
         .popover(isPresented: $showingAccounts, arrowEdge: .top) {
             MobileAccountChooser(forSearch: forSearch) { id in
@@ -92,7 +100,7 @@ struct MobileInboxHeader: View {
         return layout {
             HStack(spacing: 9) {
                 SearchFilterIcon { search = true }
-                TextField("Search " + model.searchScope, text: Binding(get: { model.query }, set: { model.search($0) }))
+                TextField(model.isSample ? "Search " + model.searchScope : "Search mail", text: Binding(get: { model.query }, set: { model.search($0) }))
                     .textFieldStyle(.plain).focused($search)
                     .accessibilityIdentifier("mail.search")
                     .autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.search)
@@ -269,12 +277,12 @@ private struct MobileInboxTitle: View {
     @Environment(\.dynamicTypeSize) private var textSize
 
     private var scope: String {
-        let name = model.accounts.count == 1 ? model.accounts[0].shortName : model.searchScope
+        let name = model.mailboxHeading
         return model.isSample && !model.isDemo ? name + " · Sample mail" : name
     }
 
     var body: some View {
-        let layout = textSize.isAccessibilitySize
+        let layout = textSize.isAccessibilitySize || !model.isSample
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
         HStack(spacing: 4) {

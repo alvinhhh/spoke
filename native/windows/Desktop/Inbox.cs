@@ -46,6 +46,9 @@ internal sealed partial class Workspace
     private readonly ScrollViewer settings = new() { Visibility = Visibility.Collapsed, IsTabStop = true };
     private readonly TextBlock heading = Theme.Text("Inbox", Theme.Heading), mailboxNote = Theme.Text("", Theme.Secondary);
     private readonly TextBlock chooserScope = Theme.Text("", Theme.Secondary);
+    // Always as wide as the space for the note, whatever its text.
+    private readonly Grid noteSlot = new();
+    private readonly Dictionary<TextBlock, (string Full, double Width, double TextScale, Account[] Accounts)> fittedAddresses = [];
     private readonly TextBlock commandsKey = Theme.Text("Ctrl+K", "CaptionTextBlockStyle");
     private readonly MenuFlyout folders = new() { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
     private readonly CommandBar tools = Toolbar();
@@ -65,6 +68,9 @@ internal sealed partial class Workspace
     private bool multipleMailboxes;
 
     private string? AccountId => accounts.Length > 1 ? chosen : null;
+    // The only connected mailbox counts as selected. Null in the combined view.
+    private Account? CurrentMailbox => accounts.Length == 1 ? accounts[0] : accounts.FirstOrDefault(a => a.Id == AccountId);
+    private string MailboxAddress => CurrentMailbox?.Email ?? (AccountId == null ? "All accounts" : "Account unavailable");
     private IEnumerable<Account> Scope => accounts.Where(a => AccountId == null || a.Id == AccountId);
 
     private void BuildInbox()
@@ -297,7 +303,9 @@ internal sealed partial class Workspace
         title.ColumnDefinitions.Add(new());
         title.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         title.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        Place(title, mailboxNote, 0);
+        noteSlot.Children.Add(mailboxNote);
+        noteSlot.SizeChanged += (_, _) => UpdateMailboxCaption();
+        Place(title, noteSlot, 0);
         Place(title, outbox, 0, 1);
         Place(title, shortcuts, 0, 2);
         Place(toolbar, menu, 0);
@@ -627,18 +635,48 @@ internal sealed partial class Workspace
         RefreshOpenChoices();
         var pending = sample ? null : pump.RefreshCaption(Scope);
         bool unified = accounts.Length > 1 && AccountId == null;
-        string address = AccountId is string id ? accounts.FirstOrDefault(a => a.Id == id)?.Email ?? "Account unavailable"
-            : accounts.Length == 1 ? accounts[0].Email : "All accounts";
+        string address = MailboxAddress;
         string Caption(string label) => pending ?? (unified && MailboxInline
             ? sample ? "Sample mail" : ""
             : sample ? label + " · Sample mail" : label);
         string wide = Caption(sample && AccountId is string key ? labels.GetValueOrDefault(key, address) : address);
-        if (mailboxNote.Text != wide) mailboxNote.Text = wide;
+        if (ShowAddress(mailboxNote, wide, noteSlot.ActualWidth))
+            ToolTipService.SetToolTip(mailboxNote, mailboxNote.Text == wide ? null : wide);
         if (chooserScope.Visibility != Visibility.Visible) return;
-        string compact = AccountId is string selected ? compactLabels.GetValueOrDefault(selected, address) : address;
+        // Beside "Sample mail" there is room only for the short name of a sample mailbox.
+        string compact = sample && !searching && AccountId is string selected
+            ? compactLabels.GetValueOrDefault(selected, address) : address;
         // Keep the search scope visible while the two accounts finish independently.
         string scope = searching ? compact : Caption(compact);
-        if (chooserScope.Text != scope) chooserScope.Text = scope;
+        ShowAddress(chooserScope, scope, chooserScope.MaxWidth);
+    }
+
+    // Shortens only the address at the start of the text. Screen readers always get all of it.
+    // False if nothing changed since the last call.
+    private bool ShowAddress(TextBlock label, string full, double width)
+    {
+        var next = (full, width, display.TextScaleFactor, accounts);
+        if (fittedAddresses.TryGetValue(label, out var last) && last == next) return false;
+        fittedAddresses[label] = next;
+        string text = full;
+        if (CurrentMailbox is { } account && width > 0 && double.IsFinite(width) &&
+            full.StartsWith(account.Email, StringComparison.Ordinal))
+        {
+            string rest = full[account.Email.Length..];
+            var measure = new TextBlock
+            {
+                Style = label.Style, FontSize = label.FontSize, FontWeight = label.FontWeight, TextWrapping = TextWrapping.NoWrap
+            };
+            text = Mailboxes.FitAddress(account.Email, accounts.Select(a => a.Email), shortened =>
+            {
+                measure.Text = shortened + rest;
+                measure.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+                return measure.DesiredSize.Width + 1 <= width;
+            }) + rest;
+        }
+        if (label.Text != text) label.Text = text;
+        AutomationProperties.SetName(label, full);
+        return true;
     }
 
     private static Visibility Shown(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;

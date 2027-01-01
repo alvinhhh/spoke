@@ -301,8 +301,8 @@ class ScreenTest {
         // The heading names the account now, so the rows no longer do.
         weekend.assert(hasText("Personal").not())
             .assert(hasContentDescription("Personal, alex@harbor.example", substring = true))
-        rule.onNode(hasText("Personal") and isHeading()).assertIsDisplayed()
-        rule.onNodeWithContentDescription("Switch account").assert(hasStateDescription("Personal"))
+        rule.onNode(hasText("alex@harbor.example") and isHeading()).assertIsDisplayed()
+        rule.onNodeWithContentDescription("Switch account").assert(hasStateDescription("alex@harbor.example"))
         tap("Inbox"); tap("Done")
         shown("Nothing in Done")
         tap("Done"); tap("All accounts")
@@ -968,10 +968,10 @@ class ScreenTest {
         tap("Inbox"); tap("alex@northwind.example")
         tap("Inbox"); tap("Sent")
         touch("Search")
-        searchField.assert(hasStateDescription("Work")).performTextInput("quote")
+        searchField.assert(hasStateDescription("alex@northwind.example")).performTextInput("quote")
         idle(500)
         quote.assertIsDisplayed().assert(hasText("Work").not())
-        rule.onNodeWithText("Work", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("alex@northwind.example", useUnmergedTree = true).assertIsDisplayed()
         assertEquals(JsonPrimitive("work"), fake.operations("list").last()["accountId"])
 
         val query = "quote is:unread"
@@ -979,8 +979,8 @@ class ScreenTest {
         idle(500)
         mailbox.narrow("personal")
         rule.waitForIdle()
-        searchField.assertTextEquals(query).assert(hasStateDescription("Personal"))
-        rule.onNodeWithText("Personal", useUnmergedTree = true).assertIsDisplayed()
+        searchField.assertTextEquals(query).assert(hasStateDescription("alex@harbor.example"))
+        rule.onNodeWithText("alex@harbor.example", useUnmergedTree = true).assertIsDisplayed()
         chip("Unread").assertIsSelected()
         quote.assertDoesNotExist()
         val request = fake.operations("list").last()
@@ -2225,15 +2225,15 @@ class ScreenTest {
 
     @Test fun addFromOneMailboxAndReturnWithoutChangingTheInbox() {
         start { atServers(); settings = Settings(sample = false); google.available = false; microsoft.available = false }
-        rule.onNodeWithContentDescription("Accounts").assert(hasStateDescription("Fastmail")).performClick()
-        shown("sam@fastmail.com")
+        val inbox = rule.onNode(hasText("Inbox") and isHeading())
+        inbox.assertIsDisplayed().assert(hasText(FASTMAIL.email))
+        rule.onNodeWithContentDescription("Accounts").assert(hasStateDescription(FASTMAIL.email)).performClick()
+        rule.onNode(hasAnyAncestor(isDialog()) and hasText(FASTMAIL.email) and hasClickAction()).assertIsSelected()
         tap("Add account")
         rule.onNode(hasText("Add account") and isHeading()).assertIsDisplayed()
         input("Email address").onFirst().assertIsFocused()
         back()
-        // An empty inbox says “Inbox” too. Only the list’s own title is a heading with exactly that name.
-        rule.onNode(hasText("Inbox") and isHeading()).assertIsDisplayed()
-        shown("Fastmail")
+        inbox.assertIsDisplayed().assert(hasText(FASTMAIL.email))
         input("Email address").assertCountEquals(0)
         assertEquals(1, fake.accounts.size)
         assertTrue(fake.operations("connect").isEmpty())

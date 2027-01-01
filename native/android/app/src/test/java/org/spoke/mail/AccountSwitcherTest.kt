@@ -6,7 +6,9 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
@@ -93,15 +95,15 @@ class AccountSwitcherTest {
             assertNotEquals(previous, checked())
             row(work).assertIsNotSelected()
             row(personal).performTouchInput { click() }
-            query.assertIsFocused().assertTextEquals("quote is:unread").assert(hasStateDescription("Harbor"))
+            query.assertIsFocused().assertTextEquals("quote is:unread").assert(hasStateDescription(personal))
                 .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(3)))
-            scope.assert(hasStateDescription("Harbor")).performClick()
+            scope.assert(hasStateDescription(personal)).performClick()
             row(personal).assertIsSelected()
             refresh.performClick()
             row(personal).assertIsSelected()
             rule.onNode(sheet and SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
                 .performSemanticsAction(SemanticsActions.Dismiss)
-            query.assertIsFocused().assertTextEquals("quote is:unread").assert(hasStateDescription("Harbor"))
+            query.assertIsFocused().assertTextEquals("quote is:unread").assert(hasStateDescription(personal))
                 .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(3)))
             scope.performClick()
             row("All accounts").performClick()
@@ -113,7 +115,8 @@ class AccountSwitcherTest {
     }
 
     @Test fun searchInOneConnectedAccountCanCheckWithoutSwitchingOrClearingTheQuery() {
-        connect("alex@northwind.example", "alex@harbor.example")
+        val work = "alex@northwind.example"
+        connect(work, "alex@harbor.example")
         host.fake.accounts.removeAll { it.id != "work" }
         host.fake.messages.removeAll { it.accountId != "work" }
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
@@ -125,10 +128,10 @@ class AccountSwitcherTest {
             }
             rule.onNodeWithContentDescription("Search").performClick()
             query.performTextInput("quote")
-            scope.assert(hasStateDescription("Northwind")).performClick()
+            scope.assert(hasStateDescription(work)).performClick()
             row("All accounts").assertDoesNotExist()
             rule.onNodeWithContentDescription("Refresh Northwind").assertIsEnabled().performClick()
-            row("alex@northwind.example").assertIsSelected().performClick()
+            row(work).assertIsSelected().performClick()
             query.assertIsFocused().assertTextEquals("quote")
             rule.onNodeWithContentDescription("Close search").performClick()
             rule.waitForIdle()
@@ -160,7 +163,7 @@ class AccountSwitcherTest {
             scope.performClick()
             row(personal).performClick()
             ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
-            query.assertTextEquals("invoice").assert(hasStateDescription("Harbor"))
+            query.assertTextEquals("invoice").assert(hasStateDescription(personal))
                 .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(2)))
             assertEquals("personal", fake.operations("list").last().getValue("accountId").jsonPrimitive.content)
             assertEquals(listOf("work"), online())
@@ -172,11 +175,11 @@ class AccountSwitcherTest {
             scope.performClick()
             row(work).performClick()
             rule.onNode(hasText("Harbor invoices") and hasClickAction()).performClick()
-            query.assertTextEquals("invoice").assert(hasStateDescription("Harbor"))
+            query.assertTextEquals("invoice").assert(hasStateDescription(personal))
             searchOnline.assertIsDisplayed()
             assertEquals(listOf("work", "personal"), online())
             rule.onNodeWithContentDescription("Close search").performClick()
-            switcher.assert(hasStateDescription("Northwind"))
+            switcher.assert(hasStateDescription(work))
             assertEquals(listOf("work", "personal"), online())
         }
     }
@@ -215,11 +218,11 @@ class AccountSwitcherTest {
             rule.onNode(hasText("Undo") and hasClickAction()).performClick()
             work.assertIsDisplayed()
             personal.performClick()
-            query.assertTextEquals("quote").assert(hasStateDescription("Personal"))
+            query.assertTextEquals("quote").assert(hasStateDescription("alex@harbor.example"))
             rule.onNodeWithText("Save search").assertDoesNotExist()
             scope.performClick()
             row("alex@studio.example").performClick()
-            query.assertTextEquals("quote").assert(hasStateDescription("Studio"))
+            query.assertTextEquals("quote").assert(hasStateDescription("alex@studio.example"))
             rule.onNode(hasText("Save search") and hasClickAction()).assertIsDisplayed()
             rule.onNodeWithContentDescription("Clear search").performClick()
             saved("Invoices", "All accounts · invoice").performClick()
@@ -337,12 +340,12 @@ class AccountSwitcherTest {
             scope.performSemanticsAction(SemanticsActions.RequestFocus) { assertTrue(it()) }
             scope.performKeyInput { pressKey(Key.Enter) }
             row("alex@northwind.example").performClick()
-            query.assertTextEquals("quote").assert(hasStateDescription("Northwind"))
+            query.assertTextEquals("quote").assert(hasStateDescription("alex@northwind.example"))
             rule.onNodeWithContentDescription("Mailboxes").assertIsDisplayed().performClick()
             row("alex@harbor.example").performClick()
-            query.assertTextEquals("quote").assert(hasStateDescription("Harbor"))
+            query.assertTextEquals("quote").assert(hasStateDescription("alex@harbor.example"))
             rule.onNodeWithContentDescription("Close search").performClick()
-            switcher.assert(hasStateDescription("Harbor"))
+            switcher.assert(hasStateDescription("alex@harbor.example"))
         }
     }
 
@@ -364,7 +367,7 @@ class AccountSwitcherTest {
             rule.onNodeWithContentDescription("Sign in again to Northwind").performClick()
             rule.waitForIdle()
             assertEquals(work, host.microsoft.asked)
-            query.assertIsFocused().assertTextEquals("quote").assert(hasStateDescription("Harbor"))
+            query.assertIsFocused().assertTextEquals("quote").assert(hasStateDescription("alex@harbor.example"))
                 .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(2, 4)))
         }
     }
@@ -378,7 +381,7 @@ class AccountSwitcherTest {
             rule.onNodeWithContentDescription("Refresh Northwind").assertIsNotEnabled()
             rule.onNodeWithContentDescription("Refresh Harbor").assertIsEnabled()
             row("alex@northwind.example").performClick()
-            query.assertIsFocused().assert(hasStateDescription("Northwind"))
+            query.assertIsFocused().assert(hasStateDescription("alex@northwind.example"))
         }
     }
 
@@ -389,7 +392,7 @@ class AccountSwitcherTest {
             scope.performClick()
             rule.onAllNodes(sheet and hasContentDescription("Refresh", substring = true)).assertCountEquals(0)
             row("alex@northwind.example").performClick()
-            query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+            query.assertTextEquals("quote").assert(hasStateDescription("alex@northwind.example"))
             assertTrue(host.fake.operations("sync").isEmpty())
         }
     }
@@ -404,16 +407,16 @@ class AccountSwitcherTest {
             inboxCount(2)
             scope.performClick()
             row("alex@northwind.example").performClick()
-            query.assert(hasStateDescription("Work"))
+            query.assert(hasStateDescription("alex@northwind.example"))
             sidebar("Inbox").assert(hasStateDescription("9 unread conversations"))
             rule.onNodeWithContentDescription("Mailboxes").performClick()
             row("Inbox").assert(hasStateDescription("9 unread conversations"))
             row("alex@northwind.example").performClick()
-            query.assert(hasStateDescription("Work"))
+            query.assert(hasStateDescription("alex@northwind.example"))
             sidebar("Inbox").assert(hasStateDescription("2 unread conversations"))
             assertEquals(listOf(null, "work"), countAccounts())
             sidebar("Inbox").performClick()
-            switcher.assert(hasStateDescription("Work"))
+            switcher.assert(hasStateDescription("alex@northwind.example"))
         }
     }
 
@@ -436,7 +439,7 @@ class AccountSwitcherTest {
             query.performTextInput("quote")
             scope.performClick()
             row("alex@northwind.example").performClick()
-            query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+            query.assertTextEquals("quote").assert(hasStateDescription("alex@northwind.example"))
             sidebar("Inbox").assert(hasStateDescription("9 unread conversations"))
             assertEquals(listOf(null), countAccounts())
             if (fromSheet) {
@@ -481,7 +484,7 @@ class AccountSwitcherTest {
             query.performTextInput("quote")
             scope.performClick()
             row("alex@northwind.example").performClick()
-            query.assert(hasStateDescription("Work"))
+            query.assert(hasStateDescription("alex@northwind.example"))
             if (fromThread) {
                 rule.onNode(hasText("Revised quote", substring = true) and hasClickAction()).performClick()
                 rule.onNode(hasText("Reply in Outbox") and hasClickAction()).performClick()
@@ -579,11 +582,11 @@ class AccountSwitcherTest {
             if (action != SearchCase.Unchanged) {
                 scope.performClick()
                 row("alex@northwind.example").performClick()
-                query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+                query.assertTextEquals("quote").assert(hasStateDescription("alex@northwind.example"))
             }
             if (action == SearchCase.Clear) {
                 rule.onNodeWithContentDescription("Clear search").performClick()
-                query.assertIsFocused().assert(hasStateDescription("Work"))
+                query.assertIsFocused().assert(hasStateDescription("alex@northwind.example"))
                 assertTrue(vm.searching)
                 assertTrue(vm.query.isEmpty())
                 assertEquals("work", vm.filter)
@@ -593,13 +596,13 @@ class AccountSwitcherTest {
                 scope.performClick()
                 row("All accounts").performClick()
                 rule.onNode(hasText("Work quotes") and hasClickAction()).performClick()
-                query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+                query.assertTextEquals("quote").assert(hasStateDescription("alex@northwind.example"))
                 assertEquals(setOf("work"), vm.searches.single().accounts)
             }
             if (action == SearchCase.Arrival) {
                 fake.messages += original.copy(id = "new", threadId = "new", subject = "Arrival", at = NOW + 1)
                 activity.recreate()
-                query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+                query.assertTextEquals("quote").assert(hasStateDescription("alex@northwind.example"))
             }
             if (action == SearchCase.Reader) {
                 query.performTextInputSelection(TextRange(3))
@@ -608,7 +611,7 @@ class AccountSwitcherTest {
                 rule.waitForIdle()
                 assertEquals(ThreadKey("work", "quote"), vm.opened)
                 activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }
-                query.assertTextEquals("quote").assert(hasStateDescription("Work"))
+                query.assertTextEquals("quote").assert(hasStateDescription("alex@northwind.example"))
                     .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(3)))
                 assertNull(vm.opened)
                 assertTrue(vm.searching)
@@ -632,6 +635,70 @@ class AccountSwitcherTest {
         }
     }
 
+    private fun addressLine(label: String, within: SemanticsMatcher): TextLayoutResult {
+        val result = mutableListOf<TextLayoutResult>()
+        rule.onNode(hasText(label) and hasAnyAncestor(within), useUnmergedTree = true)
+            .assertIsDisplayed().performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(result) }
+        return result.single().also {
+            assertEquals(1, it.lineCount)
+            assertEquals(TextOverflow.MiddleEllipsis, it.layoutInput.overflow)
+        }
+    }
+
+    @Test fun inboxAndSearchShowTheAddressAndKeepTheCombinedInboxDistinct() {
+        val work = "alex@northwind.example"
+        val personal = "sam@harbor.example"
+        connect(work, personal)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val title = rule.onNode(hasText("Inbox") and isHeading())
+            title.assertTextEquals("Inbox", "All accounts")
+            val initial = title.getUnclippedBoundsInRoot()
+            switcher.performClick()
+            row(work).performClick()
+            title.assertTextEquals("Inbox", work)
+            assertFalse(addressLine(work, isHeading()).isLineEllipsized(0))
+            assertEquals(initial, title.getUnclippedBoundsInRoot())
+            rule.onNodeWithContentDescription("Search").performClick()
+            val before = query.getUnclippedBoundsInRoot()
+            query.performTextInput("quote")
+            assertFalse(addressLine(work, hasContentDescription("Search accounts")).isLineEllipsized(0))
+            scope.assert(hasText(work)).performClick()
+            row(personal).performClick()
+            scope.assert(hasText(personal))
+            query.assertTextEquals("quote").assert(hasStateDescription(personal))
+            assertEquals(before.left, query.getUnclippedBoundsInRoot().left)
+            assertEquals(before.top, query.getUnclippedBoundsInRoot().top)
+            rule.onNodeWithContentDescription("Close search").performClick()
+            title.assertTextEquals("Inbox", work)
+            switcher.performClick()
+            row("All accounts").performClick()
+            title.assertTextEquals("Inbox", "All accounts")
+            assertEquals(initial, title.getUnclippedBoundsInRoot())
+        }
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-night-mdpi")
+    @Test fun oneMailboxKeepsBothEndsOfALongAddressAtLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        val work = "alex.print.proofs.and.receipts@northwind.example"
+        connect(work, "sam@harbor.example")
+        host.fake.accounts.removeAll { it.id != "work" }
+        host.fake.messages.removeAll { it.accountId != "work" }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNode(hasText("Inbox") and isHeading()).assertTextEquals("Inbox", work)
+            rule.onNodeWithContentDescription("Accounts").assert(hasStateDescription(work))
+            assertTrue(addressLine(work, isHeading()).isLineEllipsized(0))
+            rule.onNodeWithContentDescription("Search").performClick()
+            scope.assert(hasText(work)).assert(hasStateDescription(work))
+            query.performTextInput("order")
+            checkSearchTargets()
+            assertTrue(addressLine(work, hasContentDescription("Search accounts")).isLineEllipsized(0))
+            scope.performClick()
+            row(work).performScrollTo().assertIsSelected()
+            row("All accounts").assertDoesNotExist()
+        }
+    }
+
     @Test fun theActiveProviderFollowsTheMailboxAndClearsForAllAccounts() {
         val work = "alex@northwind.example"
         val personal = "alex@harbor.example"
@@ -640,10 +707,10 @@ class AccountSwitcherTest {
             switcher.assertContentDescriptionEquals("Switch account").assert(hasStateDescription("All accounts")).performClick()
             row(personal).assert(hasStateDescription("Gmail")).assertIsNotSelected()
             row(work).assert(hasStateDescription("Outlook")).performClick()
-            switcher.assertContentDescriptionEquals("Switch account", "Outlook").assert(hasStateDescription("Northwind")).performClick()
+            switcher.assertContentDescriptionEquals("Switch account", "Outlook").assert(hasStateDescription(work)).performClick()
             row(work).assertIsSelected()
             row(personal).performClick()
-            switcher.assertContentDescriptionEquals("Switch account", "Gmail").assert(hasStateDescription("Harbor")).performClick()
+            switcher.assertContentDescriptionEquals("Switch account", "Gmail").assert(hasStateDescription(personal)).performClick()
             row(personal).assertIsSelected()
             row("All accounts").performClick()
             switcher.assertContentDescriptionEquals("Switch account").assert(hasStateDescription("All accounts"))
@@ -699,7 +766,7 @@ class AccountSwitcherTest {
             val noProvider = SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription)
             row(personal).assertTextEquals("Gmail", personal).assert(noProvider)
             row(work).assertTextEquals("Outlook", work).assert(noProvider).performClick()
-            switcher.assertContentDescriptionEquals("Switch account").assert(hasStateDescription("Outlook"))
+            switcher.assertContentDescriptionEquals("Switch account").assert(hasStateDescription(work))
         }
     }
 

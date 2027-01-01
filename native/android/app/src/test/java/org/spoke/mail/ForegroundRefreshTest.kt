@@ -757,7 +757,7 @@ class ForegroundRefreshScreenTest {
             pulls.clear()
             val before = silent
             val switcher = rule.onNodeWithContentDescription("Switch account")
-            switcher.assert(hasStateDescription("Harbor")).performClick()
+            switcher.assert(hasStateDescription("alex@harbor.example")).performClick()
             val sheet = hasAnyAncestor(isDialog())
             val home = rule.onNode(sheet and hasText("alex@harbor.example") and hasClickAction())
             val work = rule.onNode(sheet and hasText("alex@northwind.example") and hasClickAction())
@@ -795,7 +795,7 @@ class ForegroundRefreshScreenTest {
             assertEquals(listOf("work"), pulls)
             assertEquals("personal", vm.filter)
             assertEquals(Folder.inbox, vm.folder)
-            switcher.assert(hasStateDescription("Harbor")).performClick()
+            switcher.assert(hasStateDescription("alex@harbor.example")).performClick()
             home.assertIsSelected()
             work.assertIsNotSelected().assert(hasText("Sign-in expired").not() and hasText(stamp).not())
             signIn.assertDoesNotExist()
@@ -971,7 +971,7 @@ class ForegroundRefreshScreenTest {
             val scope = rule.onNodeWithContentDescription("Search accounts")
             scope.performClick()
             home.performClick()
-            scope.assert(hasStateDescription("Harbor")).performClick()
+            scope.assert(hasStateDescription("alex@harbor.example")).performClick()
             val previous = checked()
             host.google.beforeSilent = { waiting.await() }
             rule.onNodeWithContentDescription("Refresh Harbor").performClick()
@@ -983,7 +983,7 @@ class ForegroundRefreshScreenTest {
             rule.onNode(sheet and SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
                 .performSemanticsAction(SemanticsActions.Dismiss)
             rule.onNodeWithContentDescription("Close search").performClick()
-            switcher.assert(hasStateDescription("Northwind")).performClick()
+            switcher.assert(hasStateDescription("alex@northwind.example")).performClick()
             office.assertIsSelected().assert(hasText(current))
             home.assertIsNotSelected().assert(hasText("Refreshing…"))
             activity.onActivity { history.complete(Unit) }
@@ -1036,7 +1036,7 @@ class ForegroundRefreshScreenTest {
             fake.loseReply += "status"
             val reads = fake.operations("status").size
             rule.onNodeWithContentDescription("Accounts").performClick()
-            val office = rule.onNode(hasText("alex@northwind.example") and hasClickAction())
+            val office = rule.onNode(hasAnyAncestor(isDialog()) and hasText("alex@northwind.example") and hasClickAction())
             office.assertIsSelected().assertTextEquals("Northwind", "alex@northwind.example", "Refreshing…")
             assertEquals(reads + 1, fake.operations("status").size)
             assertTrue(fake.operations("sync").isEmpty())

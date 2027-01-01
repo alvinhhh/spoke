@@ -140,7 +140,7 @@ class InboxRecoveryScreenTest {
                 old()
             }
             renew.assertDoesNotExist()
-            field.assertTextEquals("ceramics").assert(hasStateDescription("Harbor"))
+            field.assertTextEquals("ceramics").assert(hasStateDescription("alex@harbor.example"))
             assertNull(host.microsoft.asked)
             assertNull(host.google.asked)
         }

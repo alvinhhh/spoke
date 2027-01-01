@@ -8,6 +8,27 @@ final class AccountSettingsTests: XCTestCase {
         MailAccount(id: id, provider: provider, email: "\(id)@example.test", name: "", aliases: [], signature: "", sample: sample)
     }
 
+    @MainActor
+    func testHeadingDistinguishesOneMailboxFromACombinedInboxWithoutChangingTheFilter() {
+        let mail = Workspace()
+        let work = account("alex", provider: .graph)
+        let home = account("alex+personal")
+        mail.accounts = [work]
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.mailboxHeading, work.email)
+        XCTAssertEqual(mail.displayedAccount(mail.sidebarAccountId), work)
+        XCTAssertNil(mail.displayedAccount("removed"))
+        XCTAssertNil(mail.selectedAccount)
+
+        mail.accounts.append(home)
+        XCTAssertEqual(mail.mailboxHeading, "All accounts")
+        XCTAssertNil(mail.displayedAccount(mail.sidebarAccountId))
+        mail.accountId = home.id
+        XCTAssertEqual(mail.mailboxHeading, home.email)
+        mail.accounts.reverse()
+        XCTAssertEqual(mail.mailboxHeading, home.email)
+    }
+
     func testPickerIdentifiesCustomProvidersWithoutRepeatingTheTitleOrAddress() {
         let work = account(provider: .graph)
         XCTAssertEqual(work.pickerProvider(beside: "Work"), "Outlook")

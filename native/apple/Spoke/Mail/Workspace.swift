@@ -840,6 +840,17 @@ final class Workspace {
         if selectedRow != next { selectedRow = next }
     }
 
+    // A nil selection includes every mailbox. With a single connection we can still
+    // name it, without narrowing the selection when a second account is added.
+    func displayedAccount(_ id: String?) -> MailAccount? {
+        if let id { return accounts.first { $0.id == id } }
+        return accounts.count == 1 ? accounts.first : nil
+    }
+
+    var mailboxHeading: String {
+        displayedAccount(accountId).map(mailboxName) ?? "All accounts"
+    }
+
     var selectedAccount: MailAccount? { accounts.first { $0.id == accountId } }
     var currentAccount: MailAccount? { accounts.first { $0.id == selection?.accountId } ?? selectedAccount }
     var isSample: Bool { !accounts.isEmpty && accounts.allSatisfy(\.sample) }

@@ -186,7 +186,7 @@ struct MailList: View {
     var showsReadingPane = false
     #elseif os(macOS)
     @State private var splitPosition: InboxEntry.ID?
-    @State private var splitAtTop = true
+    @State private var splitEdge = SplitEdge()
     @State private var splitAnchor = SplitAnchor()
     @State private var arrivals = InboxArrivals()
     @State private var quickActions = SplitActionLayout.none
@@ -245,7 +245,7 @@ struct MailList: View {
         .onChange(of: model.rows.first?.id) { _, first in
             // Let new mail enter at the top without pulling someone back
             // to the first page when they have scrolled into older mail.
-            if splitAtTop { splitPosition = first.map(InboxEntry.ID.heading) }
+            if splitEdge.reportedTop { splitPosition = first.map(InboxEntry.ID.heading) }
         }
         .onChange(of: model.selection, initial: true) {
             guard let key = model.selection else {
@@ -255,18 +255,18 @@ struct MailList: View {
             splitPosition = model.rows.first?.id == key ? .heading(key) : .conversation(key)
         }
         .onChange(of: splitInbox, initial: true) { _, inbox in
-            let place = model.takeInboxPlace()
-            if let place {
+            if inbox.rows.isEmpty && inbox.position == .fits { splitEdge.observe(.top) }
+            if let place = model.takeInboxPlace() {
                 arrivals = place.arrivals
                 splitAnchor.key = place.key
-                splitAnchor.restoring = place.atTop ? nil : place.key
+                splitEdge.restoring = place.atTop || inbox.position == .fits ? nil : place.key
                 splitPosition = place.atTop ? .heading(place.key) : .conversation(place.key)
             }
-            if let target = splitAnchor.restoring, !inbox.rows.contains(where: { $0.id == target }) {
-                splitAnchor.restoring = nil
+            if let target = splitEdge.restoring, !inbox.rows.contains(where: { $0.id == target }) {
+                splitEdge.restoring = nil
             }
             // SwiftUI reports the top of a new scroll view before it restores the target.
-            let atTop = splitAnchor.restoring == nil && inbox.atTop
+            let atTop = splitEdge.atTop
             let moved = arrivals.update(accountId: inbox.accountId, rows: inbox.rows, atTop: atTop)
             if let key = splitAnchor.key, !moved.contains(key), !arrivals.contains(key),
                let index = inbox.rows.firstIndex(where: { $0.id == key }) {
@@ -284,12 +284,18 @@ struct MailList: View {
         let lastSelected = !restoring && model.rows.count > 1 && model.rows.last?.id == model.selection
         // Mounting a long List inside the resizable split view can reenter
         // AppKit's row delegate while it is still measuring the first page.
+        // A Load more button can outlive the rows from the previous search.
+        let hasInboxRows = model.showingInbox && !model.rows.isEmpty
         let viewport = ScrollView {
             LazyVStack(spacing: 0, content: rows)
                 .scrollTargetLayout()
-                .onGeometryChange(for: Bool.self) { proxy in
-                    proxy.frame(in: .scrollView).minY >= -1
-                } action: { splitAtTop = $0 }
+                .onGeometryChange(for: SplitEdge.Position.self) { proxy in
+                    let frame = proxy.frame(in: .scrollView)
+                    let top = frame.minY >= -1
+                    if hasInboxRows, let bounds = proxy.bounds(of: .scrollView), frame.height > 0,
+                       frame.maxY <= bounds.height + 1 { return top ? .fits : .bottom }
+                    return top ? .top : .scrolled
+                } action: { splitEdge.observe($0) }
                 .frame(maxWidth: .infinity)
         }
         if #available(macOS 15.0, *) {
@@ -356,15 +362,11 @@ struct MailList: View {
                             return Int((proxy.bounds(of: .scrollView)?.height ?? 0) / rect.height)
                         } action: { capacity in
                             if let capacity, case .conversation(let key) = entry.id, model.showingInbox {
-                                if let target = splitAnchor.restoring {
-                                    // A short last page may not allow top alignment.
-                                    guard target == key || (!splitAtTop && entry.index > 0) else { return }
-                                    splitAnchor.restoring = nil
-                                }
+                                if splitEdge.restoring != nil && !splitEdge.reached(key, index: entry.index) { return }
                                 splitAnchor.key = key
                                 splitAnchor.visibleRows = capacity
                                 if arrivals.reachedAny(entry.index) { arrivals.reached(entry.index) }
-                                model.inboxPlace = .init(key: key, offset: 0, arrivals: arrivals, atTop: splitAtTop)
+                                model.inboxPlace = .init(key: key, offset: 0, arrivals: arrivals, atTop: splitEdge.atTop)
                             }
                         }
                 }
@@ -377,9 +379,10 @@ struct MailList: View {
             #if os(macOS)
             .contentMargins(.horizontal, 0, for: .scrollContent)
             .overlay(alignment: .bottom) {
-                if arrivals.pending && !splitAtTop {
+                if arrivals.pending && !splitEdge.reportedTop {
                     NewMailButton {
                         guard let next = arrivals.target(visibleRows: splitAnchor.visibleRows) else { return }
+                        splitEdge.restoring = nil
                         // Search can replace this list before SwiftUI reports
                         // the destination row's frame. Remember the jump now.
                         splitAnchor.key = next.key
@@ -596,21 +599,49 @@ struct MailList: View {
     }
 
     #if os(macOS)
+    struct SplitEdge {
+        enum Position { case fits, top, scrolled, bottom }
+
+        private(set) var position: Position = .top
+        var restoring: MailKey?
+
+        var reportedTop: Bool { position == .top || position == .fits }
+        var atTop: Bool { restoring == nil && reportedTop }
+
+        mutating func observe(_ position: Position) {
+            self.position = position
+            // Filing mail during search can leave less than a row of scroll
+            // range. At the end, there may be no row crossing the upper edge.
+            if position == .fits || position == .bottom { restoring = nil }
+        }
+
+        mutating func reached(_ key: MailKey, index: Int) -> Bool {
+            // A short last page may not allow top alignment.
+            guard restoring == key || (!reportedTop && index > 0) else { return false }
+            // The restored row can reach the upper edge before the stack
+            // reports the scroll. Its initial position must not clear new mail.
+            if index > 0 { position = .scrolled }
+            restoring = nil
+            return true
+        }
+    }
+
     // Scrolling only needs to update the anchor, not redraw the Inbox.
     private final class SplitAnchor {
         var key: MailKey?
-        var restoring: MailKey?
         var visibleRows = 1
     }
 
     private struct SplitInbox: Equatable {
         let accountId: String?
         let rows: [MailRow]
-        let atTop: Bool
+        // A list that fits and one waiting to scroll both start at y = 0.
+        // Keep those measurements distinct even in the same layout pass.
+        let position: SplitEdge.Position
     }
 
     private var splitInbox: SplitInbox {
-        SplitInbox(accountId: model.accountId, rows: model.showingInbox ? model.rows : [], atTop: splitAtTop)
+        SplitInbox(accountId: model.accountId, rows: model.showingInbox ? model.rows : [], position: splitEdge.position)
     }
 
     private func activateSplitRow(_ row: MailRow, command: SwipeCommand? = nil) {

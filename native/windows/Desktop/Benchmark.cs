@@ -522,7 +522,7 @@ internal sealed partial class Workspace
             bool AtOriginal() => app.Selected?.Key == original.Key && app.FocusedRow?.Key == original.Key;
             await Settle(() => AtOriginal() && app.RowTop(original, visible: true) != null,
                 "selecting an older conversation");
-            async Task ReturnToInbox(bool interrupt = false)
+            async Task ReturnToInbox(bool interrupt = false, bool atStart = false)
             {
                 // Simulate mail that arrives between leaving the Inbox and returning to it.
                 var head = (Row)app.Rows.First().Source;
@@ -537,6 +537,13 @@ internal sealed partial class Workspace
                     await Task.WhenAll(returning, app.Load(reread: true));
                     if (interrupt) app.windowInput++;
                 });
+                if (atStart)
+                {
+                    await Settle(() => app.FocusedRow?.Key == app.Rows.First().Key &&
+                        app.listScroller is { VerticalOffset: < 1 } && app.newMail.Visibility == Visibility.Collapsed &&
+                        app.Selected?.Key == original.Key, "keeping the newest message in view after a resize");
+                    return;
+                }
                 await Settle(() => AtOriginal() && app.newMail.Visibility == Visibility.Visible &&
                     app.Selected is Entry selected && app.RowTop(selected, visible: true) != null,
                     "returning to an older conversation with new mail above it");
@@ -546,10 +553,18 @@ internal sealed partial class Workspace
                     "showing new mail after search");
             }
             await ReturnToInbox();
-            // After jumping to the top, the selection remains on a later page.
-            // The next search cannot use a screen coordinate to restore it.
-            if (app.SelectedPosition(app.AccountId) is not { Top: null, Inbox: not null })
+            // The jump moves focus to the newest message without selecting it.
+            if (app.SelectedPosition(app.AccountId) is not { Top: null, Inbox: not null, AtStart: true })
                 throw new BenchmarkStop("The offscreen selection lost its Inbox position.");
+            await ReturnToInbox(atStart: true);
+
+            // Scroll back to the selection before interrupting its restoration.
+            app.listInput++;
+            var previous = app.Rows.Single(e => e.Key == original.Key);
+            app.list.ScrollIntoView(previous);
+            app.FocusList(previous);
+            await Settle(() => AtOriginal() && app.RowTop(previous, visible: true) != null,
+                "returning to the older row before an interrupted resize");
             await ReturnToInbox(interrupt: true);
 
             // Messages in two accounts can arrive several screens apart.

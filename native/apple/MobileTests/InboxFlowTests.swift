@@ -1801,6 +1801,14 @@ final class InboxFlowTests: XCTestCase {
         XCTAssertNil(InboxPlacement.offset(row: clipped, list: .null, first: true))
     }
 
+    private func inbox(in view: UIView) -> UIScrollView? {
+        if let list = view as? UIScrollView, list.contentSize.height > list.bounds.height + 400 { return list }
+        for child in view.subviews {
+            if let list = inbox(in: child) { return list }
+        }
+        return nil
+    }
+
     func testReturningFromSearchKeepsTheClippedRowAndRevealsUnreadMailOnDemand() async throws {
         try await withInbox { mail, _ in
             let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -1815,17 +1823,9 @@ final class InboxFlowTests: XCTestCase {
             window.isHidden = false
             defer { window.isHidden = true; window.rootViewController = nil }
 
-            @MainActor func inbox(in view: UIView) -> UIScrollView? {
-                if let list = view as? UIScrollView, list.contentSize.height > list.bounds.height + 400 { return list }
-                for child in view.subviews {
-                    if let list = inbox(in: child) { return list }
-                }
-                return nil
-            }
-
-            try await until { inbox(in: host.view) != nil }
+            try await until { self.inbox(in: host.view) != nil }
             try await until { mail.firstVisible == mail.rows.first?.id }
-            let list = try XCTUnwrap(inbox(in: host.view))
+            let list = try XCTUnwrap(self.inbox(in: host.view))
             list.setContentOffset(CGPoint(x: 0, y: 355), animated: false)
             try await until { mail.firstVisible != mail.rows.first?.id && mail.visibleOffset < -1 }
             let key = try XCTUnwrap(mail.firstVisible)
@@ -1856,6 +1856,88 @@ final class InboxFlowTests: XCTestCase {
                     abs(mail.visibleOffset - clipped) < 1 && list.contentOffset.y > 355
             }
             XCTAssertTrue(mail.newMailAbove)
+            XCTAssertNil(mail.selection)
+        }
+    }
+
+    private func arrivalRows(_ mail: Workspace) throws -> [MailRow] {
+        let original = try XCTUnwrap(mail.rows.first)
+        return (0..<64).map { i in
+            var row = original
+            row.threadId = "new-mail-" + String(i)
+            row.accountId = i < 40 ? "work" : "personal"
+            row.at = 1000 - Int64(i)
+            row.unread = true
+            return row
+        }
+    }
+
+    func testNewMailScrollsToBothScreensOfAnActualList() async throws {
+        try await withInbox { mail, _ in
+            let rows = try self.arrivalRows(mail)
+            mail.loading = false
+            mail.rows = []
+            mail.rows = rows.filter { $0.id != rows[0].id && $0.id != rows[40].id }
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            let host = UIHostingController(rootView: MailList().environment(mail).defaultAppStorage(mail.preferences))
+            window.rootViewController = host
+            window.isHidden = false
+            defer { window.isHidden = true; window.rootViewController = nil }
+
+            try await until { self.inbox(in: host.view) != nil && mail.firstVisible == rows[1].id }
+            let list = try XCTUnwrap(self.inbox(in: host.view))
+            let scroll = InboxScroll()
+            scroll.view = list
+            list.setContentOffset(CGPoint(x: 0, y: list.contentSize.height - list.bounds.height), animated: false)
+            try await until { rows.suffix(20).contains { $0.id == mail.firstVisible } && scroll.visibleRows > 1 }
+            let reading = mail.firstVisible
+            mail.rows = Array(rows.dropFirst())
+            mail.rows = rows
+            try await until { mail.restoreScroll == nil && mail.firstVisible == reading && mail.newMailAbove }
+            mail.showNewMail(visibleRows: scroll.visibleRows)
+            // The pinned date covers a sliver of the preceding row. Check the
+            // whole message frame rather than the list's first realized cell.
+            let collection = try XCTUnwrap(list as? UICollectionView)
+            @MainActor func visible(_ index: Int) -> Bool {
+                let path = IndexPath(item: index, section: 0)
+                guard let cell = collection.cellForItem(at: path) else { return false }
+                return list.bounds.inset(by: list.adjustedContentInset).contains(cell.convert(cell.bounds, to: list))
+            }
+            try await until { visible(40) && mail.restoreScroll == nil }
+            XCTAssertFalse(visible(0))
+            XCTAssertTrue(mail.newMailAbove)
+            XCTAssertNil(mail.selection)
+            mail.showNewMail(visibleRows: scroll.visibleRows)
+            try await until { visible(0) && mail.firstVisible == rows[0].id && !mail.newMailAbove }
+            XCTAssertTrue(mail.rows[0].unread && mail.rows[40].unread)
+            XCTAssertNil(mail.selection)
+        }
+    }
+
+    func testNewMailVisitsDistantArrivalsWithoutOpeningEither() async throws {
+        try await withInbox { mail, _ in
+            let rows = try arrivalRows(mail)
+            let reading = rows[60].id
+            mail.rows = []
+            mail.rows = rows.filter { $0.id != rows[0].id && $0.id != rows[40].id }
+            mail.trackVisibleRow(reading, offset: -27)
+            mail.rows = Array(rows.dropFirst())
+            mail.rows = rows
+            XCTAssertEqual(mail.restoreScroll, reading)
+            XCTAssertEqual(mail.restoreOffset, -27)
+            mail.restoreScroll = nil
+            mail.showNewMail(visibleRows: 8)
+            XCTAssertEqual(mail.restoreScroll, rows[40].id)
+            mail.restoreScroll = nil
+            mail.trackVisibleRow(rows[40].id, offset: 0)
+            XCTAssertTrue(mail.newMailAbove)
+            mail.showNewMail()
+            XCTAssertEqual(mail.restoreScroll, rows[0].id)
+            mail.restoreScroll = nil
+            mail.trackVisibleRow(rows[0].id, offset: 0)
+            XCTAssertFalse(mail.newMailAbove)
+            XCTAssertTrue(mail.rows[0].unread && mail.rows[40].unread)
             XCTAssertNil(mail.selection)
         }
     }

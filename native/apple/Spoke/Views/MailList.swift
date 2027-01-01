@@ -322,12 +322,14 @@ struct MailList: View {
                 #else
                 ForEach(InboxEntry.items(page, now: now)) { entry in
                     entryView(entry, row: page[entry.index], query: pageQuery, accountLabels: labels)
-                        .onGeometryChange(for: Bool.self) { proxy in
+                        .onGeometryChange(for: Int?.self) { proxy in
                             let rect = proxy.frame(in: .scrollView)
-                            return rect.minY <= 0 && rect.maxY > 0
-                        } action: { leading in
-                            if leading, case .conversation(let key) = entry.id {
+                            guard rect.minY <= 0, rect.maxY > 0, rect.height > 0 else { return nil }
+                            return Int((proxy.bounds(of: .scrollView)?.height ?? 0) / rect.height)
+                        } action: { capacity in
+                            if let capacity, case .conversation(let key) = entry.id {
                                 splitAnchor.key = key
+                                splitAnchor.visibleRows = capacity
                                 if arrivals.reachedAny(entry.index) { arrivals.reached(entry.index) }
                             }
                         }
@@ -340,10 +342,10 @@ struct MailList: View {
             }
             #if os(macOS)
             .contentMargins(.horizontal, 0, for: .scrollContent)
-            .overlay(alignment: .top) {
+            .overlay(alignment: .bottom) {
                 if arrivals.pending && !splitAtTop {
                     NewMailButton {
-                        guard let next = arrivals.target else { return }
+                        guard let next = arrivals.target(visibleRows: splitAnchor.visibleRows) else { return }
                         if next.index > 0 {
                             scroll.scrollTo(InboxEntry.ID.conversation(next.key), anchor: .top)
                             arrivals.reached(next.index)
@@ -357,7 +359,7 @@ struct MailList: View {
                             splitPosition = top
                         }
                     }
-                    .padding(.top, 8)
+                    .padding(.bottom, NewMailButton.inset)
                 }
             }
             .onGeometryChange(for: SplitActionLayout.self) { proxy in
@@ -386,7 +388,9 @@ struct MailList: View {
             .contentMargins(.bottom, MobileInboxMetrics.composeClearance, for: .scrollContent)
             .overlay(alignment: .bottom) {
                 if model.newMailAbove && !searchOpen && !model.selecting && model.marked.isEmpty {
-                    Button(action: model.showNewMail) {
+                    Button {
+                        model.showNewMail(visibleRows: inboxScroll.visibleRows)
+                    } label: {
                         ViewThatFits(in: .horizontal) {
                             Label("New mail", systemImage: "arrow.up").fixedSize()
                             Image(systemName: "arrow.up")
@@ -404,7 +408,7 @@ struct MailList: View {
                     .padding(.bottom, MobileInboxMetrics.margin + 6)
                 }
             }
-            .onChange(of: model.restoreScroll, initial: true) {
+            .onChange(of: model.inboxScrollRequest, initial: true) {
                 if let key = model.restoreScroll {
                     model.restoreScroll = nil
                     // An explicit jump to new mail wins. A refresh must not interrupt a swipe.
@@ -567,7 +571,10 @@ struct MailList: View {
 
     #if os(macOS)
     // Scrolling only needs to update the anchor, not redraw the Inbox.
-    private final class SplitAnchor { var key: MailKey? }
+    private final class SplitAnchor {
+        var key: MailKey?
+        var visibleRows = 1
+    }
 
     private struct SplitInbox: Equatable {
         let accountId: String?
@@ -632,8 +639,18 @@ struct InboxPlacement: Equatable {
 }
 
 @MainActor
-private final class InboxScroll {
+final class InboxScroll {
     weak var view: UIScrollView?
+
+    var visibleRows: Int {
+        guard let list = view as? UICollectionView else { return 1 }
+        let viewport = list.bounds.inset(by: list.adjustedContentInset)
+        return list.visibleCells.filter { cell in
+            let frame = cell.convert(cell.bounds, to: list)
+            return frame.minY >= viewport.minY && frame.maxY <= viewport.maxY
+        }.count
+    }
+
     var moving: Bool {
         guard let view else { return false }
         return view.isTracking || view.isDragging || view.isDecelerating
@@ -687,7 +704,28 @@ struct InboxArrivals {
     private var waiting = [Arrival]()
 
     var pending: Bool { !waiting.isEmpty }
-    var target: Arrival? { waiting.first }
+
+    // The next jump should show every arrival it passes, even if another
+    // account delivered a message several screens above the closest one.
+    func target(visibleRows: Int) -> Arrival? {
+        target { first, last, more in
+            last - first < visibleRows - (more ? 1 : 0)
+        }
+    }
+
+    func target(fitting fits: (Int, Int, Bool) -> Bool) -> Arrival? {
+        guard let nearest = waiting.last, let newest = waiting.first else { return nil }
+        // The button disappears on the final jump. Otherwise leave room for it.
+        if fits(newest.index, nearest.index, false) { return newest }
+        var start = nearest
+        for earlier in waiting.dropFirst().reversed().dropFirst() {
+            guard fits(earlier.index, nearest.index, true) else { break }
+            start = earlier
+        }
+        return start
+    }
+
+    func contains(_ key: MailKey) -> Bool { waiting.contains { $0.key == key } }
     var keys: Set<MailKey> { Set(waiting.lazy.map(\.key)) }
     func reachedAny(_ index: Int) -> Bool { waiting.last.map { $0.index >= index } ?? false }
 
@@ -732,6 +770,8 @@ struct InboxArrivals {
 
 #if os(macOS)
 struct NewMailButton: View {
+    static let inset: CGFloat = 8
+    static let height: CGFloat = 28
     let reveal: () -> Void
 
     var body: some View {
@@ -740,7 +780,7 @@ struct NewMailButton: View {
                 .labelStyle(.titleAndIcon)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(MailColor.ink)
-                .padding(.horizontal, 10).frame(height: 28)
+                .padding(.horizontal, 10).frame(height: Self.height)
         }
         .buttonStyle(QuietButton())
         .background(MailColor.paper, in: RoundedRectangle(cornerRadius: 6))

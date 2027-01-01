@@ -444,6 +444,21 @@ struct InboxLayout {
         distance(to: index) + CGFloat(day + 1) * heading
     }
 
+    func newMailOffset(_ arrivals: InboxArrivals, viewportHeight: CGFloat) -> CGFloat? {
+        func offset(_ index: Int) -> CGFloat? {
+            guard let day = days.firstIndex(where: { $0.rows.indices.contains(index) }) else { return nil }
+            return origin(of: index, day: day) - heading
+        }
+        // The pinned date covers the first part of the viewport. Other
+        // dates between the two messages need space as well.
+        let target = arrivals.target { first, last, more in
+            guard let top = offset(first), let end = offset(last) else { return false }
+            let reserve = more ? NewMailButton.height + NewMailButton.inset : 0
+            return end - top + heading + height(of: last) + reserve <= viewportHeight
+        }
+        return target.flatMap { offset($0.index) }
+    }
+
     func visibleRows(day: Int, in rect: CGRect) -> Range<Int> {
         let range = days[day].rows.indices
         let top = start(day) + heading
@@ -822,9 +837,8 @@ private final class InboxScroll: NSScrollView {
             // Pin the same host as the clip moves. Scrolling never invalidates the SwiftUI page.
             let button = newMail ?? NSHostingView(rootView: NewMailButton { [weak self] in
                 guard let self, !self.isHiddenOrHasHiddenAncestor,
-                      let layout = self.displayedLayout, let target = self.arrivals.target,
-                      let day = layout.days.firstIndex(where: { $0.rows.indices.contains(target.index) }) else { return }
-                let y = layout.origin(of: target.index, day: day) - layout.heading
+                      let layout = self.displayedLayout,
+                      let y = layout.newMailOffset(self.arrivals, viewportHeight: self.contentView.bounds.height) else { return }
                 self.contentView.scroll(to: NSPoint(x: 0, y: y))
                 self.reflectScrolledClipView(self.contentView)
             })
@@ -833,7 +847,8 @@ private final class InboxScroll: NSScrollView {
                 button.sizingOptions = []
                 newMail = button
             }
-            button.setFrameOrigin(NSPoint(x: (rect.midX - button.frame.width / 2).rounded(), y: rect.minY + 8))
+            button.setFrameOrigin(NSPoint(x: (rect.midX - button.frame.width / 2).rounded(),
+                                          y: max(rect.minY, rect.maxY - button.frame.height - NewMailButton.inset)))
             paint.append(button)
             order.insert(button, at: 0)
         } else {

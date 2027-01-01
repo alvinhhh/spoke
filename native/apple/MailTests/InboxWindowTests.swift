@@ -2540,12 +2540,46 @@ final class InboxWindowTests: XCTestCase {
         incoming.at = rows[0].at - 1
         arrivals.update(accountId: nil, rows: original, atTop: false)
         arrivals.update(accountId: nil, rows: [original[0], incoming] + original.dropFirst(), atTop: false)
-        XCTAssertEqual(arrivals.target?.key, incoming.id)
+        XCTAssertEqual(arrivals.target(visibleRows: 5)?.key, incoming.id)
 
         arrivals = InboxArrivals()
         arrivals.update(accountId: nil, rows: original, atTop: false)
         arrivals.update(accountId: nil, rows: original + [rows[34]], atTop: false)
         XCTAssertFalse(arrivals.pending, "Paging into an older account is quiet")
+    }
+
+    func testIntermediateJumpLeavesSpaceForTheNextNewMailButton() throws {
+        let rows = staggeredMail()
+        let groups = InboxDateGroup.group(rows)
+        let layout = InboxLayout(days: groups, compact: true)
+        var arrivals = InboxArrivals()
+        arrivals.update(accountId: nil, rows: Array(rows[1..<34]) + rows.dropFirst(36), atTop: false)
+        arrivals.update(accountId: nil, rows: rows, atTop: false)
+        let day = try XCTUnwrap(groups.firstIndex { $0.rows.indices.contains(34) })
+        let lastDay = try XCTUnwrap(groups.firstIndex { $0.rows.indices.contains(35) })
+        let start = layout.origin(of: 34, day: day) - layout.heading
+        let end = layout.origin(of: 35, day: lastDay) + layout.height(of: 35)
+        XCTAssertEqual(layout.newMailOffset(arrivals, viewportHeight: end - start),
+                       layout.origin(of: 35, day: lastDay) - layout.heading)
+        XCTAssertEqual(layout.newMailOffset(arrivals, viewportHeight: end - start + 48), start)
+        XCTAssertEqual(arrivals.target(visibleRows: 2)?.index, 35)
+        XCTAssertEqual(arrivals.target(visibleRows: 3)?.index, 34)
+        arrivals.reached(34)
+        XCTAssertEqual(arrivals.target(visibleRows: 1)?.index, 0)
+    }
+
+    func testNewMailIncludesEachDateHeadingWhenGroupingArrivals() throws {
+        let rows = staggeredMail()
+        let groups = InboxDateGroup.group(rows)
+        let layout = InboxLayout(days: groups, compact: true)
+        var arrivals = InboxArrivals()
+        arrivals.update(accountId: nil, rows: rows.filter { $0.id != rows[0].id && $0.id != rows[34].id }, atTop: false)
+        arrivals.update(accountId: nil, rows: rows, atTop: false)
+        let day = try XCTUnwrap(groups.firstIndex { $0.rows.indices.contains(34) })
+        XCTAssertGreaterThan(day, 0)
+        let bottom = layout.origin(of: 34, day: day) + layout.height(of: 34)
+        XCTAssertEqual(layout.newMailOffset(arrivals, viewportHeight: bottom), 0)
+        XCTAssertEqual(layout.newMailOffset(arrivals, viewportHeight: bottom - 1), bottom - layout.heading - layout.height(of: 34))
     }
 
     func testTableKeepsTheNeighbourWhenASentReplyMovesSelection() async throws {
@@ -2557,9 +2591,17 @@ final class InboxWindowTests: XCTestCase {
     }
 
     func testSplitListRevealsNewMailFromTheSecondAccount() async throws {
+        try await checkSplitArrival(anotherAtTop: false)
+    }
+
+    func testSplitListVisitsBothArrivalsInOrder() async throws {
+        try await checkSplitArrival(anotherAtTop: true)
+    }
+
+    private func checkSplitArrival(anotherAtTop: Bool) async throws {
         let mail = Workspace()
         let rows = staggeredMail()
-        mail.rows = rows.filter { $0.id != rows[34].id }
+        mail.rows = rows.filter { $0.id != rows[34].id && (!anotherAtTop || $0.id != rows[0].id) }
         mail.loading = false
         mail.selection = rows[90].id
         var controls: [String: CGRect] = [:]
@@ -2582,19 +2624,36 @@ final class InboxWindowTests: XCTestCase {
         try await ready(waitingFor: "a jump to Personal without going to the start of Work") {
             host.layoutSubtreeIfNeeded()
             return scroll.documentVisibleRect.minY < previous / 2 && scroll.documentVisibleRect.minY > 500 &&
-                controls["inbox.newMail"] == nil
+                (controls["inbox.newMail"] != nil) == anotherAtTop
         }
         XCTAssertEqual(mail.selection, rows[90].id)
         XCTAssertTrue(mail.rows[34].unread)
+        if anotherAtTop {
+            let next = try XCTUnwrap(controls["inbox.newMail"])
+            XCTAssertEqual(next.midY, button.midY, accuracy: 1)
+            XCTAssertGreaterThan(next.minY, host.bounds.midY)
+            try window.clickContent(next.midX, next.midY)
+            try await ready(waitingFor: "the Work arrival at the start of the split list") {
+                host.layoutSubtreeIfNeeded()
+                return scroll.documentVisibleRect.minY < 1 && controls["inbox.newMail"] == nil
+            }
+            XCTAssertEqual(mail.selection, rows[90].id)
+            XCTAssertTrue(mail.rows[0].unread)
+        }
     }
 
     func testTableRevealsNewMailWithoutOpeningIt() async throws {
         try await checkTableArrival(splitRows(), at: 0)
     }
 
-    private func checkTableArrival(_ rows: [MailRow], at index: Int, sentReply: Bool = false) async throws {
+    func testNewMailDoesNotJumpPastAnotherMailboxInTheTable() async throws {
+        try await checkTableArrival(staggeredMail(), at: 34, anotherAtTop: true)
+    }
+
+    private func checkTableArrival(_ rows: [MailRow], at index: Int, sentReply: Bool = false,
+                                   anotherAtTop: Bool = false) async throws {
         let mail = Workspace()
-        mail.rows = rows.filter { $0.id != rows[index].id }
+        mail.rows = rows.filter { $0.id != rows[index].id && (!anotherAtTop || $0.id != rows[0].id) }
         mail.loading = false
         mail.selection = rows[90].id
         let content = NSHostingView(rootView: ConversationTable(compact: true).environment(mail))
@@ -2643,12 +2702,31 @@ final class InboxWindowTests: XCTestCase {
             return arrivalButton()?.bounds.isEmpty == false
         }
         XCTAssertNotNil(line(for: rows[90].id, in: content))
-        let button = try XCTUnwrap(arrivalButton())
-        let point = content.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
-        try window.clickContent(point.x, content.isFlipped ? point.y : content.bounds.height - point.y)
+        func reveal() throws {
+            let button = try XCTUnwrap(arrivalButton())
+            let point = content.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
+            try window.clickContent(point.x, content.isFlipped ? point.y : content.bounds.height - point.y)
+        }
+        try reveal()
         try await ready(waitingFor: "the new message in table view") {
             content.layoutSubtreeIfNeeded()
-            return self.line(for: rows[index].id, in: content) != nil && arrivalButton() == nil
+            return self.line(for: rows[index].id, in: content) != nil && (arrivalButton() != nil) == anotherAtTop
+        }
+        if anotherAtTop {
+            XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 500)
+            XCTAssertEqual(mail.selection, rows[90].id)
+            XCTAssertTrue(mail.rows[index].unread)
+            let next = try XCTUnwrap(arrivalButton())
+            let arrival = try XCTUnwrap(line(for: rows[index].id, in: content))
+            XCTAssertFalse(next.convert(next.bounds, to: document).intersects(arrival.convert(arrival.bounds, to: document)))
+            try reveal()
+            try await ready(waitingFor: "the newer message from the other mailbox") {
+                content.layoutSubtreeIfNeeded()
+                return scroll.documentVisibleRect.minY <= 1 && arrivalButton() == nil
+            }
+            XCTAssertEqual(mail.selection, rows[90].id)
+            XCTAssertTrue(mail.rows[0].unread)
+            return
         }
         if index == 0 { XCTAssertLessThanOrEqual(scroll.documentVisibleRect.minY, 1) }
         else { XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 500) }

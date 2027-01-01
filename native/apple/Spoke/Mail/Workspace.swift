@@ -1037,7 +1037,12 @@ final class Workspace {
     @ObservationIgnored private(set) var visibleOffset: CGFloat = 0
     @ObservationIgnored private var previousOffset: CGFloat = 0
     @ObservationIgnored private(set) var restoreOffset: CGFloat = 0
-    var restoreScroll: MailKey?
+    // Clearing a request during layout must not trigger another scroll.
+    // A tap in the same frame can request a different row, or the same row again.
+    private(set) var inboxScrollRequest: UInt64 = 0
+    @ObservationIgnored var restoreScroll: MailKey? {
+        didSet { if restoreScroll != nil { inboxScrollRequest &+= 1 } }
+    }
     private var arrivals = InboxArrivals()
 
     private var showingInbox: Bool { folder == .inbox && query.isEmpty && !filteringSearch }
@@ -1052,14 +1057,14 @@ final class Workspace {
         arrivals.reached(index)
     }
 
-    func showNewMail() {
+    func showNewMail(visibleRows: Int = 1) {
         guard newMailAbove else { return }
         restoreOffset = 0
-        restoreScroll = arrivals.target?.key
+        restoreScroll = arrivals.target(visibleRows: visibleRows)?.key
     }
 
     func revealingArrival(_ key: MailKey) -> Bool {
-        newMailAbove && restoreOffset == 0 && key == arrivals.target?.key
+        newMailAbove && restoreOffset == 0 && arrivals.contains(key)
     }
 
     private func updateInboxPosition(previous: [MailRow]) {

@@ -41,6 +41,35 @@ pub struct InboxCounts {
     incomplete: bool,
 }
 
+/// Drafts and Outbox can belong to a different mailbox than the open
+/// search. Count those rows without loading subjects or recipients.
+#[derive(Default, Serialize)]
+pub struct FolderBadges {
+    drafts: i64,
+    outbox: i64,
+    blocked: bool,
+}
+
+impl FolderBadges {
+    fn add_mailbox(&mut self, mailbox: &Mailbox) -> Result<()> {
+        // A submitted message can still have a draft while filing finishes.
+        // It belongs in neither count.
+        let mut counts = mailbox.db.prepare_cached(
+            "SELECT (SELECT COUNT(*) FROM drafts d
+                     WHERE d.conflict<>3 AND d.id NOT IN (SELECT id FROM outbox)),
+                    COUNT(*), COUNT(*) FILTER (WHERE state IN ('failed','uncertain'))
+             FROM outbox WHERE state<>'submitted'",
+        )?;
+        counts.query_row([], |row| {
+            self.drafts += row.get::<_, i64>(0)?;
+            self.outbox += row.get::<_, i64>(1)?;
+            self.blocked |= row.get::<_, i64>(2)? > 0;
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
 impl InboxCounts {
     fn add_mailbox(&mut self, mailbox: &Mailbox, clock: i64) -> Result<()> {
         let tx = mailbox.db.unchecked_transaction()?;
@@ -257,16 +286,30 @@ impl InboxRead<'_> {
         self.mailbox(id)?.reply_conversation(thread, draft, before)
     }
 
-    pub fn inbox_counts(&self, id: Option<&str>, clock: i64) -> Result<InboxCounts> {
-        let mut counts = InboxCounts::default();
+    fn count<T: Default>(
+        &self,
+        id: Option<&str>,
+        add: impl Fn(&mut T, &Mailbox) -> Result<()>,
+    ) -> Result<T> {
+        let mut counts = T::default();
         if let Some(id) = id {
-            counts.add_mailbox(self.mailbox(id)?, clock)?;
+            add(&mut counts, self.mailbox(id)?)?;
         } else {
             for mailbox in self.boxes.values() {
-                counts.add_mailbox(mailbox, clock)?;
+                add(&mut counts, mailbox)?;
             }
         }
         Ok(counts)
+    }
+
+    pub fn inbox_counts(&self, id: Option<&str>, clock: i64) -> Result<InboxCounts> {
+        self.count(id, |counts: &mut InboxCounts, m| {
+            counts.add_mailbox(m, clock)
+        })
+    }
+
+    pub fn folder_badges(&self, id: Option<&str>) -> Result<FolderBadges> {
+        self.count(id, FolderBadges::add_mailbox)
     }
 
     pub fn list(
@@ -467,6 +510,37 @@ mod tests {
         assert_eq!(page.get::<i64>("marker").unwrap(), Some(1));
         snapshot.commit().unwrap();
         assert_eq!(page.get::<i64>("marker").unwrap(), Some(2));
+    }
+
+    #[test]
+    fn folder_badges_match_pending_and_blocked_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let readers = store.inbox_readers().unwrap();
+        let writer = store.mailbox("work").unwrap();
+        writer
+            .db
+            .execute_batch(
+                "INSERT INTO drafts (id,revision,payload,updated,conflict) VALUES
+             ('ready',1,'',1,0),('queued',1,'',1,0),('discarded',1,'',1,3),('sent',1,'',1,0);
+             INSERT INTO outbox (id,subject,due,state,internet_id,payload,created,owner) VALUES
+             ('queued','',1,'queued','1','',1,'work'),('sent','',1,'submitted','2','',1,'work');",
+            )
+            .unwrap();
+        for state in ["queued", "failed", "uncertain", "sending", "submitted"] {
+            writer
+                .db
+                .execute("UPDATE outbox SET state=?1 WHERE id='queued'", [state])
+                .unwrap();
+            let counts = readers
+                .pages()
+                .unwrap()
+                .folder_badges(Some("work"))
+                .unwrap();
+            assert_eq!(counts.drafts, 1);
+            assert_eq!(counts.outbox, i64::from(state != "submitted"));
+            assert_eq!(counts.blocked, matches!(state, "failed" | "uncertain"));
+        }
     }
 
     #[test]

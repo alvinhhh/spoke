@@ -1831,6 +1831,35 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testSearchingAllAccountsKeepsTheOriginalOutboxBadge() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            let engine = try XCTUnwrap(mail.engine)
+            for account in ["personal", "work"] {
+                var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: account, mode: .new), lane: .write)
+                draft.to = "desk@example.org"
+                draft.body = "Check dates"
+                draft.revision += 1
+                let _: MailQueue = try await engine.call(.init(op: "queue", draft: draft), lane: .write)
+            }
+            mail.navigate(.inbox, account: "personal")
+            try await settle(mail)
+            try await mail.loadSideLists()
+            XCTAssertEqual(mail.folderBadges.outbox, 1)
+            mail.search("Maya")
+            mail.chooseSearchAccount(nil)
+            try await settle(mail)
+            try await mail.loadSideLists()
+            XCTAssertNil(mail.accountId)
+            XCTAssertEqual(mail.outbox.count, 2)
+            XCTAssertEqual(mail.folderBadges.outbox, 1)
+            mail.openMailboxSheet(.outbox)
+            try await until { mail.outbox.count == 1 }
+            XCTAssertEqual(mail.outbox.first?.accountId, "personal")
+            XCTAssertEqual(mail.accountId, "personal")
+        }
+    }
+
     func testASeparateMailboxChoiceSupersedesTheTemporarySearchFilter() async throws {
         try await withInbox { mail, _ in
             mail.loading = false

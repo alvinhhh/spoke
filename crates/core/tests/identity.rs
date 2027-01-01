@@ -259,6 +259,8 @@ fn mailbox_overview_keeps_pages_and_delivery_state_in_their_accounts() {
         draft["revision"] = json!(1);
         run(json!({"op":"save","draft":draft}));
     }
+    let badges = |owner: Option<&str>| run(json!({"op":"folderBadges","accountId":owner}));
+    assert_eq!(badges(None), json!({"drafts":2,"outbox":0,"blocked":false}));
     let both = run(json!({"op":"mailboxOverview","limit":1}));
     let next = run(json!({"op":"mailboxOverview","limit":1,"offset":1}));
     assert_eq!(both["drafts"]["more"], true);
@@ -295,6 +297,18 @@ fn mailbox_overview_keeps_pages_and_delivery_state_in_their_accounts() {
     let draft =
         run(json!({"op":"openDraft","accountId":"personal","draftId":rows["rows"][0]["id"]}));
     run(json!({"op":"queue","draft":draft}));
+    // While searching one mailbox, folder links still open the original mailbox.
+    // A count must never reveal even the subject of a draft from that list.
+    assert_eq!(badges(None), json!({"drafts":1,"outbox":1,"blocked":false}));
+    assert_eq!(
+        badges(Some("personal")),
+        json!({"drafts":0,"outbox":1,"blocked":false})
+    );
+    assert_eq!(
+        badges(Some("work")),
+        json!({"drafts":1,"outbox":0,"blocked":false})
+    );
+    assert!(call(&app, json!({"op":"folderBadges","accountId":"gone"})).is_err());
     let batch = run(json!({"op":"mailboxOverview","draftAccountId":"work"}));
     assert_eq!(batch["outbox"], run(json!({"op":"outbox"})));
     assert_eq!(batch["outbox"][0]["accountId"], "personal");

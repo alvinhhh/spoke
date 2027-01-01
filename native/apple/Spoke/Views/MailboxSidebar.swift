@@ -109,7 +109,7 @@ struct MailboxSidebar: View {
                 }
                 .accessibilityIdentifier("sidebar.more")
                 .accessibilityValue(moreExpanded ? "Expanded" : "Collapsed")
-                if moreExpanded || !model.folderOutbox.isEmpty || model.sheet == .outbox { outbox }
+                if moreExpanded || model.folderBadges.outbox > 0 || model.sheet == .outbox { outbox }
                 if moreExpanded || isCurrent(.trash) { mailbox(.trash) }
             }
             if !model.savedSearches.isEmpty {
@@ -194,10 +194,9 @@ struct MailboxSidebar: View {
     }
 
     private var outbox: some View {
-        let items = model.folderOutbox
-        let blocked = items.contains { $0.state == "failed" || $0.state == "uncertain" }
+        let badges = model.folderBadges
         return row(MailCommand.outbox.spec.0, icon: MailCommand.outbox.spec.1,
-                   count: items.isEmpty ? nil : String(items.count), attention: blocked) {
+                   count: badges.outbox > 0 ? String(badges.outbox) : nil, attention: badges.blocked) {
             MailCommand.outbox.run(in: model)
         }
         .accessibilityIdentifier("sidebar.outbox")
@@ -205,8 +204,8 @@ struct MailboxSidebar: View {
 
     // The overview holds the first 100 drafts, so a longer list has no exact total.
     private var draftCount: String? {
-        let count = model.folderDraftCount
-        return count == 0 ? nil : String(count) + (model.moreDrafts ? "+" : "")
+        let count = model.folderBadges.drafts
+        return count == 0 ? nil : String(count) + (model.folderHasMoreDrafts ? "+" : "")
     }
 
     private func isCurrent(_ view: MailView) -> Bool {

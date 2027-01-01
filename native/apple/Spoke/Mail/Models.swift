@@ -419,6 +419,13 @@ struct DraftPage: Decodable, Equatable, Sendable {
     let rows: [MailDraftRow]
     let more: Bool
 }
+struct FolderBadges: Decodable, Equatable, Sendable {
+    let drafts, outbox: Int
+    let blocked: Bool
+
+    static let empty = FolderBadges(drafts: 0, outbox: 0, blocked: false)
+}
+
 struct MailboxOverview: Decodable, Sendable {
     let drafts: DraftPage
     let outbox: [MailQueue]

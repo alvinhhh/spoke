@@ -5479,6 +5479,69 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testFilteredSearchKeepsDraftsAndPendingSendsInTheirFolder() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        func writeDraft() async throws -> ComposeDraft {
+            var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: "work", mode: .new), lane: .write)
+            draft.to = "desk@example.org"
+            draft.body = "Revised notes"
+            draft.revision += 1
+            try await engine.perform(.init(op: "save", draft: draft))
+            return draft
+        }
+        let first = try await writeDraft()
+        let _: MailQueue = try await engine.call(.init(op: "queue", draft: first), lane: .write)
+        let second = try await writeDraft()
+        try await mail.loadSideLists()
+        XCTAssertEqual(mail.folderBadges.drafts, 1)
+        XCTAssertEqual(mail.folderBadges.outbox, 1)
+
+        mail.search("Maya")
+        mail.chooseSearchAccount("personal")
+        XCTAssertEqual(mail.folderBadges, FolderBadges(drafts: 1, outbox: 1, blocked: false))
+        try await ready { !mail.fetching }
+        try await mail.loadSideLists()
+        XCTAssertEqual(mail.accountId, "personal")
+        XCTAssertTrue(mail.drafts.isEmpty)
+        XCTAssertTrue(mail.outbox.isEmpty)
+        XCTAssertEqual(mail.folderBadges.drafts, 1)
+        XCTAssertEqual(mail.folderBadges.outbox, 1)
+        let _: MailQueue = try await engine.call(.init(op: "queue", draft: second), lane: .write)
+        try await mail.loadSideLists()
+        XCTAssertEqual(mail.folderBadges.drafts, 0)
+        XCTAssertEqual(mail.folderBadges.outbox, 2)
+        var badgeRequests = 0
+        try await mail.loadSideLists(
+            atLaunch: false, readOverview: { try await $0.call($1) },
+            readBadges: { _, request in
+                badgeRequests += 1
+                XCTAssertNil(request.accountId)
+                throw MailFailure(code: "storage")
+            })
+        XCTAssertEqual(badgeRequests, 1)
+        XCTAssertEqual(mail.folderBadges.outbox, 2, "Keep the previous count if its refresh failed.")
+        try await mail.loadSideLists(
+            atLaunch: false, readOverview: { try await $0.call($1) },
+            readBadges: { _, _ in
+                badgeRequests += 1
+                mail.accounts.reverse()
+                return FolderBadges(drafts: 9, outbox: 99, blocked: true)
+            })
+        XCTAssertEqual(badgeRequests, 2)
+        XCTAssertEqual(mail.folderBadges, .empty, "Ignore the count for the previous accounts.")
+        try await mail.loadSideLists()
+        XCTAssertEqual(mail.folderBadges.outbox, 2)
+        mail.openMailboxSheet(.outbox)
+        try await mail.loadSideLists()
+        try await ready { mail.outbox.count == 2 }
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.outbox.map(\.accountId), ["work", "work"])
+        await engine.shutdown()
+    }
+
     func testTemporarySearchChangesResultsButKeepsTheFolderBadges() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -537,8 +537,8 @@ struct Sidebar: View {
                     }
                     header("Mail").padding(.bottom, 4)
                     ForEach([MailView.inbox, .unreadInbox, .starred, .snoozed, .reminders]) { item in location(item) }
-                    nav("Drafts", icon: "doc", count: model.folderDraftCount) { model.openMailboxSheet(.drafts) }
-                    nav("Outbox", icon: "tray.and.arrow.up", count: model.folderOutbox.count) { model.openMailboxSheet(.outbox) }
+                    nav("Drafts", icon: "doc", count: model.folderBadges.drafts) { model.openMailboxSheet(.drafts) }
+                    nav("Outbox", icon: "tray.and.arrow.up", count: model.folderBadges.outbox) { model.openMailboxSheet(.outbox) }
                     ForEach([MailView.sent, .archive, .trash, .all]) { item in location(item) }
                     DisclosureGroup(isExpanded: $groups) {
                         ForEach([MailView.important, .needsReply, .waiting, .newsletters]) { item in location(item) }

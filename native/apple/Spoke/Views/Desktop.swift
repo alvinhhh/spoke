@@ -644,9 +644,9 @@ struct DesktopMail: View {
                     InboxSelectionButton()
                 }
                 searchField(wide: width >= (mailboxes ? 578 : 735))
-                if !mailboxes && !model.outbox.isEmpty {
-                    Button { model.sheet = .outbox } label: {
-                        Label(String(model.outbox.count), systemImage: "tray.and.arrow.up")
+                if !mailboxes && model.folderBadges.outbox > 0 {
+                    Button { model.openMailboxSheet(.outbox) } label: {
+                        Label(String(model.folderBadges.outbox), systemImage: "tray.and.arrow.up")
                             .padding(.horizontal, 6).frame(height: 28)
                     }.buttonStyle(QuietButton()).help("Outbox")
                 }

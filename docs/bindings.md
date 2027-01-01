@@ -39,6 +39,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | list | accountId?, view? (inbox, unreadInbox, archive, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, followUps, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
 | thread | accountId, threadId | Message[] oldest first. Each message carries a `contentVersion` for summary checks. The latest non-draft carries `composeVersion` and sets `canReplyAll` if Reply all adds recipients. Files have empty data and matching `attachmentInfo` entries. |
 | inboxCounts | accountId (optional) | Unread conversation totals for the inbox and four groups, plus coverage |
+| folderBadges | accountId (optional) | Draft and Outbox counts (`drafts`, `outbox`) and `blocked` if a send failed or is unconfirmed. No message content. |
 | contactContext | accountId, threadId | [Contact and thread follow-ups](#contact-and-thread-follow-ups) or null |
 | contactMessages | accountId, sourceThreadId, threadId, email | Visible messages in a related conversation, oldest first |
 | attachment | accountId, messageId, index, fileVersion | The selected version of one file with base64 data |

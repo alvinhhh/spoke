@@ -129,6 +129,10 @@ final class Workspace {
         didSet {
             syncRecovery.keep(accounts)
             if let account = searchOrigin?.account, !isCurrent(account) { forgetSearchOrigin() }
+            if accounts != oldValue, searchOrigin?.account == nil, searchOrigin != nil {
+                searchOrigin?.badges = .empty
+                searchOrigin?.moreDrafts = false
+            }
             if let id = syncSettingsAccount, !accounts.contains(where: { $0.id == id }) {
                 syncSettingsAccount = nil
             }
@@ -967,6 +971,8 @@ final class Workspace {
         let account: MailAccount?
         let folder: MailView
         let dueOnly: Bool
+        var badges: FolderBadges
+        var moreDrafts: Bool
     }
     private var searchOrigin: SearchOrigin?
     var filteringSearch: Bool { searchOrigin != nil }
@@ -978,8 +984,17 @@ final class Workspace {
         return accountId
     }
 
-    var folderDraftCount: Int { folderAccountId == accountId ? drafts.count : 0 }
-    var folderOutbox: [MailQueue] { folderAccountId == accountId ? outbox : [] }
+    var folderBadges: FolderBadges {
+        if let origin = searchOrigin, folderAccountId != listAccount { return origin.badges }
+        return FolderBadges(drafts: drafts.count, outbox: outbox.count,
+                            blocked: outbox.contains { $0.state == "failed" || $0.state == "uncertain" })
+    }
+
+    var folderHasMoreDrafts: Bool {
+        if let origin = searchOrigin, folderAccountId != listAccount { return origin.moreDrafts }
+        return moreDrafts
+    }
+
     @ObservationIgnored private var previousSearchFocus: MailRow?
     @ObservationIgnored private var previousPageSize = 0
     #if os(iOS)
@@ -1409,7 +1424,12 @@ final class Workspace {
               id == nil || accounts.contains(where: { $0.id == id }) else { return }
         if !filteringSearch {
             if query.isEmpty { rememberSearchPosition() }
-            searchOrigin = SearchOrigin(account: selectedAccount, folder: folder, dueOnly: dueOnly)
+            searchOrigin = SearchOrigin(account: selectedAccount, folder: folder, dueOnly: dueOnly,
+                                        badges: folderBadges, moreDrafts: moreDrafts)
+        } else if folderAccountId == listAccount {
+            let latest = folderBadges
+            searchOrigin?.badges = latest
+            searchOrigin?.moreDrafts = moreDrafts
         }
         replaceSearch(query, account: id)
     }
@@ -2788,6 +2808,7 @@ final class Workspace {
 }
 
 extension Workspace {
+    typealias BadgeRead = @MainActor (MailEngine, MailRequest) async throws -> FolderBadges
     typealias DraftPageRead = @MainActor (MailEngine, MailRequest) async throws -> DraftPage
 
     func loadSideLists(readPage: DraftPageRead = { try await $0.call($1) }) async throws {
@@ -2801,7 +2822,9 @@ extension Workspace {
     }
 
     func loadSideLists(
-        atLaunch: Bool, readOverview: OverviewRead, readPage: DraftPageRead = { try await $0.call($1) }
+        atLaunch: Bool, readOverview: OverviewRead,
+        readBadges: BadgeRead = { try await $0.call($1) },
+        readPage: DraftPageRead = { try await $0.call($1) }
     ) async throws {
         guard let engine else {
             if sheet == .outbox { outboxLoad = .failed }
@@ -2810,7 +2833,8 @@ extension Workspace {
         let scope = accountId
         let mailbox = listAccount
         let previews = showingExcerpts
-        let all = accounts.map(\.id)
+        let owners = accounts
+        let all = owners.map(\.id)
         sideGeneration += 1
         let generation = sideGeneration
         draftLoadGeneration = generation
@@ -2824,7 +2848,7 @@ extension Workspace {
         }
         func current() -> Bool {
             engine === self.engine && scope == accountId && mailbox == listAccount && previews == showingExcerpts
-                && accounts.map(\.id) == all && generation == sideGeneration
+                && accounts == owners && generation == sideGeneration
         }
 
         // The overview and draftRows both default to 100 and accept at most 200.
@@ -2870,6 +2894,19 @@ extension Workspace {
         if queued != outbox { outbox = queued }
         savedSearches = scope == nil ? [:] : overview.searches
         applied = true
+
+        // Folder links stay in the original mailbox. Refresh their badges
+        // without fetching another mailbox's drafts or delivery details.
+        let owner = folderAccountId
+        if searchOrigin != nil, owner != mailbox {
+            // A failed count refresh must not turn a successful save or send into an error.
+            guard let badges = try? await readBadges(engine, .init(op: "folderBadges", accountId: owner)),
+                  current(), !Task.isCancelled, searchOrigin != nil, folderAccountId == owner else { return }
+            if searchOrigin?.badges != badges || searchOrigin?.moreDrafts == true {
+                searchOrigin?.badges = badges
+                searchOrigin?.moreDrafts = false
+            }
+        }
     }
 
     func nextDrafts() async throws {

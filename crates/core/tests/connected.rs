@@ -132,6 +132,10 @@ fn unscoped_commands_answer_from_real_mail_only() {
     let overview = run(&app, json!({"op":"mailboxOverview","includePreview":true}));
     assert_eq!(overview["drafts"]["rows"], json!([]));
     assert_eq!(overview["outbox"], json!([]));
+    assert_eq!(
+        run(&app, json!({"op":"folderBadges"})),
+        json!({"drafts":0,"outbox":0,"blocked":false})
+    );
     only_real(&overview);
     let alerts = run(&app, json!({"op":"reminderAlerts","action":"list"}));
     assert_eq!(alerts["mailboxes"].as_array().unwrap().len(), 1);
@@ -195,6 +199,7 @@ fn a_sample_id_reaches_nothing() {
     for (op, extra) in [
         ("list", json!({})),
         ("inboxCounts", json!({})),
+        ("folderBadges", json!({})),
         ("thread", json!({"threadId":"quote"})),
         ("contactContext", json!({"threadId":"quote"})),
         (

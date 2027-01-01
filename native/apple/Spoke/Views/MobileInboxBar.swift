@@ -298,13 +298,13 @@ private struct MobileInboxTitle: View {
                 .accessibilityLabel(filtered ? "Show all inbox mail" : "Show unread mail")
                 .accessibilityIdentifier("mail.unread")
             }
-            if !model.outbox.isEmpty {
-                Button { model.sheet = .outbox } label: {
-                    Label("\(model.outbox.count)", systemImage: "tray.and.arrow.up")
+            if model.folderBadges.outbox > 0 {
+                Button { model.openMailboxSheet(.outbox) } label: {
+                    Label("\(model.folderBadges.outbox)", systemImage: "tray.and.arrow.up")
                         .font(.subheadline.monospacedDigit()).touchTarget()
                 }
                 .buttonStyle(.plain).fixedSize()
-                .accessibilityLabel("Outbox, \(model.outbox.count)")
+                .accessibilityLabel("Outbox, \(model.folderBadges.outbox)")
             }
             Menu {
                 if model.selecting || !model.marked.isEmpty {

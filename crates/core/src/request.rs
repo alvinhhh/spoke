@@ -84,6 +84,9 @@ pub enum Request {
     InboxCounts {
         account_id: Option<String>,
     },
+    FolderBadges {
+        account_id: Option<String>,
+    },
     List {
         account_id: Option<String>,
         view: Option<View>,

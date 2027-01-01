@@ -659,6 +659,13 @@ impl Engine {
             Chatgpt { command } => return self.chatgpt.execute(self, command, &cancel),
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Handoff { command } => return self.handoff.execute(self, command, &cancel),
+            FolderBadges { account_id } => {
+                let reader = self.readers.pages()?;
+                check(&cancel)?;
+                let counts = reader.folder_badges(account_id.as_deref())?;
+                check(&cancel)?;
+                return value(&counts);
+            }
             InboxCounts { account_id } => {
                 let reader = self.readers.pages()?;
                 check(&cancel)?;

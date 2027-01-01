@@ -2657,6 +2657,14 @@ final class InboxWindowTests: XCTestCase {
         try await checkSplitArrival(anotherAtTop: true, search: .empty)
     }
 
+    func testSplitListReturnsToNewMailWithTheOldestMessageSelected() async throws {
+        try await checkSplitArrival(anotherAtTop: true, search: .empty, selectOldest: true)
+    }
+
+    func testSplitListKeepsTheArrivalInViewWhenMailChangesAboveIt() async throws {
+        try await checkSplitArrival(anotherAtTop: true, search: .empty, changeAbove: true)
+    }
+
     func testSplitListRestoresAnArrivalWhenInboxTakesTimeToLoad() async throws {
         try await checkSplitArrival(anotherAtTop: true, search: .delayed)
     }
@@ -2826,13 +2834,94 @@ final class InboxWindowTests: XCTestCase {
 
     private enum SplitSearch { case empty, delayed, matches }
 
-    private func checkSplitArrival(anotherAtTop: Bool, search: SplitSearch? = nil) async throws {
+    private func checkChangesAboveArrival(_ mail: Workspace, rows: [MailRow], in host: NSView,
+                                          scroll: NSScrollView, personalY: () -> CGFloat?) async throws {
+        // A lazy stack can report a provisional origin before measuring
+        // the rows. Require the same position on consecutive layout passes.
+        func settled(_ state: String, line: UInt = #line, _ visible: () -> Bool) async throws {
+            var previous: CGFloat?
+            try await ready(waitingFor: state, {
+                host.layoutSubtreeIfNeeded()
+                let current = scroll.documentVisibleRect.minY
+                defer { previous = current }
+                return previous == current && visible()
+            }, line: line)
+        }
+
+        var newest = rows[0]
+        func isAtPersonal(pending: Bool, offset: CGFloat = 0) -> Bool {
+            guard let y = personalY(), let place = mail.inboxPlace else { return false }
+            return abs(y - offset) <= 1 && place.key == rows[34].id && place.arrivals.contains(newest.id) == pending
+        }
+
+        newest.at += 1
+        newest.threadId = "another-work-arrival"
+        let before = scroll.documentVisibleRect.minY
+        mail.rows = [newest] + rows
+        try await settled("Personal to stay in view below a new Work message") {
+            scroll.documentVisibleRect.minY > before + 1 && isAtPersonal(pending: true)
+        }
+        let after = scroll.documentVisibleRect.minY
+        mail.rows = rows
+        try await settled("Personal to stay in view after removing the Work message") {
+            scroll.documentVisibleRect.minY < after - 1 && isAtPersonal(pending: false)
+        }
+
+        // Keep the same number of conversations above Personal, but one fewer day.
+        newest.at += 1
+        newest.threadId = "today-instead-of-yesterday"
+        let withHeading = scroll.documentVisibleRect.minY
+        mail.rows = [newest] + rows.filter { $0.id != rows[1].id }
+        try await settled("Personal to follow the missing date heading") {
+            scroll.documentVisibleRect.minY < withHeading - 1 && isAtPersonal(pending: true)
+        }
+        let withoutHeading = scroll.documentVisibleRect.minY
+        mail.rows = rows
+        try await settled("Personal to stay in view with Yesterday restored") {
+            scroll.documentVisibleRect.minY > withoutHeading + 1 && isAtPersonal(pending: false)
+        }
+
+        // A lazy row can leave the viewport and return with the same height.
+        // The Inbox should remember it even when the first line is clipped.
+        let origin = scroll.documentVisibleRect.minY
+        scroll.pageDown(nil)
+        try await settled("older mail below Personal") {
+            (rows.firstIndex { $0.id == mail.inboxPlace?.key } ?? 0) >= 36
+        }
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: origin + 15))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await settled("Personal partly visible after scrolling back") {
+            (personalY() ?? 0) < -1 && mail.inboxPlace?.key == rows[34].id
+        }
+        let clipped = try XCTUnwrap(personalY())
+        newest.at += 1
+        newest.threadId = "newer-work-arrival"
+        mail.rows = [newest] + rows
+        try await settled("the partly visible message to stay in place") {
+            isAtPersonal(pending: true, offset: clipped)
+        }
+        mail.rows = rows
+        try await settled("the partly visible message after removing the new arrival") {
+            isAtPersonal(pending: false, offset: clipped)
+        }
+    }
+
+    private func checkSplitArrival(anotherAtTop: Bool, search: SplitSearch? = nil,
+                                   selectOldest: Bool = false, changeAbove: Bool = false) async throws {
         let mail = Workspace()
-        let rows = staggeredMail()
+        var rows = staggeredMail()
+        if changeAbove {
+            // Removing row 1 will also remove Yesterday's heading.
+            let start = Int64(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+            rows[0].at = start + 1800
+            rows[1].at = start - 1800
+            for i in rows.indices.dropFirst(2) { rows[i].at = start - Int64(24 + i) * 3600 }
+        }
         mail.accounts = [searchAccount("work", .gmail), searchAccount("personal", .graph)]
         mail.rows = rows.filter { $0.id != rows[34].id && (!anotherAtTop || $0.id != rows[0].id) }
         mail.loading = false
-        mail.selection = rows[90].id
+        let selected = rows[selectOldest ? rows.count - 1 : 90].id
+        mail.selection = selected
         var controls: [String: CGRect] = [:]
         weak var personal: NSView?
         let marker = AnyView(RowMarker { personal = $0 })
@@ -2847,7 +2936,7 @@ final class InboxWindowTests: XCTestCase {
         let previous = scroll.documentVisibleRect.minY
         // With nothing selected, entering search won't trigger a selection change.
         if search == .matches { mail.selection = nil }
-        let selection = search == .matches ? nil : rows[90].id
+        let selection = search == .matches ? nil : selected
         XCTAssertEqual(mail.selection, selection)
         mail.rows = rows
         try await ready(waitingFor: "a personal arrival in split view") {
@@ -2869,6 +2958,11 @@ final class InboxWindowTests: XCTestCase {
         }
         XCTAssertEqual(mail.selection, selection)
         XCTAssertTrue(mail.rows[34].unread)
+        if changeAbove {
+            try await checkChangesAboveArrival(mail, rows: rows, in: host, scroll: scroll, personalY: personalY)
+            XCTAssertEqual(mail.selection, selection)
+            XCTAssertTrue(mail.rows[34].unread)
+        }
         if let search {
             if search == .matches {
                 // A pasted query can replace the page without removing the scroll view.

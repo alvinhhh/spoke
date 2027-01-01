@@ -292,6 +292,10 @@ try {
     for (const v of report.violations) errors.push([width,v.id,v.nodes.map(n=>[n.target,n.failureSummary])]);
   }
   const priorChecks = checks;
+  const consentName = page.locator('#accounts').getByText('Spoke Development', {exact: true});
+  assert.ok(await consentName.isVisible());
+  assert.equal(await page.locator('#accounts a.gmail').getAttribute('href'), '/support#gmail');
+  assert.equal(await page.locator('#accounts a[href="/privacy#google"]').count(), 1);
   for (const path of ['/privacy', '/support']) {
     const guide = await context.newPage();
     const destination = await $('footer a[href="' + path + '"]').getAttribute('href');
@@ -327,9 +331,14 @@ try {
       await guide.waitForURL(url + '/support#writing');
       await guide.locator('.contents a[href="#gmail"]').click();
       assert.ok(await guide.locator('#gmail').isVisible());
+      assert.ok(await guide.getByText('Spoke Development', {exact: true}).isVisible());
+      assert.ok(await guide.getByText('Sign in with Google', {exact: true}).isVisible());
       await guide.locator('a[href="/privacy#google"]').click();
       await guide.waitForURL(url + '/privacy#google');
       assert.ok(await guide.locator('#google').isVisible());
+      assert.ok(await guide.locator('#google').getByText('Spoke Development', {exact: true}).isVisible());
+      assert.match(await guide.locator('#limited-use').innerText(), /Limited Use requirements/);
+      assert.equal(await guide.locator('#limited-use a').getAttribute('href'), 'https://developers.google.com/workspace/workspace-api-user-data-developer-policy');
       assert.match(await guide.locator('#google').innerText(), /On iOS, Google Sign-In also requests your basic profile/);
       assert.equal(await guide.locator('article code').filter({hasText: 'gmail.modify'}).count(), 1);
       await guide.goBack();

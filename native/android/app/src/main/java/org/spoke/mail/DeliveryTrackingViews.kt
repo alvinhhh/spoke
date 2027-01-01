@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -103,6 +104,19 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
             TopAppBar(title = { Text("Delivery options", Modifier.semantics { heading() }) }, navigationIcon = {
                 Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = leave)
             })
+            state.missedStop?.let { image ->
+                key(state, image) {
+                    val more = state.missedStopCount - 1
+                    Column(Modifier.padding(horizontal = Edge).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
+                        Text(image.copyLabel ?: image.subject.ifBlank { "No subject" }, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                        Problem(if (more == 0) "Couldn’t stop tracking for this message."
+                            else "Couldn’t stop tracking for this message and $more more.", action = "Dismiss") {
+                            state.dismissMissedStop(image)
+                        }
+                    }
+                }
+            }
         }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()), list, PaddingValues(bottom = padding.calculateBottomPadding() + 24.dp)) {
@@ -124,10 +138,8 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
                 val images = state.images
                 if (images?.isEmpty() == true) item("empty") { Empty("No tracked messages") }
                 items(images.orEmpty(), { it.eventId }) { image ->
-                    // A previously focused action must never be rebound to another copy or to a deletion retry.
-                    key(state, image.eventId, image.origin, image.recipient, image.recipientCount, image.state) {
-                        ImageRow(state, image, clock, vm.minute)
-                    }
+                    // A focused action must never be rebound to a new check result or a deletion retry.
+                    key(state, image) { ImageRow(state, image, clock, vm.minute) }
                 }
                 // One problem at a time. If the settings could not be read either, the top of the page says so.
                 val problem = state.unlisted.takeIf { state.unread == null }
@@ -147,6 +159,16 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
         connecting = false
     }
     if (showingOpens) RecentOpensSheet(vm, opens) { showingOpens = false }
+    DisposableEffect(state) { onDispose { state.cancelStop() } }
+    state.confirming?.let { image ->
+        key(state, image.eventId, image.origin, image.recipient, image.recipientCount) {
+            Confirm(if (image.recipientCount > 1) "Stop tracking for everyone?" else "Stop tracking this message?",
+                "The service is asked to delete the image. " +
+                    (if (image.state.sent) "A load recorded here is deleted too. The message itself does not change."
+                    else "If the message has not been sent yet, it goes out without an image.") + " This cannot be undone.",
+                "Stop tracking", state::cancelStop, actionDetail = image.copyLabel) { state.stop(image) }
+        }
+    }
 }
 
 @Composable private fun TrackingDefaults(state: MailboxTracking, account: Account, sheet: Boolean, leaving: Boolean, service: () -> Unit) {
@@ -233,16 +255,17 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
             "You can still stop them under Tracked messages.", "Disconnect", { leaving = false }) { state.disconnect(close) }
 }
 
+// Older events can name a single copy without a count. A group never identifies an individual.
+private val TrackedImage.copyLabel: String?
+    get() = when {
+        recipientCount > 1 -> "Shared by $recipientCount recipients"
+        recipientCount < 0 -> null
+        else -> recipient?.takeIf { it.length <= 320 && '<' !in it && validRecipient(it) }?.let { "Copy for $it" }
+    }
+
 /** One message. What was recorded last stays in view when a request fails. */
 @Composable private fun ImageRow(state: MailboxTracking, image: TrackedImage, clock: Clock, now: Long) {
-    // Older events can name a single copy without a count. A group never identifies an individual.
-    val shared = image.recipientCount > 1
-    val copy = when {
-        shared -> "Shared by ${image.recipientCount} recipients"
-        image.recipientCount < 0 -> null
-        else -> image.recipient?.takeIf { it.length <= 320 && '<' !in it && validRecipient(it) }?.let { "Copy for $it" }
-    }
-    var stopping by remember { mutableStateOf(false) }
+    val copy = image.copyLabel
     val action = if (copy == null) Modifier else Modifier.semantics { stateDescription = copy }
     val removing = image.state == ImageState.removing
     val load = image.firstLoadAt?.let { "Images loaded. First request ${clock.sent(it, now)}" }
@@ -282,16 +305,11 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
                 Text(if (own?.stop == false) "Checking…" else if (failure?.stop == false) "Retry check" else "Check now")
             }
             // Someone has already agreed to delete it if that is only not confirmed yet.
-            TextButton(modifier = action, enabled = busy == null, onClick = { if (removing) state.stop(image) else stopping = true }) {
+            TextButton(modifier = action, enabled = busy == null, onClick = { if (removing) state.stop(image) else state.reviewStop(image) }) {
                 Text(if (own?.stop == true) "Stopping…" else if (removing) "Retry deletion" else "Stop tracking")
             }
         }
     }
-    if (stopping) Confirm(if (shared) "Stop tracking for everyone?" else "Stop tracking this message?",
-        "The service is asked to delete the image. " +
-            (if (image.state.sent) "A load recorded here is deleted too. The message itself does not change."
-            else "If the message has not been sent yet, it goes out without an image.") + " This cannot be undone.",
-        "Stop tracking", { stopping = false }, actionDetail = copy) { state.stop(image) }
 }
 
 /** What else is lost with a mailbox, or nothing if no image in its sent mail is active. */

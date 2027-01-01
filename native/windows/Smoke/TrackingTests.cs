@@ -22,7 +22,8 @@ internal static class TrackingTests
         ("tracking choice under another draft ID", Moved), ("replaced image service", Replaced),
         ("last opt-out wins when the image service changes mid-save", OptOutWhileReplacing),
         ("delivery choices on discard Undo", UndoChoices), ("lost discard Undo response", ReplayUndo),
-        ("tracked copies with the same subject", Copies), ("image results", Results), ("image history in pages", Pages), ("image requests take turns with sync", Turns)
+        ("tracked copies with the same subject", Copies), ("late image check in reopened history", LateCheck),
+        ("image results", Results), ("image history in pages", Pages), ("image requests take turns with sync", Turns)
     ];
 
     private const string Service = "https://images.example.org", Other = "https://other.example.org";
@@ -739,20 +740,22 @@ internal static class TrackingTests
         var history = new ImageHistory(mail.Tracking(Work));
         That(history.Position(null) == -1, "Nothing to select in an empty list");
         await history.Load();
-        That(history.Items.SequenceEqual(stored) && history.Position(null) == 0 && history.Position("lee") == 1, "The list opens at the first image and returns to a chosen one");
+        That(history.Items.SequenceEqual(stored) && history.Position(null) == 0 && history.Position(lee) == 1, "The list opens at the first image and returns to a chosen one");
 
         stored = [Sent with { EventId = "newer", Recipient = May }, may, lee];
         await history.Load();
-        That(history.Position("lee") == 2, "The choice follows its copy when the list moves");
+        That(history.Position(lee) == 2, "The choice follows its copy when the list moves");
+        That(history.Position(group) == -1 && history.Position(lee with { Recipient = May }) == -1 &&
+            history.Position(lee with { Origin = Other }) == -1, "A changed destination never inherits the selection");
         await Fails("imageChanged", () => history.Revoke(group));
         That(asked.IsEmpty && history.Current(lee) == lee && history.Current(group) == null && !history.Old(lee),
             "A changed recipient count stops an old confirmation before any service request");
         answer = lee with { FirstLoadAt = 2_000 };
         var latest = await history.Check(lee);
-        That(latest.CopyAddress == Lee && history.Items[history.Position("lee")] == latest, "A check keeps the identity");
+        That(latest.CopyAddress == Lee && history.Items[history.Position(lee)] == latest, "A check keeps the identity");
         answer = latest with { FirstLoadAt = null, State = "revoked" };
         await history.Revoke(latest);
-        That(history.Items[history.Position("lee")] is { State: "revoked", CopyAddress: Lee } && history.Items[history.Position("may")] == may,
+        That(history.Items[history.Position(lee)] is { State: "revoked", CopyAddress: Lee } && history.Items[history.Position(may)] == may,
             "Only the chosen copy is deleted, and its row still says whose it was");
         await Fails("imageChanged", () => history.Revoke(latest));
         That(asked.Count == 2, "A stale button cannot try to stop an already deleted link");
@@ -760,9 +763,45 @@ internal static class TrackingTests
         await history.Load();
         (answer, stored) = ("unavailable", [may]);
         await Fails("imageGone", () => history.Check(latest));
-        That(history.Items.SequenceEqual([may]) && history.Position("lee") == -1, "A copy that is gone never passes the selection to another one");
+        That(history.Items.SequenceEqual([may]) && history.Position(lee) == -1, "A copy that is gone never passes the selection to another one");
         string Request(string action) => $$"""{"op":"tracking","accountId":"w","action":"{{action}}","eventId":"lee","origin":"{{Service}}"}""";
         That(asked.SequenceEqual([Request("refresh"), Request("revoke"), Request("refresh")]), "Requests carry the image ID and service, never an address");
+    }
+
+    private static async Task LateCheck()
+    {
+        var may = Sent with { EventId = "may", Recipient = "may@paper.example", RecipientCount = 1 };
+        var lee = Sent with { EventId = "lee", Recipient = "lee@paper.example", RecipientCount = 1 };
+        var newer = Sent with { EventId = "newer" };
+        ImageEvent[] stored = [may, lee];
+        var revoked = new ConcurrentQueue<string>();
+        await using var mail = new Mail(new Script().On("tracking", r =>
+        {
+            if (Text(r, "action") == "events") return stored;
+            if (Text(r, "action") == "refresh")
+            {
+                stored = [newer, may, lee];
+                throw new MailException("unavailable");
+            }
+            revoked.Enqueue(Text(r, "eventId")!);
+            return lee with { State = "revoked" };
+        }));
+        var history = new ImageHistory(mail.Tracking(Work));
+        await history.Load();
+        var displayed = history.Items;
+        var selected = displayed[1];
+        int redraws = 0;
+        void Refill() { displayed = history.Items; redraws++; }
+        history.Changed += Refill;
+        await Fails("imageGone", () => history.Check(may));
+        That(redraws == 1 && displayed[1] == may && history.Position(selected) == 2,
+            "A failed check refreshes the open list and follows the selected address past a new arrival");
+        await history.Revoke(selected);
+        That(redraws == 2 && displayed[2].State == "revoked" && displayed[1] == may &&
+            revoked.SequenceEqual(["lee"]), "Only the displayed copy gets stopped, even after it moves");
+        history.Changed -= Refill;
+        await history.Load();
+        That(redraws == 2, "The closed dialog no longer redraws");
     }
 
     private static async Task Results()
@@ -885,12 +924,13 @@ internal static class TrackingTests
         // The list is read while a check answers. What was read before that is out of date.
         using var entered = new SemaphoreSlim(0);
         using var release = new ManualResetEventSlim();
-        read = () =>
+        void HoldPage()
         {
             read = null;
             entered.Release();
             That(release.Wait(TimeSpan.FromSeconds(20)), "Released");
-        };
+        }
+        read = HoldPage;
         var loading = history.Load();
         await entered.WaitAsync();
         await history.Check(history.Items[0]);
@@ -900,7 +940,51 @@ internal static class TrackingTests
         await Fails("imageKept", () => history.Revoke(history.Items[240]));
         That(history.Items.Length == 251 && history.Items[240].State == "removing", "The list keeps its length and shows the unconfirmed deletion");
 
+        // The sender is confirming Stop on row 100 when a check reloads the list.
+        stored = Images(250);
+        history = new(client);
+        await history.Load();
+        var last = history.Items[^1];
+        history.Selected = history.Items[0];
+        stored.Insert(0, Sent with { EventId = "new" });
+        release.Reset();
+        read = HoldPage;
+        asked.Clear();
+        loading = history.Load();
+        await entered.WaitAsync();
+        history.Selected = last;
+        release.Set();
+        await loading;
+        That(asked.Count == 3 && history.Position(last) == 100 && history.Items.Length == 200,
+            "A selection made during the read follows its copy to the next page");
+        var tail = history.Items[^1];
+        stored.Insert(0, Sent with { EventId = "newer" });
+        release.Reset();
+        read = HoldPage;
+        loading = history.LoadMore();
+        await entered.WaitAsync();
+        var picked = history.Selected = history.Items[12];
+        release.Set();
+        await loading;
+        That(!history.ContinueAfter(last, tail) && history.Selected == picked && history.Position(picked) == 13,
+            "A selection made during Load more takes priority");
+        history.Selected = last;
+        That(history.ContinueAfter(last, tail) && history.Selected?.EventId == "e199",
+            "Load more goes to the first older image, skipping new arrivals");
+
+        history.Selected = last;
+        var previousTail = history.Items[^2];
+        stored.Remove(last);
+        await history.Load();
+        That(!history.ContinueAfter(last, previousTail) && history.Position(history.Selected) == -1,
+            "A vanished selection never transfers to another recipient");
+
         stored = Images(200);
+        asked.Clear();
+        var newer = last with { EventId = "gone", CreatedAt = last.CreatedAt + 1 };
+        var past = await client.Events(selection: newer);
+        That(asked.Count == 1 && past.More && past.Items.Length == 100,
+            "A missing selection never fetches pages older than that copy");
         history = new(client);
         await history.Load();
         await history.LoadMore();

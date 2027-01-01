@@ -55,10 +55,11 @@ final class DeliveryTrackingTests: XCTestCase {
         XCTAssertNil(changed.audience)
     }
 
-    private func image(_ id: String, state: DeliveryTracking.Event.State = .active) -> DeliveryTracking.Event {
+    private func image(_ id: String, state: DeliveryTracking.Event.State = .active,
+                       created: Int64 = 12) -> DeliveryTracking.Event {
         .init(eventId: id, subject: "Plans", origin: DeliveryTracking.spokeOrigin,
               recipient: "\(id)@example.test", recipientCount: 1,
-              createdAt: 12, expiresAt: 321, firstLoadAt: nil, state: state)
+              createdAt: created, expiresAt: 321, firstLoadAt: nil, state: state)
     }
 
     func testReopenedHistoryPicksUpDeletionWhileLoadingTheSecondPage() async {
@@ -102,6 +103,165 @@ final class DeliveryTrackingTests: XCTestCase {
         }, notify: { XCTFail("No pending operation") })
     }
 
+    func testOpenConfirmationFollowsItsCopyAcrossThePageBoundaryOnly() async {
+        let history = DeliveryTracking.History(), lee = image("lee")
+        let first = (0..<100).map { image("mail\($0)") }
+        var offsets = [Int]()
+        await history.load { offset in
+            offsets.append(offset)
+            return Array(first.dropFirst()) + [lee]
+        }
+        XCTAssertEqual(offsets, [0])
+        history.stopping = lee
+        await history.load { offset in
+            offsets.append(offset)
+            return offset == 0 ? first : [lee]
+        }
+        XCTAssertEqual(offsets, [0, 0, 100])
+        XCTAssertEqual(history.items?.last?.id, lee.id)
+        XCTAssertEqual(history.stopping?.id, lee.id)
+        XCTAssertNil(history.nextOffset)
+
+        // A repeated page must not send us looking forever.
+        offsets = []
+        await history.load { offset in
+            offsets.append(offset)
+            return first
+        }
+        XCTAssertEqual(offsets, [0, 100])
+        XCTAssertNil(history.nextOffset)
+        XCTAssertNil(history.stopping)
+    }
+
+    func testDismissingThePromptBeforeItsActionStillFindsTheCopy() async {
+        let history = DeliveryTracking.History(), may = image("may")
+        await history.load { _ in [may] }
+        history.stopping = may
+        await history.load { offset in
+            history.stopping = nil
+            return offset == 0 ? (0..<100).map { image("other\($0)") } : [may]
+        }
+        var stops = 0
+        await history.update(may, revoke: true, read: { _ in [] }, request: {
+            stops += 1
+            return image("may", state: .revoked)
+        }, notify: {})
+        XCTAssertEqual(stops, 1)
+        XCTAssertEqual(history.items?.last?.id, may.id)
+        XCTAssertEqual(history.items?.last?.state, .revoked)
+    }
+
+    func testMissingSelectionStopsSearchingAtOlderRowsOrAfterTenExtraPages() async {
+        let lee = image("lee")
+        for (time, expected) in [(Int64(11), 1), (12, 11)] {
+            let history = DeliveryTracking.History()
+            await history.load { _ in [lee] }
+            history.stopping = lee
+            var pages = 0
+            await history.load { offset in
+                pages += 1
+                if pages > 11 { XCTFail("Unbounded history read"); return [] }
+                return (0..<100).map { image("other\(offset + $0)", created: time) }
+            }
+            XCTAssertEqual(pages, expected)
+            XCTAssertNil(history.stopping)
+            XCTAssertNotNil(history.problem)
+            XCTAssertEqual(history.nextOffset, expected * 100)
+        }
+    }
+
+    func testStopAfterFailedReadRecoversTheOtherCopiesToo() async {
+        let history = DeliveryTracking.History(), may = image("may"), lee = image("lee")
+        await history.load { _ in [may, lee] }
+        await history.load { _ in throw MailFailure(code: "offline") }
+        XCTAssertNotNil(history.problem)
+        await history.update(lee, revoke: true, read: { _ in
+            [image("may", state: .revoked), image("lee", state: .revoked)]
+        }, request: { image("lee", state: .revoked) }, notify: {})
+        XCTAssertNil(history.problem)
+        XCTAssertEqual(history.items?.map(\.state), [.revoked, .revoked])
+    }
+
+    func testConfirmedStopSurvivesAReadFailureAndRechecksHistoryOnce() async {
+        let history = DeliveryTracking.History(), lee = image("lee")
+        let stopped = image("lee", state: .revoked)
+        await history.load { _ in [lee] }
+        var action: Task<Void, Never>?
+        var reads = 0, stops = 0
+        await history.load { _ in
+            await withCheckedContinuation { started in
+                action = Task { @MainActor in
+                    started.resume()
+                    await history.update(lee, revoke: true, read: { _ in
+                        reads += 1
+                        return [stopped]
+                    }, request: {
+                        stops += 1
+                        return stopped
+                    }, notify: {})
+                }
+            }
+            XCTAssertEqual(history.pending, lee.id)
+            throw MailFailure(code: "offline")
+        }
+        await action?.value
+        XCTAssertEqual(stops, 1)
+        XCTAssertEqual(reads, 1)
+        XCTAssertNil(history.pending)
+        XCTAssertNil(history.problem)
+        XCTAssertEqual(history.items?.first?.state, .revoked)
+    }
+
+    func testConfirmingDuringRefreshStopsOnlyTheSameCopyAfterItSends() async {
+        let may = image("may"), lee = image("lee", state: .reserved)
+        var replaced = image("lee")
+        replaced.recipient = "another@example.test"
+        let stopped = image("may", state: .revoked)
+        let cases: [([DeliveryTracking.Event], Int)] = [
+            ([image("lee"), stopped], 1),
+            ([lee, stopped], 1),
+            ((0..<100).map { image("other\($0)") } + [image("lee"), stopped], 1),
+            ([replaced, stopped], 0),
+            ([image("lee", state: .revoked), stopped], 0),
+            ([stopped], 0)
+        ]
+        for (fresh, expected) in cases {
+            let history = DeliveryTracking.History()
+            await history.load { _ in [may, lee] }
+            var requests = 0, notices = 0
+            var action: Task<Void, Never>?
+            await history.load { offset in
+                if offset > 0 { return Array(fresh.dropFirst(offset).prefix(100)) }
+                await withCheckedContinuation { started in
+                    action = Task { @MainActor in
+                        started.resume()
+                        await history.update(lee, revoke: true, read: { _ in fresh }, request: {
+                            XCTAssertFalse(history.loadingPage)
+                            requests += 1
+                            return self.image("lee", state: .revoked)
+                        }, notify: { notices += 1 })
+                    }
+                }
+                XCTAssertEqual(history.pending, lee.id)
+                return Array(fresh.prefix(100))
+            }
+            await action?.value
+            XCTAssertNil(history.pending)
+            XCTAssertEqual(requests, expected)
+            XCTAssertEqual(notices, expected)
+            XCTAssertEqual(history.items?.last?.id, may.id)
+            XCTAssertEqual(history.items?.last?.state, .revoked)
+            if expected == 1 {
+                XCTAssertEqual(history.items?.first { $0.id == lee.id }?.state, .revoked)
+                XCTAssertNil(history.problem)
+            } else if fresh.first?.id != lee.id || fresh.first?.recipient != lee.recipient {
+                XCTAssertNotNil(history.problem)
+            } else {
+                XCTAssertNil(history.problem, "The intended copy is already stopped")
+            }
+        }
+    }
+
     func testIncomingChangeDuringFailedRemovalKeepsTheErrorAndRefreshesBothCopies() async {
         let history = DeliveryTracking.History()
         let may = image("may"), lee = image("lee")
@@ -120,6 +280,55 @@ final class DeliveryTrackingTests: XCTestCase {
         XCTAssertEqual(history.items?.map(\.state), [.removing, .revoked])
         XCTAssertEqual(history.items?.first?.stopAction, "Retry deletion")
         XCTAssertTrue(history.problem?.contains("unconfirmed") == true)
+        await history.load { _ in [image("may", state: .revoked), image("lee", state: .revoked)] }
+        XCTAssertNil(history.problem, "A different window has now confirmed the same deletion")
+    }
+
+    func testAnotherCopyCannotClearAStopWarningEvenWithTheSameSubject() async {
+        let history = DeliveryTracking.History(), may = image("may"), lee = image("lee")
+        let pair = [may, lee]
+        await history.load { _ in pair }
+        for item in [may, may, lee] {
+            await history.update(item, revoke: true, read: { _ in pair },
+                                 request: { throw MailFailure(code: "offline") }, notify: {})
+        }
+        XCTAssertEqual(history.problemCount, 2)
+        XCTAssertEqual(history.problemItem?.audience, "To: lee@example.test")
+        history.dismissProblem(for: lee)
+        history.dismissProblem(for: lee)
+        XCTAssertEqual(history.problemItem?.audience, "To: may@example.test")
+        await history.update(lee, revoke: true, read: { _ in pair },
+                             request: { image("lee", state: .revoked) }, notify: {})
+        XCTAssertEqual(history.problemItem?.id, may.id)
+        await history.update(may, revoke: false, read: { _ in pair }, request: { may }, notify: {})
+        XCTAssertEqual(history.problemItem?.id, may.id)
+        await history.update(may, revoke: true, read: { _ in pair },
+                             request: { image("may", state: .revoked) }, notify: {})
+        XCTAssertNil(history.problem)
+    }
+
+    func testFailedReadDoesNotHideAnUnconfirmedStop() async {
+        let history = DeliveryTracking.History(), may = image("may")
+        await history.load { _ in [may] }
+        await history.update(may, revoke: true, read: { _ in throw MailFailure(code: "offline") },
+                             request: { throw MailFailure(code: "offline") }, notify: {})
+        XCTAssertTrue(history.problem?.contains("unconfirmed") == true)
+        XCTAssertFalse(history.canRetryRead)
+        await history.load { _ in [image("may", state: .removing)] }
+        XCTAssertTrue(history.problem?.contains("unconfirmed") == true)
+        XCTAssertEqual(history.items?.first?.stopAction, "Retry deletion")
+        history.dismissProblem(for: may)
+        XCTAssertNil(history.problem)
+        XCTAssertFalse(history.canRetryRead)
+
+        await history.update(may, revoke: true, read: { _ in throw MailFailure(code: "offline") },
+                             request: { throw MailFailure(code: "offline") }, notify: {})
+        history.dismissProblem(for: may)
+        XCTAssertTrue(history.canRetryRead)
+        XCTAssertNotNil(history.problem)
+        await history.load { _ in [image("may", state: .revoked)] }
+        XCTAssertNil(history.problem)
+        XCTAssertFalse(history.canRetryRead)
     }
 
     func testSettingAnImageServiceNeverTurnsOnTracking() {

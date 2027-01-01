@@ -219,9 +219,11 @@ public sealed partial class Mail
 
         // What this device knows, newest first, in whole pages until there are as many as wanted. It always reads from the start, because
         // images are added and expire between two calls. More means that there may be earlier ones.
-        public async Task<(ImageEvent[] Items, bool More)> Events(int wanted = 1, CancellationToken ct = default)
+        public async Task<(ImageEvent[] Items, bool More)> Events(int wanted = 1, CancellationToken ct = default,
+            ImageEvent? selection = null)
         {
             ImageEvent[] all = [];
+            int extraPages = 0;
             int offset = 0;
             bool more;
             do
@@ -235,7 +237,11 @@ public sealed partial class Mail
                 offset += page.Length;
                 more = page.Length >= Page && all.Length > known;
             }
-            while (more && all.Length < wanted);
+            // A new image can move the selection across a page boundary. Stop
+            // when the newest-first list has passed it, even if it expired.
+            while (more && (all.Length < wanted ||
+                (selection != null && all[^1].CreatedAt >= selection.CreatedAt &&
+                 !all.Any(e => e.EventId == selection.EventId) && extraPages++ < 10)));
             return (all, more);
         }
 
@@ -287,8 +293,24 @@ public sealed class ImageHistory(Mail.MailboxTracking client)
     public bool Old(ImageEvent item) => item.State != "removing" && old.Contains(item.EventId);
 
     // Where to put the selection back. An image that has left the list leaves nothing selected, never another copy.
-    public int Position(string? eventId) =>
-        eventId != null ? Array.FindIndex(Items, e => e.EventId == eventId) : Items.Length > 0 ? 0 : -1;
+    public int Position(ImageEvent? previous) =>
+        previous != null ? Array.FindIndex(Items, previous.SameLink) : Items.Length > 0 ? 0 : -1;
+
+    // A check started in a previous dialog can still update or reorder the list.
+    public event Action? Changed;
+    public ImageEvent? Selected { get; set; }
+
+    // New arrivals go above the rows we displayed. Continue below those rows,
+    // unless the sender made a different selection while the page loaded.
+    public bool ContinueAfter(ImageEvent? before, ImageEvent? tail)
+    {
+        if (before == null || Selected == null || !before.SameLink(Selected) || tail == null ||
+            Current(before) == null) return false;
+        int index = Position(tail);
+        if (index < 0 || index + 1 >= Items.Length) return false;
+        Selected = Items[index + 1];
+        return true;
+    }
 
     // At least as many as before. If that fails, everything stays as it is.
     public Task Load(CancellationToken ct = default) => Read(Items.Length, ct);
@@ -299,11 +321,16 @@ public sealed class ImageHistory(Mail.MailboxTracking client)
         while (true)
         {
             int before = changes;
-            var (items, more) = await client.Events(Math.Max(wanted, Items.Length), ct);
-            // These may be older than what arrived meanwhile.
+            var selection = Selected;
+            var (items, more) = await client.Events(Math.Max(wanted, Items.Length), ct, selection);
+            // These may be older than what arrived meanwhile. A newly selected
+            // row at the bottom might also have just slipped onto another page.
             if (before != changes) continue;
+            if (more && Selected is { } now && !now.Equals(selection) &&
+                !items.Any(e => e.EventId == now.EventId)) continue;
             (Items, More) = (items, more);
             changes++;
+            Changed?.Invoke();
             return;
         }
     }
@@ -323,6 +350,7 @@ public sealed class ImageHistory(Mail.MailboxTracking client)
             changes++;
             Items = [.. Items.Select(e => e.SameLink(latest) ? latest : e)];
             old.Remove(latest.EventId);
+            Changed?.Invoke();
             return latest;
         }
         catch (MailException)
@@ -331,7 +359,7 @@ public sealed class ImageHistory(Mail.MailboxTracking client)
             old.Add(seen.EventId);
             // The engine may have dropped an expired image, or noted a deletion that the service did not confirm.
             try { await Load(); }
-            catch (MailException) { }
+            catch (MailException) { Changed?.Invoke(); }
             throw;
         }
     }

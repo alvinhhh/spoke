@@ -190,17 +190,18 @@ internal sealed partial class Workspace
     {
         var history = new ImageHistory(tool.Store.Tracking(tool.Account));
         await history.Load();
-        string? current = null;
         string feedback = "";
         while (tool.Current())
         {
             ImageEvent? doomed = null;
-            bool busy = false, filling = false;
+            bool busy = false, filling = false, loading = false, closed = false;
             var rows = ToolList("Tracked images");
+            ImageEvent[] displayed = [];
             var note = DialogNote();
             var window = new ContentDialog { Title = "Tracked images", CloseButtonText = "Done" };
             Button check = null!, revoke = null!, more = null!;
-            ImageEvent? Chosen() => history.Items.ElementAtOrDefault(rows.SelectedIndex);
+            // Keep button actions tied to the copy on screen even if a late check replaces Items.
+            ImageEvent? Chosen() => displayed.ElementAtOrDefault(rows.SelectedIndex);
 
             void Describe(Button button, string action, ImageEvent? item)
             {
@@ -212,7 +213,7 @@ internal sealed partial class Workspace
             {
                 if (filling) return;
                 var item = Chosen();
-                current = item?.EventId ?? current;
+                if (item != null) history.Selected = item;
                 (check.IsEnabled, revoke.IsEnabled) = (item?.Checkable(Now) == true, item?.Revocable == true);
                 Describe(check, "Check now", item);
                 string action = (item?.StopAction ?? "Stop tracking") + "…";
@@ -222,12 +223,13 @@ internal sealed partial class Workspace
 
             void Fill(bool enter = false)
             {
-                var keep = current;
+                var keep = history.Selected;
                 bool inside = HasFocus(rows), acting = HasFocus(check) || HasFocus(revoke);
                 // The buttons keep their state, and so the focus, while the rows are replaced.
                 filling = true;
                 rows.Items.Clear();
-                foreach (var (item, index) in history.Items.Select((e, i) => (e, i)))
+                displayed = history.Items;
+                foreach (var (item, index) in displayed.Select((e, i) => (e, i)))
                     rows.Items.Add(ToolRow(Named(item.Subject), string.Join(" · ", new[]
                     {
                         item.Audience,
@@ -281,15 +283,31 @@ internal sealed partial class Workspace
             // Continues at the first of the rows that were added.
             async Task More()
             {
-                int before = history.Items.Length;
+                if (loading) return;
+                loading = true;
+                var before = history.Selected;
+                var tail = displayed.LastOrDefault();
                 try
                 {
                     await history.LoadMore();
-                    current = history.Items.ElementAtOrDefault(before)?.EventId ?? current;
-                    Fill(enter: true);
+                    if (closed || !tool.Current()) return;
+                    bool advance = history.ContinueAfter(before, tail);
+                    Fill(enter: advance);
                     if (!busy) Say(note, "");
                 }
-                catch (MailException e) { Say(note, e.Message, InfoBarSeverity.Error, Action("Try again", More, quiet: true)); }
+                catch (MailException e)
+                {
+                    if (closed || !tool.Current()) return;
+                    Fill();
+                    Say(note, e.Message, InfoBarSeverity.Error, Action("Try again", More, quiet: true));
+                }
+                finally { loading = false; }
+            }
+
+            void HistoryChanged()
+            {
+                // Check and More redraw when they finish and manage their own focus.
+                if (!busy && !loading && tool.Current()) Fill();
             }
 
             check = Action("Check now", () => Check(Chosen()));
@@ -306,8 +324,14 @@ internal sealed partial class Workspace
             if (feedback.Length > 0) Say(note, feedback);
             window.Opened += (_, _) => { if (rows.SelectedItem != null) rows.ScrollIntoView(rows.SelectedItem); };
 
-            await Show(window);
-            images.Cancel();
+            history.Changed += HistoryChanged;
+            try { await Show(window); }
+            finally
+            {
+                closed = true;
+                history.Changed -= HistoryChanged;
+                images.Cancel();
+            }
             if (doomed == null || !tool.Current()) return;
             feedback = await RevokeImage(history, doomed) ? $"{ImageLabel(doomed)}: the service confirmed the deletion." : "";
         }

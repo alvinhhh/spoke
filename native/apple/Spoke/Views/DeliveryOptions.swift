@@ -290,10 +290,6 @@ struct ImageHistory: View {
         SheetFrame("Image history", done: { dismiss() }) {
             Form {
                 Section {
-                    if let problem = history.problem {
-                        Text(problem).foregroundStyle(.secondary)
-                        if history.items == nil { Button("Try again") { Task { await history.load(read: read) } } }
-                    }
                     if let items = history.items {
                         if items.isEmpty { Text("No unexpired tracked images.").foregroundStyle(.secondary) }
                         ForEach(items) { item in event(item) }
@@ -305,6 +301,33 @@ struct ImageHistory: View {
                 } header: { Text(verbatim: account.email).mailAddressLayout() }
                 footer: { Text("Checks run when requested. A load doesn’t confirm who read a message.") }
             }.formStyle(.grouped)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let problem = history.problem {
+                    // Keep a failed Stop in view even on a later page.
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let item = history.problemItem {
+                            Text(verbatim: item.audience ?? (item.subject.isEmpty ? "(No subject)" : item.subject))
+                                .font(.callout.weight(.medium)).lineLimit(2).truncationMode(.middle)
+                        }
+                        Text(problem).fixedSize(horizontal: false, vertical: true)
+                        if history.canRetryRead {
+                            Button("Reload history") { Task { await history.load(read: read) } }
+                                .disabled(history.loadingPage || history.pending != nil)
+                        } else if let item = history.problemItem {
+                            HStack {
+                                Button("Dismiss") { history.dismissProblem(for: item) }.id(item.id)
+                                if history.problemCount > 1 {
+                                    Text("\(history.problemCount - 1) more").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.regularMaterial)
+                }
+            }
         }
         .task { await history.load(read: read) }
         .onReceive(NotificationCenter.default.publisher(for: OpenActivity.changed)) { note in

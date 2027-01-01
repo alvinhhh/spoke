@@ -199,11 +199,33 @@ enum DeliveryTracking {
         private(set) var items: [Event]?
         private(set) var nextOffset: Int?
         private(set) var loadingPage = false
-        private(set) var pending: String?
-        private(set) var problem: String?
+        private var updating: Event?
+        var pending: String? { updating?.id }
+        private struct Issue {
+            let item: Event
+            let revoke: Bool
+            let message: String
+        }
+        private var issues = [Issue]()
+        private var readFailed = false
+        var problem: String? { issues.last?.message ?? (readFailed ? "Couldn’t load image history." : nil) }
+        var problemItem: Event? { issues.last?.item }
+        var problemCount: Int { issues.count }
+        var canRetryRead: Bool { readFailed && issues.isEmpty }
+        func dismissProblem(for item: Event) {
+            guard issues.last?.item.sameLink(as: item) == true else { return }
+            issues.removeLast()
+        }
+
+        // The outcome of one copy must not hide another copy's failed deletion.
+        private func report(_ message: String, for item: Event, revoke: Bool) {
+            issues.removeAll { $0.item.sameLink(as: item) && (revoke || !$0.revoke) }
+            issues.append(Issue(item: item, revoke: revoke, message: message))
+        }
         var stopping: Event?
         private let visit = UUID()
         @ObservationIgnored private var needsReload = false
+        @ObservationIgnored private var afterPage: CheckedContinuation<Void, Never>?
 
         func change(for account: String) -> Notification {
             Notification(name: OpenActivity.changed, object: account, userInfo: ["history": visit])
@@ -221,7 +243,14 @@ enum DeliveryTracking {
                 return
             }
             loadingPage = true
-            defer { loadingPage = false }
+            defer {
+                loadingPage = false
+                afterPage?.resume()
+                afterPage = nil
+            }
+            // A prompt can dismiss just before its action starts. Remember which
+            // copy was on screen while this read was in flight.
+            let confirmation = stopping
             var from = offset
             let wanted = max(items?.count ?? 0, offset + 1)
             repeat {
@@ -230,46 +259,74 @@ enum DeliveryTracking {
                     var result = from == 0 ? [] : items ?? []
                     var seen = Set(result.map(\.id))
                     var next: Int? = from
-                    while let start = next, start < wanted {
+                    var extraPages = 0
+                    while let start = next {
+                        if start >= wanted {
+                            // Newer mail can push the chosen copy onto the next page.
+                            guard let target = updating ?? stopping ?? confirmation,
+                                  !seen.contains(target.id), let last = result.last,
+                                  last.createdAt >= target.createdAt, extraPages < 10 else { break }
+                            extraPages += 1
+                        }
+                        let count = seen.count
                         let page = try await read(start)
                         try Task.checkCancellation()
                         result.append(contentsOf: page.filter { seen.insert($0.id).inserted })
-                        next = page.count == 100 ? start + page.count : nil
+                        next = page.count == 100 && seen.count > count ? start + page.count : nil
                         if needsReload { break }
                     }
                     if !needsReload {
                         items = result
                         nextOffset = next
-                        if let stopping, !canUpdate(stopping) { self.stopping = nil }
-                        if problem == Self.readError { problem = nil }
+                        readFailed = false
+                        if !issues.isEmpty {
+                            let stopped = result.filter { $0.state == .revoked }
+                            issues.removeAll { issue in stopped.contains { $0.sameLink(as: issue.item) } }
+                        }
+                        if let stopping, !canUpdate(stopping, revoke: true) { self.stopping = nil }
                     }
                 } catch is CancellationError { return }
-                catch { problem = Self.readError }
+                catch { readFailed = true }
                 from = 0
             } while needsReload
         }
 
-        private static let readError = "Couldn’t load image history."
-
-        private func canUpdate(_ event: Event) -> Bool {
-            guard let current = items?.first(where: { $0.id == event.id }) else { return false }
-            return current.sameLink(as: event) && current.state == event.state && current.state != .revoked
+        private func canUpdate(_ event: Event, revoke: Bool) -> Bool {
+            guard let current = items?.first(where: { $0.id == event.id }), current.sameLink(as: event) else {
+                if revoke { report("This image changed or expired. Spoke couldn’t stop tracking.", for: event, revoke: true) }
+                return false
+            }
+            guard current.state != .revoked else { return false }
+            // Delivery or a first load does not change which copy the sender chose to stop.
+            return revoke ? event.state != .revoked : current.state == event.state
         }
 
         func update(_ item: Event, revoke: Bool, read: (Int) async throws -> [Event],
                     request: () async throws -> Event, notify: () -> Void) async {
-            guard pending == nil, !loadingPage, canUpdate(item) else { return }
-            pending = item.id
-            problem = nil
+            guard pending == nil, canUpdate(item, revoke: revoke) else { return }
+            updating = item
+            if loadingPage {
+                // A change in another window can start a read while the confirmation is open.
+                // Reserve this one action, then check its target against the new rows.
+                await withCheckedContinuation { afterPage = $0 }
+                guard canUpdate(item, revoke: revoke) else {
+                    updating = nil
+                    if needsReload { await load(read: read) }
+                    return
+                }
+            }
+            if readFailed { needsReload = true }
             do {
                 let result = try await request()
+                issues.removeAll { $0.item.sameLink(as: result) && (result.state == .revoked || !$0.revoke) }
                 if let index = items?.firstIndex(where: { $0.id == result.id }) { items?[index] = result }
             } catch {
                 needsReload = true
-                problem = revoke ? "Deletion is unconfirmed. The image may stay active until expiry."
-                                 : "Couldn’t check the service. Showing the previous result."
+                let message = revoke ? "Deletion is unconfirmed. The image may stay active until expiry."
+                                     : "Couldn’t check the service. Showing the previous result."
+                report(message, for: item, revoke: revoke)
             }
-            pending = nil
+            updating = nil
             notify()
             if needsReload { await load(read: read) }
         }

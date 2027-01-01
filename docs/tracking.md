@@ -36,7 +36,9 @@ The latest request may look like a phone, tablet, computer, proxy, scanner or AI
 
 Select a message and choose **Stop tracking**. For a normal group message this stops the shared link for everyone. For separate messages it affects only the selected copy. You can do this before the first image load. On Mac and iPhone open **Image history** in delivery settings or **Recent opens**. On Android open **Delivery options → Tracked messages**. On Windows open **Tracked images** and select the copy.
 
-Turning off tracking for new messages leaves earlier links active. Disconnecting hides the feed. You can still use delivery settings to stop an earlier link. Check that the service confirms deletion. If it doesn’t, retry when you’re online.
+If several messages have the same subject, check the recipient and the time the image was added before you confirm. If deletion is unconfirmed, the link may still work. Reconnect and choose **Retry deletion** for that copy. Dismissing a warning only hides it.
+
+Turning off tracking for new messages leaves earlier links active. Disconnecting hides the feed. You can still use delivery settings to stop an earlier link.
 
 ## Sending app
 

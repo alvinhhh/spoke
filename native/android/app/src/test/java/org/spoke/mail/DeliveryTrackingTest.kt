@@ -24,7 +24,7 @@ class DeliveryTrackingTest {
         val account = fake.accounts.first { it.id == "work" }
         val notices = mutableListOf<Notice>()
         /** The page in a window of its own. */
-        fun window() = TrackingPages(host, client, host.scope).of(account).also { page -> page.load() }
+        fun window(scope: CoroutineScope = host.scope) = TrackingPages(host, client, scope).of(account).also { page -> page.load() }
         fun edit(draft: Draft) = Editor(host, host.engine, host.scope, account, draft) { notices += it }
         fun captured(editor: Editor) = tracking.queued["work" to editor.draft.id]
         fun calls(action: String) = fake.operations("tracking").filter { it["action"] == JsonPrimitive(action) }
@@ -748,6 +748,113 @@ class DeliveryTrackingTest {
         }
     }
 
+    @Test fun confirmedStopFollowsTheActivatedCopyAndPreservesOtherFeedback() = runTest {
+        val it = setup(sample = false)
+        val first = it.tracking.image("a", "Proofs", ImageState.reserved).copy(recipient = "may@paper.example")
+        val other = it.tracking.image("b", "Proofs").copy(recipient = "lee@paper.example")
+        it.tracking.images["work"] = listOf(first, other)
+        val page = it.window(); runCurrent()
+        page.check(other); runCurrent()
+        it.tracking.service = { throw MailError("offline") }
+        page.check(other); runCurrent()
+        val failure = page.failures.getValue("b")
+        val checked = page.checked.getValue("b")
+        val active = first.copy(state = ImageState.active)
+        it.tracking.images["work"] = listOf(other, active)
+        page.load(); runCurrent()
+        it.tracking.service = { image -> image }
+        page.stop(first); runCurrent()
+        val request = it.calls("revoke").single()
+        assertEquals(JsonPrimitive("work"), request["accountId"])
+        assertEquals(JsonPrimitive("a"), request["eventId"])
+        assertEquals(JsonPrimitive(first.origin), request["origin"])
+        assertEquals(listOf(other, active.copy(state = ImageState.revoked)), page.images)
+        assertSame(failure, page.failures["b"])
+        assertEquals(checked, page.checked["b"])
+    }
+
+    @Test fun confirmedStopSurvivesALoadWhileQueuedButCheckRequiresTheExactRow() = runTest {
+        // Let the window reload while the app's request is still queued.
+        val requests = DelayedIo()
+        val it = Setup(TestHost(backgroundScope + requests, DelayedIo()) { 0 }, sample = false)
+        val first = it.tracking.image("a", "Proofs").copy(recipientCount = 2)
+        val loaded = first.copy(firstLoadAt = NOW - 5)
+        val page = it.window(backgroundScope); runCurrent()
+        for (stop in listOf(false, true)) {
+            it.tracking.images["work"] = listOf(first)
+            page.load(); runCurrent()
+            requests.holding = true
+            if (stop) page.stop(first) else page.check(first)
+            it.tracking.images["work"] = listOf(loaded)
+            page.load(); runCurrent()
+            assertEquals(loaded, page.images!!.single())
+            assertEquals(stop, page.asking?.stop)
+            assertTrue(it.calls("revoke").isEmpty())
+            requests.resume(); runCurrent()
+            assertNull(page.asking)
+            if (!stop) {
+                requests.holding = true
+                page.check(first)
+                assertNull(page.asking)
+                requests.resume(); runCurrent()
+                assertTrue(it.calls("refresh").isEmpty())
+                assertNull(page.missedStop)
+            }
+        }
+        assertEquals(JsonPrimitive("a"), it.calls("revoke").single()["eventId"])
+        assertEquals(first.copy(state = ImageState.revoked), page.images!!.single())
+    }
+
+    @Test fun confirmedStopStillAppliesToAnImageReportedMissingByTheService() = runTest {
+        val it = setup(sample = false)
+        val first = it.tracking.image("a", "Proofs", load = NOW - 30)
+        it.tracking.images["work"] = listOf(first)
+        val page = it.window(); runCurrent()
+        it.tracking.images["work"] = listOf(first.copy(state = ImageState.missing))
+        page.load(); runCurrent()
+        page.stop(first); runCurrent()
+        assertEquals(JsonPrimitive("a"), it.calls("revoke").single()["eventId"])
+        assertEquals(first.copy(state = ImageState.revoked, firstLoadAt = null), page.images!!.single())
+    }
+
+    @Test fun confirmedStopRejectsAbsentRevokedAndReplacedCopiesBeforeAndAfterQueueing() = runTest {
+        val requests = DelayedIo()
+        val it = Setup(TestHost(backgroundScope + requests, DelayedIo()) { 0 }, sample = false)
+        val first = it.tracking.image("a", "Proofs").copy(recipient = "may@paper.example")
+        val group = first.copy(recipient = null, recipientCount = 2)
+        val page = it.window(backgroundScope); runCurrent()
+        for ((original, current) in listOf(
+            first to null,
+            first to first.copy(state = ImageState.revoked),
+            first to first.copy(eventId = "b"),
+            first to first.copy(origin = OTHER),
+            first to first.copy(recipient = "lee@paper.example"),
+            group to group.copy(recipientCount = 3),
+        )) {
+            it.tracking.images["work"] = listOf(original)
+            page.load(); runCurrent()
+            requests.holding = true
+            page.stop(original)
+            it.tracking.images["work"] = listOfNotNull(current)
+            page.load(); runCurrent()
+            assertNotNull(page.asking)
+            assertEquals(listOfNotNull(current), page.images)
+            requests.resume(); runCurrent()
+            assertNull(page.asking)
+            val missed = original.takeUnless { current?.state == ImageState.revoked }
+            assertEquals(missed, page.missedStop)
+            page.dismissMissedStop(original)
+            requests.holding = true
+            page.stop(original)
+            assertNull(page.asking)
+            assertEquals(missed, page.missedStop)
+            page.dismissMissedStop(original)
+            requests.resume(); runCurrent()
+            assertTrue("Unexpected revoke for $current", it.calls("revoke").isEmpty())
+            assertEquals(listOfNotNull(current), page.images)
+        }
+    }
+
     @Test fun replacingACopyClearsItsRetryAndRejectsActionsFromTheOldRow() = runTest {
         val it = setup(sample = false)
         val first = it.tracking.image("a", "Proofs").copy(recipient = "may@paper.example")
@@ -804,6 +911,7 @@ class DeliveryTrackingTest {
         // The engine remembers it, so another window would show the same.
         assertEquals(ImageState.removing, page.images!!.single().state)
         assertEquals("offline" to true, page.failures.getValue("a").run { code to stop })
+        assertNull(page.missedStop)
         it.tracking.service = { image -> image }
         page.stop(page.images!!.single()); runCurrent()
         assertEquals(ImageState.revoked to null, page.images!!.single().run { state to firstLoadAt })
@@ -829,6 +937,39 @@ class DeliveryTrackingTest {
         second.stop(second.images!!.last()); runCurrent()
         assertEquals(listOf("a"), second.images!!.map { image -> image.eventId })
         assertTrue(second.failures.isEmpty())
+        assertEquals("b", second.missedStop?.eventId)
+    }
+
+    @Test fun confirmedStopKeepsBothFailuresDuringASlowReloadUntilEachIsResolved() = runTest {
+        val reloads = DelayedIo()
+        val it = Setup(TestHost(backgroundScope, DelayedIo()) { 0 }, sample = false)
+        val first = it.tracking.image("a", "Proofs").copy(recipient = "may@paper.example")
+        val second = it.tracking.image("b", "Proofs").copy(recipient = "lee@paper.example")
+        it.tracking.images["work"] = listOf(first, second)
+        val page = it.window(backgroundScope + reloads); runCurrent()
+        reloads.holding = true
+        it.tracking.failures["revoke"] = "unavailable"
+        page.stop(first); runCurrent()
+        assertTrue(page.reading)
+        page.stop(second); runCurrent()
+        assertEquals(2, it.calls("revoke").size)
+        assertNull(page.missedStop)
+        // Both failed copies remain actionable, now on different pages.
+        val sent = List(199) { i -> it.tracking.image("n$i") }
+        it.tracking.images["work"] = sent.take(100) + first + sent.drop(100) + second
+        reloads.resume(); runCurrent()
+        assertFalse(page.reading)
+        assertEquals(listOf(first, second), page.images!!.filter { row -> row.subject == "Proofs" })
+        assertEquals(2, page.missedStopCount)
+        assertEquals(first, page.missedStop)
+        it.tracking.failures.clear()
+        page.stop(second); runCurrent()
+        assertEquals(ImageState.revoked, page.images!!.last().state)
+        assertEquals(1, page.missedStopCount)
+        assertEquals(first, page.missedStop)
+        it.tracking.images["work"] = listOf(first.copy(state = ImageState.revoked))
+        page.load(); runCurrent()
+        assertNull(page.missedStop)
     }
 
     @Test fun offersWhatTheEngineAcceptsForEveryState() = runTest {
@@ -854,6 +995,72 @@ class DeliveryTrackingTest {
         assertEquals("denied", page.failures.getValue("a").code)
         page.stop(image); runCurrent()
         assertTrue(it.calls("refresh").isEmpty() && it.calls("revoke").isEmpty())
+    }
+
+    @Test fun confirmedStopKeepsTheQueuedCopyReachableAfterSeveralNewPages() = runTest {
+        val requests = DelayedIo()
+        val it = Setup(TestHost(backgroundScope + requests, DelayedIo()) { 0 }, sample = false)
+        val first = it.tracking.image("a", "Proofs", sent = NOW - 200).copy(recipient = "may@paper.example")
+        it.tracking.images["work"] = listOf(first)
+        val page = it.window(backgroundScope); runCurrent()
+        requests.holding = true
+        page.stop(first)
+        // A tie at the end of a page is not proof that we have passed the target.
+        val sent = List(200) { i -> it.tracking.image("n$i", "Proofs", sent = NOW - i - 1) }
+        it.tracking.images["work"] = sent + first.copy(firstLoadAt = NOW - 10)
+        page.load(); runCurrent()
+        assertEquals(first.eventId, page.images!!.last().eventId)
+        assertEquals(listOf(null, null, 100, 200), it.calls("events").map { call -> call["offset"]?.jsonPrimitive?.int })
+        assertTrue(it.calls("revoke").isEmpty())
+        requests.resume(); runCurrent()
+        assertEquals(JsonPrimitive("a"), it.calls("revoke").single()["eventId"])
+        assertEquals(sent + first.copy(state = ImageState.revoked), page.images)
+    }
+
+    @Test fun confirmedStopBoundsLookupsAndNeverExpandsHistoryForALostTarget() = runTest {
+        val it = setup(sample = false)
+        val target = it.tracking.image("a", "Proofs", sent = NOW - 60).copy(recipient = "may@paper.example")
+        val newer = List(1_200) { i -> it.tracking.image("n$i", "Proofs", sent = NOW) }
+        val first = newer.take(100)
+        val page = it.window(); runCurrent()
+        fun reload(history: List<TrackedImage>, reads: Int) {
+            val before = it.calls("events").size
+            it.tracking.images["work"] = history
+            page.load(); runCurrent()
+            assertEquals(reads, it.calls("events").size - before)
+            assertNull(page.unlisted)
+        }
+        fun lost(history: List<TrackedImage>, reads: Int) {
+            reload(listOf(target), 1)
+            page.reviewStop(target)
+            assertEquals(target, page.confirming)
+            reload(history, reads)
+            assertNull(page.confirming)
+            assertNull(page.missedStop)
+            assertEquals(history.take(100), page.images)
+            assertTrue(page.more)
+            page.stop(target); runCurrent()
+            assertEquals(target, page.missedStop)
+            page.dismissMissedStop(target)
+            assertTrue(it.calls("revoke").isEmpty())
+            reload(newer, 1)
+        }
+        lost(first + first + newer, 2) // Repeated page
+        lost(first + newer.drop(100).map { row -> row.copy(createdAt = NOW - 61) }, 2)
+        lost(first + target.copy(recipient = "lee@paper.example") + newer.drop(100), 2)
+        lost(newer, 11) // Even a continuing stream of newer messages has a limit.
+        val expiring = target.copy(expiresAt = NOW + 1)
+        reload(listOf(expiring), 1)
+        page.reviewStop(expiring)
+        advanceTimeBy(1_000)
+        reload(newer + expiring, 1)
+        assertNull(page.confirming)
+        reload(listOf(target), 1)
+        page.reviewStop(target)
+        page.cancelStop()
+        reload(newer + target, 1)
+        assertNull(page.confirming)
+        assertNull(page.missedStop)
     }
 
     @Test fun longHistoryGrowsByPagesWithoutRepeatingAnImage() = runTest {

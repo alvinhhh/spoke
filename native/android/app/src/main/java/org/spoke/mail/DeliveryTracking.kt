@@ -1,6 +1,7 @@
 package org.spoke.mail
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -285,6 +286,17 @@ internal class MailboxTracking(
     var unsaved by mutableStateOf<String?>(null); private set
     /** The image whose service is being asked. The engine asks for one at a time in a mailbox. */
     var asking by mutableStateOf<Request?>(null); private set
+    /** A confirmation belongs to this mailbox, even when the row scrolls out of view. */
+    var confirming by mutableStateOf<TrackedImage?>(null); private set
+    /** One notice at a time for failed stops that have no error on the row. */
+    private val missedStops = mutableStateListOf<TrackedImage>()
+    val missedStop get() = missedStops.firstOrNull()
+    val missedStopCount get() = missedStops.size
+    // A later request can replace a slow read before it resolves an earlier failure.
+    private val verifyingStops = mutableListOf<TrackedImage>()
+    private fun MutableList<TrackedImage>.addCopy(image: TrackedImage) {
+        if (none(image::sameCopy)) add(image)
+    }
     /** Requests without an answer, by image. The result from before stays, marked as possibly out of date. */
     val failures = mutableStateMapOf<String, Failure>()
     /** When a service last answered, by image. The engine does not keep this, so it lasts as long as the window. */
@@ -304,6 +316,12 @@ internal class MailboxTracking(
                 if (previous != null && previous != settings) settingsChanged()
             }
             unlisted = attempt { list() }
+            // An unavailable image may already have been stopped in another window.
+            for (image in verifyingStops) {
+                val row = currentCopy(image)
+                if (row == null || row.state.canStop && failures[image.eventId]?.stop != true) missedStops.addCopy(image)
+            }
+            verifyingStops.clear()
             reading = false
         }
     }
@@ -311,15 +329,33 @@ internal class MailboxTracking(
     fun loadMore() { if (more && !reading) { reach += DeliveryTracking.PAGE; load() } }
     private suspend fun list() {
         val found = linkedMapOf<String, TrackedImage>()
+        val requested = reach
         var offset = 0
-        var full: Boolean
-        do {
+        var visible = 0
+        var full = false
+        while (true) {
             val page = client.images(account, offset)
+            val before = found.size
+            val stops = listOfNotNull(confirming, asking?.takeIf { it.stop }?.image) + verifyingStops
+            val reached = stops.any { it.eventId !in found && page.any(it::sameCopy) }
             // Something sent in the meantime moves the rest down, so an image can come twice.
             page.associateByTo(found) { it.eventId }
+            val next = page.size >= DeliveryTracking.PAGE
+            // Only extend the visible history through a page that contains a selected copy.
+            if (offset < requested || reached) {
+                visible = found.size
+                full = next
+                reach = maxOf(reach, offset + DeliveryTracking.PAGE)
+            }
             offset += page.size
-            full = page.size >= DeliveryTracking.PAGE
-        } while (full && offset < reach)
+            if (!next || before == found.size) break
+            if (offset < requested) continue
+            // Newer sends can push a pending stop past the last requested page. Equal timestamps can span pages.
+            val pending = stops.any {
+                it.eventId !in found && it.expiresAt > host.now() && page.last().createdAt >= it.createdAt
+            }
+            if (!pending || offset - requested >= 10 * DeliveryTracking.PAGE) break
+        }
         for (old in images.orEmpty()) {
             val current = found[old.eventId]
             if (current == null || !old.sameCopy(current)) {
@@ -327,7 +363,9 @@ internal class MailboxTracking(
                 checked -= old.eventId
             }
         }
-        images = found.values.toList(); more = full
+        images = found.values.take(visible); more = full
+        confirming = confirming?.let(::currentCopy)?.takeIf { it.state.canStop }
+        missedStops.removeAll { currentCopy(it)?.state == ImageState.revoked }
     }
     private suspend fun attempt(action: suspend () -> Unit): String? =
         try { action(); null } catch (e: CancellationException) { throw e } catch (e: Exception) { e.fault }
@@ -379,17 +417,32 @@ internal class MailboxTracking(
     }
     fun forgetProblem() { unsaved = null }
 
+    private fun currentCopy(image: TrackedImage) = images?.firstOrNull(image::sameCopy)
+    fun reviewStop(image: TrackedImage) {
+        if (asking == null) confirming = currentCopy(image)?.takeIf { it.state.canStop }
+    }
+    fun cancelStop() { confirming = null }
+    fun dismissMissedStop(image: TrackedImage) {
+        missedStops.removeAll(image::sameCopy)
+        verifyingStops.removeAll(image::sameCopy)
+    }
     fun check(image: TrackedImage) = ask(image, stop = false)
     fun stop(image: TrackedImage) = ask(image, stop = true)
     private fun ask(image: TrackedImage, stop: Boolean) {
-        if (asking != null || images?.contains(image) != true) return
-        val allowed = if (stop) image.state.canStop else image.state.canCheck
-        if (!allowed) return
-        asking = Request(image, stop)
+        if (asking != null) return
+        // A confirmed stop follows this copy through activation or a new load. A check needs the exact row.
+        fun target(): TrackedImage? {
+            if (!stop) return images?.firstOrNull { it == image && it.state.canCheck }
+            val row = currentCopy(image)
+            if (row == null) missedStops.addCopy(image)
+            return row?.takeIf { it.state.canStop }
+        }
+        asking = Request(target() ?: return, stop)
         host.scope.launch {
             try {
-                if (images?.contains(image) != true) return@launch
-                val answer = if (stop) client.stop(account, image) else client.check(account, image)
+                val latest = target() ?: return@launch
+                val answer = if (stop) client.stop(account, latest) else client.check(account, latest)
+                if (stop) dismissMissedStop(image)
                 val current = images ?: return@launch
                 if (current.none(image::sameCopy)) return@launch
                 images = current.map { if (image.sameCopy(it)) answer else it }
@@ -398,8 +451,11 @@ internal class MailboxTracking(
                 if (reader?.isActive == true) load()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                if (images?.any(image::sameCopy) != true) return@launch
-                // An image that is no longer available needs no explanation next to it. Its own state is one, once it is read again.
+                if (currentCopy(image) == null) {
+                    if (stop) missedStops.addCopy(image)
+                    return@launch
+                }
+                if (stop) verifyingStops.addCopy(image)
                 if (e.code == "unavailable") failures -= image.eventId else failures[image.eventId] = Failure(e.code, stop)
                 // The engine has also noted what is still to be deleted.
                 load()

@@ -51,6 +51,17 @@ pub struct ViewedMessage {
     pub body_missing: bool,
 }
 
+/// All choices must be present even if a mailbox default was used.
+/// Never opt a send into a footer or an image based on a missing flag.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewedDelivery {
+    pub origin: Option<String>,
+    pub pixel: bool,
+    pub receipt: bool,
+    pub spoke_footer: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Request {
@@ -269,6 +280,8 @@ pub enum Request {
         expected_revision: Option<i64>,
     },
     Queue {
+        #[serde(default)]
+        acknowledge_group: bool,
         draft: Draft,
         expected_revision: Option<i64>,
         sender: Option<String>,
@@ -276,7 +289,19 @@ pub enum Request {
         acknowledge_missing: bool,
         undo_seconds: Option<u8>,
     },
+    QueueSeparately {
+        draft: Draft,
+        expected_revision: Option<i64>,
+        sender: Option<String>,
+        #[serde(default)]
+        acknowledge_missing: bool,
+        undo_seconds: Option<u8>,
+        recipient_count: u32,
+        delivery: ReviewedDelivery,
+    },
     QueueAndDone {
+        #[serde(default)]
+        acknowledge_group: bool,
         draft: Draft,
         expected_revision: Option<i64>,
         sender: Option<String>,

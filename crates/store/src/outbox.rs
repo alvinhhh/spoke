@@ -14,6 +14,7 @@ mod parents;
 mod recover;
 mod replies;
 mod senders;
+mod separate;
 pub use recover::ReplyHeaderCheck;
 pub use senders::SenderOptions;
 #[cfg(test)]
@@ -36,6 +37,7 @@ const DEFAULT_UNDO_SECONDS: i64 = 10;
 pub struct QueueOptions {
     pub expected_revision: Option<i64>,
     pub acknowledge_missing: bool,
+    pub acknowledge_group: bool,
     pub file_when_sent: bool,
     pub undo_seconds: Option<u8>,
 }
@@ -64,6 +66,9 @@ pub struct Outbox {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub done_after_send: bool,
+    /// Number of individual messages approved under this Undo ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separate_count: Option<u32>,
     pub ticket: String,
     pub subject: String,
     /// For display in the outbox only. Never used to address or identify a send.
@@ -95,6 +100,8 @@ pub struct MissingCopy {
 }
 
 pub struct Delivery {
+    separate: bool,
+    separate_sources_checked: bool,
     pub draft: Draft,
     pub internet_id: String,
     pub sender: String,
@@ -123,6 +130,14 @@ pub struct Delivery {
 }
 
 impl Delivery {
+    pub fn is_separate(&self) -> bool {
+        self.separate
+    }
+
+    fn owner(&self) -> String {
+        separate::owner(&self.generation, self.separate)
+    }
+
     fn hold_before_send(&self, tx: &Connection) -> Result<bool> {
         if self.checks.submission_authorized() {
             return Ok(false);
@@ -132,7 +147,7 @@ impl Delivery {
              AND state IN ('sending','uncertain') AND EXISTS (
                 SELECT 1 FROM attempts WHERE internet_id=?2 AND draft=?1 AND claim=?4 AND sent_at IS NULL
              )",
-            params![self.draft.id, self.internet_id, self.generation, self.claim],
+            params![self.draft.id, self.internet_id, self.owner(), self.claim],
         )? == 1;
         if held {
             tx.execute(
@@ -213,6 +228,7 @@ pub(super) fn migrate_and_recover(db: &Connection, account: &Account) -> Result<
         "CREATE INDEX IF NOT EXISTS draft_references ON drafts(remote,id) WHERE remote IS NOT NULL",
     )?;
     recover::adopt(&tx, account)?;
+    separate::recover(&tx, i64::MAX)?;
     // Nothing leaves a sample mailbox, so an interrupted send can simply go again.
     tx.execute_batch(if account.sample {
         "UPDATE outbox SET state='queued' WHERE state IN ('sending','uncertain')"
@@ -578,6 +594,16 @@ impl Mailbox {
         now: i64,
         options: QueueOptions,
     ) -> Result<Outbox> {
+        self.queue_reviewed(d, now, options, None)
+    }
+
+    fn queue_reviewed(
+        &mut self,
+        d: &Draft,
+        now: i64,
+        options: QueueOptions,
+        separate: Option<(u32, &tracking::Settings)>,
+    ) -> Result<Outbox> {
         let QueueOptions {
             expected_revision: expected,
             acknowledge_missing,
@@ -610,6 +636,16 @@ impl Mailbox {
         {
             return Err(Error::DraftMissing);
         }
+        if let Some((count, reviewed)) = separate {
+            separate::validate(&tx, d, count, reviewed)?;
+        } else if separate::was_separate(&tx, &d.id)?
+            && (!d.cc.trim().is_empty()
+                || !d.bcc.trim().is_empty()
+                || address::strict(&d.to).is_none_or(|to| to.len() != 1))
+            && !(options.acknowledge_group && expected == Some(d.revision))
+        {
+            return Err(Error::GroupConfirmationRequired);
+        }
         let internet_id = evidence::previous(&tx, d)?.unwrap_or_else(evidence::message_id);
         evidence::prepare(&tx, &internet_id, d, &address::all_own(&self.account))?;
         tracking::capture(&tx, &d.id, &internet_id)?;
@@ -638,9 +674,20 @@ impl Mailbox {
                 internet_id,
                 json(d)?,
                 now,
-                self.generation
+                separate::owner(&self.generation, separate.is_some())
             ],
         )?;
+        let separate_count = separate.map(|(count, _)| count);
+        if let Some(count) = separate_count {
+            tx.execute(
+                "INSERT OR IGNORE INTO separate_intent(draft) VALUES(?1)",
+                [&d.id],
+            )?;
+            tx.execute(
+                "INSERT INTO separate_sends(draft,recipients) VALUES(?1,?2)",
+                params![d.id, count],
+            )?;
+        }
         let recipient = d.to.chars().take(501).collect::<String>();
         tx.execute(
             "INSERT INTO outbox_recipients(draft,recipient) VALUES(?1,?2)",
@@ -677,6 +724,7 @@ impl Mailbox {
             account_id: self.account.id.clone(),
             draft_id: d.id.clone(),
             thread_id: d.thread_id.clone(),
+            separate_count,
             done_after_send: done && state == "queued",
             needs_sign_in: needs_sign_in && state == "queued",
             ticket,
@@ -711,7 +759,7 @@ impl Mailbox {
             .query_row(
                 "SELECT q.payload,q.internet_id,a.remind_at FROM outbox q
                  JOIN attempts a ON a.internet_id=q.internet_id AND a.draft=q.id
-                 WHERE q.id=?1 AND q.owner=?2 AND q.state='queued'
+                 WHERE q.id=?1 AND q.owner IN (?2,'separate:'||?2) AND q.state='queued'
                  AND a.claim IS NULL AND a.sent_at IS NULL",
                 params![id, self.generation],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -751,10 +799,18 @@ impl Mailbox {
             params![next, id, ticket, internet_id, d.revision, d.thread_id],
         )? == 1;
         let from_preview = overview::address_preview(evidence::sender(&tx, &internet_id)?);
+        let separate_count = tx
+            .query_row(
+                "SELECT recipients FROM separate_sends WHERE draft=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
         tx.commit()?;
         Ok(Outbox {
             from_preview,
             account_id: d.account_id,
+            separate_count,
             draft_id: d.id,
             thread_id: d.thread_id,
             done_after_send,
@@ -777,7 +833,7 @@ impl Mailbox {
         Ok(self.db.query_row(
             "SELECT min(max(o.due,coalesce(a.retry_at,0))) FROM outbox o
              JOIN origins s ON s.id=o.id LEFT JOIN attempts a ON a.internet_id=o.internet_id
-             WHERE o.state='queued' AND o.owner=?1",
+             WHERE o.state='queued' AND o.owner IN (?1,'separate:'||?1)",
             [&self.generation],
             |row| row.get(0),
         )?)
@@ -791,9 +847,10 @@ impl Mailbox {
                     q.state='queued' AND EXISTS(
                         SELECT 1 FROM outbox_filing f JOIN drafts d ON d.id=f.draft AND d.revision=f.revision
                         WHERE f.draft=q.id AND f.ticket=t.ticket AND f.internet_id=q.internet_id AND f.tid=q.tid
-                    ),r.recipient,s.sender
+                    ),r.recipient,s.sender,b.recipients
              FROM outbox q LEFT JOIN outbox_tickets t ON t.draft=q.id
              LEFT JOIN outbox_recipients r ON r.draft=q.id
+             LEFT JOIN separate_sends b ON b.draft=q.id
              LEFT JOIN attempt_content s ON s.internet_id=q.internet_id
              WHERE q.state<>'submitted' ORDER BY q.due,q.id",
         )?;
@@ -809,6 +866,7 @@ impl Mailbox {
                 done_after_send: r.get(6)?,
                 to_preview: overview::address_preview(r.get(7)?),
                 from_preview: overview::address_preview(r.get(8)?),
+                separate_count: r.get(9)?,
                 needs_sign_in: false,
             })
         })?;
@@ -832,7 +890,10 @@ impl Mailbox {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(state.unwrap_or_else(|| "withdrawn".into()))
+        match state {
+            Some(state) => Ok(state),
+            None => separate::state(&self.db, id, ticket),
+        }
     }
     /// Takes a message back that is certainly not under way. `Uncertain` if that cannot be said.
     pub fn cancel(&mut self, id: &str) -> Result<Draft> {
@@ -911,6 +972,7 @@ impl Mailbox {
     }
     pub fn claim(&mut self, now: i64) -> Result<Option<Delivery>> {
         let tx = self.db.transaction()?;
+        separate::recover(&tx, now.saturating_sub(LEASE))?;
         tx.execute(
             "UPDATE outbox SET state=?1 WHERE state='sending' AND internet_id IN (SELECT internet_id FROM attempts WHERE started<?2)",
             params![
@@ -921,9 +983,9 @@ impl Mailbox {
         senders::hold_duplicates(&tx, &self.generation, now)?;
         let row = tx
             .query_row(
-                "SELECT o.payload,o.internet_id,s.sender,s.parent,a.started FROM outbox o JOIN origins s ON s.id=o.id
+                "SELECT o.payload,o.internet_id,s.sender,s.parent,a.started,o.owner<>?2 FROM outbox o JOIN origins s ON s.id=o.id
                 LEFT JOIN attempts a ON a.internet_id=o.internet_id
-                WHERE o.state='queued' AND o.due<=?1 AND o.owner=?2 AND coalesce(a.retry_at,0)<=?1
+                WHERE o.state='queued' AND o.due<=?1 AND o.owner IN (?2,'separate:'||?2) AND coalesce(a.retry_at,0)<=?1
                 ORDER BY coalesce(a.retry_at,0),o.due,o.id LIMIT 1",
                 params![now, self.generation],
                 |r| {
@@ -933,11 +995,12 @@ impl Mailbox {
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, bool>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((payload, internet_id, sender, parent, previous)) = row else {
+        let Some((payload, internet_id, sender, parent, previous, separate)) = row else {
             tx.commit()?;
             return Ok(None);
         };
@@ -980,7 +1043,7 @@ impl Mailbox {
             "UPDATE attempts SET claim=?1,started=?2 WHERE internet_id=?3",
             params![claim, now, internet_id],
         )?;
-        let copy = drafts::copy(&tx, &self.account, &draft.id)?;
+        let copy = drafts::copy(&tx, &self.account, &draft.id, separate)?;
         let checks = checks::load(&tx, &draft.id)?;
         senders::remember_sources(&tx, &draft.id, now)?;
         let missing_copies = drafts::missing_copies(&tx, &self.account, &draft.id)?;
@@ -990,6 +1053,8 @@ impl Mailbox {
         let (parent, headers) = parents::find(&tx, &draft.id, parent)?;
         tx.commit()?;
         Ok(Some(Delivery {
+            separate,
+            separate_sources_checked: false,
             draft,
             internet_id,
             sender,
@@ -1010,7 +1075,9 @@ impl Mailbox {
     /// A positive result permits one provider request. Further checks
     /// cannot tell whether that request reached the provider.
     pub fn may_submit(&mut self, job: &Delivery, now: i64) -> Result<bool> {
-        Ok(self.check_preflight(job, now, None)? && job.checks.authorize_once())
+        Ok(!job.is_separate()
+            && self.check_preflight(job, now, None)?
+            && job.checks.authorize_once())
     }
 
     /// The provider lookup can yield to sync, lease expiry and a user
@@ -1046,7 +1113,7 @@ impl Mailbox {
                 params![
                     job.draft.id,
                     job.internet_id,
-                    self.generation,
+                    job.owner(),
                     job.claim,
                     now.saturating_sub(LEASE)
                 ],
@@ -1058,7 +1125,10 @@ impl Mailbox {
         };
         // Draft sync can discover an edit after pickup. It holds queued sends
         // directly, but only this worker knows whether submission has begun.
-        if duplicate || drafts::state(&tx, &job.draft.id)? == drafts::CONFLICT {
+        if duplicate
+            || separate::matches_group(&tx, &job.draft)?
+            || drafts::state(&tx, &job.draft.id)? == drafts::CONFLICT
+        {
             job.hold_before_send(&tx)?;
         } else if let Some(candidate) = checks::review_needed(&tx, job)? {
             checks::warn(&tx, job, &candidate, true)?;
@@ -1231,11 +1301,23 @@ impl Mailbox {
             return Err(Error::WrongAccount);
         }
         let tx = self.db.transaction()?;
+        if job.is_separate()
+            && (outcome == SendOutcome::Submitted || included_image || provider_id.is_some())
+        {
+            return Err(Error::Invalid);
+        }
         let attempt = evidence::attempt(&tx, &job.internet_id)?.ok_or(Error::Conflict)?;
         let draft = &job.draft.id;
         let outcome = match outcome {
             // The version that it saw was found in Sent while the request was open.
-            SendOutcome::Conflict if drafts::missing(&tx, draft)? => SendOutcome::Missing,
+            // A previously missing group draft can reappear with new edits.
+            // That conflict was observed after the user reviewed its absence.
+            SendOutcome::Conflict
+                if !job.copy.as_ref().is_some_and(|copy| copy.reviewed_missing)
+                    && drafts::missing(&tx, draft)? =>
+            {
+                SendOutcome::Missing
+            }
             outcome => outcome,
         };
         if included_image
@@ -1290,8 +1372,8 @@ impl Mailbox {
             return Err(Error::Conflict);
         }
         tx.execute(
-            "UPDATE attempts SET claim=NULL,retry_at=?1 WHERE internet_id=?2",
-            params![retry_at, job.internet_id],
+            "UPDATE attempts SET claim=NULL,retry_at=?1,started=CASE WHEN ?3 THEN NULL ELSE started END WHERE internet_id=?2",
+            params![retry_at, job.internet_id, job.is_separate()],
         )?;
         match outcome {
             SendOutcome::Missing => {

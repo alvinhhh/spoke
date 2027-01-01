@@ -10,7 +10,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal fun Outbox.sameSend(other: Outbox) =
-    accountId == other.accountId && draftId == other.draftId && ticket == other.ticket
+    accountId == other.accountId && draftId == other.draftId && ticket == other.ticket && separateCount == other.separateCount
 
 private val Outbox.dueMillis get() = TimeUnit.SECONDS.toMillis(due)
 
@@ -24,7 +24,7 @@ internal class SendNoticeText(val status: String, val to: String? = null, val mo
 
 /** Only To is captured here. A clipped preview can identify the first address but not the total. */
 internal fun Outbox.sendNoticeText(status: String, showTo: Boolean): SendNoticeText {
-    if (!showTo || toPreview.isNullOrBlank()) return SendNoticeText(status)
+    if (separateCount != null || !showTo || toPreview.isNullOrBlank()) return SendNoticeText(status)
     val entries = recipients(toPreview)
     val first = entries.firstOrNull()?.takeIf(::validRecipient) ?: return SendNoticeText(status)
     fun address(entry: String) = entry.substringAfter('<').removeSuffix(">").trim()
@@ -73,7 +73,8 @@ internal class SendNotices(
         fun numbered(text: String) = if (number == 1L) text else "$text · #$number"
         lateinit var shown: Notice
         shown = Notice(numbered(label), action) { perform(shown) }
-        val offer = Offer(number, owner, item, elapsed + window, shown, shown.text, numbered(SIGN_IN_TO_SEND))
+        val blocked = item.separateCount?.let { "$SIGN_IN_TO_SEND · $it separate emails" } ?: SIGN_IN_TO_SEND
+        val offer = Offer(number, owner, item, elapsed + window, shown, shown.text, numbered(blocked))
         offer.updateLabel(item)
         offers = (offers.filterNot(::sameDraft) + offer).sortedByDescending { it.number }
         scope.launch {

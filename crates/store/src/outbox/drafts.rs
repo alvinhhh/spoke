@@ -20,11 +20,15 @@ const WRITING: i64 = 1;
 const LOOKING: i64 = 2;
 
 /// The copy that a provider holds of a draft, as far as this mailbox knows.
+#[derive(PartialEq, Eq)]
 pub struct DraftCopy {
     /// What it was created under. The message itself is sent with another Message-ID.
     pub internet_id: String,
     /// `None` if the answer to its creation was lost. Look it up by `internet_id`.
     pub remote: Option<String>,
+    /// The sender reviewed an earlier disappearance. Recheck this copy
+    /// before making separate messages in case the draft has reappeared.
+    pub reviewed_missing: bool,
     written: Vec<String>,
 }
 impl DraftCopy {
@@ -326,30 +330,39 @@ pub(super) fn hold(db: &Connection, id: &str, copied: bool) -> Result<()> {
 pub(super) fn local_only(account: &Account) -> bool {
     account.sample || account.provider.is_standard()
 }
-/// The provider's copy of a message that is about to go out. `None` if there never was one, or if it
-/// was known to be gone when the user asked for the message to be sent.
-pub(super) fn copy(db: &Connection, account: &Account, id: &str) -> Result<Option<DraftCopy>> {
+/// A normal send skips a previously acknowledged missing draft. Separate sends
+/// check again so they cannot leave a live group draft alongside the copies.
+pub(super) fn copy(
+    db: &Connection,
+    account: &Account,
+    id: &str,
+    include_missing: bool,
+) -> Result<Option<DraftCopy>> {
     if local_only(account) {
         return Ok(None);
     }
     let row = db
         .query_row(
-            "SELECT s.internet_id,d.remote,s.written FROM drafts d JOIN draft_copies s ON s.draft=d.id
-            WHERE d.id=?1 AND coalesce(s.rejected,-1)<>?2 AND (d.remote IS NOT NULL OR s.busy OR s.doubt)",
-            params![id, MISSING],
+            "SELECT s.internet_id,d.remote,s.written,coalesce(s.rejected,-1)=?2
+             FROM drafts d JOIN draft_copies s ON s.draft=d.id
+             WHERE d.id=?1 AND (?3 OR coalesce(s.rejected,-1)<>?2)
+             AND (d.remote IS NOT NULL OR s.busy OR s.doubt)",
+            params![id, MISSING, include_missing],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(internet_id, remote, written)| {
+    row.map(|(internet_id, remote, written, reviewed_missing)| {
         Ok(DraftCopy {
             internet_id,
             remote,
+            reviewed_missing,
             written: parse(&written)?,
         })
     })
@@ -419,7 +432,7 @@ pub(super) fn missing(db: &Connection, id: &str) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
-fn erase(db: &Connection, id: &str) -> Result<()> {
+pub(super) fn erase(db: &Connection, id: &str) -> Result<()> {
     db.execute("DELETE FROM drafts WHERE id=?1", [id])?;
     db.execute("DELETE FROM draft_copies WHERE draft=?1", [id])?;
     db.execute(
@@ -571,6 +584,8 @@ impl Mailbox {
             reconcile: doubt != 0 && remote.is_none(),
             conclusive: doubt != 0 && remote.is_none() && doubt <= now.saturating_sub(LEASE),
             delivery: Delivery {
+                separate: false,
+                separate_sources_checked: false,
                 draft,
                 internet_id,
                 sender,

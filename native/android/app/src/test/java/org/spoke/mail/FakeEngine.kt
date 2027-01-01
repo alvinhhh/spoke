@@ -24,6 +24,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val accounts = mutableListOf<Account>()
     val messages = mutableListOf<Message>()
     val drafts = linkedMapOf<String, Draft>()
+    private val newCompositions = mutableSetOf<Pair<String, String>>()
+    val previouslySeparate = mutableSetOf<Pair<String, String>>()
     val changedRecipients = mutableSetOf<String>()
     private val recoveries = mutableMapOf<String, Pair<JsonObject, Draft>>()
     private val retired = mutableSetOf<String>()
@@ -135,6 +137,19 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     private fun JsonObject.draft() = codec.decodeFromJsonElement<Draft>(getValue("draft"))
     private fun account(id: String) = accounts.find { it.id == id } ?: throw MailError("unavailable")
     private inline fun <reified T> json(value: T) = codec.encodeToJsonElement(value)
+    private fun draftAnswer(draft: Draft): JsonElement {
+        val key = draft.accountId to draft.id
+        return buildJsonObject {
+            json(draft).jsonObject.forEach { (name, value) -> put(name, value) }
+            if (key in newCompositions) put("newComposition", true)
+            if (key in previouslySeparate) put("wasSeparate", true)
+        }
+    }
+
+    private fun copyAnswer(original: Draft, copy: Draft): JsonElement {
+        if (original.accountId to original.id in previouslySeparate) previouslySeparate += copy.accountId to copy.id
+        return draftAnswer(copy)
+    }
 
     private fun savedSearches(): JsonArray {
         val groups = sortedMapOf<Pair<String, String>, MutableList<String>>(compareBy({ it.first }, { it.second }))
@@ -250,7 +265,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (original.accountId != mailbox.id || sender != draftSenders[id] ||
                 sender == mailbox.email || sender in gmailAlternates[mailbox.id].orEmpty()) throw MailError("wrongAccount")
             request.checkRevision(id)
-            json(save(original.copy(id = "copy-${++ids}", sendAt = null, remindAt = null, revision = 1)))
+            copyAnswer(original, save(original.copy(id = "copy-${++ids}", sendAt = null, remindAt = null, revision = 1)))
         }
         "recoverDraft" -> {
             val old = request.draft()
@@ -260,7 +275,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (prior != null) {
                 val (original, copy) = prior
                 if (request != original || drafts[copy.id] != copy || copy.id in outbox) throw MailError("conflict")
-                json(copy)
+                draftAnswer(copy)
             } else {
                 val owner = account(old.accountId)
                 if (sender !in owner.addresses && sender != draftSenders[old.id]) throw MailError("wrongAccount")
@@ -289,7 +304,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
                         spokeFooter = footer && restore?.spokeFooter != false)
                 }
                 if (recoveryId != null) recoveries[recoveryId] = request to saved
-                json(saved)
+                copyAnswer(old, saved)
             }
         }
         "save" -> {
@@ -298,7 +313,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (drafts[draft.id] != draft) request.checkRevision(draft.id)
             val saved = save(draft)
             if (first) draft.key?.let { history += listOf(it) }
-            json(saved)
+            draftAnswer(saved)
         }
         "mailboxOverview" -> {
             val scope = request.maybe("accountId")
@@ -337,8 +352,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             json(ReplyStart(draft, resumed = true, recipientsChanged = id in changedRecipients,
                 replyContext = ReplyContext(draftSenders[id] ?: account(key.accountId).email, true, draft.body)))
         }
-        "openDraft" -> json(waiting().find { it.id == request.text("draftId") } ?: throw MailError("unavailable"))
-        "keepLocal" -> { settle(request); json(drafts.getValue(request.text("draftId"))) }
+        "openDraft" -> draftAnswer(waiting().find { it.id == request.text("draftId") } ?: throw MailError("unavailable"))
+        "keepLocal" -> { settle(request); draftAnswer(drafts.getValue(request.text("draftId"))) }
         "retryDraft" -> { settle(request); JsonNull }
         "discard" -> {
             val id = request.text("draftId")
@@ -352,19 +367,33 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             JsonNull
         }
         "deliveryIssues" -> json(delivery(account(request.text("accountId")).id))
-        "queue", "queueAndDone" -> {
+        "queue", "queueAndDone", "queueSeparately" -> {
             val draft = request.draft()
             request.checkRevision(draft.id)
+            val key = draft.accountId to draft.id
+            val separateCount = if (op == "queueSeparately") {
+                val count = recipients(draft.to).size
+                if (key !in newCompositions || "acknowledgeGroup" in request ||
+                    draft.threadId != null || draft.cc.isNotBlank() || draft.bcc.isNotBlank() ||
+                    count !in 2..25 || request["recipientCount"] != JsonPrimitive(count)) throw MailError("invalid")
+                if (!tracking.matches(draft, request["delivery"])) throw MailError("deliveryChanged")
+                count
+            } else null
             when (issues[draft.accountId]?.drafts?.find { it.draftId == draft.id }?.state) {
                 "conflict" -> throw MailError("conflict")
                 "missing" -> if (request["acknowledgeMissing"] != JsonPrimitive(true)) throw MailError("draftMissing")
             }
+            if (separateCount == null && key in previouslySeparate &&
+                (draft.cc.isNotBlank() || draft.bcc.isNotBlank() || recipients(draft.to).size != 1) &&
+                (request["acknowledgeGroup"] != JsonPrimitive(true) || request["expectedRevision"] != JsonPrimitive(draft.revision)))
+                throw MailError("groupConfirmationRequired")
             save(draft)
+            if (separateCount != null) previouslySeparate += key
             tracking.capture(draft)
             val due = draft.sendAt?.let { maxOf(it, now() + 10) }
                 ?: (now() + (request["undoSeconds"]?.jsonPrimitive?.int ?: 10))
             json(Outbox(draft.accountId, draft.id, draft.subject, due, "queued", "send-" + ++tickets,
-                toPreview = draft.to.takeIf { includeToPreview })
+                toPreview = draft.to.takeIf { includeToPreview }, separateCount = separateCount)
                 .also { outbox[draft.id] = it })
         }
         "deliverySchedule" -> json(outbox.values.filter { it.state == "queued" }
@@ -373,7 +402,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         "cancelSend" -> {
             if (outbox[request.text("draftId")]?.ticket != request.text("ticket")) throw MailError("conflict")
             if (outbox[request.text("draftId")]?.state !in setOf("queued", "failed")) throw MailError("uncertain")
-            outbox -= request.text("draftId"); json(drafts.getValue(request.text("draftId")))
+            outbox -= request.text("draftId"); draftAnswer(drafts.getValue(request.text("draftId")))
         }
         "rescheduleSend" -> {
             val item = outbox[request.text("draftId")]
@@ -386,7 +415,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         }
         "abandon" -> {
             if (request["confirmed"] != JsonPrimitive(true)) throw MailError("uncertain")
-            outbox -= request.text("draftId"); json(drafts.getValue(request.text("draftId")))
+            outbox -= request.text("draftId"); draftAnswer(drafts.getValue(request.text("draftId")))
         }
         "tick" -> { outbox.values.filter { it.due <= now() && account(it.accountId).sample }.forEach(::sent); JsonNull }
         "changes" -> {
@@ -658,7 +687,10 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         val signature = if (account.signature.isEmpty()) "" else "\n\n-- \n${account.signature}"
         val draft = Draft("draft-${++ids}", account.id, body = signature)
         request.maybe("sender")?.let { draftSenders[draft.id] = it }
-        if (request.text("mode") == "new") return json(draft)
+        if (request.text("mode") == "new") {
+            newCompositions += account.id to draft.id
+            return draftAnswer(draft)
+        }
         val last = thread(request.thread()).last()
         val addresses = if (account.usesGmailSenders) listOf(account.email) + gmailAlternates[account.id].orEmpty() else account.addresses
         val own = if (account.usesGmailSenders) (last.to + last.cc).filter { it in addresses }.distinct()
@@ -683,12 +715,32 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     }
     /** A simulated delivery. */
     private fun sent(item: Outbox) {
+        if (item.separateCount != null) {
+            split(item).forEach(::sent)
+            return
+        }
         val draft = drafts.remove(item.draftId) ?: return
         retired += item.draftId
         outbox -= item.draftId
         deliver(Message(draft.accountId, "sent-${draft.id}", draft.threadId ?: draft.id, from = account(draft.accountId).email, senderName = "",
             to = listOf(draft.to), cc = emptyList(), subject = draft.subject, body = draft.body, at = now(), unread = false, starred = false,
             folder = "sent", labels = emptyList(), attachments = draft.attachments, revision = "1"))
+    }
+
+    /** The one group ticket expires as soon as the engine starts processing separate copies. */
+    fun split(item: Outbox): List<Outbox> {
+        check(item.separateCount != null && outbox[item.draftId] == item)
+        val draft = drafts.remove(item.draftId)!!
+        val entries = recipients(draft.to)
+        check(entries.size == item.separateCount)
+        outbox.remove(item.draftId)
+        retired += item.draftId
+        return entries.map { recipient ->
+            val copy = draft.copy(id = "copy-${++ids}", to = recipient)
+            drafts[copy.id] = copy
+            item.copy(draftId = copy.id, ticket = "send-${++tickets}", toPreview = recipient, separateCount = null)
+                .also { outbox[copy.id] = it }
+        }
     }
 
     private fun suggest(request: JsonObject): JsonElement {

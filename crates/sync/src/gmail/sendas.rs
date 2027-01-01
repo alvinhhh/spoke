@@ -10,7 +10,7 @@ const MAX_SEND_AS_BYTES: usize = 256 * 1024;
 impl<T: Transport> Client<T> {
     /// Call after local checks and directly before the provider write. Never
     /// substitute the primary if the grant changed since the editor opened.
-    pub(crate) fn check_sender(&self, sender: &str) -> Result<()> {
+    pub fn check_sender(&self, sender: &str) -> Result<()> {
         if sender.eq_ignore_ascii_case(&self.account.email) {
             return Ok(());
         }

@@ -232,6 +232,7 @@ fn composer_must_confirm_the_current_sender_after_a_rename() {
         assert_eq!(
             engine.execute(Request::Queue {
                 undo_seconds: None,
+                acknowledge_group: false,
                 acknowledge_missing: false,
                 draft: draft.clone(),
                 sender: sender.map(str::to_owned),
@@ -249,6 +250,7 @@ fn composer_must_confirm_the_current_sender_after_a_rename() {
     let queued = engine
         .execute(Request::Queue {
             undo_seconds: None,
+            acknowledge_group: false,
             acknowledge_missing: false,
             draft: draft.clone(),
             sender: Some(NEW.into()),

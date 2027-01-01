@@ -1,6 +1,7 @@
 package org.spoke.mail
 
 import android.net.Uri
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -46,15 +47,26 @@ internal class Review(val proposal: Proposal, basis: Draft, val thread: List<Mes
 
 internal enum class Assist { Closed, Asking, Writing, Reviewing }
 
+/** The choices a sender reviewed for one separate send. Neither the action nor the review is saved in the draft. */
+internal data class SeparateSend(val recipients: List<String>, val sender: String, val delivery: TrackingSettings) {
+    override fun toString() = "SeparateSend(<redacted>)"
+}
+
+internal data class GroupSend(val sender: String, val draft: Draft) {
+    override fun toString() = "GroupSend(<redacted>)"
+}
+
 /** One open draft. It keeps the account and thread it was created with. */
 internal class Editor(
     private val host: Host, val engine: Engine, private val scope: CoroutineScope,
     val account: Account, draft: Draft, alreadySaved: Boolean = draft.revision > 0,
     private var expectedSender: String? = null, val forwarding: Boolean = false,
-    val startAtRecipients: Boolean = false,
+    val startAtRecipients: Boolean = false, newMessage: Boolean = false,
     private val undoPreference: () -> UndoSend = { UndoSend.Ten },
     private val notify: (Notice) -> Unit,
 ) {
+    private val originalComposition = !forwarding && draft.threadId == null && (newMessage || draft.newComposition)
+    private var wasSeparate by mutableStateOf(draft.wasSeparate)
     var draft by mutableStateOf(draft); private set
     /** The address the engine will send from. */
     var from by mutableStateOf(""); private set
@@ -188,7 +200,15 @@ internal class Editor(
         }
     }
 
+    /** History can arrive for an older revision while the user is still typing. */
+    fun noteSendHistory(value: Draft) {
+        if (finished || wasSeparate || !value.wasSeparate || value.accountId != account.id || value.id != draft.id) return
+        wasSeparate = true
+        pendingSendReview = null
+    }
+
     private fun acknowledge(value: Draft?) {
+        if (value != null) noteSendHistory(value)
         confirmed = value
         attempted = null
         problem = null
@@ -247,7 +267,7 @@ internal class Editor(
                 throw e
             }
             if (result != value) throw MailError("conflict")
-            acknowledge(value)
+            acknowledge(result)
             true
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { problem = e.code; false }
@@ -312,7 +332,17 @@ internal class Editor(
         val id = UUID.randomUUID().toString().replace("-", "")
         var rejected by mutableStateOf(false)
         var confirmed: Draft? = null
+            private set
         var attempted: Draft? = null
+
+        fun confirm(copy: Draft): Draft {
+            // A retry can omit history already learned for this exact copy.
+            if (confirmed?.wasSeparate == true) copy.wasSeparate = true
+            copy.newComposition = false
+            confirmed = copy
+            attempted = null
+            return copy
+        }
     }
 
     /** Only the explicit new-copy action can replace a rejected request. Keep the original locked throughout. */
@@ -362,17 +392,15 @@ internal class Editor(
         checkCurrent()
         if (!engine.identity(copy).equals(intent.sender, ignoreCase = true)) throw MailError("wrongAccount")
         checkCurrent()
-        intent.confirmed = copy
-        intent.attempted = null
+        intent.confirm(copy)
         val latest = draft.copy(id = copy.id, threadId = copy.threadId, sendAt = null, remindAt = null, revision = copy.revision)
         if (latest == copy) return copy
         val next = latest.copy(revision = copy.revision + 1)
         intent.attempted = next
-        if (engine.save(next, expectedRevision = copy.revision) != next) throw MailError("conflict")
+        val saved = engine.save(next, expectedRevision = copy.revision)
+        if (saved != next) throw MailError("conflict")
         checkCurrent()
-        intent.confirmed = next
-        intent.attempted = null
-        return next
+        return intent.confirm(saved)
     }
 
     /** Keep the local edits, even if the original has been sent or deleted. */
@@ -415,6 +443,16 @@ internal class Editor(
 
     val emptyReply get() = draft.isEmptyReply(account.signature)
     val canSendAndDone get() = draft.threadId != null && !forwarding
+    // An unmarked draft can be a forward even if it has no thread ID.
+    private val separateTo by derivedStateOf {
+        if (originalComposition && !recoveryPending && from.isNotBlank()) this.draft.separateTo() else null
+    }
+    val separateHint get() = separateTo?.hint
+    val groupSend: GroupSend? get() = if (wasSeparate && draft.hasGroupRecipients) GroupSend(from, draft.preparedForSend()) else null
+    val separateSend: SeparateSend? get() {
+        val delivery = tracking.shown ?: return null
+        return SeparateSend(separateTo?.addresses ?: return null, from, delivery)
+    }
     val undoSend get() = if (draft.sendAt == null) undoPreference() else UndoSend.Ten
     val problems get() = draft.problems(account, host.now(), undoSend)
     /** Returns whether the draft can be queued. The screen shows [problems] if not. */
@@ -425,31 +463,55 @@ internal class Editor(
              onMissing: suspend () -> Unit = { notify(Notice(MISSING_DRAFT)) },
              andDone: Boolean = false,
              undoSend: UndoSend = this.undoSend,
+             separate: SeparateSend? = null,
+             group: GroupSend? = null,
+             onGroupRequired: () -> Unit = { notify(Notice(MailError("groupConfirmationRequired").description)) },
              queued: (Outbox) -> Unit) {
         if (!canStartWriting || emptyReply || (andDone && !canSendAndDone)) return
+        if (separate != null && (andDone || group != null || separate != separateSend)) return
+        if (separate == null && group != groupSend) { onGroupRequired(); return }
         pendingSendReview = null
-        queue(draft, unconfirmed, acknowledgeMissing, onMissing, andDone, undoSend, queued)
+        queue(draft, unconfirmed, acknowledgeMissing, onMissing, andDone, undoSend, separate, group, onGroupRequired, queued)
     }
 
     private fun queue(requested: Draft, unconfirmed: () -> Unit, acknowledgeMissing: Boolean,
-                      onMissing: suspend () -> Unit, andDone: Boolean, undoSend: UndoSend, queued: (Outbox) -> Unit) = work {
+                      onMissing: suspend () -> Unit, andDone: Boolean, undoSend: UndoSend,
+                      separate: SeparateSend?, group: GroupSend?, onGroupRequired: () -> Unit, queued: (Outbox) -> Unit) = work {
         // A concurrent flush can discover an applied suggestion while this send waits.
         writing.withLock {
             if (finished || recoveryPending || draft !== requested || reconcile()) return@work
         }
         // Only normalize the exact draft approved for sending. A later edit cannot inherit consent.
-        val tidy = requested.tidied()
-        val prepared = if (tidy == requested) requested else tidy.copy(revision = requested.revision + 1)
+        val prepared = requested.preparedForSend()
         draft = prepared
-        if (!store()) return@work
-        if (!tracking.store()) { notify(Notice("Not sent. ${tracking.trouble}")); return@work }
+        if (!store(saveUntouched = group != null)) return@work
+        // Another window can take a separate send back while this editor is open. Save may be the first hint.
+        if (separate == null && group != groupSend) { onGroupRequired(); return@work }
+        if (!tracking.store(onlyIfChanged = separate != null)) {
+            notify(Notice("Not sent. ${tracking.trouble}"))
+            return@work
+        }
         val submitted = draft
+        if (separate != null && (submitted !== prepared || separate != separateSend)) throw MailError("deliveryChanged")
+        // “Keep both versions” can reveal a separate send while delivery settings are saving.
+        val staleGroup = group != null && (submitted !== prepared || stored != submitted.revision)
+        if (separate == null && (group != groupSend || staleGroup)) {
+            onGroupRequired()
+            return@work
+        }
         val item = try {
             engine.queue(submitted, from, expectedRevision = stored,
-                acknowledgeMissing = acknowledgeMissing && submitted === prepared, andDone = andDone, undoSend = undoSend)
+                acknowledgeMissing = acknowledgeMissing && submitted === prepared, andDone = andDone,
+                undoSend = undoSend, separate = separate, acknowledgeGroup = group != null)
         } catch (e: Exception) {
             if (e is MailError) when (e.code) {
                 "draftMissing" -> { onMissing(); return@work }
+                "groupConfirmationRequired" -> {
+                    wasSeparate = true
+                    if (separate != null || group != null || groupSend == null) throw e
+                    onGroupRequired()
+                    return@work
+                }
                 "senderUnavailable" -> { resolveSender(); throw e }
                 "conflict" -> {
                     val provider = try { engine.deliveryIssues(account.id).drafts.any { it.draftId == submitted.id && it.state == "conflict" } }
@@ -458,7 +520,9 @@ internal class Editor(
                     problem = e.code
                     throw e
                 }
-                "invalid", "emptyReply", "tooLarge", "originalGone", "originalChanged" -> throw e
+                "deliveryChanged" -> { tracking.reloadAfterChange(); throw e }
+                "tooLarge" -> throw if (separate == null) e else MailError("separateTooLarge")
+                "invalid", "emptyReply", "originalGone", "originalChanged" -> throw e
             }
             // A queue response may be lost after committing. An outbox item
             // with the same draft ID could be another window's later send.

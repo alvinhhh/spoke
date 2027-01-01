@@ -155,7 +155,9 @@ internal class Engine internal constructor(
                 try {
                     val data = invoke(buildJsonObject { put("op", op); fields() }.toString(), eligible)
                     checkOpen()
-                    if (T::class == Unit::class) Unit as T else codec.decodeFromJsonElement<T>(data)
+                    if (T::class == Unit::class) Unit as T else codec.decodeFromJsonElement<T>(data).also { result ->
+                        if (result is Draft) readDraftHistory(op, result, data.jsonObject)
+                    }
                 } catch (_: OutOfMemoryError) { throw MailError("memory") }
                 catch (_: IllegalArgumentException) { throw MailError("internal") }
             }
@@ -165,6 +167,17 @@ internal class Engine internal constructor(
             refresh -> refreshes.withLock(syncAccount, execute)
             else -> lane.withLock { execute() }
         }
+    }
+
+    /** Copies can still require group review, but never count as new compositions. */
+    private fun readDraftHistory(op: String, draft: Draft, data: JsonObject) {
+        when (op) {
+            "compose", "save", "openDraft", "cancelSend", "keepLocal", "abandon" ->
+                draft.newComposition = draft.threadId == null && data["newComposition"] == JsonPrimitive(true)
+            "copyFromPrimary", "recoverDraft" -> Unit
+            else -> return
+        }
+        draft.wasSeparate = data["wasSeparate"] == JsonPrimitive(true)
     }
 
     private fun JsonObjectBuilder.account(id: String?) { if (id != null) put("accountId", id) }
@@ -280,6 +293,7 @@ internal class Engine internal constructor(
         expected(source)
     }.also {
         if (it.accountId != id || (mode in listOf(Mode.reply, Mode.replyAll) && it.threadId != threadId)) throw MailError("wrongAccount")
+        if (mode != Mode.new && it.newComposition) throw MailError("internal")
         if (it.id.isBlank() || it.revision != 0L) throw MailError("internal")
     }
     suspend fun beginReply(key: ThreadKey, mode: Mode, sender: String? = null, source: ComposeSource? = null): ReplyStart {
@@ -459,14 +473,38 @@ internal class Engine internal constructor(
     suspend fun deliveryIssues(id: String) = request<DeliveryIssues>("deliveryIssues") { account(id) }
     suspend fun queue(draft: Draft, sender: String, expectedRevision: Long? = null,
                       acknowledgeMissing: Boolean = false, andDone: Boolean = false,
-                      undoSend: UndoSend = UndoSend.Ten) = request<Outbox>(if (andDone) "queueAndDone" else "queue", edits) {
-        expected(expectedRevision)
-        if (draft.sendAt == null && undoSend != UndoSend.Ten) put("undoSeconds", undoSend.seconds)
-        if (acknowledgeMissing) put("acknowledgeMissing", true)
-        put("sender", sender)
-        put("draft", codec.encodeToJsonElement(draft))
-    }.also {
-        if (it.accountId != draft.accountId || it.draftId != draft.id) throw MailError("wrongAccount")
+                      undoSend: UndoSend = UndoSend.Ten, separate: SeparateSend? = null, acknowledgeGroup: Boolean = false): Outbox {
+        if (acknowledgeGroup && (separate != null || expectedRevision != draft.revision)) throw MailError("invalid")
+        val op = when {
+            separate != null -> {
+                if (andDone || separate.sender != sender || draft.accountId != separate.delivery.accountId ||
+                    draft.separateRecipients() != separate.recipients) throw MailError("invalid")
+                "queueSeparately"
+            }
+            andDone -> "queueAndDone"
+            else -> "queue"
+        }
+        return request<Outbox>(op, edits) {
+            expected(expectedRevision)
+            if (draft.sendAt == null && undoSend != UndoSend.Ten) put("undoSeconds", undoSend.seconds)
+            if (acknowledgeMissing) put("acknowledgeMissing", true)
+            if (acknowledgeGroup) put("acknowledgeGroup", true)
+            put("sender", sender)
+            put("draft", codec.encodeToJsonElement(draft))
+            if (separate != null) {
+                put("recipientCount", separate.recipients.size)
+                val delivery = separate.delivery
+                putJsonObject("delivery") {
+                    put("origin", delivery.origin)
+                    put("pixel", delivery.pixel)
+                    put("receipt", delivery.receipt)
+                    put("spokeFooter", delivery.spokeFooter)
+                }
+            }
+        }.also {
+            if (it.accountId != draft.accountId || it.draftId != draft.id) throw MailError("wrongAccount")
+            if (it.separateCount != separate?.recipients?.size) throw MailError("internal")
+        }
     }
     suspend fun deliverySchedule() = request<Map<String, Long>>("deliverySchedule")
     suspend fun outbox(id: String? = null) = request<List<Outbox>>("outbox") { account(id) }.also { items ->
@@ -484,7 +522,8 @@ internal class Engine internal constructor(
         }.also {
             if (it.accountId != item.accountId || it.draftId != item.draftId) throw MailError("wrongAccount")
             if (it.state != "queued" || it.due != until || it.ticket.isBlank() || it.ticket == item.ticket ||
-                it.threadId != item.threadId || it.doneAfterSend != item.doneAfterSend) throw MailError("internal")
+                it.threadId != item.threadId || it.doneAfterSend != item.doneAfterSend || it.separateCount != item.separateCount)
+                throw MailError("internal")
         }
     }
     /** Only after a person was told that [send] may have been delivered and still wants to edit it. */

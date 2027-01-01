@@ -126,6 +126,18 @@ pub fn now() -> i64 {
 fn value(v: &impl Serialize) -> Result<Value> {
     Ok(serde_json::to_value(v)?)
 }
+// The composer can offer separate delivery again after reopening a draft.
+// The stored origin is authoritative even if an old client sends the hint back.
+fn editor_draft(m: &Mailbox, draft: &model::Draft) -> Result<Value> {
+    let mut result = value(draft)?;
+    if draft.thread_id.is_none() && m.is_new_composition(&draft.id)? {
+        result["newComposition"] = Value::Bool(true);
+    }
+    if m.was_separate(&draft.id)? {
+        result["wasSeparate"] = Value::Bool(true);
+    }
+    Ok(result)
+}
 fn check(cancel: &Cancel) -> Result<()> {
     if cancel.load(Ordering::Acquire) {
         Err(Error::Cancelled)
@@ -814,6 +826,32 @@ impl Engine {
         check(&cancel)?;
         let clock = now();
         let file_when_sent = matches!(r, QueueAndDone { .. });
+        let acknowledge_group = matches!(
+            r,
+            Queue {
+                acknowledge_group: true,
+                ..
+            } | QueueAndDone {
+                acknowledge_group: true,
+                ..
+            }
+        );
+        let separate = match &r {
+            QueueSeparately {
+                recipient_count,
+                delivery,
+                ..
+            } => Some((
+                *recipient_count,
+                spoke_store::tracking::Settings {
+                    origin: delivery.origin.clone(),
+                    pixel: delivery.pixel,
+                    receipt: delivery.receipt,
+                    spoke_footer: delivery.spoke_footer,
+                },
+            )),
+            _ => None,
+        };
         match r {
             Accounts => return value(&state.store.accounts()),
             Snippets { command } => return snippets::execute(&mut state, command),
@@ -951,14 +989,16 @@ impl Engine {
                 sender,
                 expected_source,
             } => {
-                return value(&compose::compose_from(
-                    state.store.mailbox(&account_id)?,
+                let m = state.store.mailbox(&account_id)?;
+                let draft = compose::compose_from(
+                    m,
                     thread_id,
                     mode,
                     sender.as_deref(),
                     expected_source.as_ref(),
                     clock,
-                )?);
+                )?;
+                return editor_draft(m, &draft);
             }
             BeginReply {
                 account_id,
@@ -1000,7 +1040,7 @@ impl Engine {
                     clock,
                 )?;
                 state.draft_changed(&copy);
-                return value(&copy);
+                return editor_draft(state.store.mailbox(&account_id)?, &copy);
             }
             Identity { account_id, draft } => {
                 return value(&state.store.mailbox(&account_id)?.sender(&draft)?);
@@ -1010,7 +1050,7 @@ impl Engine {
                 expected_revision,
             } => {
                 state.save_draft(&draft, clock, expected_revision, true)?;
-                return value(&draft);
+                return editor_draft(state.store.mailbox(&draft.account_id)?, &draft);
             }
             RecoverDraft {
                 draft,
@@ -1031,7 +1071,7 @@ impl Engine {
                         undo_discard,
                     )?;
                 state.draft_changed(&recovered);
-                return value(&recovered);
+                return editor_draft(state.store.mailbox(&recovered.account_id)?, &recovered);
             }
             MailboxOverview {
                 account_id,
@@ -1119,7 +1159,7 @@ impl Engine {
                 if m.outbox()?.iter().any(|o| o.draft_id == draft_id) {
                     return Err(Error::Conflict);
                 }
-                return value(&m.draft(&draft_id)?.ok_or(Error::Unavailable)?);
+                return editor_draft(m, &m.draft(&draft_id)?.ok_or(Error::Unavailable)?);
             }
             RetryDraft {
                 account_id,
@@ -1129,12 +1169,9 @@ impl Engine {
                 account_id,
                 draft_id,
             } => {
-                return value(
-                    &state
-                        .store
-                        .mailbox_mut(&account_id)?
-                        .keep_local(&draft_id)?,
-                );
+                let m = state.store.mailbox_mut(&account_id)?;
+                let draft = m.keep_local(&draft_id)?;
+                return editor_draft(m, &draft);
             }
             DeliveryIssues { account_id } => {
                 return value(&overview::DeliveryIssues::read(
@@ -1154,7 +1191,7 @@ impl Engine {
                     confirmed,
                 )?;
                 state.draft_changed(&draft);
-                return value(&draft);
+                return editor_draft(state.store.mailbox(&draft.account_id)?, &draft);
             }
             Drafts { account_id } => {
                 let mut drafts = vec![];
@@ -1179,13 +1216,23 @@ impl Engine {
                 }
             }
             Queue {
+                acknowledge_group: _,
                 draft,
                 sender,
                 expected_revision,
                 acknowledge_missing,
                 undo_seconds,
             }
+            | QueueSeparately {
+                draft,
+                sender,
+                expected_revision,
+                acknowledge_missing,
+                undo_seconds,
+                ..
+            }
             | QueueAndDone {
+                acknowledge_group: _,
                 draft,
                 sender,
                 expected_revision,
@@ -1201,16 +1248,19 @@ impl Engine {
                     _ => return Err(Error::WrongAccount),
                 }
                 compose::validate(m, &draft)?;
-                let queued = m.queue_with_options(
-                    &draft,
-                    clock,
-                    spoke_store::QueueOptions {
-                        expected_revision,
-                        acknowledge_missing,
-                        file_when_sent,
-                        undo_seconds,
-                    },
-                )?;
+                let options = spoke_store::QueueOptions {
+                    expected_revision,
+                    acknowledge_missing,
+                    acknowledge_group,
+                    file_when_sent,
+                    undo_seconds,
+                };
+                let queued = match separate {
+                    Some((count, reviewed)) => {
+                        m.queue_separately(&draft, clock, options, count, &reviewed)?
+                    }
+                    None => m.queue_with_options(&draft, clock, options)?,
+                };
                 state.draft_changed(&draft);
                 return value(&queued);
             }
@@ -1260,7 +1310,7 @@ impl Engine {
                     expected_revision,
                 )?;
                 state.draft_changed(&draft);
-                return value(&draft);
+                return editor_draft(state.store.mailbox(&draft.account_id)?, &draft);
             }
             SendState {
                 account_id,

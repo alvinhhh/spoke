@@ -97,6 +97,7 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 | [Command palette](docs/gallery.md#commands-and-search) | ⌘ K on Mac and iPad · Ctrl K on Windows and Android |
 | Send | ⌘ Return on Mac · Ctrl Enter on Windows |
 | Send & Done | ⌘ Shift Return on Mac · Ctrl Shift Enter on Windows |
+| Review separate messages | ⌥⌘ Return on Mac |
 
 **Done** archives a conversation. Press **Z** to undo or **G** then **E** to browse archived mail. When the last conversation leaves the inbox, [Inbox clear](docs/gallery.md#inbox-zero) links to **Done**.
 
@@ -105,6 +106,8 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 [Undo send](docs/gallery.md#undo-send) reopens the draft. You have 10 seconds by default. Choose 5, 10, 20 or 30 seconds in **Settings**. To reschedule a reply, choose [Change time](docs/gallery.md#scheduled-mail) in the conversation. In **Outbox**, check the sending address and choose the message to edit.
 
 [Scheduled mail](docs/notifications.md#scheduled-mail) sends from the device where you queued it. If the device is asleep or offline at the scheduled time, delivery can be late.
+
+Use [Send separately](docs/tracking.md#send-separately) for 2 to 25 people. Each gets an individual message. If you turn on image tracking, **Opens** shows which copy loaded.
 
 The **Sent with Spoke** link is on by default. Turn it off in **Delivery** on Mac or **Delivery options** on Windows and mobile. [Image tracking and read receipts](docs/tracking.md) start off.
 

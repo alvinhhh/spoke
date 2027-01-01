@@ -56,6 +56,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
@@ -119,25 +120,31 @@ internal fun Draft.recipientLabel(): String {
 internal data class SendCautions(
     val messages: List<String>, val earlier: EarlierSend?, val revision: Long,
     val owner: Editor?, private val missing: Boolean,
-    val andDone: Boolean = false,
+    val andDone: Boolean = false, val separate: SeparateSend? = null, val group: GroupSend? = null,
 ) {
-    fun acknowledgesMissing(editor: Editor, andDone: Boolean = false) =
-        missing && this.andDone == andDone && owner === editor && editor.draft.revision == revision
+    fun matches(editor: Editor?, revision: Long, andDone: Boolean, separate: SeparateSend?) =
+        owner === editor && this.revision == revision && this.andDone == andDone &&
+            this.separate == separate && (if (separate == null) group == editor?.groupSend else editor != null && group == null)
+
+    fun acknowledgesMissing(editor: Editor, andDone: Boolean = false, separate: SeparateSend? = null) =
+        missing && matches(editor, editor.draft.revision, andDone, separate)
 }
 
 /** Provider state can change without an edit. Two different sends can also display the same minute. */
 internal fun Mailbox.sendCautions(draft: Draft, clock: Clock, confirmed: SendCautions? = null,
-                                  missingAtQueue: Boolean = false, andDone: Boolean = false): SendCautions? {
+                                  missingAtQueue: Boolean = false, andDone: Boolean = false,
+                                  separate: SeparateSend? = null): SendCautions? {
     val prior = earlier(draft)
     val missing = missingAtQueue || trouble(draft.accountId, draft.id) == "missing"
     val messages = draft.cautions() + listOfNotNull(prior?.let {
         "${if (it.unchanged) "This message" else "An earlier version"} was already sent ${clock.full(it.sentAt)}."
     }, if (missing) "The provider’s draft is missing. This message may already have been sent from another device." else null)
-    if (messages.isEmpty()) return null
     val owner = editor?.takeIf { it.draft === draft }
-    if (confirmed != null && confirmed.andDone == andDone && confirmed.owner === owner && confirmed.revision == draft.revision &&
+    val group = if (separate == null) owner?.groupSend else null
+    if (messages.isEmpty() && separate == null && group == null) return null
+    if (confirmed != null && confirmed.matches(owner, draft.revision, andDone, separate) &&
         (prior == null || prior == confirmed.earlier) && confirmed.messages.containsAll(messages)) return null
-    return SendCautions(messages, prior, draft.revision, owner, missing, andDone)
+    return SendCautions(messages, prior, draft.revision, owner, missing, andDone, separate, group)
 }
 
 internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldValue {
@@ -214,19 +221,27 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }
     var discarding by remember(editor, draft.revision) { mutableStateOf(false) }
-    fun send(confirmed: SendCautions? = null, andDone: Boolean = false) {
+    fun send(confirmed: SendCautions? = null, andDone: Boolean = false, separate: SeparateSend? = null) {
         editor.pendingSendReview = null
         if (andDone && !editor.canSendAndDone) return
+        if (separate != null && (andDone || separate != editor.separateSend)) {
+            vm.notice = Notice("The message or delivery options changed. Review them before sending.")
+            return
+        }
         if (!editor.check()) {
             scope.launch { scroll.animateScrollTo(0) }
             return
         }
         // Keep the typed addresses intact if the user backs out of review.
-        val found = vm.sendCautions(draft, clock, confirmed, andDone = andDone)
-        if (found != null) editor.pendingSendReview = found
-        else vm.send(editor, draft.revision, confirmed, andDone = andDone) { rejected ->
+        val found = vm.sendCautions(draft, clock, confirmed, andDone = andDone, separate = separate)
+        if (found != null) { editor.pendingSendReview = found; return }
+        val missingReviewed = confirmed?.acknowledgesMissing(editor, andDone, separate) == true
+        vm.send(editor, draft.revision, confirmed, andDone = andDone, separate = separate, onGroupRequired = { rejected ->
+            editor.pendingSendReview = vm.sendCautions(rejected, clock, missingAtQueue = missingReviewed, andDone = andDone)
+        }) missing@{ rejected ->
             // The queue rejection is authoritative even if the overview refresh failed.
-            editor.pendingSendReview = vm.sendCautions(rejected, clock, missingAtQueue = true, andDone = andDone)
+            editor.pendingSendReview = vm.sendCautions(rejected, clock, missingAtQueue = true, andDone = andDone,
+                separate = separate?.let { editor.separateSend ?: return@missing })
         }
     }
     val enabled = !editor.busy
@@ -257,10 +272,15 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     val suggestion = if (draft.threadId == null) "Suggest text" else "Suggest reply"
     val delivery = if (draft.sendAt != null) "Schedule" else "Send"
     val later = if (editor.recoveryPending) null else draft.sendAt?.let { clock.sent(it, vm.minute) } ?: "Send later"
-    val done = if (editor.canSendAndDone && !editor.recoveryPending) "$delivery & Done" else null
+    val separate = editor.separateSend
+    val alternate = when {
+        editor.canSendAndDone && !editor.recoveryPending -> "$delivery & Done"
+        separate != null -> "$delivery separately (${separate.recipients.size})"
+        else -> null
+    }
     val showDelivery = editor.assist == Assist.Closed && editor.pairedWriter == null &&
         editor.writer == null && editor.deviceWriter == null
-    val layout = if (showDelivery) measureComposerActions(width, suggestion, delivery, later, done) else null
+    val layout = if (showDelivery) measureComposerActions(width, suggestion, delivery, later, alternate) else null
     @Composable fun Attach() {
         Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
     }
@@ -317,8 +337,14 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         // A callable reference to a local function can compare equal even
         // when it captures an older draft. Bind each action to this revision.
         val settle = remember(editor, draft) { { action: () -> Unit -> withSettledText(action) } }
-        ComposerActions(vm, editor, suggestion, delivery, later, done, layout, { Attach() }, settle,
-            { scheduling = true }) { andDone -> send(andDone = andDone) }
+        ComposerActions(vm, editor, suggestion, delivery, later, alternate, layout, { Attach() }, settle,
+            { scheduling = true }) { secondary ->
+            when {
+                !secondary -> send()
+                separate != null -> send(separate = separate)
+                else -> send(andDone = true)
+            }
+        }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
             // Keep the status line between saves so autosave doesn't move the footer out of view.
@@ -390,10 +416,24 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     }
     editor.pendingSendReview?.takeIf { it.owner === editor && it.revision == draft.revision }?.let { found ->
         key(found) {
-            val action = if (found.andDone) "$delivery & Done" else delivery
-            Confirm("Check before sending", found.messages.joinToString("\n"), "$action anyway",
-                { if (editor.pendingSendReview === found) editor.pendingSendReview = null }, "Keep editing") {
-                withSettledText { send(found, andDone = found.andDone) }
+            fun dismiss() { if (editor.pendingSendReview === found) editor.pendingSendReview = null }
+            if (found.separate != null) {
+                SeparateReview(found, draft, clock, ::dismiss) {
+                    withSettledText {
+                        if (editor.pendingSendReview === found) send(found, separate = found.separate)
+                    }
+                }
+            } else if (found.group != null) {
+                GroupReview(found, clock, editor.separateSend != null, ::dismiss) {
+                    withSettledText {
+                        if (editor.pendingSendReview === found) send(found, andDone = found.andDone)
+                    }
+                }
+            } else {
+                val action = if (found.andDone) "$delivery & Done" else delivery
+                Confirm("Check before sending", found.messages.joinToString("\n"), "$action anyway", ::dismiss, "Keep editing") {
+                    withSettledText { send(found, andDone = found.andDone) }
+                }
             }
         }
     }
@@ -406,6 +446,53 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         editor.problem?.let { MailError(it).description } ?: editor.tracking.trouble.orEmpty(), "Close without saving",
         { editor.unsaved = false }, "Keep editing") {
         if (vm.editor === editor && editor.draft === draft && editor.importing == 0 && !editor.recoveryPending) vm.closeEditor(save = false)
+    }
+}
+
+@Composable private fun GroupReview(review: SendCautions, clock: Clock, canSeparate: Boolean, dismiss: () -> Unit, confirm: () -> Unit) {
+    val group = requireNotNull(review.group)
+    val draft = group.draft
+    val action = if (draft.sendAt == null) "Send" else "Schedule"
+    Sheet(dismiss, "$action one group email?") {
+        Column(Modifier.fillMaxWidth().padding(horizontal = Edge), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val visible = if (draft.cc.isBlank()) "To" else "To and Cc"
+            Text("Everyone can see the $visible addresses." + if (draft.bcc.isBlank()) "" else " Bcc addresses stay hidden.")
+            if (canSeparate) Text("For individual copies, choose $action separately.")
+            Text("From ${group.sender}", style = MaterialTheme.typography.titleSmall)
+            Text("To ${draft.to}")
+            if (draft.cc.isNotBlank()) Text("Cc ${draft.cc}")
+            draft.sendAt?.let { Text("Scheduled for ${clock.full(it)}") }
+            for (warning in review.messages) Text(warning, color = MaterialTheme.colorScheme.error)
+            ReviewActions("$action as group" + if (review.andDone) " & Done" else "", dismiss, confirm)
+        }
+    }
+}
+
+@Composable private fun ReviewActions(label: String, dismiss: () -> Unit, confirm: () -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        MainButton(label, Modifier.heightIn(min = 48.dp), onClick = confirm)
+        TextButton(onClick = dismiss, modifier = Modifier.heightIn(min = 48.dp)) { Text("Keep editing") }
+    }
+}
+
+@Composable private fun SeparateReview(review: SendCautions, draft: Draft, clock: Clock, dismiss: () -> Unit, confirm: () -> Unit) {
+    val separate = requireNotNull(review.separate)
+    val count = separate.recipients.size
+    val action = if (draft.sendAt == null) "Send" else "Schedule"
+    Sheet(dismiss, "$action $count separate emails?") {
+        Column(Modifier.fillMaxWidth().padding(horizontal = Edge), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("From ${separate.sender}", style = MaterialTheme.typography.titleSmall)
+            Text("Each recipient gets a separate email and sees only their own address in To.")
+            SeparateDelivery(separate.delivery)
+            draft.sendAt?.let { Text("Scheduled for ${clock.full(it)}") }
+            draft.remindAt?.let { Text("Reminder for each copy without a reply on ${clock.full(it)}") }
+            for (warning in review.messages) Text(warning, color = MaterialTheme.colorScheme.error)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("To", style = MaterialTheme.typography.titleSmall)
+                for (recipient in separate.recipients) Text(recipient)
+            }
+            ReviewActions("$action $count emails", dismiss, confirm)
+        }
     }
 }
 
@@ -551,6 +638,10 @@ private enum class CopyField { Cc, Bcc }
             if (!editor.busy) (if (copyFocus == CopyField.Cc) cc else bcc).requestFocus()
             onFocused()
         }
+    }
+    editor.separateHint?.let {
+        Text(it, Modifier.padding(horizontal = Edge, vertical = 8.dp), MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall)
     }
     // Follow wrapping and expanded copy fields without changing the focused text field.
     Spacer(Modifier.onPlaced { onRecipientsEnd(it.positionInParent().y.roundToInt()) })
@@ -905,7 +996,7 @@ internal fun composerLayout(available: Dp, suggestion: Dp, delivery: Dp, later: 
 
 /** One filled button at a time: whatever moves this message forward. */
 @Composable private fun ComposerActions(vm: Mailbox, editor: Editor, suggestion: String, delivery: String,
-                                        later: String?, done: String?, layout: ComposerLayout?, attach: @Composable () -> Unit,
+                                        later: String?, alternate: String?, layout: ComposerLayout?, attach: @Composable () -> Unit,
                                         settle: (() -> Unit) -> Unit, schedule: () -> Unit, send: (Boolean) -> Unit) {
     editor.pairedWriter?.let {
         PairingBar(it, editor::stopWriting)
@@ -941,12 +1032,20 @@ internal fun composerLayout(available: Dp, suggestion: Dp, delivery: Dp, later: 
                         attach()
                         Spacer(Modifier.width(8.dp))
                     }
-                    val secondary = if (stacked && done != null) Modifier.weight(1f, fill = false) else Modifier
+                    val secondary = if (stacked && alternate != null) Modifier.weight(1f, fill = false) else Modifier
                     TextButton(modifier = secondary, contentPadding = ActionPadding, enabled = editor.canStartWriting, onClick = {
                         settle { if (account.id in vm.assisted) editor.ask() else allow = true }
                     }) { Text(suggestion) }
-                    if (done != null) TextButton(modifier = secondary.then(sender), contentPadding = ActionPadding,
-                        enabled = canSend, onClick = { settle { send(true) } }) { Text(done) }
+                    if (alternate != null) {
+                        // Leave room for "separately" on a narrow screen with large text.
+                        val split = !editor.canSendAndDone
+                        val slot = if (stacked && split) Modifier.weight(1.25f, fill = false) else secondary
+                        TextButton(modifier = slot.then(sender).heightIn(min = 48.dp), contentPadding = ActionPadding,
+                            shape = if (split) MaterialTheme.shapes.small else ButtonDefaults.textShape,
+                            enabled = canSend, onClick = { settle { send(true) } }) {
+                            Text(alternate, textAlign = TextAlign.Center)
+                        }
+                    }
                 }
                 HStack(row.padding(end = Edge - 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically) {

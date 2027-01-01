@@ -26,6 +26,10 @@ class MailServer {
         var origin = mail.setUser(shared.get(0), shared.get(0), shared.get(1));
         var primary = mail.setUser(shared.get(2), shared.get(2), shared.get(3));
         var secondary = mail.setUser(shared.get(4), shared.get(4), shared.get(5));
+        var individual = Files.readAllLines(Path.of("individual"));
+        var organizer = mail.setUser(individual.get(0), individual.get(0), individual.get(1));
+        var guestA = mail.setUser(individual.get(2), individual.get(2), individual.get(3));
+        var guestB = mail.setUser(individual.get(4), individual.get(4), individual.get(5));
         try {
             var folders = mail.getManagers().getImapHostManager();
             var archive = folders.createMailbox(sender, "Archive");
@@ -59,14 +63,29 @@ class MailServer {
                     throw new IllegalStateException("Unexpected delivery count in shared conversation");
                 }
             }
+            if (folders.getInbox(organizer).getMessageCount() != 0
+                    || folders.getInbox(guestA).getMessageCount() != 1
+                    || folders.getInbox(guestB).getMessageCount() != 1) {
+                throw new IllegalStateException("Unexpected delivery count for individual invitations");
+            }
+            int invitations = 0;
             int approvals = 0;
             for (var message : mail.getReceivedMessages()) {
+                if ("Studio invitation".equals(message.getSubject())) {
+                    invitations++;
+                    if (message.getAllRecipients().length != 1) {
+                        throw new IllegalStateException("A separate invitation had more than one recipient");
+                    }
+                }
                 if ("Final print approval".equals(message.getSubject())) {
                     approvals++;
                 }
                 if (message.getHeader("Bcc") != null) {
                     throw new IllegalStateException("Delivered message contains a Bcc header");
                 }
+            }
+            if (invitations != 2) {
+                throw new IllegalStateException("Expected two separate SMTP messages");
             }
             if (approvals != 1) {
                 throw new IllegalStateException("Expected exactly one approval after SMTP recovery");

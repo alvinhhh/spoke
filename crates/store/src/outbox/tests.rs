@@ -7,6 +7,7 @@ mod copies;
 mod model;
 mod rename;
 mod reschedule;
+mod separate;
 
 const ME: &str = "studio@northwind.example";
 const MAYA: &str = "maya@paper.example";

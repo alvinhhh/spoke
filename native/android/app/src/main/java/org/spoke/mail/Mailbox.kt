@@ -340,7 +340,8 @@ internal class Mailbox(
     fun finishSendNotice(shown: Notice, performed: Boolean): Boolean {
         if (notice !== shown) return false
         val item = sendNotices.take(shown) ?: return false
-        if (performed) recover(item)
+        // The notice owns the exact ticket even before the first Outbox refresh.
+        if (performed) recoverCurrent(item)
         return true
     }
     /** An error code for a local problem that is not tied to one account. */
@@ -1885,7 +1886,7 @@ internal class Mailbox(
                         cancel = { if (current()) cancelCompose() },
                     )
                 } else edit(account, draft, alreadySaved = reply?.resumed == true, expectedSender = sender,
-                    forwarding = mode == Mode.forward, startAtRecipients = reviewed != null)
+                    forwarding = mode == Mode.forward, startAtRecipients = reviewed != null, newMessage = mode == Mode.new)
             } catch (e: MailError) {
                 if (!current()) return@prepareEditor
                 if (anchor != null && e.code == "replyTargetChanged") {
@@ -2052,13 +2053,13 @@ internal class Mailbox(
     private fun edit(draft: Draft) { account(draft.accountId)?.let { edit(it, draft) } }
     private fun edit(account: Account, draft: Draft, alreadySaved: Boolean = true,
                      expectedSender: String? = null, replacing: Editor? = null, forwarding: Boolean = replacing?.forwarding == true,
-                     startAtRecipients: Boolean = false) {
+                     startAtRecipients: Boolean = false, newMessage: Boolean = false) {
         // Only an explicit, successful copy may replace the editor that requested it.
         if (editor !== replacing || removing || this.account(account.id) != account || draft.accountId != account.id) return
         clearCompose(keepReminder = true)
         replacing?.finish()
         editor = Editor(host, engine, scope, account, draft, alreadySaved, expectedSender, forwarding,
-            startAtRecipients = startAtRecipients, undoPreference = { settings.undoSend }) { notice = it }
+            startAtRecipients = startAtRecipients, newMessage = newMessage, undoPreference = { settings.undoSend }) { notice = it }
         updateDraftView()
     }
     private fun closed() {
@@ -2176,8 +2177,14 @@ internal class Mailbox(
     }
     /** For a draft that was also changed on another device. */
     fun keepBoth() {
-        val draft = editor?.draft ?: return
-        work { engine.keepLocal(draft.accountId, draft.id); refreshBoxes(); notice = Notice("Both versions kept") }
+        val current = editor ?: return
+        val draft = current.draft
+        work {
+            val kept = engine.keepLocal(draft.accountId, draft.id)
+            if (editor === current && account(draft.accountId) == current.account) current.noteSendHistory(kept)
+            refreshBoxes()
+            notice = Notice("Both versions kept")
+        }
     }
     /** Shows what has gone out, in the mailbox on screen or in all of them. An open draft is saved first. */
     fun openSent(accountId: String) {
@@ -2190,9 +2197,13 @@ internal class Mailbox(
         work { engine.retryDraft(accountId, draftId); refreshBoxes(); sync.expect(accountId, now()) }
     }
     fun send(current: Editor? = editor, revision: Long? = current?.draft?.revision,
-             confirmed: SendCautions? = null, andDone: Boolean = false,
+             confirmed: SendCautions? = null, andDone: Boolean = false, separate: SeparateSend? = null,
+             onGroupRequired: (Draft) -> Unit = { notice = Notice(MailError("groupConfirmationRequired").description) },
              onMissing: (Draft) -> Unit = { notice = Notice(MISSING_DRAFT) }) {
         if (!scope.isActive || current == null || editor !== current || current.draft.revision != revision) return
+        if (confirmed?.separate != separate || separate != null && (andDone || separate != current.separateSend ||
+            confirmed?.matches(current, current.draft.revision, false, separate) != true)) return
+        if (confirmed?.group != null && !confirmed.matches(current, current.draft.revision, andDone, separate)) return
         current.pendingSendReview = null
         if (andDone && !current.canSendAndDone) return
         if (!current.check()) return
@@ -2201,8 +2212,10 @@ internal class Mailbox(
         val scheduled = sendAt != null
         val undoSend = current.undoSend
         val number = sendNotices.submit()
-        current.send(andDone = andDone, undoSend = undoSend,
-            acknowledgeMissing = confirmed?.acknowledgesMissing(current, andDone) == true, onMissing = {
+        current.send(andDone = andDone, undoSend = undoSend, separate = separate, group = confirmed?.group, onGroupRequired = {
+            if (scope.isActive && editor === current) onGroupRequired(current.draft)
+        },
+            acknowledgeMissing = confirmed?.acknowledgesMissing(current, andDone, separate) == true, onMissing = {
             val rejected = current.draft
             refreshBoxes()
             boxes?.join()
@@ -2230,12 +2243,18 @@ internal class Mailbox(
             if (editor === current) {
                 place = Place.Mail
                 otherNotice = null
+                val count = item.separateCount
                 sendNotices.complete(number, current.account, item, when {
+                    count != null -> if (scheduled) "$count separate emails scheduled" else "$count separate emails queued"
                     scheduled && andDone -> "Scheduled in Outbox · Done after sending"
                     scheduled -> "Scheduled in Outbox"
                     andDone -> "Queued · Done after sending"
                     else -> "Queued"
-                }, undoSend, if (scheduled) "Cancel and edit" else "Undo send")
+                }, undoSend, when {
+                    count != null -> if (scheduled) "Cancel all and edit" else "Undo all"
+                    scheduled -> "Cancel and edit"
+                    else -> "Undo send"
+                })
                 closed()
             }
         }
@@ -2271,7 +2290,8 @@ internal class Mailbox(
     }
     private var takeBackVersion = 0L
     private var changingSends by mutableStateOf(emptySet<Outbox>())
-    fun hasSendTicket(item: Outbox) = item.ticket.isNotBlank() && uncertain(item) == null
+    fun hasSendTicket(item: Outbox) = item.ticket.isNotBlank() && uncertain(item) == null &&
+        (item.separateCount == null || item.state == "queued" || item.state == "failed")
     fun canChangeSend(item: Outbox) = hasSendTicket(item) && changingSends.none(item::sameSend)
     private fun notifyReplacement(accountId: String): Boolean {
         if (scope.isActive) return false
@@ -2300,8 +2320,14 @@ internal class Mailbox(
             } else if (notice?.action == null) notice = Notice(inDrafts)
         }
     }
-    /** Takes a message back out of the outbox, if it has not started sending. */
+    // Once the engine replaces a group with independent copies, an old row must not act on the group.
+    private fun currentGroup(item: Outbox) = item.separateCount == null || outbox.any { it.sameSend(item) && it.state == item.state }
+
     fun recover(item: Outbox) {
+        if (currentGroup(item)) recoverCurrent(item)
+    }
+    /** Takes a message back out of the outbox, if it has not started sending. */
+    private fun recoverCurrent(item: Outbox) {
         if (!scope.isActive || removing || account(item.accountId) == null || (filter != null && filter != item.accountId) ||
             item.state !in setOf("queued", "failed") || !canChangeSend(item)) return
         sendNotices.retire(item)
@@ -2328,7 +2354,7 @@ internal class Mailbox(
     /** Moves a queued message to another time. It never leaves the outbox. */
     fun reschedule(item: Outbox, until: Long) {
         if (!scope.isActive || removing || account(item.accountId) == null || (filter != null && filter != item.accountId) ||
-            item.state != "queued" || until == item.due || !canChangeSend(item)) return
+            item.state != "queued" || until == item.due || !canChangeSend(item) || !currentGroup(item)) return
         if (until < now() + SEND_LEAD) { notice = Notice("Choose a future time."); return }
         // Hide Undo while the write is pending. A rejected date keeps the original deadline.
         val previous = notice
@@ -2366,9 +2392,21 @@ internal class Mailbox(
         }
     }
     /** For a message that may have been delivered. Call only after saying so. */
-    fun editAgain(send: UncertainSend) {
+    fun editAgain(send: UncertainSend, held: Outbox? = null) {
         if (!scope.isActive) return
-        takeBack(send.accountId, "The message is in Drafts.") { engine.abandon(send) }
+        if (held != null) {
+            if (!held.heldSeparate || !currentGroup(held) || uncertain(held) != send ||
+                removing || account(send.accountId) == null || filter?.let { it != send.accountId } == true ||
+                changingSends.any(held::sameSend)) return
+            changingSends += held
+        }
+        takeBack(send.accountId, "The message is in Drafts.") {
+            try {
+                engine.abandon(send).also { if (held != null) outbox = outbox.filterNot(held::sameSend) }
+            } finally {
+                if (held != null) changingSends -= held
+            }
+        }
     }
     fun dismissLostEdits(accountId: String) = work { engine.dismissLostEdits(accountId); sync.reread(accountId) }
     private val retrying = mutableSetOf<String>()

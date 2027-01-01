@@ -59,7 +59,7 @@ pub(super) fn hold_duplicates(db: &Connection, owner: &str, now: i64) -> Result<
     db.execute(
         &format!(
             "UPDATE outbox SET state='failed'
-             WHERE state='queued' AND owner=?1 AND due<=?2 AND EXISTS (
+             WHERE state='queued' AND owner IN (?1,'separate:'||?1) AND due<=?2 AND EXISTS (
                 SELECT 1 FROM attempts a JOIN attempt_content c USING(internet_id)
                 JOIN attempt_content pending ON pending.internet_id=outbox.internet_id
                 LEFT JOIN outbox other ON other.internet_id=a.internet_id
@@ -126,7 +126,7 @@ pub(super) fn matching_sources(
 }
 
 pub(super) fn copy_already_sent(db: &Connection, d: &Draft) -> Result<bool> {
-    Ok(!matching_sources(db, d, true, None)?.is_empty())
+    Ok(separate::matches_group(db, d)? || !matching_sources(db, d, true, None)?.is_empty())
 }
 
 impl Mailbox {

@@ -252,6 +252,29 @@ CREATE TABLE IF NOT EXISTS outbox_tickets (
     draft TEXT PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
     ticket TEXT NOT NULL UNIQUE
 );
+-- Only an independently composed message is eligible for separate copies.
+-- Retain the original ticket until every copy has its own submission record.
+CREATE TABLE IF NOT EXISTS new_compositions (
+    draft TEXT PRIMARY KEY REFERENCES origins(id) ON DELETE CASCADE
+);
+-- A stale or reopened editor must ask before exposing a previous separate
+-- recipient list. Like retired, this survives discard and contains only IDs.
+CREATE TABLE IF NOT EXISTS separate_intent (draft TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS separate_sends (
+    draft TEXT PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+    recipients INTEGER NOT NULL CHECK(recipients BETWEEN 2 AND 25)
+);
+-- One record per expanded group. The individual messages have different
+-- recipients, so their fingerprints alone cannot identify a stale group draft.
+CREATE TABLE IF NOT EXISTS separate_history (
+    parent TEXT PRIMARY KEY REFERENCES retired(draft) ON DELETE CASCADE,
+    content TEXT NOT NULL, spoke_footer INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS separate_copies (
+    parent TEXT NOT NULL, ticket TEXT NOT NULL,
+    draft TEXT NOT NULL UNIQUE, internet_id TEXT NOT NULL UNIQUE,
+    PRIMARY KEY(parent,ticket,draft)
+);
 CREATE TRIGGER IF NOT EXISTS issue_outbox_ticket AFTER INSERT ON outbox
 BEGIN
     INSERT INTO outbox_tickets(draft,ticket) VALUES(NEW.id,lower(hex(randomblob(16))))

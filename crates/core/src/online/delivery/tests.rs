@@ -15,6 +15,7 @@ mod claims;
 mod conflicts;
 mod paging;
 mod senders;
+mod separate;
 
 const KEY: [u8; 32] = [71; 32];
 const ME: &str = "dana@northwind.example";
@@ -194,6 +195,10 @@ struct Server {
     unplugged: bool,
     /// Requests with this in their path end with this status, or without an answer if it is 0.
     failure: Option<(&'static str, u16)>,
+    /// The item disappeared between the version check and DELETE.
+    gone_on_delete: bool,
+    /// The server returns an error without deleting anything.
+    reject_delete: bool,
     /// Writes get through, but nobody hears about it.
     mute: bool,
     /// Raised by the next request for a single draft.
@@ -221,6 +226,13 @@ impl Server {
             });
         }
         self.calls.push(format!("{} {path}", request.method()));
+        if self.reject_delete && request.method() == Method::DELETE {
+            return reply(503, "");
+        }
+        if self.gone_on_delete && request.method() == Method::DELETE {
+            self.change(Change::Deleted);
+            return reply(404, "");
+        }
         if parts.len() == 2
             && request.method() == Method::GET
             && let Some(window) = self.window.take()

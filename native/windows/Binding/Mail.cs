@@ -494,15 +494,30 @@ public sealed partial class Mail : IAsyncDisposable
     public Task Discard(string accountId, string draftId, long? expectedRevision = null) =>
         Call<Unit>(new { op = "discard", accountId, draftId, expectedRevision }, lane: edits);
     // Without undoSeconds the engine holds a message for 10 seconds. A scheduled one leaves at its own time, so it never names a delay.
+    // acknowledgeGroup is the person's answer for this revision of a draft that was queued separately before.
     public Task<Outgoing> Queue(Draft draft, string? sender = null, long? expectedRevision = null, bool acknowledgeMissing = false,
-        int? undoSeconds = null) =>
+        int? undoSeconds = null, bool acknowledgeGroup = false) =>
         Call<Outgoing>(new { op = "queue", draft, sender, expectedRevision, acknowledgeMissing,
-            undoSeconds = draft.SendAt == null ? undoSeconds : null }, lane: edits);
+            undoSeconds = draft.SendAt == null ? undoSeconds : null, acknowledgeGroup = acknowledgeGroup ? true : (bool?)null }, lane: edits);
     // The engine archives original inbox messages after submission; the same ticket supports cancellation before delivery.
     public Task<Outgoing> QueueAndDone(Draft draft, string? sender = null, long? expectedRevision = null, bool acknowledgeMissing = false,
-        int? undoSeconds = null) =>
+        int? undoSeconds = null, bool acknowledgeGroup = false) =>
         Call<Outgoing>(new { op = "queueAndDone", draft, sender, expectedRevision, acknowledgeMissing,
-            undoSeconds = draft.SendAt == null ? undoSeconds : null }, lane: edits);
+            undoSeconds = draft.SendAt == null ? undoSeconds : null, acknowledgeGroup = acknowledgeGroup ? true : (bool?)null }, lane: edits);
+    private sealed record DeliveryChoice([property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Origin,
+        bool Pixel, bool Receipt, bool SpokeFooter);
+    // One message for each person in To. The count and the delivery choices are those that were confirmed, and the engine queues nothing
+    // if either differs from what it finds. One ticket withdraws or moves all of them until the first one starts.
+    public async Task<Outgoing> QueueSeparately(Draft draft, string sender, int recipientCount, TrackingSettings delivery,
+        long? expectedRevision = null, bool acknowledgeMissing = false, int? undoSeconds = null)
+    {
+        if (delivery.AccountId != draft.AccountId) throw new MailException("wrongAccount");
+        var queued = await Call<Outgoing>(new { op = "queueSeparately", draft, sender, expectedRevision, acknowledgeMissing,
+            undoSeconds = draft.SendAt == null ? undoSeconds : null, recipientCount,
+            delivery = new DeliveryChoice(delivery.Origin, delivery.Pixel, delivery.Receipt, delivery.SpokeFooter) },
+            lane: edits).ConfigureAwait(false);
+        return queued.SeparateCount == recipientCount ? queued : throw new MailException("internal");
+    }
     internal Task<Dictionary<string, long>> DeliverySchedule() =>
         Call<Dictionary<string, long>>(new { op = "deliverySchedule" });
     public Task<Outgoing[]> Outbox(string? accountId = null) => Call<Outgoing[]>(new { op = "outbox", accountId });
@@ -525,7 +540,8 @@ public sealed partial class Mail : IAsyncDisposable
             lane: edits).ConfigureAwait(false);
         if (moved.AccountId != item.AccountId || moved.DraftId != item.DraftId) throw new MailException("wrongAccount");
         if (moved.State != "queued" || moved.Due != until || string.IsNullOrWhiteSpace(moved.Ticket) ||
-            moved.Ticket == item.Ticket || moved.ThreadId != item.ThreadId || moved.DoneAfterSend != item.DoneAfterSend)
+            moved.Ticket == item.Ticket || moved.ThreadId != item.ThreadId || moved.DoneAfterSend != item.DoneAfterSend ||
+            moved.SeparateCount != item.SeparateCount)
             throw new MailException("internal");
         return moved;
     }

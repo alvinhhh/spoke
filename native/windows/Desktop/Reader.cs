@@ -1408,6 +1408,10 @@ internal sealed partial class Workspace
         Button[] waiting = string.IsNullOrWhiteSpace(item.Ticket) ? [edit] : [edit, Action("Change time…", () => ChangeTime(item))];
         var (text, actions) = item.State switch
         {
+            // The original draft is checked first. Either the copies get rows of their own or this one is held.
+            "sending" when item.IsSeparate => ($"Preparing {item.SeparateNote}…", [Action("Refresh", () => Load(reread: true))]),
+            "failed" when item.HeldNote is string held => (held, [edit, sent]),
+            "uncertain" when item.HeldNote is string held => (held, [sent, again]),
             "queued" => (item.WaitingText(When, Now), waiting),
             "sending" => ("Sending…", []),
             "uncertain" => ("Delivery unconfirmed. Check Sent before trying again.", [sent, again]),
@@ -1422,6 +1426,12 @@ internal sealed partial class Workspace
         var status = Theme.Text(item.FilingNote.Length == 0 ? text : $"{text} · {item.FilingNote}");
         status.TextWrapping = TextWrapping.Wrap;
         reader.Children.Add(status);
+        if (item.IsSeparate && item.State == "queued")
+        {
+            var separate = Theme.Text(item.SeparateNote + ", each with one person in To. Canceling or changing the time applies to all of them.");
+            separate.TextWrapping = TextWrapping.Wrap;
+            reader.Children.Add(separate);
+        }
         // Below the delivery state, which matters more. Not selectable, so an address can't be copied from here.
         foreach (var line in new[] { item.ToLine, item.FromLine }.Where(s => s.Length > 0))
         {
@@ -1449,12 +1459,24 @@ internal sealed partial class Workspace
     {
         var store = mail;
         var editor = composer;
-        await outboxEdits.Cancel(store, item, verify, async draft =>
+        bool withdrawn = false;
+        try
         {
-            if (store != mail) return;
-            RetireSendTicket(item);
-            if (!closing) await Rewrite(store, editor, draft, here == null ? null : (item, here));
-        });
+            await outboxEdits.Cancel(store, item, verify, async draft =>
+            {
+                withdrawn = true;
+                if (store != mail) return;
+                RetireSendTicket(item);
+                if (!closing) await Rewrite(store, editor, draft, here == null ? null : (item, here));
+            });
+        }
+        catch (MailException e) when (item.IsSeparate && !withdrawn && e.Code is "conflict" or "uncertain")
+        {
+            if (closing || store != mail) return;
+            await CountOutbox();
+            await Load(reread: true);
+            Notify("Nothing was canceled. Some of these messages may already be sending. Check Outbox and Sent.", InfoBarSeverity.Warning);
+        }
     }
 
     private void SendUnchanged(Mail store, Outgoing item, bool move)
@@ -1515,7 +1537,8 @@ internal sealed partial class Workspace
             return;
         }
         await outboxEdits.Abandon(store, item, send.InternetId, async () =>
-            await Ask("Edit this message again?", "The provider may already have delivered it. Check Sent first. Sending it again can deliver a second copy.",
+            await Ask("Edit this message again?", item.HeldNote ??
+                "The provider may already have delivered it. Check Sent first. Sending it again can deliver a second copy.",
                 "Edit again", safe: false) && store == mail && ReferenceEquals(composer, editor), async () =>
         {
             if (store != mail) return;

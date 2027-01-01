@@ -434,6 +434,7 @@ internal sealed partial class Workspace
         {
             commands.Insert(0, (composer.Session.SendLabel() + " this draft", "Ctrl+Enter", Send));
             if (composer.Session.CanSendAndDone) commands.Insert(1, (composer.Session.SendLabel(true), "Ctrl+Shift+Enter", SendAndDone));
+            if (composer.Session.OffersSeparateSend) commands.Insert(1, (composer.Session.SendSeparatelyLabel + "…", "", SendSeparately));
             commands.Insert(1, ("Insert a snippet…", "Ctrl+Shift+K", InsertSnippet));
             var open = composer;
             commands.Insert(2, ("Add Cc", "Ctrl+Shift+C", Do(() => open.AddCopies(false))));

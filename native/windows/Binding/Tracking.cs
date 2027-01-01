@@ -103,6 +103,7 @@ public sealed class TrackingSelection(TrackingSettings saved, bool offersSpoke =
 // delivered or read, so no text here says that.
 public sealed record ImageEvent(string EventId, string Subject, string Origin, long CreatedAt, long ExpiresAt, long? FirstLoadAt, string State)
 {
+    public string? Recipient { get; init; }
     public override string ToString() => nameof(ImageEvent);
     // The service may still have it and record a load.
     public bool Live(long now) => State is "active" or "reserved" or "removing" && ExpiresAt > now;

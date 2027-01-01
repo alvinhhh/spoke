@@ -359,6 +359,34 @@ class DeliveryTrackingScreenTest {
         shown("Tracking stopped"); gone("Images loaded"); gone("Check now")
     }
 
+    @Test fun identicalSubjectsShowWhichCopyWillBeCheckedOrStopped() {
+        tracking.connect("work")
+        tracking.images["work"] = listOf(
+            tracking.image("a", "Proofs").copy(recipient = "jo@paper.example"),
+            tracking.image("b", "Proofs").copy(recipient = "maya@paper.example"),
+            tracking.image("c", "Group message"),
+        )
+        tracking.service = { it.copy(firstLoadAt = NOW - 60) }
+        start(sample = false); open()
+        val first = "Copy for jo@paper.example"
+        val second = "Copy for maya@paper.example"
+        fun action(name: String, copy: String) = rule.onNode(hasText(name) and hasStateDescription(copy) and hasClickAction())
+        reach(first); shown(first)
+        reach(second); shown(second)
+        action("Check now", second).performScrollTo().performClick()
+        assertEquals(JsonPrimitive("b"), asked("refresh").single()["eventId"])
+        rule.onNode(hasText(second) and hasText("Images loaded", substring = true)).assertIsDisplayed()
+        reach(first)
+        action("Stop tracking", first).performScrollTo().performClick()
+        rule.onNodeWithText("$first\n\nThe service", substring = true).assertIsDisplayed()
+        assertTrue(asked("revoke").isEmpty())
+        confirm("Stop tracking")
+        assertEquals(JsonPrimitive("a"), asked("revoke").single()["eventId"])
+        rule.onNode(hasText(first) and hasText("Tracking stopped")).assertIsDisplayed()
+        reach("Group message")
+        rule.onNode(hasText("Group message") and !hasText("Copy for", substring = true)).assertIsDisplayed()
+    }
+
     @Test fun unconfirmedStopSaysSoAndIsRepeatedWithoutAskingAgain() {
         tracking.connect("work"); tracking.images["work"] = listOf(tracking.image("a", "Proofs"))
         tracking.service = { throw MailError("offline") }

@@ -215,6 +215,7 @@ internal sealed partial class Workspace
                 foreach (var (item, index) in history.Items.Select((e, i) => (e, i)))
                     rows.Items.Add(ToolRow(Named(item.Subject), string.Join(" · ", new[]
                     {
+                        string.IsNullOrWhiteSpace(item.Recipient) ? null : $"To: {item.Recipient}",
                         When(item.CreatedAt), item.Result(When), item.Live(Now) ? "expires " + When(item.ExpiresAt) : null,
                         history.Old(item) ? "last request failed, so this result is old" : null
                     }.OfType<string>()), index));
@@ -297,7 +298,8 @@ internal sealed partial class Workspace
         var form = new ContentDialog
         {
             Title = "Revoke this tracked image?", PrimaryButtonText = "Revoke", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
-            Content = Column(10, Theme.Text(Named(item.Subject), Theme.Strong),
+            Content = Column(10, Theme.Text(Named(item.Subject) +
+                (string.IsNullOrWhiteSpace(item.Recipient) ? "" : $"\nTo: {item.Recipient}"), Theme.Strong),
                 Theme.Text($"Spoke asks {item.Origin} to delete its record of this image, including the time of the first load. Later loads aren’t recorded. " +
                     (item.State is "reserved" or "unavailable" ? "If the message is sent again, it goes out without an image. " : "") +
                     (item.Origin == TrackingSettings.SpokeService ? "Cloudflare recovery copies can last up to 7 more days. " : "") +

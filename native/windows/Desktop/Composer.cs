@@ -170,7 +170,7 @@ internal sealed partial class Workspace
                 ShowDetail(true);
                 Enter(open.Body);
             }
-            else await Edit(draft, origin, here: Here, stored: stored, sender: sender);
+            else await Edit(draft, origin, here: Here, stored: stored, sender: sender, isNew: mode == ComposeMode.New);
         }
         catch (MailException error) when (error.Code == "replyTargetChanged" && request != null)
         {
@@ -215,10 +215,10 @@ internal sealed partial class Workspace
     // Opened by a row (source), the editor leaves the focus to it. Otherwise writing starts at once.
     // Only a draft that was just composed is not stored yet. A chosen address (sender) has to be the one the draft sends from.
     private async Task Edit(Draft draft, Entry? origin = null, CancellationTokenSource? source = null, Func<bool>? here = null, bool stored = true,
-        string? sender = null, Editing? copying = null, Func<Task<bool>>? confirm = null)
+        string? sender = null, Editing? copying = null, Func<Task<bool>>? confirm = null, bool isNew = false)
     {
         var store = mail;
-        var session = await DraftSession.Open(mail, draft, stored, sender);
+        var session = await DraftSession.Open(mail, draft, stored, sender, isNew);
         if (confirm != null && !await confirm()) return;
         // The store can also change while the open draft is being saved. A draft must not open over a store that is gone.
         bool Current() => !closing && store == mail && (source == null || threads.Active(source)) && here?.Invoke() != false;
@@ -582,7 +582,8 @@ internal sealed partial class Workspace
         var sendIcon = Theme.Icon("\uE724");
         foreach (var part in new FrameworkElement[] { sendIcon, sendText, sendKeys }) face.Children.Add(part);
         send.Content = face;
-        // Only a reply has a conversation to file. The arrow joins Send, so both ways to send are in one place.
+        // Only a reply has a conversation to file, and only a new message to several people can go out as separate ones.
+        // The arrow joins Send, so every way to send is in one place.
         var sendDone = Choice(session.SendLabel(true), () =>
         {
             // The flyout is outside the editor. Return focus before checking for a direct reply.
@@ -592,6 +593,13 @@ internal sealed partial class Workspace
         }, "Ctrl+Shift+Enter");
         var sendMenu = new MenuFlyout { Placement = FlyoutPlacementMode.TopEdgeAlignedRight };
         sendMenu.Items.Add(sendDone);
+        var sendSeparately = Choice(session.SendSeparatelyLabel + "…", () =>
+        {
+            if (composer?.Session != session) return Task.CompletedTask;
+            body.Focus(FocusState.Programmatic);
+            return SendSeparately();
+        });
+        sendMenu.Items.Add(sendSeparately);
         var arrow = Theme.Icon("\uE70D");
         arrow.FontSize = 10;
         var sendMore = new Button
@@ -611,14 +619,20 @@ internal sealed partial class Workspace
         void NameSendOptions()
         {
             sendDone.Text = session.SendLabel(true);
+            sendSeparately.Text = session.SendSeparatelyLabel + "…";
             var help = sendDone.Text + " moves the conversation to Done after the reply is sent.";
+            var separateHelp = session.SendSeparatelyLabel + " gives each person their own message, with only their address in To.";
+            var menuHelp = session.OffersSeparateSend ? separateHelp : help;
             Name(sendMore, "More send options", "");
-            ToolTipService.SetToolTip(sendMore, help);
-            foreach (var item in new Control[] { sendMore, sendDone }) AutomationProperties.SetHelpText(item, help);
+            ToolTipService.SetToolTip(sendMore, menuHelp);
+            AutomationProperties.SetHelpText(sendMore, menuHelp);
+            AutomationProperties.SetHelpText(sendDone, help);
+            AutomationProperties.SetHelpText(sendSeparately, separateHelp);
         }
         NameSendOptions();
         // An untouched reply has nothing to send. Keep the reason on the message box too, because a disabled button takes no focus.
-        bool? wasEmpty = null, wasJoined = null;
+        bool? wasEmpty = null;
+        (bool Joined, bool Separate)? offered = null;
         void AllowSend()
         {
             RefreshClose();
@@ -628,14 +642,19 @@ internal sealed partial class Workspace
                 Name(send, sendText.Text, "Ctrl+Enter");
                 NameSendOptions();
             }
-            bool empty = session.Current.IsEmptyReply(account.Signature), joined = session.CanSendAndDone;
-            sendMore.IsEnabled = sendDone.IsEnabled = !empty && joined;
-            if (wasJoined != joined)
+            bool empty = session.Current.IsEmptyReply(account.Signature), joined = session.CanSendAndDone, separate = session.OffersSeparateSend;
+            sendDone.IsEnabled = !empty && joined;
+            sendMore.IsEnabled = !empty && (joined || separate);
+            if (offered != (joined, separate))
             {
-                wasJoined = joined;
-                sendMoreSlot.Visibility = Shown(joined);
-                send.CornerRadius = joined ? new(4, 0, 0, 4) : new(4);
-                sendSlot.Margin = new(4, 0, joined ? 0 : 4, 0);
+                offered = (joined, separate);
+                bool more = joined || separate;
+                sendDone.Visibility = Shown(joined);
+                sendSeparately.Visibility = Shown(separate);
+                sendMoreSlot.Visibility = Shown(more);
+                send.CornerRadius = more ? new(4, 0, 0, 4) : new(4);
+                sendSlot.Margin = new(4, 0, more ? 0 : 4, 0);
+                NameSendOptions();
             }
             if (!empty && state.Text == NothingToSend) state.Text = session.Dirty ? "Saving…" : SavedState(session);
             // During recovery the parent disables all controls, including Send.
@@ -1040,11 +1059,31 @@ internal sealed partial class Workspace
 
     private async Task KeepBoth(Editing open)
     {
-        if (RefuseAttaching(open)) return;
-        await open.Session.Flush();
-        var kept = await mail.KeepLocal(open.Account.Id, open.Session.Current.Id);
-        if (composer == open) await Edit(kept, open.Origin);
-        Notify("Both versions are kept as separate drafts.");
+        if (finishing || composer != open || RefuseAttaching(open)) return;
+        finishing = true;
+        // The kept draft has the same ID, so text typed from here on would be replaced by what was saved.
+        open.Pane.IsEnabled = false;
+        var store = mail;
+        try
+        {
+            var kept = await open.Session.KeepBoth();
+            var saved = open.Session.Current;
+            bool Here() => !closing && store == mail && composer == open && open.Session.Current == saved;
+            if (kept != null && Here()) await Edit(kept, open.Origin, here: Here, copying: open);
+            if (closing || store != mail) return;
+            // An editor with newer text stays, and only its warning goes.
+            if (composer == open) _ = Run(() => ShowTrouble(open));
+            Notify("Both versions are kept as separate drafts.");
+        }
+        finally
+        {
+            finishing = false;
+            if (composer == open)
+            {
+                open.Pane.IsEnabled = true;
+                if (!closing) open.Body.Focus(FocusState.Programmatic);
+            }
+        }
     }
 
     private void ArrangeComposer()
@@ -1202,23 +1241,32 @@ internal sealed partial class Workspace
 
     private Task Send() => Send(false);
     private Task SendAndDone() => Send(true);
+    private Task SendSeparately() => Send(false, separately: true);
 
-    private async Task Send(bool sendAndDone)
+    private async Task Send(bool sendAndDone, bool separately = false)
     {
         if (closing || finishing || composingText || composer is not Editing open || open.Submitting) return;
         // Claim this attempt before any provider or tracking checks can yield.
         open.Submitting = true;
-        try { await SubmitReplyOrMessage(open, sendAndDone); }
+        try { await SubmitReplyOrMessage(open, sendAndDone, separately); }
         finally { open.Submitting = false; }
     }
 
-    private async Task SubmitReplyOrMessage(Editing open, bool sendAndDone)
+    private async Task SubmitReplyOrMessage(Editing open, bool sendAndDone, bool separately)
     {
         if (sendAndDone && !open.Session.CanSendAndDone) return;
         if (open.Session.DiscardPending) { RetryDiscard(open); return; }
         if (open.Session.RecoveryChanged) { OfferSeparateCopy(open.Session); return; }
         // Ctrl+Enter and the command list get here without the button.
         if (RefuseAttaching(open) || RefuseEmpty(open)) return;
+        // To can change while the menu is open or the checks run. That never turns into one message to everybody.
+        bool RefuseSeparate()
+        {
+            if (!separately || open.Session.SeparateSendIssue is not string issue) return false;
+            Notify("Not sent. " + issue, InfoBarSeverity.Warning);
+            return true;
+        }
+        if (RefuseSeparate()) return;
         var requested = open.Session.Current;
         int undoSeconds = look.UndoSeconds;
         bool fromEditor = HasFocus(open.Pane);
@@ -1233,8 +1281,14 @@ internal sealed partial class Workspace
         }
         if (closing || finishing || composingText || composer != open) return;
         // The text or the last file may have been removed meanwhile, or more files chosen.
-        if (RefuseAttaching(open) || RefuseEmpty(open)) return;
+        if (RefuseAttaching(open) || RefuseEmpty(open) || RefuseSeparate()) return;
+        if (separately && asks == null)
+        {
+            Notify("Not sent. " + new MailException("trackingUnknown").Message, InfoBarSeverity.Error);
+            return;
+        }
         var draft = open.Session.Current;
+        var people = separately ? SeparateSend.Recipients(draft) : null;
         Attachments.Check(draft);
         bool RefuseTimes()
         {
@@ -1243,37 +1297,54 @@ internal sealed partial class Workspace
             return true;
         }
         if (RefuseTimes()) return;
-        var sendLabel = open.Session.SendLabel(sendAndDone);
+        var sendLabel = separately ? open.Session.SendSeparatelyLabel : open.Session.SendLabel(sendAndDone);
         var verb = open.Session.SendLabel();
         bool missing = issues.Draft(draft.Id) == "missing";
         bool checkSent = false;
         async Task<bool> ConfirmMissing(Draft refused)
         {
             if (closing || composer != open) return false;
-            var summary = SendSummary(open, refused, asks, issues, sendAndDone);
+            var summary = SendSummary(open, refused, asks, issues, sendAndDone, people);
             summary.Children.Insert(0, Theme.Text(MissingDraft));
             var result = await Show(new()
             {
                 Title = $"{sendLabel} anyway?", Content = summary,
-                PrimaryButtonText = sendAndDone ? sendLabel : $"{verb} anyway",
+                PrimaryButtonText = sendAndDone || separately ? sendLabel : $"{verb} anyway",
                 SecondaryButtonText = "Check Sent", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close
             });
             checkSent = result == ContentDialogResult.Secondary;
             return result == ContentDialogResult.Primary && !closing && composer == open && !open.Session.DiscardPending;
         }
-        bool direct = fromEditor && HasFocus(open.Pane) && (chosen == null || chosen == draft.AccountId)
-            && open.Session.CanSendReplyDirectly(requested, asks, issues);
-        if (!missing && !direct)
+        // Enter cancels here, so that a habit never shows the addresses to everyone.
+        async Task<bool> ConfirmGroup(Draft reviewed)
         {
-            var title = string.IsNullOrWhiteSpace(draft.Subject) ? $"{verb} without a subject?" : $"{verb} this message?";
-            if (!await Ask(title, SendSummary(open, draft, asks, issues, sendAndDone), sendLabel)) return;
+            if (closing || composer != open) return false;
+            var summary = SendSummary(open, reviewed, asks, issues, sendAndDone);
+            summary.Children.Insert(0, Theme.Text(SeparateSend.GroupNote(open.Session)));
+            return await Ask($"{verb} one message to everyone?", summary, SeparateSend.GroupLabel(open.Session, sendAndDone), safe: false)
+                && !closing && composer == open && !open.Session.DiscardPending;
+        }
+        bool group = !separately && !missing && open.Session.NeedsGroupReview;
+        bool direct = !separately && fromEditor && HasFocus(open.Pane) && (chosen == null || chosen == draft.AccountId)
+            && open.Session.CanSendReplyDirectly(requested, asks, issues);
+        if (group)
+        {
+            if (!await ConfirmGroup(draft)) return;
+        }
+        else if (!missing && !direct)
+        {
+            bool untitled = string.IsNullOrWhiteSpace(draft.Subject);
+            var title = people != null ? $"{verb} {people.Length} separate messages{(untitled ? " without a subject" : "")}?"
+                : untitled ? $"{verb} without a subject?" : $"{verb} this message?";
+            if (!await Ask(title, SendSummary(open, draft, asks, issues, sendAndDone, people), sendLabel)) return;
         }
         if (closing || finishing || composer != open || open.Session.DiscardPending) return;
         finishing = true;
         open.Pane.IsEnabled = false;
         var store = mail;
         Outgoing? item = null;
-        try { item = await open.Session.QueueWithMissingReview(draft, asks, missing, ConfirmMissing, sendAndDone, undoSeconds); }
+        try { item = await open.Session.QueueWithMissingReview(draft, asks, missing, ConfirmMissing, sendAndDone, undoSeconds, separately,
+            groupConfirmed: group, confirmGroup: ConfirmGroup); }
         catch (MailException) when (open.Session.SendUncertain) { }
         catch (Exception e)
         {
@@ -1282,6 +1353,19 @@ internal sealed partial class Workspace
             if (e is MailException { Code: "draftMissing" })
             {
                 Notify("Not queued. " + MissingDraft, InfoBarSeverity.Warning, "Check Sent", () => CheckSent(open, draft.Id));
+                return;
+            }
+            if (e is MailException { Code: "deliveryChanged" })
+            {
+                // The next confirmation has to name what is stored now.
+                try { await open.Session.Tracking.Reload(); }
+                catch (MailException) { }
+                if (composer == open) Notify("Not sent. " + e.Message, InfoBarSeverity.Warning);
+                return;
+            }
+            if (separately && e is MailException { Code: "tooLarge" })
+            {
+                Notify("Not sent. Together, these separate messages are too large. Remove a file or some recipients.", InfoBarSeverity.Warning);
                 return;
             }
             if (e is MailException { Code: "senderUnavailable" }) _ = Run(() => ShowSender(open));
@@ -1391,15 +1475,22 @@ internal sealed partial class Workspace
         await Load(reset: true, focus: true);
     }
 
-    private static StackPanel SendSummary(Editing open, Draft draft, TrackingSettings? asks, DeliveryIssues issues, bool sendAndDone = false)
+    private static StackPanel SendSummary(Editing open, Draft draft, TrackingSettings? asks, DeliveryIssues issues, bool sendAndDone = false,
+        string[]? people = null)
     {
-        var summary = Column(4, Theme.Text("From " + open.Session.FromLine(open.Account)), Theme.Text("To " + draft.To));
+        var summary = Column(4, Theme.Text("From " + open.Session.FromLine(open.Account)),
+            Theme.Text(people == null ? "To " + draft.To : $"To {people.Length} people:\n" + string.Join("\n", people)));
+        if (people != null) summary.Children.Add(Theme.Text("Each person gets their own message, with only their address in To."));
         if (draft.Cc.Length > 0) summary.Children.Add(Theme.Text("Cc " + draft.Cc));
         if (draft.Bcc.Length > 0) summary.Children.Add(Theme.Text("Bcc " + draft.Bcc));
         summary.Children.Add(Theme.Text("Subject " + Named(draft.Subject)));
         foreach (var file in draft.Attachments) summary.Children.Add(Theme.Text("Attached " + file.Name));
-        foreach (var request in Requests(asks)) summary.Children.Add(Theme.Text(request));
-        summary.Children.Add(Theme.Text(draft.SendAt is long at ? $"Sends {When(at)}." : "You can undo this for a few seconds.", Theme.Secondary));
+        foreach (var request in people != null && asks != null ? new[] { SeparateSend.Delivery(asks) } : Requests(asks))
+            summary.Children.Add(Theme.Text(request));
+        summary.Children.Add(Theme.Text(draft.SendAt is long at ? $"Sends {When(at)}."
+            : people != null ? "You can undo all of them for a few seconds." : "You can undo this for a few seconds.", Theme.Secondary));
+        if (people != null && draft.RemindAt is long due)
+            summary.Children.Add(Theme.Text($"Reminds you {When(due)} about each message that has no reply.", Theme.Secondary));
         if (sendAndDone) summary.Children.Add(Theme.Text("Original inbox messages will be archived after sending.", Theme.Secondary));
         if (AlreadySent(issues, draft.Id) is { Length: > 0 } earlier) summary.Children.Insert(0, Theme.Text(earlier));
         return summary;

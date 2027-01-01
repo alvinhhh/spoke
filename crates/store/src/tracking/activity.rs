@@ -21,7 +21,7 @@ pub struct OpenActivityRow {
 
 pub(super) fn remember(db: &Connection, id: &str, d: &spoke_model::Draft) -> Result<()> {
     // The outbox drops its payload when delivery is confirmed. Keep only
-    // what the sender needs to recognise this message for the next 14 days.
+    // what the sender needs to recognise this message until the link expires.
     let mut addresses = BTreeSet::new();
     let mut recipient = None;
     for (position, field) in [&d.to, &d.cc, &d.bcc].into_iter().enumerate() {

@@ -46,7 +46,7 @@ internal enum class ImageState {
 /** The image of one message. A load does not say that someone read the message, or who loaded it. */
 @Serializable internal data class TrackedImage(
     val eventId: String, val subject: String, val origin: String, val createdAt: Long, val expiresAt: Long,
-    val firstLoadAt: Long? = null, val state: ImageState,
+    val firstLoadAt: Long? = null, val state: ImageState, val recipient: String? = null,
 )
 
 /** One class per action, with exactly the fields that the engine accepts for it. */
@@ -185,6 +185,14 @@ internal class DraftTracking(
     fun adopt(original: DraftTracking) { shown = original.shown ?: return; save() }
     fun retry() { if (shown == null) load() else save() }
 
+    /** The engine rejected a reviewed send. Read its current choices before offering another review. */
+    fun reloadAfterChange() {
+        shown = null
+        stored = null
+        problem = null
+        load()
+    }
+
     /** The write finishes even if the window closes. */
     private fun save() { host.scope.launch { store() } }
     private fun load() {
@@ -203,7 +211,9 @@ internal class DraftTracking(
     }
 
     /** Stores what is on screen, because queueing a message captures what is stored. Returns whether the two are the same now. */
-    suspend fun store(): Boolean = writing.withLock {
+    suspend fun store(onlyIfChanged: Boolean = false): Boolean = writing.withLock {
+        // A pending write may have finished while we waited. Do not overwrite another window's newer choices.
+        if (onlyIfChanged && saved) return true
         val wanted = shown ?: return false
         try {
             val saved = try { client.choose(account, draftId, wanted) } catch (e: MailError) {

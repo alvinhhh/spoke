@@ -530,6 +530,56 @@ private struct SnippetRowStyle: ButtonStyle {
     }
 }
 #else
+/// Scrolls through every address at any text size, with the button always in reach.
+struct AudienceSheet: View {
+    let confirmation: ComposerSendConfirmation
+    let sender: String
+    let canSeparate: Bool
+    let onConfirm: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ComposerSheetFrame(title: confirmation.action, header: { EmptyView() }) {
+            if let separate = confirmation.separate {
+                Text(verbatim: separate.title(for: confirmation.draft))
+                    .font(.headline).fixedSize(horizontal: false, vertical: true)
+                line("From: \(sender)")
+                Text("To").foregroundStyle(MailColor.secondary)
+                ForEach(separate.recipients, id: \.self) { line($0) }
+                Divider()
+                ForEach(separate.notes(for: confirmation.draft), id: \.self) { line($0) }
+            } else {
+                Text(verbatim: GroupSend.title(for: confirmation.draft))
+                    .font(.headline).fixedSize(horizontal: false, vertical: true)
+                line("From: \(sender)")
+                ForEach(GroupSend.audience(of: confirmation.draft), id: \.title) { group in
+                    Text(verbatim: group.title).foregroundStyle(MailColor.secondary)
+                    ForEach(group.addresses, id: \.self) { line($0) }
+                }
+                Divider()
+                ForEach(GroupSend.notes(for: confirmation.draft, canSeparate: canSeparate), id: \.self) { line($0) }
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            Button {
+                onConfirm()
+                dismiss()
+            } label: {
+                Text(confirmation.action).multilineTextAlignment(.center).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(ComposerStyle.accentFill)
+            .accessibilityIdentifier(confirmation.isGroup ? "compose.confirmGroup" : "compose.confirmSeparately")
+            .padding(.horizontal).padding(.vertical, 10)
+            .background(.bar)
+        }
+    }
+
+    private func line(_ text: String) -> some View {
+        Text(verbatim: text).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+    }
+}
+
 private struct ComposerSheetFrame<Header: View, Content: View>: View {
     let title: String
     @ViewBuilder let header: Header

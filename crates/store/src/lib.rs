@@ -46,12 +46,18 @@ pub enum Error {
     Storage,
     #[error("invalid")]
     Invalid,
+    #[error("deliveryChanged")]
+    DeliveryChanged,
+    #[error("tooLarge")]
+    TooLarge,
     #[error("unavailable")]
     Unavailable,
     #[error("conflict")]
     Conflict,
     #[error("wrongAccount")]
     WrongAccount,
+    #[error("groupConfirmationRequired")]
+    GroupConfirmationRequired,
     #[error("draftMissing")]
     DraftMissing,
     #[error("unsent")]

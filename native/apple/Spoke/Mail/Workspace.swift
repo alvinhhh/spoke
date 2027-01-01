@@ -4461,7 +4461,8 @@ extension Workspace {
                 }
                 let prepared = mode == .reply && !start.resumed ? key.flatMap { preparedReplies[$0] } : nil
                 try await present(start.draft, existing: start.resumed, prepared: prepared,
-                                  selectionAtStart: key == nil ? nil : version, source: source, expectedSender: address, isForward: mode == .forward)
+                                  selectionAtStart: key == nil ? nil : version, source: source, expectedSender: address,
+                                  isForward: mode == .forward, isNew: mode == .new)
             } catch let failure as MailFailure where failure.code == "replyTargetChanged" {
                 guard self.engine === engine, visit == sheetGeneration, scope == scopeGeneration,
                       let key, selection == key, version == selectionVersion else { return }
@@ -4484,7 +4485,7 @@ extension Workspace {
 
     func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil,
                  selectionAtStart: UInt64? = nil, source: ComposeSource? = nil, expectedSender: String? = nil, isForward: Bool = false,
-                 trackDraftVisit: Bool = false, origin: DraftLocation? = nil,
+                 isNew: Bool = false, trackDraftVisit: Bool = false, origin: DraftLocation? = nil,
                  validate: @MainActor () async throws -> Void = {}) async throws {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
             throw MailFailure(code: "wrongAccount")
@@ -4500,7 +4501,7 @@ extension Workspace {
             throw MailFailure(code: "wrongAccount")
         }
         let session = EditorSession(engine: engine, draft: d, account: account, sender: sender, existing: existing,
-                                    isForward: isForward, endpointKeys: isDemo ? nil : access.endpointKeys, pairing: pairing)
+                                    isForward: isForward, isNew: isNew, endpointKeys: isDemo ? nil : access.endpointKeys, pairing: pairing)
         session.senderUnavailable = revoked
         if let prepared, let id = prepared.proposalId, preparingMailboxes.contains(d.accountId) {
             let check = MailRequest(op: "checkSuggestion", accountId: d.accountId, draft: d, proposalId: id)
@@ -4535,7 +4536,7 @@ extension Workspace {
             throw MailFailure(code: "wrongAccount")
         }
         let replacement = EditorSession(engine: engine, draft: copy, account: account, sender: account.email,
-                                        existing: true, isForward: source.isForward,
+                                        existing: true, isForward: source.isForward, wasSeparate: source.wasSeparate,
                                         endpointKeys: isDemo ? nil : access.endpointKeys, pairing: pairing)
         if let origin = source.draftOrigin {
             replacement.draftOrigin = DraftLocation(key: .init(accountId: account.id, draftId: copy.id),
@@ -4646,6 +4647,7 @@ extension Workspace {
         guard updated.accountId == item.accountId, updated.draftId == item.draftId,
               updated.due == date.unixSeconds, updated.state == "queued",
               updated.threadId == item.threadId, updated.doneAfterSend == item.doneAfterSend,
+              updated.separateCount == item.separateCount,
               !updated.ticket.isEmpty, updated.ticket != item.ticket else { throw MailFailure(code: "conflict") }
         planDelivery(updated)
         forgetSends { $0.account.id == item.accountId && $0.ticket == item.ticket }
@@ -4687,7 +4689,8 @@ extension Workspace {
             // Always refresh Drafts. Only the original conversation or Outbox visit can reopen the editor.
             try await loadSideLists()
             guard current() else { return }
-            try await present(d, trackDraftVisit: true) {
+            // Only a new message can be waiting as a group.
+            try await present(d, isNew: item.separateCount != nil, trackDraftVisit: true) {
                 guard current() else { throw CancellationError() }
             }
         } catch {
@@ -4720,6 +4723,7 @@ extension Workspace {
         let thread: String?
         let revision: Int64
         let isForward: Bool
+        let isNew: Bool
         let title: String
         let suffix: String
         var held: Bool
@@ -4878,11 +4882,12 @@ extension Workspace {
         let overlap = undoEntries.contains { $0.send != nil }
         sendNumber = overlap ? sendNumber + 1 : 1
         let status = scheduled ? "Scheduled · \(item.date.deliveryTime(relativeTo: .now))" : "Queued"
-        let title = intent == .sendAndDone ? "\(status) · Done after sending" : status
+        let note = intent == .sendAndDone ? "Done after sending" : item.separateLabel
+        let title = note.map { "\(status) · \($0)" } ?? status
         let suffix = overlap ? " #\(sendNumber)" : ""
         let send = QueuedSend(account: session.account, ticket: item.ticket, draftId: item.draftId,
                               sender: session.sender, thread: session.replyThread, revision: session.draft.revision,
-                              isForward: session.isForward, title: title, suffix: suffix,
+                              isForward: session.isForward, isNew: session.isNew, title: title, suffix: suffix,
                               held: item.waitingForSignIn, deadline: .now.advanced(by: time),
                               duration: .seconds(window), scheduled: scheduled)
         let receipt = "send-" + UUID().uuidString
@@ -4931,7 +4936,8 @@ extension Workspace {
                 }
                 canceled = true
                 if current() {
-                    try await present(draft, expectedSender: send.sender, isForward: send.isForward, trackDraftVisit: true) {
+                    try await present(draft, expectedSender: send.sender, isForward: send.isForward,
+                                      isNew: send.isNew, trackDraftVisit: true) {
                         guard current() else { throw CancellationError() }
                     }
                     // Presenting can also stop without an error after a navigation.

@@ -197,7 +197,7 @@ extension Workspace {
                 }
                 draft.to = recipient.address
                 try await present(draft, existing: false, selectionAtStart: visit.selection,
-                                  expectedSender: account.email) {
+                                  expectedSender: account.email, isNew: true) {
                     try await self.validateContactCompose(visit)
                 }
             } catch is CancellationError {

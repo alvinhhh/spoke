@@ -1161,7 +1161,9 @@ fn an_edit_made_elsewhere_stops_the_upload_and_both_texts_survive() {
 
     // The user keeps the local text. It becomes another draft next to theirs.
     let kept = f.ask(json!({"op":"keepLocal","draftId":draft.id}));
-    assert_eq!(kept, Ok(json!(draft)));
+    let mut expected = json!(draft);
+    expected["newComposition"] = json!(true);
+    assert_eq!(kept, Ok(expected));
     f.expect([creation("second")]);
     f.sync().unwrap();
     f.done();

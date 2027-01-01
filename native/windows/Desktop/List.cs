@@ -841,7 +841,7 @@ internal sealed partial class Workspace
             }
             else if (!panes && detail && composer == null &&
                 (current.Kind == Kind.Reminders && shown?.Source is Row { FollowUp: not null } ||
-                 current.Kind == Kind.Outbox && shown?.Source is Outgoing { IsQueuedReply: true }))
+                 current.Kind == Kind.Outbox && shown?.Source is Outgoing { IsQueuedReply: true } or Outgoing { IsSeparate: true }))
                 Return();
             UpdateCommands();
             if (composer != null) return true;

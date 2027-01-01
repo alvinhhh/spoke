@@ -70,6 +70,19 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
 public sealed record Draft(string Id, string AccountId, string? ThreadId, string To, string Cc, string Bcc,
     string Subject, string Body, Attachment[] Attachments, long? SendAt, long? RemindAt, [property: JsonRequired] long Revision)
 {
+    // The engine's own record that this draft started as a new message, and not as a forward, a reply or a copy. Some answers leave it out,
+    // so it takes no part in comparing two versions. It is never sent back, and the engine checks its record again before queuing.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
+    public bool NewComposition { get => marks.New; init => marks = marks with { New = value }; }
+    // This draft was queued as separate messages before. Under the same rules, and the engine refuses an unconfirmed group by itself.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
+    public bool WasSeparate { get => marks.Separate; init => marks = marks with { Separate = value }; }
+    private readonly Marks marks;
+    private readonly record struct Marks(bool New, bool Separate)
+    {
+        public bool Equals(Marks other) => true;
+        public override int GetHashCode() => 0;
+    }
     public override string ToString() => "Draft(<redacted>)";
     // Nothing was written yet: no text and no file, or only the signature the mailbox puts into a reply. The engine refuses to queue it.
     // Runs for every edit, so text that starts with anything else is answered without a copy.
@@ -105,8 +118,11 @@ public sealed record Receipt([property: JsonPropertyName("receipt")] string Rece
 // ToPreview and FromPreview are for display in Outbox and the open conversation only.
 // Keep both out of notifications and identify a queued message by its account, draft and ticket.
 // FromPreview never picks a sender: Identity does.
+// SeparateCount is only there while one ticket stands for several copies. The engine makes the copies all at once, each an item of its own,
+// so none of them has been sent while there still is a count, whatever the state.
 public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State, string Ticket = "",
-    string? ThreadId = null, bool DoneAfterSend = false, string? ToPreview = null, string? FromPreview = null, bool NeedsSignIn = false)
+    string? ThreadId = null, bool DoneAfterSend = false, string? ToPreview = null, string? FromPreview = null, bool NeedsSignIn = false,
+    int? SeparateCount = null)
 {
     public const string SignInNote = "Sign in again to send";
     // Only a waiting message is held up by the sign-in. Any other delivery state matters more.
@@ -114,11 +130,19 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
     [JsonIgnore] public bool IsQueuedReply => State == "queued" && !string.IsNullOrWhiteSpace(AccountId) &&
         !string.IsNullOrWhiteSpace(ThreadId);
     [JsonIgnore] public string FilingNote => DoneAfterSend && IsQueuedReply ? "Done after sending" : "";
+    [JsonIgnore] public bool IsSeparate => SeparateCount > 1;
+    // How many messages leave when this item does.
+    [JsonIgnore] public int Messages => SeparateCount is > 1 and int count ? count : 1;
+    [JsonIgnore] public string SeparateNote => IsSeparate ? $"{Messages} separate messages" : "";
+    // The engine stopped before it made any copy, because the original draft was no longer as it was queued. Trying again is never offered.
+    [JsonIgnore] public string? HeldNote => IsSeparate && State is "failed" or "uncertain"
+        ? $"Spoke hasn’t sent any of these {Messages} messages. The original draft may have been changed or sent somewhere else. " +
+            "Check Drafts and Sent at your mail provider before you send it again." : null;
     // Empty when the engine leaves the address out.
     [JsonIgnore] public string ToLine => AddressLine("To ", ToPreview);
     [JsonIgnore] public string FromLine => AddressLine("From ", FromPreview);
     // The note goes first, so a long address can't push it out of a narrow row.
-    [JsonIgnore] public string RowDetail => Joined(FilingNote, ToLine, FromLine);
+    [JsonIgnore] public string RowDetail => Joined(SeparateNote, FilingNote, ToLine, FromLine);
 
     // Give the normal delivery attempt its first minute before showing a delay.
     public string? OverdueLabel(long now) => State == "queued" && !NeedsSignIn && Due <= now - 60
@@ -132,7 +156,9 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
         : IsQueuedReply ? $"Reply queued · {when(Due)}"
         : Due > now ? $"Scheduled for {when(Due)}" : "Waiting to send";
     public string QueuedNotice(bool scheduled, bool done, Func<long, string> when) =>
-        AwaitsSignIn ? (scheduled ? $"Queued for {when(Due)}. " : "Queued. ") + SignInNote + (done ? " · Done after sending." : ".")
+        IsSeparate ? (scheduled && !AwaitsSignIn ? $"Sends {when(Due)}" : scheduled ? $"Queued for {when(Due)}" : "Queued") +
+            $" as {SeparateNote}." + (AwaitsSignIn ? $" {SignInNote}." : "")
+        : AwaitsSignIn ? (scheduled ? $"Queued for {when(Due)}. " : "Queued. ") + SignInNote + (done ? " · Done after sending." : ".")
         : scheduled ? (done ? $"Sends {when(Due)} · Done after sending." : $"Sends {when(Due)}.")
         : done ? "Queued · Done after sending." : "Queued.";
     public string MovedNotice(Func<long, string> when) => QueuedNotice(true, FilingNote.Length > 0, when);
@@ -411,6 +437,8 @@ public sealed class MailException(string code) : Exception(code switch
     "trackingUnknown" => "Couldn’t check this draft’s receipt, image and “Sent with Spoke” choices.",
     "trackingUnsaved" => "The delivery options for this draft aren’t saved. Try again.",
     "trackingChanged" => "The image service for this mailbox changed, so this draft adds no tracked image. You can choose it again.",
+    "deliveryChanged" => "The delivery options changed. Check them and send again.",
+    "groupConfirmationRequired" => "This message was last set to go out separately. Confirm sending one message to everyone.",
     "trackingLost" => "The text is back, but a receipt or image choice couldn’t be restored. Check it before you send.",
     "imageService" => "The image service gave no usable answer. The result shown is from before.",
     "imageKept" => "The image service didn’t confirm the deletion. The image can stay active until you try again or it expires.",

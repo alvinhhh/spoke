@@ -14,7 +14,7 @@ public sealed record Proposal(Draft Original, Suggestion Result, Message[] Threa
 
 // One open composer. It alone decides what counts as an edit, so revisions follow the person typing and not control events.
 // Access from the window dispatcher only.
-public sealed class DraftSession(Mail mail, Draft draft, string sender, bool stored = false)
+public sealed class DraftSession(Mail mail, Draft draft, string sender, bool stored = false, bool isNew = false)
 {
     private sealed record Field(Func<string> Read, Action<string> Write, Func<Draft, string> Get, Func<Draft, string, Draft> Set, bool Lines)
     {
@@ -37,6 +37,19 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     public Draft Current { get; private set; } = draft;
     // New messages and forwards have no bound reply thread.
     public bool CanSendAndDone => Current.ThreadId != null;
+    // Only for a draft that is known to have started as a new message, because it was just composed or the engine says so. A forward and a
+    // reply that lost its thread look the same from here, so nothing is concluded from the text. A recovered copy is another draft.
+    private readonly bool startedNew = isNew || draft.NewComposition;
+    private bool IsNewMessage => startedNew && Current.Id == openedId && Current.AccountId == openedAccount && Current.ThreadId == null;
+    // Offered while the addresses still need a correction, so that the command doesn't vanish without a reason.
+    public bool OffersSeparateSend => IsNewMessage && SeparateSend.IsOffered(Current);
+    public string? SeparateSendIssue => IsNewMessage ? SeparateSend.Issue(Current) : "Only a new message can be sent separately.";
+    public bool CanSendSeparately => SeparateSendIssue == null;
+    public string SendSeparatelyLabel => SendLabel() + " separately";
+    // Another window can queue this draft separately and take it back, so any later answer may be the first to say so. It stays true for
+    // a recovered copy, which has the same people in it.
+    private bool wasSeparate = draft.WasSeparate;
+    public bool NeedsGroupReview => wasSeparate && SeparateSend.IsGroup(Current);
     private readonly string openedId = draft.Id, openedTo = draft.To, openedCc = draft.Cc;
     private readonly string openedAccount = draft.AccountId;
     private readonly string? openedThread = draft.ThreadId;
@@ -66,7 +79,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         Current == requested && Current.Id == openedId && Current.AccountId == openedAccount
         && !string.IsNullOrEmpty(openedThread) && Current.ThreadId == openedThread
         && Current.To == openedTo && Current.Cc == openedCc
-        && !RecoveryPending && !SendUncertain && !DiscardPending && !saveUnverified
+        && !RecoveryPending && !SendUncertain && !DiscardPending && !saveUnverified && !NeedsGroupReview
         && Current.SendAt == null && !string.IsNullOrWhiteSpace(Current.Subject)
         && !string.IsNullOrWhiteSpace(Current.To) && string.IsNullOrWhiteSpace(Current.Bcc)
         && settings is { Pixel: false, Receipt: false } && settings.AccountId == Current.AccountId
@@ -98,10 +111,11 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     public event Action? Copied;
 
     // With an address that was chosen for the draft (chosen), a draft that would send from another one doesn't open.
-    public static async Task<DraftSession> Open(Mail mail, Draft draft, bool stored = false, string? chosen = null)
+    public static async Task<DraftSession> Open(Mail mail, Draft draft, bool stored = false, string? chosen = null,
+        bool isNew = false)
     {
         var sender = await mail.Identity(draft);
-        var session = new DraftSession(mail, draft, sender, stored);
+        var session = new DraftSession(mail, draft, sender, stored, isNew);
         session.VerifyChosen(chosen);
         return session;
     }
@@ -138,6 +152,27 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
             copy = await mail.CopyFromPrimary(account, Current, sender, Saved);
         });
         return copy ?? throw new MailException("changed");
+    }
+
+    // Saves this draft, then keeps it beside the version from elsewhere. Saves wait until that is done. Null means that both are kept,
+    // but this editor has newer text by now, so the answer must not replace it.
+    public async Task<Draft?> KeepBoth()
+    {
+        Draft? kept = null;
+        bool done = false;
+        var id = Current.Id;
+        await Exclusive(async () =>
+        {
+            await Write();
+            if (!Stored || Current.Id != id) throw new MailException("changed");
+            var saved = Current;
+            var answer = await mail.KeepLocal(saved.AccountId, id);
+            if (answer.AccountId != saved.AccountId) throw new MailException("wrongAccount");
+            done = true;
+            Capture();
+            if (Current == saved) kept = answer;
+        });
+        return done ? kept : throw new MailException("changed");
     }
 
     public void Bind(Func<string> read, Action<string> write, Func<Draft, string> get, Func<Draft, string, Draft> set, bool lines = false)
@@ -303,6 +338,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         {
             var found = await mail.OpenDraft(sent.AccountId, sent.Id);
             if (found.AccountId != sent.AccountId || found.Id != sent.Id) throw new MailException("wrongAccount");
+            wasSeparate |= found.WasSeparate;
             if (found.Matches(sent))
             {
                 ConfirmSaved(sent.Revision);
@@ -350,6 +386,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
                 var answer = await mail.Save(sent, Expected);
                 if (!answer.Matches(sent))
                     throw new MailException("internal");
+                wasSeparate |= answer.WasSeparate;
                 ConfirmSaved(answer.Revision);
             }
             // Conflict means a newer version is stored. WrongAccount means the draft was removed elsewhere.
@@ -380,12 +417,14 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
             throw;
         }
         recovering = null;
+        wasSeparate |= fresh.WasSeparate;
         // The editor may still be taking input while the copy is being saved.
         // Retain every later edit and write it against the new first revision.
         Current = Current with
         {
             Id = fresh.Id,
             ThreadId = fresh.ThreadId,
+            NewComposition = fresh.NewComposition,
             Revision = Current.Revision == mine.Revision ? fresh.Revision : fresh.Revision + 1,
             SendAt = Current.SendAt == mine.SendAt ? null : Current.SendAt,
             RemindAt = Current.RemindAt == mine.RemindAt ? null : Current.RemindAt
@@ -409,21 +448,45 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
 
     // The provider can lose the draft after the delivery report was read. A normal send
     // confirmation never authorizes that case. Ask once about the exact version refused.
-    // Done belongs only to this attempt and its reviewed retry, never to the draft.
+    // Done and separate copies belong only to this attempt and its reviewed retry, never to the draft.
+    // One message to everyone, after the draft was queued separately, is another such question. groupConfirmed means that the send
+    // confirmation already asked it. Each is asked once, and an answer covers only the exact version it was asked about.
     public async Task<Outgoing?> QueueWithMissingReview(Draft confirmed, TrackingSettings? asks, bool missing,
-        Func<Draft, Task<bool>> confirmMissing, bool sendAndDone = false, int? undoSeconds = null)
+        Func<Draft, Task<bool>> confirmMissing, bool sendAndDone = false, int? undoSeconds = null,
+        bool separately = false, bool groupConfirmed = false, Func<Draft, Task<bool>>? confirmGroup = null)
     {
-        if (sendAndDone && !CanSendAndDone) throw new MailException("invalid");
-        if (!missing)
+        CheckOperation(asks, sendAndDone, separately);
+        bool missingConfirmed = false, askGroup = false;
+        while (true)
         {
+            if (missing || askGroup)
+            {
+                Capture();
+                if (Current != confirmed || Tracking.Current != asks) throw new MailException("changed");
+                if (!await (missing ? confirmMissing : confirmGroup!)(confirmed)) return null;
+                if (missing) missingConfirmed = true;
+                else groupConfirmed = true;
+            }
             Draft? refused = null;
-            try { return await QueueCore(confirmed, asks, false, d => refused = d, sendAndDone, undoSeconds); }
-            catch (MailException e) when (e.Code == "draftMissing" && refused is Draft submitted) { confirmed = submitted; }
+            try
+            {
+                return await QueueCore(confirmed, asks, missingConfirmed, d => refused = d, sendAndDone, undoSeconds, separately, groupConfirmed);
+            }
+            catch (MailException e) when (refused != null && (e.Code == "draftMissing" ? !missingConfirmed
+                : e.Code == "groupConfirmationRequired" && !separately && !groupConfirmed && confirmGroup != null))
+            {
+                confirmed = refused!;
+                missing = e.Code == "draftMissing";
+                askGroup = !missing;
+            }
         }
-        Capture();
-        if (Current != confirmed || Tracking.Current != asks) throw new MailException("changed");
-        if (!await confirmMissing(confirmed)) return null;
-        return await QueueCore(confirmed, asks, true, null, sendAndDone, undoSeconds);
+    }
+
+    // Separate copies are only made with the delivery choices that the confirmation named, so those have to be known.
+    private void CheckOperation(TrackingSettings? asks, bool sendAndDone, bool separately)
+    {
+        if (sendAndDone && !CanSendAndDone || separately && (sendAndDone || asks == null || !CanSendSeparately))
+            throw new MailException("invalid");
     }
 
     // The confirmation named this exact draft, and what it asks for if that was known. Send nothing else.
@@ -434,14 +497,15 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         QueueCore(confirmed, asks, acknowledgeMissing, null, true);
 
     private Task<Outgoing> QueueCore(Draft confirmed, TrackingSettings? asks, bool acknowledgeMissing,
-        Action<Draft>? onMissing, bool sendAndDone, int? undoSeconds = null) => Finish(async () =>
+        Action<Draft>? onRefused, bool sendAndDone, int? undoSeconds = null, bool separately = false,
+        bool acknowledgeGroup = false) => Finish(async () =>
     {
         if (Current != confirmed) throw new MailException("changed");
-        if (sendAndDone && !CanSendAndDone) throw new MailException("invalid");
+        CheckOperation(asks, sendAndDone, separately);
         Attachments.Check(Current);
         if (!Stored && Current.Revision == 0) Current = Current with { Revision = 1 };
-        // A missing-draft approval cannot follow even a first-save revision change.
-        var reviewed = acknowledgeMissing ? confirmed : Current;
+        // Neither approval can follow even a first-save revision change.
+        var reviewed = acknowledgeMissing || acknowledgeGroup ? confirmed : Current;
         await Write();
         if (Current != reviewed) throw new MailException("changed");
         // The engine takes the choices it has stored, so an unsaved one stops here.
@@ -452,21 +516,26 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
             throw new MailException("invalid");
         try
         {
-            var outgoing = sendAndDone
-                ? await mail.QueueAndDone(Current, Sender, Expected, acknowledgeMissing, undoSeconds)
-                : await mail.Queue(Current, Sender, Expected, acknowledgeMissing, undoSeconds);
+            // The save may have been the first to say that the draft was queued separately.
+            if (!separately && !acknowledgeGroup && NeedsGroupReview) throw new MailException("groupConfirmationRequired");
+            var outgoing = separately
+                ? await mail.QueueSeparately(Current, Sender, SeparateSend.Recipients(Current)!.Length, asks!, Expected, acknowledgeMissing, undoSeconds)
+                : sendAndDone
+                ? await mail.QueueAndDone(Current, Sender, Expected, acknowledgeMissing, undoSeconds, acknowledgeGroup)
+                : await mail.Queue(Current, Sender, Expected, acknowledgeMissing, undoSeconds, acknowledgeGroup);
             if (outgoing.AccountId != Current.AccountId || outgoing.DraftId != Current.Id)
                 throw new MailException("internal");
             return outgoing;
         }
-        catch (MailException e) when (e.Code == "draftMissing")
+        catch (MailException e) when (e.Code is "draftMissing" or "groupConfirmationRequired")
         {
+            if (e.Code == "groupConfirmationRequired") wasSeparate = true;
             // Finish unlocks the editor and captures pending typing before the caller gets the error.
-            onMissing?.Invoke(reviewed);
+            onRefused?.Invoke(reviewed);
             throw;
         }
         catch (Exception e) when (e is not MailException { Code: "invalid" or "conflict" or "wrongAccount" or
-            "senderUnavailable" or "tooLarge" or "originalGone" or "originalChanged" or "emptyReply" })
+            "senderUnavailable" or "tooLarge" or "originalGone" or "originalChanged" or "emptyReply" or "deliveryChanged" })
         {
             // A lost answer may mean the message is already on its way. The outbox has no revision,
             // and a withdrawn and requeued draft can have another ticket. Never infer our send from its ID.

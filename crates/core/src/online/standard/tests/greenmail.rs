@@ -105,6 +105,15 @@ fn dispatch(app: &Engine, input: Value) -> Result<Value> {
     app.execute(serde_json::from_value(input).unwrap())
 }
 
+fn assert_body(mail: &Value, body: &str, footer: bool) {
+    let mut expected = body.to_owned();
+    if footer {
+        expected.push_str("\n\nSent with Spoke <https://spoke.alvinhua.ng/>");
+    }
+    let received = mail["body"].as_str().unwrap().replace("\r\n", "\n");
+    assert_eq!(received.trim_end(), expected);
+}
+
 fn only_message(app: &Engine, id: &str) -> Value {
     let page = dispatch(
         app,
@@ -283,6 +292,13 @@ fn send_and_done(login: &Login<'_>, cache: &std::path::Path, id: &str, message: 
         )
         .unwrap()
     };
+    // This one reply omits the default footer, even through Undo and a restart.
+    dispatch(
+        &app,
+        json!({"op":"tracking","action":"choose","accountId":id,
+        "draftId":reply["id"],"origin":null,"pixel":false,"receipt":false,"spokeFooter":false}),
+    )
+    .unwrap();
     let first = submit(&reply);
     let cancel = json!({
         "op":"cancelSend","accountId":id,"draftId":reply["id"],"ticket":first["ticket"]
@@ -568,14 +584,7 @@ fn reply_through_outbox_after_restart() {
         assert!(message["cc"] == json!([cc]));
         assert_eq!(message["bcc"], json!([]));
         assert_eq!(message["subject"], restored["subject"]);
-        assert_eq!(
-            message["body"]
-                .as_str()
-                .unwrap()
-                .replace("\r\n", "\n")
-                .trim_end(),
-            text
-        );
+        assert_body(&message, text, true);
         let received = message["internetId"].as_str().unwrap();
         assert!(!received.is_empty());
         assert_eq!(
@@ -627,7 +636,7 @@ fn reply_through_outbox_after_restart() {
     assert!(answer["to"] == json!([recipient]));
     assert_eq!(answer["cc"], json!([]));
     assert_eq!(answer["bcc"], json!([]));
-    assert_eq!(answer["body"].as_str().unwrap().trim_end(), ANSWER);
+    assert_body(answer, ANSWER, false);
     verify_attachment(&app, &id, answer);
     assert_eq!(answer["folder"], "inbox");
     assert_eq!(answer["unread"], true);
@@ -736,7 +745,7 @@ fn reply_through_outbox_after_restart() {
     assert_eq!(arrived["cc"], json!([]));
     assert_eq!(arrived["attachments"], json!([]));
     assert!(arrived.get("attachmentInfo").is_none());
-    assert_eq!(arrived["body"].as_str().unwrap().trim_end(), reply["body"]);
+    assert_body(arrived, reply["body"].as_str().unwrap(), true);
 }
 
 fn verify_attachment(app: &Engine, id: &str, answer: &Value) {

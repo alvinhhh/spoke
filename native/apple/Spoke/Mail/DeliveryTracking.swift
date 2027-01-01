@@ -151,6 +151,7 @@ enum DeliveryTracking {
     struct Event: Decodable, Identifiable, Sendable {
         enum State: String, Decodable, Sendable { case active, unavailable, revoked, reserved, missing, removing }
         let eventId, subject, origin: String
+        var recipient: String?
         let createdAt, expiresAt: Int64
         let firstLoadAt: Int64?
         let state: State

@@ -860,7 +860,7 @@ internal sealed partial class Workspace
         {
             var outgoing = await store.Outbox();
             if (store != mail || (closing && !completingEdit) || !outboxReads.Active(request)) return false;
-            pendingByAccount = outgoing.Where(o => o.State != "submitted").GroupBy(o => o.AccountId).ToDictionary(g => g.Key, g => g.Count());
+            pendingByAccount = outgoing.Where(o => o.State != "submitted").GroupBy(o => o.AccountId).ToDictionary(g => g.Key, g => g.Sum(o => o.Messages));
             // Leave the Undo button in place. A new notice would steal its focus and restart its timer.
             if (!closing && notice.IsOpen && notice.Severity == InfoBarSeverity.Informational &&
                 notice.ActionButton is Button { Tag: Reversal { Send: { } undo } receipt } &&

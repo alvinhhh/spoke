@@ -176,3 +176,101 @@ fn registration_outage_still_submits_the_receipt_request_once() {
     f.restart();
     assert_state(&f, &[], "unavailable");
 }
+
+#[test]
+fn separate_messages_register_independent_images_and_no_group_image() {
+    use std::collections::BTreeSet;
+    let mut f = Fixture::gmail();
+    let id = f.account.id.clone();
+    let cancel = Arc::default();
+    let mut d = f.draft();
+    d.to = "one@example.org, two@example.org".into();
+    d.revision += 1;
+    let settings = spoke_store::tracking::Settings {
+        origin: Some(ORIGIN.into()),
+        pixel: true,
+        receipt: false,
+        spoke_footer: false,
+    };
+    let group = {
+        let mut state = f.engine.lock().unwrap();
+        let m = state.store.mailbox_mut(&id).unwrap();
+        m.configure_tracking(&settings).unwrap();
+        m.queue_separately(
+            &d,
+            now() - 40,
+            spoke_store::QueueOptions::default(),
+            2,
+            &settings,
+        )
+        .unwrap()
+    };
+    f.engine
+        .send_next_with(&id, &f.client, &cancel, |_| {
+            panic!("registered an image for a group")
+        })
+        .unwrap();
+    f.wire.done();
+    f.restart();
+    let mut urls = BTreeSet::new();
+    let mut messages = BTreeSet::new();
+    let mut recipients = BTreeSet::new();
+    for i in 0..2 {
+        f.wire.expect([
+            get("profile", json!({"emailAddress":f.account.email})),
+            reply(
+                Method::POST,
+                "messages/send",
+                200,
+                json!({"id":format!("sent{i}")}),
+            ),
+        ]);
+        let mime = Arc::new(OnceLock::new());
+        let client = Client::with_transport_bound(
+            f.account.clone(),
+            Capture {
+                transport: TransportFixture(f.wire.clone()),
+                mime: mime.clone(),
+            },
+            "google-subject-1",
+        )
+        .unwrap();
+        let mut registered = None;
+        f.engine
+            .send_next_with(&id, &client, &cancel, |job| {
+                assert!(!job.is_separate());
+                f.engine.options_with(&id, job, &cancel, |service, token| {
+                    registered = Some(service.image_url(token));
+                    Ok(())
+                })
+            })
+            .unwrap();
+        f.wire.done();
+        let url = registered.unwrap();
+        let raw = mime.get().unwrap();
+        let mail = spoke_sync::parse_mime(raw).unwrap();
+        assert!(messages.insert(mail.internet_id));
+        assert_eq!(mail.to.len(), 1);
+        assert!(mail.cc.is_empty());
+        assert!(recipients.insert(mail.to[0].clone()));
+        assert_eq!(mail.body.trim(), d.body);
+        let rendered = std::str::from_utf8(raw).unwrap().replace("=\r\n", "");
+        assert!(rendered.contains(&url));
+        assert!(urls.insert(url));
+        assert!(!rendered.contains("Sent with Spoke"));
+        assert_eq!(rendered.matches("@example.org").count(), 2);
+    }
+    assert_eq!(recipients, d.to.split(", ").map(str::to_string).collect());
+    let state = f.engine.lock().unwrap();
+    let m = state.store.mailbox(&id).unwrap();
+    let events = m.image_events(now(), 0).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.recipient.clone().unwrap())
+            .collect::<BTreeSet<_>>(),
+        recipients
+    );
+    assert_eq!(m.send_state(&d.id, &group.ticket).unwrap(), "submitted");
+}

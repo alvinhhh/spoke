@@ -427,8 +427,10 @@ fn start(
     if !account.signature.trim().is_empty() {
         d.body = format!("\n\n-- \n{}{}", account.signature, d.body)
     }
-    if matches!(mode, Mode::New | Mode::Forward) {
-        m.origin(&d, &sender, None, now)?;
+    match mode {
+        Mode::New => m.new_composition(&d, &sender, now)?,
+        Mode::Forward => m.origin(&d, &sender, None, now)?,
+        _ => {}
     }
     Ok(ReplyStart {
         draft: d,

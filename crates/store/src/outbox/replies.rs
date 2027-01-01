@@ -145,7 +145,13 @@ fn for_review(mut message: Message) -> Message {
     message
 }
 
-fn copy_origin(tx: &Connection, previous: &str, id: &str, sender: &str, now: i64) -> Result<()> {
+pub(super) fn copy_origin(
+    tx: &Connection,
+    previous: &str,
+    id: &str,
+    sender: &str,
+    now: i64,
+) -> Result<()> {
     tx.execute(
         "INSERT INTO origins(id,tid,sender,parent,created)
                  SELECT ?1,tid,?4,parent,?3 FROM origins WHERE id=?2",
@@ -516,6 +522,12 @@ impl Mailbox {
         }
         if !self.account.sample {
             senders::link_copy(&tx, &previous, &draft.id, now)?;
+        } else if separate::was_separate(&tx, &previous)? {
+            // Samples skip provider copy relationships, but keep the same privacy choice.
+            tx.execute(
+                "INSERT OR IGNORE INTO separate_intent(draft) VALUES(?1)",
+                [&draft.id],
+            )?;
         }
         // Save these in the same transaction. A crash must not cause a
         // recovered draft to inherit a more permissive mailbox default.

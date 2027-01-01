@@ -22,6 +22,12 @@ struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
     /// Goes up by one with every edit in the composer. The host must not change it while the
     /// draft is open.
     var revision: Int64
+    /// True only from the engine, for a draft it knows was started as a new message. Copies,
+    /// replies and forwards leave it out. It describes the origin and is not part of the content,
+    /// so it is never compared or written back.
+    private(set) var newComposition: Bool?
+    /// Also only from the engine: this draft was queued with Send separately before.
+    private(set) var wasSeparate: Bool?
 
     init(
         id: String,
@@ -49,6 +55,33 @@ struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
         self.sendAt = sendAt
         self.remindAt = remindAt
         self.revision = revision
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, accountId, threadId, to, cc, bcc, subject, body, attachments, sendAt, remindAt, revision
+        case newComposition, wasSeparate
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(id, forKey: .id)
+        try fields.encode(accountId, forKey: .accountId)
+        try fields.encodeIfPresent(threadId, forKey: .threadId)
+        try fields.encode(to, forKey: .to)
+        try fields.encode(cc, forKey: .cc)
+        try fields.encode(bcc, forKey: .bcc)
+        try fields.encode(subject, forKey: .subject)
+        try fields.encode(body, forKey: .body)
+        try fields.encode(attachments, forKey: .attachments)
+        try fields.encodeIfPresent(sendAt, forKey: .sendAt)
+        try fields.encodeIfPresent(remindAt, forKey: .remindAt)
+        try fields.encode(revision, forKey: .revision)
+    }
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.id == b.id && a.accountId == b.accountId && a.threadId == b.threadId && a.revision == b.revision
+            && a.to == b.to && a.cc == b.cc && a.bcc == b.bcc && a.subject == b.subject && a.body == b.body
+            && a.sendAt == b.sendAt && a.remindAt == b.remindAt && a.attachments == b.attachments
     }
 
     /// Always true. A new message is as fixed to its account as a reply is.

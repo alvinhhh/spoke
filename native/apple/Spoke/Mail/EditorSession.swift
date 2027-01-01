@@ -144,6 +144,10 @@ final class EditorSession: Identifiable {
     let replyThread: String?
     /// Restored standalone drafts can contain arbitrary quoted mail. Only an explicit Forward opens this way.
     let isForward: Bool
+    /// Started as a new message, known from the action or from the engine. False for copies and when unknown.
+    let isNew: Bool
+    /// This draft was queued with Send separately before, here or in another window. Never cleared.
+    private(set) var wasSeparate: Bool
     var reading: ReplyReading?
     private(set) var replyVersion: UInt64 = 0
     /// From the last `original()`. Nil until one succeeds, and again after one fails.
@@ -312,7 +316,8 @@ final class EditorSession: Identifiable {
     @ObservationIgnored private var writer: Task<Void, Never>?
     @ObservationIgnored private var requestID: UUID?
 
-    init(engine: MailEngine, draft: ComposeDraft, account: MailAccount, sender: String, existing: Bool, isForward: Bool = false,
+    init(engine: MailEngine, draft: ComposeDraft, account: MailAccount, sender: String, existing: Bool,
+         isForward: Bool = false, isNew: Bool = false, wasSeparate: Bool = false,
          endpointKeys: EndpointKeys? = nil, pairing: PairingCenter? = nil,
          draftCall: (@MainActor (MailRequest) async throws -> ComposeDraft)? = nil) {
         id = draft.id
@@ -324,6 +329,8 @@ final class EditorSession: Identifiable {
         self.draftCall = draftCall ?? { try await engine.call($0, lane: .write) }
         replyThread = draft.threadId
         self.isForward = isForward && draft.threadId == nil
+        self.wasSeparate = wasSeparate || draft.wasSeparate == true
+        self.isNew = (isNew || draft.newComposition == true) && !isForward && draft.threadId == nil
         if existing { lastSaved = draft; status.save = .saved }
         if EndpointClient.isOffered(for: account), let endpointKeys {
             let client = EndpointClient(account: account, engine: engine, keys: endpointKeys)
@@ -369,7 +376,14 @@ final class EditorSession: Identifiable {
     }
 
     private func storedDraft() async throws -> ComposeDraft {
-        try await draftCall(.init(op: "openDraft", accountId: account.id, draftId: id))
+        let stored = try await draftCall(.init(op: "openDraft", accountId: account.id, draftId: id))
+        noteSeparate(stored)
+        return stored
+    }
+
+    /// The open draft keeps its own text, so what the engine says about its past is kept here.
+    private func noteSeparate(_ response: ComposeDraft) {
+        if response.id == id, response.accountId == account.id, response.wasSeparate == true, !wasSeparate { wasSeparate = true }
     }
 
     // A failed lookup leaves the write unresolved. Neither a later edit nor a
@@ -426,6 +440,7 @@ final class EditorSession: Identifiable {
                     let request = MailRequest(op: "save", draft: next, expectedRevision: lastSaved?.revision ?? -1)
                     do {
                         let saved = try await draftCall(request)
+                        noteSeparate(saved)
                         guard saved.matchesWrite(next) else { throw MailFailure(code: "uncertain") }
                         acknowledge(next)
                     } catch let error as MailFailure where error.code == "conflict" {
@@ -480,26 +495,38 @@ final class EditorSession: Identifiable {
         }
     }
 
-    func queue(_ snapshot: ComposeDraft, intent: ComposerSendIntent = .send,
-               acknowledgeMissing: Bool = false, undoDelay: UndoSendDelay = .ten) async throws {
-        try await queue(snapshot, intent: intent, acknowledgeMissing: acknowledgeMissing, undoDelay: undoDelay) {
+    func queue(_ snapshot: ComposeDraft, intent: ComposerSendIntent = .send, separate: SeparateSend? = nil,
+               acknowledgeGroup: Bool = false, acknowledgeMissing: Bool = false,
+               undoDelay: UndoSendDelay = .ten) async throws {
+        try await queue(snapshot, intent: intent, separate: separate, acknowledgeGroup: acknowledgeGroup,
+                        acknowledgeMissing: acknowledgeMissing, undoDelay: undoDelay) {
             try await self.engine.call($0, lane: .write)
         }
     }
 
-    func queue(_ snapshot: ComposeDraft, intent: ComposerSendIntent = .send,
-               acknowledgeMissing: Bool = false, undoDelay: UndoSendDelay = .ten,
+    /// `separate` is the user's confirmation, required for `sendSeparately` and nil for anything else.
+    /// `acknowledgeGroup` says that the user agreed to send `snapshot` to everyone as one message.
+    func queue(_ snapshot: ComposeDraft, intent: ComposerSendIntent = .send, separate: SeparateSend? = nil,
+               acknowledgeGroup: Bool = false, acknowledgeMissing: Bool = false, undoDelay: UndoSendDelay = .ten,
                using submit: @MainActor (MailRequest) async throws -> MailQueue) async throws {
         guard !senderUnavailable else { throw MailFailure(code: "senderUnavailable") }
         guard !busy, !inOutbox, snapshot.id == id, snapshot.accountId == account.id,
               snapshot.threadId == replyThread, snapshot.matchesWrite(draft) else { throw MailFailure(code: "conflict") }
-        guard intent.isAvailable(for: snapshot, isForward: isForward) else { throw MailFailure(code: "conflict") }
+        guard intent.isAvailable(for: snapshot, isForward: isForward, isNew: isNew),
+              (intent == .sendSeparately) == (separate != nil),
+              separate == nil || !acknowledgeGroup else { throw MailFailure(code: "conflict") }
+        if let separate {
+            // The confirmed people and options must still be the ones in this draft.
+            guard separate.delivery.sample == account.sample,
+                  separate == SeparateSend(snapshot, delivery: separate.delivery) else { throw MailFailure(code: "conflict") }
+        }
         if let hold = input.hold(for: draft.body) { throw hold }
         guard !snapshot.emptyReply(signature: account.signature) else { throw MailFailure(code: "emptyReply") }
         // An approval covers one attempt with the draft the engine refused, never a later edit.
         let refused = missingDraft
         missingDraft = nil
-        guard !acknowledgeMissing || refused?.approval.approves(snapshot, intent: intent) == true else { throw MailFailure(code: "conflict") }
+        guard !acknowledgeMissing || refused?.approval.approves(
+            snapshot, intent: intent, separate: separate, isGroup: acknowledgeGroup) == true else { throw MailFailure(code: "conflict") }
         let delay = acknowledgeMissing ? (refused?.delay ?? undoDelay) : undoDelay
         busy = true
         defer { busy = false }
@@ -508,23 +535,41 @@ final class EditorSession: Identifiable {
         guard draft.matchesWrite(snapshot), lastSaved?.matchesWrite(snapshot) == true else {
             throw MailFailure(code: "conflict")
         }
+        // Saving can be how this window learns about it. Nothing was queued yet.
+        guard separate != nil || acknowledgeGroup || !wasSeparate || !GroupSend.needsApproval(for: snapshot) else {
+            throw MailFailure(code: "groupConfirmationRequired")
+        }
         committing = true
         defer { committing = false }
         var request = MailRequest(op: intent.operation, draft: snapshot, sender: sender, expectedRevision: snapshot.revision)
         if snapshot.sendAt == nil && delay != .ten { request.undoSeconds = delay.rawValue }
         if acknowledgeMissing { request.acknowledgeMissing = true }
+        if acknowledgeGroup { request.acknowledgeGroup = true }
+        if let separate {
+            request.recipientCount = separate.recipients.count
+            request.delivery = SeparateSend.Delivery(separate.delivery)
+        }
         let result: MailQueue
         do {
             result = try await submit(request)
-            guard result.draftId == id, result.accountId == account.id, !result.ticket.isEmpty else {
+            guard result.draftId == id, result.accountId == account.id, !result.ticket.isEmpty,
+                  separate == nil || result.separateCount == separate?.recipients.count else {
                 throw MailFailure(code: "uncertain")
             }
         } catch let error as MailFailure where error.code == "emptyReply" {
             // Validation failed before the queue transaction began.
             throw error
+        } catch let error as MailFailure where error.code == "groupConfirmationRequired" {
+            // Refused before anything was queued. The next attempt asks first.
+            wasSeparate = true
+            throw error
+        } catch let error as MailFailure where separate != nil && ["deliveryChanged", "tooLarge"].contains(error.code) {
+            // Refused as a whole. A changed choice needs a new confirmation.
+            throw error
         } catch let error as MailFailure where error.code == "draftMissing" {
             // Refused inside the queue transaction, so nothing was queued.
-            missingDraft = (ComposerSendConfirmation(draft: snapshot, intent: intent), delay)
+            missingDraft = (ComposerSendConfirmation(draft: snapshot, intent: intent, separate: separate,
+                                                     isGroup: acknowledgeGroup), delay)
             throw error
         } catch let error as MailFailure where error.code == "senderUnavailable" {
             senderUnavailable = true
@@ -545,6 +590,7 @@ final class EditorSession: Identifiable {
         }
         queuedDelay = snapshot.sendAt == nil ? delay : .ten
         queuedItem = result
+        if separate != nil { wasSeparate = true }
         if result.state == "submitted" {
             status.outbox = .sending
             submitted = true
@@ -588,6 +634,7 @@ final class EditorSession: Identifiable {
         let request = MailRequest(op: "cancelSend", accountId: account.id, draftId: id,
                                   expectedRevision: draft.revision, ticket: ticket)
         let restored: ComposeDraft = try await engine.call(request, lane: .write)
+        noteSeparate(restored)
         guard restored.matchesWrite(draft) else { throw MailFailure(code: "conflict") }
         queuedItem = nil
         submitted = false
@@ -1050,25 +1097,56 @@ struct ComposeHost: View {
     @State private var selectedTool: WritingTool?
     @State private var snippets: [ComposerSnippet] = []
 
-    private func queue(_ draft: ComposeDraft, intent: ComposerSendIntent = .send, acknowledgeMissing: Bool = false) async throws {
+    private func currentDelivery() async throws -> DeliveryTracking.Selection {
+        do {
+            let current = try await DeliveryTracking.status(session.engine, account: session.account, draft: session.id)
+            deliveryUnavailable = false
+            return current
+        } catch {
+            selection = nil
+            deliveryUnavailable = true
+            throw MailFailure(code: "deliveryUnavailable")
+        }
+    }
+
+    private var reviewSeparately: (@MainActor () async throws -> DeliveryTracking.Selection)? {
+        guard session.isNew else { return nil }
+        return {
+            let current = try await currentDelivery()
+            selection = current
+            return current
+        }
+    }
+
+    private var queueSeparately: (@MainActor (ComposeDraft, SeparateSend, Bool) async throws -> Void)? {
+        guard session.isNew else { return nil }
+        return { draft, separate, sendsMissing in
+            try await queue(draft, intent: .sendSeparately, separate: separate, acknowledgeMissing: sendsMissing)
+        }
+    }
+
+    private func queueGroup(_ draft: ComposeDraft, intent: ComposerSendIntent, sendsMissing: Bool) async throws {
+        try await queue(draft, intent: intent, acknowledgeGroup: true, acknowledgeMissing: sendsMissing)
+    }
+
+    private func queue(_ draft: ComposeDraft, intent: ComposerSendIntent = .send, separate: SeparateSend? = nil,
+                       acknowledgeGroup: Bool = false, acknowledgeMissing: Bool = false) async throws {
         do {
             // A mailbox preference can change without changing the draft's revision.
-            let current: DeliveryTracking.Selection
-            do {
-                current = try await DeliveryTracking.status(session.engine, account: session.account, draft: session.id)
-            } catch {
-                selection = nil
-                deliveryUnavailable = true
-                throw MailFailure(code: "deliveryUnavailable")
-            }
-            deliveryUnavailable = false
-            guard selection == current else {
+            let current = try await currentDelivery()
+            // Sending separately was confirmed with its own copy of the options.
+            guard (separate?.delivery ?? selection) == current else {
                 selection = current
                 throw MailFailure(code: "deliveryChanged")
             }
-            try await session.queue(draft, intent: intent, acknowledgeMissing: acknowledgeMissing, undoDelay: undoDelay)
+            try await session.queue(draft, intent: intent, separate: separate, acknowledgeGroup: acknowledgeGroup,
+                                    acknowledgeMissing: acknowledgeMissing, undoDelay: undoDelay)
             workspace.didQueue(session, intent: intent)
             return
+        } catch let error as MailFailure where error.code == "deliveryChanged" && separate != nil {
+            // The engine can see a change made after the check above.
+            selection = try? await currentDelivery()
+            throw error
         } catch let error as MailFailure where error.code == "uncertain" && session.inOutbox {
             // deliveryNotice closes the editor. A generic queue error would claim it never queued.
         }
@@ -1159,7 +1237,7 @@ struct ComposeHost: View {
             }
             ComposerView(draft: $session.draft, input: session.input, identities: [identity], snippets: snippets, signatures: signatures,
                          status: session.status, assistance: tools.isEmpty ? .off : assistance,
-                         isForward: session.isForward, configureAssistance: { setup = true }, handoff: offerHandoff,
+                         isForward: session.isForward, wasSeparate: session.wasSeparate, configureAssistance: { setup = true }, handoff: offerHandoff,
                          showOriginal: showOriginal, replyTarget: session.replyTarget, reviewConversation: reviewConversation,
                          endpoint: session.endpointWriter, paired: session.pairedWriter,
                          undoSendSeconds: undoDelay.rawValue,
@@ -1174,7 +1252,9 @@ struct ComposeHost: View {
                             close: { session.finish(discard: false, in: workspace) },
                             discard: { _ in session.finish(discard: true, in: workspace) },
                             openSource: session.showSource,
-                            queueSendAndDone: { try await queue($0, intent: .sendAndDone) }))
+                            queueSendAndDone: { try await queue($0, intent: .sendAndDone) },
+                            reviewSeparately: reviewSeparately, queueSeparately: queueSeparately,
+                            queueGroup: { try await queueGroup($0, intent: $1, sendsMissing: $2) }))
                 .id(session.id)
                 #if os(iOS)
                 .environment(session)

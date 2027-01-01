@@ -326,6 +326,9 @@ private struct ImageHistory: View {
     private func event(_ item: DeliveryTracking.Event) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: item.subject.isEmpty ? "(No subject)" : item.subject).fontWeight(.medium)
+            if let recipient = item.recipient, !recipient.isEmpty {
+                Text(verbatim: "To: " + recipient).font(.callout).textSelection(.enabled)
+            }
             Text(verbatim: item.origin).font(.callout).foregroundStyle(.secondary)
             Text(Date(timeIntervalSince1970: TimeInterval(item.createdAt)), format: .dateTime.year().month().day().hour().minute())
                 .font(.caption).foregroundStyle(.secondary)

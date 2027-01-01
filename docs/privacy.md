@@ -47,6 +47,12 @@ Spoke does not send message text to product analytics or a crash reporting servi
 - [Desktop pairing](pairing.md) is optional for each Outlook, IMAP or POP3 mailbox. It uses the phone camera to scan a code. The Mac or Windows PC listens on a private address you select. Both devices confirm the pairing. Approving a request on the phone sends the displayed instructions and excerpts to the computer. The computer shows them before asking whether to run its local model. Pairing keys and removal records use separate encrypted stores. Revoke a device or turn pairing off to stop future use. Revocation cannot withdraw text already seen on the other device.
 - The [installed Codex route](local-codex.md) is disabled until its isolation requirements can be met. No CLI sign-in file is imported.
 
+## Send separately
+
+[Send separately](tracking.md#send-separately) creates one message per address. The original draft can sync with your mail provider before delivery, including the full To list. Each recipient sees only their own address in the To field. The body and attachments are the same for everyone.
+
+When you enable image tracking, each copy gets a different random link. Spoke matches a link to its recipient on your device. The image service receives no recipient list. Forwarding, caching and automatic image loads can make the activity misleading.
+
 ## The footer and sending app
 
 Outgoing mail includes a [Sent with Spoke](https://spoke.alvinhua.ng/) link by default. Everyone gets the same link, with no message or recipient identifier. You can disable it per mailbox or per draft.

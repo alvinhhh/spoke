@@ -3,6 +3,7 @@ package org.spoke.mail
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 @Serializable enum class Provider {
     gmail, graph, imap, pop3;
@@ -142,7 +143,13 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val subject: String = "", val body: String = "",
     val attachments: List<Attachment> = emptyList(),
     val sendAt: Long? = null, val remindAt: Long? = null, val revision: Long = 0,
-) { val key get() = threadId?.let { ThreadKey(accountId, it) } }
+) {
+    val key get() = threadId?.let { ThreadKey(accountId, it) }
+
+    /** Engine provenance for this exact draft. Excluded from edits, equality, copies and outgoing requests. */
+    @Transient internal var newComposition = false
+    @Transient internal var wasSeparate = false
+}
 @Serializable internal enum class OtherReply { drafts, outbox, uncertain, withdrawn }
 @Serializable internal data class ReplyContext(val sender: String, val parentVerified: Boolean, val preview: String) {
     override fun toString() = "ReplyContext(<redacted>)"
@@ -207,7 +214,11 @@ enum class Group(val title: String) {
     val accountId: String, val draftId: String, val subject: String, val due: Long, val state: String, val ticket: String,
     val threadId: String? = null, val doneAfterSend: Boolean = false, val toPreview: String? = null,
     val fromPreview: String? = null, val needsSignIn: Boolean = false,
+    /** Present only while one ticket covers all the separate emails. */
+    val separateCount: Int? = null,
 ) {
+    init { require(separateCount == null || separateCount in 2..25 && threadId == null && !doneAfterSend) }
+    val heldSeparate get() = separateCount != null && (state == "failed" || state == "uncertain")
     override fun toString() = "Outbox(<redacted>)"
 }
 @Serializable data class Changes(
@@ -290,6 +301,9 @@ internal const val EMPTY_REPLY = "Write a reply or attach a file."
 class MailError(val code: String) : Exception() {
     val description get() = when (code) {
         "invalid" -> "Check the addresses, dates and attachments."
+        "deliveryChanged" -> "Delivery options changed. Review them before sending."
+        "groupConfirmationRequired" -> "Review who can see the addresses before sending one group email."
+        "separateTooLarge" -> "The separate emails exceed 128 MiB in total. Remove files or use fewer recipients."
         "emptyReply" -> EMPTY_REPLY
         "loadBeforeForward" -> "Load the full message before forwarding it."
         "search" -> "Search not understood. Write dates as 2026-12-31."

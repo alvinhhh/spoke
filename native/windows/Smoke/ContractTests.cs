@@ -656,7 +656,7 @@ internal static class ContractTests
             "snippetHidden", "snippetLimit", "snippetTaken", "snippetChanged", "snippetGone", "address", "unregistered", "providerBridge",
             "providerClosed", "providerSignIn", "addressInUse", "certificate", "serverNames", "serverUsers", "serverPassword", "serverOffline",
             "serverRefused", "serverDenied", "serverInvalid", "serverUnsupported", "trackingAddress", "trackingBusy", "trackingUnknown", "trackingUnsaved",
-            "trackingChanged", "trackingLost", "imageService", "imageKept", "imageGone", "imageSample"];
+            "trackingChanged", "deliveryChanged", "groupConfirmationRequired", "trackingLost", "imageService", "imageKept", "imageGone", "imageSample"];
         foreach (var code in codes)
         {
             var engine = new Script().On("tick", _ => throw new MailException(code));

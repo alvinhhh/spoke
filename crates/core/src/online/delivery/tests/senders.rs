@@ -283,6 +283,38 @@ fn a_revoked_from_address_never_falls_back_to_primary() {
 }
 
 #[test]
+fn switching_to_the_primary_address_keeps_a_separate_drafts_warning() {
+    let mut f = Fixture::with_team();
+    let mut d = f.team_draft();
+    d.to = "lee@example.net, maya@example.net".into();
+    d.revision += 1;
+    f.mailbox(|m| {
+        m.save(&d, now() - 45).unwrap();
+        m.queue_separately(&d, now() - 40, Default::default(), 2, &Default::default())
+            .unwrap();
+        m.cancel(&d.id).unwrap();
+    });
+    f.server().senders = Some(directory(false));
+    f.push().unwrap();
+    let request = json!({"op":"copyFromPrimary","accountId":f.account.id,"draftId":d.id,
+        "expectedRevision":d.revision,"sender":TEAM});
+    let copy = f.call(request.clone()).unwrap();
+    assert_eq!(copy["wasSeparate"], true);
+    assert_ne!(copy["newComposition"], true);
+    f.restart();
+    assert_eq!(f.call(request).unwrap(), copy);
+    let reopened = f
+        .call(json!({"op":"openDraft","accountId":f.account.id,"draftId":copy["id"]}))
+        .unwrap();
+    assert_eq!(reopened["wasSeparate"], true);
+    let draft: Draft = serde_json::from_value(reopened).unwrap();
+    assert_eq!(
+        f.mailbox(|m| m.queue(&draft, now())),
+        Err(spoke_store::Error::GroupConfirmationRequired)
+    );
+}
+
+#[test]
 fn revoked_before_upload_remains_editable_and_copy_drops_scheduling_and_receipts() {
     let f = Fixture::with_team();
     let mut d = f.team_draft();

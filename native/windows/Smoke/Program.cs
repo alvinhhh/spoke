@@ -45,6 +45,7 @@ tests.Add(("follow-ups across mailboxes", FollowUpTests.Page));
 tests.Add(("follow-up edit and undo requests", FollowUpTests.Edits));
 tests.Add(("stale follow-up edits", FollowUpTests.Stale));
 tests.AddRange(SendUndoTests.All);
+tests.AddRange(SeparateSendTests.All);
 if (args is [var path] && path != "--contract-only")
 {
     var library = Path.GetFullPath(path);

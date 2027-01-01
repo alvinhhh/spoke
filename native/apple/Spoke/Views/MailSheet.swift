@@ -194,8 +194,9 @@ struct MailSheet: View {
         if model.visibleOutbox.count == 1 { return nil }
         #endif
         let height = model.visibleOutbox.prefix(4).reduce(CGFloat(100)) { height, item in
-            let addresses = [item.recipientLine, item.senderLine].compactMap { $0 }
-            return height + (item.state == "uncertain" ? 174 : 115) + CGFloat(addresses.count) * 23
+            let lines = [item.recipientLine, item.senderLine, item.separateLabel].compactMap { $0 }
+            return height + (item.state == "uncertain" ? 174 : 115) + CGFloat(lines.count) * 23
+                + (item.heldSeparateNote == nil ? 0 : 60)
         }
         return min(height + (editingTime == nil ? 0 : 118), 535)
     }
@@ -286,8 +287,14 @@ struct MailSheet: View {
                     model.editOutbox { try await model.withdraw(item) }
                 }
                 MailPromptAction("Cancel", role: .cancel) {}
-            } message: { _ in
-                Text("It may already have been delivered. This won’t recall it. Sending again could deliver a second copy.")
+            } message: { item in
+                if let note = model.visibleOutbox.first(where: {
+                    $0.accountId == item.accountId && $0.draftId == item.draftId
+                })?.heldSeparateNote {
+                    Text(verbatim: note + " Moving it to Drafts doesn’t send anything.")
+                } else {
+                    Text("It may already have been delivered. This won’t recall it. Sending again could deliver a second copy.")
+                }
             }
     }
 
@@ -345,9 +352,23 @@ struct MailSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
+                if let separate = item.separateLabel {
+                    Text(verbatim: "\(separate). Each person sees only their own address.")
+                        .font(.callout).foregroundStyle(MailColor.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .outboxIdentifier("separate")
+                }
+                if let note = item.heldSeparateNote {
+                    Text(verbatim: note).font(.callout).foregroundStyle(MailColor.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .outboxIdentifier("separateHeld")
+                }
             }
             if item.state == "uncertain" {
-                Text("Delivery unconfirmed. Check Sent before trying again.").foregroundStyle(MailColor.accent)
+                if item.heldSeparateNote == nil {
+                    Text("Delivery unconfirmed. Check Sent before trying again.").foregroundStyle(MailColor.accent)
+                }
                 if let issue = model.delivery[item.accountId]?.uncertain.first(where: { $0.draftId == item.draftId }) {
                     if issue.replied { Text("A recipient has already replied.").font(.callout) }
                     Button("Return to Drafts…") { uncertain = issue }.buttonStyle(.borderless)

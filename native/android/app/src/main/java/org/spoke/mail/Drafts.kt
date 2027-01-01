@@ -19,22 +19,51 @@ internal class BodyParts(body: String) {
     fun with(text: String) = if (rest.isEmpty()) text else text + (if (rest.startsWith("\n")) "" else "\n\n") + rest
 }
 
-/** Splits on commas and semicolons, except inside a quoted name. */
-internal fun recipients(text: String): List<String> {
+/** Splits on commas and semicolons, except inside a quoted name. Keep unfinished entries for review. */
+private fun recipientParts(text: String): List<String> {
     var quoted = false
     val parts = mutableListOf(StringBuilder())
     for (c in text) {
         if (c == '"') quoted = !quoted
         if (!quoted && (c == ',' || c == ';')) parts += StringBuilder() else parts.last().append(c)
     }
-    return parts.map { it.toString().trim() }.filter(String::isNotEmpty)
+    return parts.map { it.toString().trim() }
 }
+internal fun recipients(text: String): List<String> = recipientParts(text).filter(String::isNotEmpty)
 private val ADDRESS = Regex("""[!-~&&[^<>"(),:;\\@]]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?""")
 internal fun validRecipient(entry: String): Boolean {
     val bracket = entry.indexOf('<')
     if (bracket < 0) return ADDRESS.matches(entry)
     return entry.substring(0, bracket).none { it in ">@" } && entry.endsWith('>') &&
         ADDRESS.matches(entry.substring(bracket + 1, entry.length - 1).trim())
+}
+
+internal class SeparateTo(val addresses: List<String>? = null, val hint: String? = null)
+internal fun Draft.separateRecipients() = separateTo()?.addresses
+
+/** Every entry must describe exactly one copy. Never drop or merge an address to make a list eligible. */
+internal fun Draft.separateTo(): SeparateTo? {
+    if (threadId != null || to.isBlank()) return null
+    if (cc.isNotBlank() || bcc.isNotBlank()) return SeparateTo(hint = "Send separately is unavailable with Cc or Bcc.")
+    fun incomplete() = SeparateTo(hint = "Complete each To address to send separately.")
+    fun tooLong() = SeparateTo(hint = "Shorten the To list to send separately.")
+    // Check the same header that queueing will submit, including the spaces added between entries.
+    if (to.length > 8192) return tooLong()
+    val entries = recipientParts(to)
+    if (entries.size < 2) return null
+    if (entries.size > 25) return SeparateTo(hint = "Send separately supports up to 25 To addresses.")
+    if (entries.joinToString(", ").toByteArray().size > 8192) return tooLong()
+    if (to.any { it.isISOControl() || it == '\u2028' || it == '\u2029' }) return incomplete()
+    val seen = HashSet<String>()
+    for (entry in entries) {
+        if (!validRecipient(entry) || entry.count { it == '"' } % 2 != 0) return incomplete()
+        val address = entry.substringAfter('<').removeSuffix(">").trim().lowercase()
+        if (!seen.add(address)) return SeparateTo(hint = "Remove duplicate To addresses to send separately.")
+        if (address.startsWith('.') || ".@" in address || ".." in address) return incomplete()
+        val domain = address.substringAfter('@')
+        if (domain.length > 254 || domain.split('.').any { it.length > 63 || it.startsWith('-') || it.endsWith('-') }) return incomplete()
+    }
+    return SeparateTo(addresses = entries)
 }
 
 /** After the engine reports ambiguity, offer the receiving addresses of this mailbox only.
@@ -52,6 +81,14 @@ internal fun Draft.tidied(): Draft {
     fun tidy(text: String) = recipients(text).joinToString(", ")
     return copy(to = tidy(to), cc = tidy(cc), bcc = tidy(bcc))
 }
+
+/** Review the same revision and normalized address fields that will be saved before queueing. */
+internal fun Draft.preparedForSend(): Draft {
+    val tidy = tidied()
+    return if (tidy == this) this else tidy.copy(revision = revision + 1)
+}
+
+internal val Draft.hasGroupRecipients get() = cc.isNotBlank() || bcc.isNotBlank() || recipients(to).size > 1
 
 /** A postscript or quoted text below the signature also counts as reply content. */
 internal fun Draft.isEmptyReply(signature: String): Boolean {

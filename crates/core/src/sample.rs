@@ -111,6 +111,10 @@ pub fn tick(m: &mut spoke_store::Mailbox, now: i64) -> Result<Vec<ThreadKey>> {
     }
     for _ in 0..10 {
         let Some(job) = m.claim(now)? else { break };
+        if job.is_separate() {
+            m.expand_separate(&job, now)?;
+            continue;
+        }
         let parent = match compose::parent(m, &job) {
             Ok(value) => value,
             Err(_) => {

@@ -51,9 +51,8 @@ internal sealed class OutboxEdits
     // a queued send at any time, but cannot resolve a missing sign-in.
     public static async Task<bool> ConfirmExit(Mail store, Func<int, long, Task<bool>> confirm)
     {
-        var times = (await store.Outbox()).Where(item => item.State == "queued" && !item.NeedsSignIn)
-            .Select(item => item.Due).ToArray();
-        return times.Length == 0 || await confirm(times.Length, times.Min());
+        var waiting = (await store.Outbox()).Where(item => item.State == "queued" && !item.NeedsSignIn).ToArray();
+        return waiting.Length == 0 || await confirm(waiting.Sum(item => item.Messages), waiting.Min(item => item.Due));
     }
 
     private async Task<T> Track<T>(Func<Task<T>> edit, Func<Exception, string> problem, Func<T, Receipt>? success = null,

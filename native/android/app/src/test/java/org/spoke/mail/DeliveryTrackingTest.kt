@@ -534,6 +534,27 @@ class DeliveryTrackingTest {
         assertEquals(setOf("status", "events"), it.order().toSet())
     }
 
+    @Test fun onlyTheLocalResultNamesTheCopyWhenCheckingOrStoppingAnImage() = runTest {
+        val it = setup(sample = false)
+        val first = it.tracking.image("a", "Proofs").copy(recipient = "jo@paper.example")
+        val second = it.tracking.image("b", "Proofs").copy(recipient = "maya@paper.example")
+        val group = it.tracking.image("c", "Proofs")
+        it.tracking.images["work"] = listOf(first, second, group)
+        val page = it.window(); runCurrent()
+        assertEquals(listOf(first, second, group), page.images)
+        it.tracking.service = { image -> image.copy(firstLoadAt = NOW - 30) }
+        page.check(second); runCurrent()
+        assertEquals(listOf(first, second.copy(firstLoadAt = NOW - 30), group), page.images)
+        page.stop(first); runCurrent()
+        assertEquals(listOf(first.copy(state = ImageState.revoked), second.copy(firstLoadAt = NOW - 30), group), page.images)
+        for ((action, id) in listOf("refresh" to "b", "revoke" to "a")) {
+            val request = it.calls(action).single()
+            assertEquals(JsonPrimitive(id), request["eventId"])
+            assertEquals(setOf("op", "accountId", "action", "eventId", "origin"), request.keys)
+            assertFalse(request.toString().contains("@"))
+        }
+    }
+
     @Test fun failedCheckKeepsTheLastResultUntilOneIsAnswered() = runTest {
         val it = setup(sample = false)
         it.tracking.images["work"] = listOf(it.tracking.image("a"))

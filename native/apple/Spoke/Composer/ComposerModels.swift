@@ -127,17 +127,33 @@ struct ComposerStatus: Equatable, Sendable {
 }
 
 enum ComposerSendIntent: Equatable, Sendable {
-    case send, sendAndDone
+    case send, sendAndDone, sendSeparately
 
-    var operation: String { self == .sendAndDone ? "queueAndDone" : "queue" }
+    var operation: String {
+        switch self {
+        case .send: return "queue"
+        case .sendAndDone: return "queueAndDone"
+        case .sendSeparately: return "queueSeparately"
+        }
+    }
 
-    func isAvailable(for draft: ComposeDraft, isForward: Bool) -> Bool {
-        self == .send || (!isForward && draft.threadId?.isEmpty == false)
+    /// `isNew` is true only when the host started this draft as a new message. A forward has no
+    /// thread either, so a missing thread alone proves nothing.
+    func isAvailable(for draft: ComposeDraft, isForward: Bool, isNew: Bool = false) -> Bool {
+        switch self {
+        case .send: return true
+        case .sendAndDone: return !isForward && draft.threadId?.isEmpty == false
+        case .sendSeparately: return isNew && !isForward && SeparateSend.recipients(in: draft) != nil
+        }
     }
 
     func title(for draft: ComposeDraft) -> String {
         let action = draft.sendAt == nil ? "Send" : "Schedule"
-        return self == .sendAndDone ? action + " & Done" : action
+        switch self {
+        case .send: return action
+        case .sendAndDone: return action + " & Done"
+        case .sendSeparately: return action + " separately"
+        }
     }
 }
 
@@ -145,11 +161,16 @@ enum ComposerSendIntent: Equatable, Sendable {
 struct ComposerSendConfirmation {
     let draft: ComposeDraft
     let intent: ComposerSendIntent
+    /// Set only for `sendSeparately`.
+    var separate: SeparateSend? = nil
+    /// The user is asked, or agreed, to send one message to everyone. Never with `separate`.
+    var isGroup = false
 
-    var action: String { intent.title(for: draft) }
+    var action: String { intent.title(for: draft) + (isGroup ? " as group" : "") }
 
-    func approves(_ snapshot: ComposeDraft, intent: ComposerSendIntent) -> Bool {
-        self.intent == intent && draft.matchesWrite(snapshot)
+    func approves(_ snapshot: ComposeDraft, intent: ComposerSendIntent, separate: SeparateSend? = nil,
+                  isGroup: Bool = false) -> Bool {
+        self.intent == intent && self.separate == separate && self.isGroup == isGroup && draft.matchesWrite(snapshot)
     }
 }
 
@@ -171,6 +192,15 @@ struct ComposerActions {
     var discard: @MainActor (ComposeDraft) -> Void
     /// Shows a message that a suggestion refers to.
     var openSource: @MainActor (SuggestionSource, SuggestionSession, UUID) -> Void
+    /// Reads the delivery options to show before sending separately. Nil, like `queueSeparately`,
+    /// unless the host knows that this is a new message.
+    var reviewSeparately: (@MainActor () async throws -> DeliveryTracking.Selection)?
+    /// Queues one message for each person, as confirmed. The flag says that the user also chose
+    /// to send a draft that is gone on another device.
+    var queueSeparately: (@MainActor (ComposeDraft, SeparateSend, Bool) async throws -> Void)?
+    /// Queues one message to everyone, after the user confirmed that for this exact draft. The
+    /// flag is the same as for `queueSeparately`.
+    var queueGroup: (@MainActor (ComposeDraft, ComposerSendIntent, Bool) async throws -> Void)?
 
     init(
         autosave: @escaping @MainActor (ComposeDraft) -> Void,
@@ -179,7 +209,10 @@ struct ComposerActions {
         close: @escaping @MainActor () -> Void,
         discard: @escaping @MainActor (ComposeDraft) -> Void,
         openSource: @escaping @MainActor (SuggestionSource, SuggestionSession, UUID) -> Void = { _, _, _ in },
-        queueSendAndDone: (@MainActor (ComposeDraft) async throws -> Void)? = nil
+        queueSendAndDone: (@MainActor (ComposeDraft) async throws -> Void)? = nil,
+        reviewSeparately: (@MainActor () async throws -> DeliveryTracking.Selection)? = nil,
+        queueSeparately: (@MainActor (ComposeDraft, SeparateSend, Bool) async throws -> Void)? = nil,
+        queueGroup: (@MainActor (ComposeDraft, ComposerSendIntent, Bool) async throws -> Void)? = nil
     ) {
         self.autosave = autosave
         self.queueSend = queueSend
@@ -188,6 +221,9 @@ struct ComposerActions {
         self.close = close
         self.discard = discard
         self.openSource = openSource
+        self.reviewSeparately = reviewSeparately
+        self.queueSeparately = queueSeparately
+        self.queueGroup = queueGroup
     }
 }
 

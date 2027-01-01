@@ -381,6 +381,17 @@ struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
     var toPreview: String?
     var fromPreview: String?
     var needsSignIn: Bool?
+    /// How many messages this one ticket stands for until sending starts. Nil for ordinary mail,
+    /// and for each message once they are sent on their own.
+    var separateCount: Int?
+    var separateLabel: String? {
+        separateCount.flatMap { $0 > 1 ? "\($0) separate messages" : nil }
+    }
+    /// A group still in the outbox was only checked, never sent. Its draft is a different matter.
+    var heldSeparateNote: String? {
+        guard separateLabel != nil, state == "failed" || state == "uncertain" else { return nil }
+        return "Spoke hasn’t sent any of these messages. The original draft may have been changed or sent elsewhere. Check Drafts and Sent in your mail account before trying again."
+    }
     var waitingForSignIn: Bool { state == "queued" && needsSignIn == true }
 
     func sameQueuedMessage(as other: Self) -> Bool {
@@ -968,11 +979,16 @@ struct MailRequest: Encodable, Sendable {
     var restoreDelivery: DeliveryTracking.Selection?
     var undoDiscard: Bool? = nil
     var requireSingle: Bool?
-    /// Only for `queue` or `queueAndDone`, after the user chose to send a missing draft.
+    /// Only for the queue operations, after the user chose to send a missing draft.
     var acknowledgeMissing: Bool?
     var undoSeconds: Int?
     var accountIds: [String]?
     var remove: Bool?
+    /// Only for `queueSeparately`, which requires both.
+    var recipientCount: Int? = nil
+    var delivery: SeparateSend.Delivery? = nil
+    /// Only for `queue` or `queueAndDone`, after the user agreed that everyone gets one message.
+    var acknowledgeGroup: Bool? = nil
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
     let code: String
@@ -992,6 +1008,7 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
         case "invalid": return "Check the address, dates and attachment size."
         case "deliveryUnavailable": return "Couldn’t check delivery options. Try again."
         case "deliveryChanged": return "Delivery options changed. Review them and choose Send again."
+        case "groupConfirmationRequired": return "You chose Send separately for this draft before. Choose Send again to review who can see the addresses."
         case "emptyReply": return "Write a reply or attach a file."
         case "loadBeforeForward": return "Load the full message before forwarding it."
         case "replyTargetChanged": return "This conversation changed. Check the latest message."

@@ -229,8 +229,10 @@ private fun Mailbox.hasAutomaticRetry(item: Outbox): Boolean {
     return status.nextSendAt != null && health.problem in retryableSendProblems && status.outgoingError in retryableSendProblems
 }
 
-internal fun Outbox.status(now: Long, clock: Clock, uncertain: Boolean) = if (uncertain) "Delivery not confirmed" else when (state) {
-    "queued" -> {
+internal fun Outbox.status(now: Long, clock: Clock, uncertain: Boolean) = when {
+    heldSeparate -> "On hold"
+    uncertain -> "Delivery not confirmed"
+    state == "queued" -> {
         val prefix = when {
             needsSignIn -> "$SIGN_IN_TO_SEND · Due "
             due > now -> "Sends "
@@ -239,8 +241,8 @@ internal fun Outbox.status(now: Long, clock: Clock, uncertain: Boolean) = if (un
         }
         prefix + clock.full(due) + if (doneAfterSend) " · Done after sending" else ""
     }
-    "sending" -> "Sending now"
-    "failed" -> "Not sent"
+    state == "sending" -> "Sending now"
+    state == "failed" -> "Not sent"
     else -> "Delivery not confirmed"
 }
 
@@ -277,21 +279,37 @@ internal fun LazyListScope.outbox(vm: Mailbox, clock: Clock) {
 }
 
 private val Outbox.actionLabel: String
-    get() = listOfNotNull(subject.ifBlank { "No subject" }, toLine, fromLine).joinToString(", ")
+    get() = listOfNotNull(subject.ifBlank { "No subject" }, separateCount?.let { "$it separate emails" }, toLine, fromLine)
+        .joinToString(", ")
 
 @Composable private fun OutboxItem(vm: Mailbox, item: Outbox, clock: Clock, name: String, position: String?, modifier: Modifier) {
     val send = vm.uncertain(item)
-    var again by remember(item.ticket, send) { mutableStateOf(false) }
+    var again by remember(item.ticket, item.state, item.separateCount, send) { mutableStateOf(false) }
     val status = item.status(vm.minute, clock, send != null)
+    val group = item.separateCount
     val label = if (position == null) name else "$name, ${vm.listAccountName(item.accountId)}, $status, $position"
     Column(modifier.fillMaxWidth().padding(horizontal = Edge)) {
-        Entry(vm, item.accountId, item.subject.ifBlank { "No subject" }, status, preview = item.toLine, previewLines = Int.MAX_VALUE)
+        Entry(vm, item.accountId, item.subject.ifBlank { "No subject" },
+            if (group == null) status else "$group separate emails · $status", preview = item.toLine, previewLines = Int.MAX_VALUE)
         item.fromLine?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
         when {
+            item.heldSeparate -> {
+                val warning = "Spoke hasn’t sent any of these copies. The original may have changed or been sent elsewhere. " +
+                    "Check your provider’s Drafts and Sent."
+                when {
+                    send != null -> Problem(warning, action = "Edit draft") { again = true }
+                    item.state == "failed" && item.ticket.isNotBlank() ->
+                        Problem(warning, action = "Edit draft") { vm.recover(item) }
+                    else -> Problem(warning, action = "Refresh Outbox", perform = vm::loadBoxes)
+                }
+            }
+            group != null && (send != null || item.state != "queued") ->
+                Problem("Refresh to check individual copies.", action = "Refresh Outbox", perform = vm::loadBoxes)
             send == null && item.state == "sending" -> {}
             send == null && item.ticket.isBlank() && item.state in setOf("queued", "failed") ->
                 Problem("Couldn’t load send details.", action = "Refresh Outbox", perform = vm::loadBoxes)
-            send == null && item.state == "queued" -> QueuedActions(vm, item, clock, label, "Cancel and edit")
+            send == null && item.state == "queued" ->
+                QueuedActions(vm, item, clock, label, if (group == null) "Cancel and edit" else "Cancel all and edit")
             send == null && item.state == "failed" -> Problem("The provider did not accept this message.", action = "Edit and send again") { vm.recover(item) }
             else -> {
                 // Sending it again could deliver it twice, so looking comes first. Mail servers need not keep a copy in Sent.
@@ -307,24 +325,30 @@ private val Outbox.actionLabel: String
             }
         }
     }
-    if (again && send != null) Confirm("Edit this message again?",
-        "It may already have been delivered. If you send it again, people could receive it twice.", "Edit again", { again = false }) { vm.editAgain(send) }
+    if (again && send != null) {
+        if (item.heldSeparate) Confirm("Stop this send and edit the draft?",
+            "The original may already have been sent elsewhere. Check your provider’s Drafts and Sent first.",
+            "Stop and edit", { again = false }) { vm.editAgain(send, item) }
+        else Confirm("Edit this message again?",
+            "It may already have been delivered. If you send it again, people could receive it twice.", "Edit again", { again = false }) { vm.editAgain(send) }
+    }
 }
 
 /** Moves a queued message or takes it back. [label] tells screen readers which one. Nothing happens once [current] is false. */
 @Composable internal fun QueuedActions(vm: Mailbox, item: Outbox, clock: Clock, label: String, cancel: String,
                                        current: () -> Boolean = { true }) {
     // When the time choices opened. They close if the message starts sending or changes elsewhere.
-    var choosing by remember(item.ticket, item.state) { mutableStateOf<Long?>(null) }
+    var choosing by remember(item.ticket, item.state, item.separateCount) { mutableStateOf<Long?>(null) }
     val ready = vm.canChangeSend(item)
     val needsWake = vm.needsDeliveryWake(item)
+    val changeTime = if (item.separateCount == null) "Change time" else "Change time for all"
     if (needsWake) Problem("Keep Spoke open to send.")
     else if (vm.place == Place.Outbox && ready && item.overdue(vm.minute, clock) && vm.hasAutomaticRetry(item)) {
         Text("Spoke retries automatically. Don’t resend.", style = MaterialTheme.typography.bodyMedium)
     }
     FlowRow(Flush) {
-        TextButton(onClick = { if (current()) choosing = vm.now() }, Modifier.semantics { contentDescription = "Change time, $label" }, ready) {
-            Text("Change time")
+        TextButton(onClick = { if (current()) choosing = vm.now() }, Modifier.semantics { contentDescription = "$changeTime, $label" }, ready) {
+            Text(changeTime)
         }
         TextButton(onClick = { if (current()) vm.recover(item) }, Modifier.semantics { contentDescription = "$cancel, $label" }, ready) {
             Text(cancel)
@@ -341,7 +365,8 @@ private val Outbox.actionLabel: String
             item.due > start -> "Scheduled for ${clock.full(item.due)}"
             else -> "Was due ${clock.full(item.due)}"
         }
-        TimeSheet("Change send time", queuedTimes(due, clock.at(start)), start, { choosing = null }, current = item.due,
+        val title = item.separateCount?.let { "Change send time for $it emails" } ?: "Change send time"
+        TimeSheet(title, queuedTimes(due, clock.at(start)), start, { choosing = null }, current = item.due,
             summary = listOfNotNull(summary, SEND_TIME_NOTE), earliest = { vm.now() + SEND_LEAD }) {
             choosing = null
             if (current()) vm.reschedule(item, it)

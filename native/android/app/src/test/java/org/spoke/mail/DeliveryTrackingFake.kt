@@ -1,12 +1,13 @@
 package org.spoke.mail
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
 internal const val HOSTED_SERVICE = "https://spoke-open.alvinhua.ng"
 
 /** The engine's tracking command in memory. It follows docs/tracking.md. A service only exists as far as a test scripts it. */
 internal class FakeTracking(private val engine: FakeEngine) {
-    data class Saved(val origin: String? = null, val pixel: Boolean = false, val receipt: Boolean = false, val spokeFooter: Boolean = true)
+    @Serializable data class Saved(val origin: String? = null, val pixel: Boolean = false, val receipt: Boolean = false, val spokeFooter: Boolean = true)
     /** A null footer follows this mailbox's default. */
     data class Choice(val imageOrigin: String? = null, val receipt: Boolean = false, val spokeFooter: Boolean? = null)
 
@@ -43,6 +44,8 @@ internal class FakeTracking(private val engine: FakeEngine) {
     fun image(id: String, subject: String = id, state: ImageState = ImageState.active, load: Long? = null, sent: Long = engine.now() - 3600) =
         TrackedImage(id, subject, "https://images.example.org", sent, sent + 14 * 86_400, load, state)
     fun capture(draft: Draft) { queued[draft.accountId to draft.id] = resolve(draft.accountId, draft.id) }
+    fun matches(draft: Draft, delivery: JsonElement?) =
+        delivery == codec.encodeToJsonElement(resolve(draft.accountId, draft.id))
 
     private fun resolve(id: String, draft: String?): Saved {
         val own = defaults[id] ?: Saved()

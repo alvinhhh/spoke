@@ -229,7 +229,7 @@ struct ComposerRule: View {
 
 /// Composer commands and their shortcuts. The host can list these in its shortcut help.
 enum ComposerCommand: CaseIterable, Identifiable {
-    case send, sendAndDone, sendLater, remind, delivery, attach, snippets, cc, bcc, suggest, acceptSuggestion, close
+    case send, sendAndDone, sendSeparately, sendLater, remind, delivery, attach, snippets, cc, bcc, suggest, acceptSuggestion, close
 
     var id: Self { self }
 
@@ -237,6 +237,7 @@ enum ComposerCommand: CaseIterable, Identifiable {
         switch self {
         case .send: return "Send"
         case .sendAndDone: return "Send & Done"
+        case .sendSeparately: return "Send separately"
         case .sendLater: return "Send later"
         case .remind: return "Remind me"
         case .delivery: return "Delivery options"
@@ -252,7 +253,7 @@ enum ComposerCommand: CaseIterable, Identifiable {
 
     var key: KeyEquivalent {
         switch self {
-        case .send, .sendAndDone: return .return
+        case .send, .sendAndDone, .sendSeparately: return .return
         // Far from Return, so that taking a suggestion is never one key away from sending.
         case .acceptSuggestion: return "u"
         case .sendLater: return "s"

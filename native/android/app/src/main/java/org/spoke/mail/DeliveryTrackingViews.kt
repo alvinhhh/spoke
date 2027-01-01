@@ -29,6 +29,23 @@ private const val FOOTER = "“Sent with Spoke” footer"
 /** What a person recognizes an image service by. */
 private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
 
+/** The exact choices in the review are also checked when queuing. */
+@Composable internal fun SeparateDelivery(options: TrackingSettings) {
+    val image = when {
+        !options.pixel -> "Image tracking off"
+        options.sample -> "Simulated image loads"
+        else -> "Each copy has its own tracking image" +
+            options.origin?.let { " from ${serviceName(it)}" }.orEmpty() + ". Mail apps and scanners can load it."
+    }
+    val receipt = if (options.receipt) "Read receipts on" else "Read receipts off"
+    val footer = if (options.spokeFooter) "$FOOTER on" else "$FOOTER off"
+    Column {
+        Text(image)
+        Text(receipt)
+        Text(footer)
+    }
+}
+
 @Composable private fun TrackingNote(text: String, modifier: Modifier = Modifier) =
     Text(text, modifier, MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
 
@@ -190,6 +207,8 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
 /** One message. What was recorded last stays in view when a request fails. */
 @Composable private fun ImageRow(state: MailboxTracking, image: TrackedImage, clock: Clock, now: Long) {
     var stopping by remember { mutableStateOf(false) }
+    val copy = image.recipient?.takeIf { it.isNotBlank() }?.let { "Copy for $it" }
+    val action = if (copy == null) Modifier else Modifier.semantics { stateDescription = copy }
     val removing = image.state == ImageState.removing
     val load = image.firstLoadAt?.let { "Images loaded. First request ${clock.sent(it, now)}" }
     val (result, note) = when (image.state) {
@@ -211,6 +230,7 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
                 Text(clock.brief(image.createdAt, now), Modifier.alignByBaseline().semantics { contentDescription = clock.full(image.createdAt) },
                     MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = 1)
             }
+            if (copy != null) Text(copy, style = MaterialTheme.typography.bodyMedium)
             // Only an answer that someone just asked for is announced.
             Text(result, if (answered == null) Modifier else Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
             // A load that was recorded before stays true.
@@ -223,17 +243,18 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
             else -> "Tracking not stopped. "
         } + imageTrouble(failure.code), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         if (image.state.canStop) FlowRow(Flush) {
-            if (image.state.canCheck) TextButton(enabled = busy == null, onClick = { state.check(image) }) {
+            if (image.state.canCheck) TextButton(modifier = action, enabled = busy == null, onClick = { state.check(image) }) {
                 Text(if (own?.stop == false) "Checking…" else if (failure?.stop == false) "Try again" else "Check now")
             }
             // Someone has already agreed to delete it if that is only not confirmed yet.
-            TextButton(enabled = busy == null, onClick = { if (removing) state.stop(image) else stopping = true }) {
+            TextButton(modifier = action, enabled = busy == null, onClick = { if (removing) state.stop(image) else stopping = true }) {
                 Text(if (own?.stop == true) "Stopping…" else if (removing) "Try again" else "Stop tracking")
             }
         }
     }
     if (stopping) Confirm("Stop tracking this message?",
-        "The service is asked to delete the image. " + (if (image.state.sent) "A load recorded here is deleted too. The message itself does not change."
+        copy?.let { "$it\n\n" }.orEmpty() + "The service is asked to delete the image. " +
+            (if (image.state.sent) "A load recorded here is deleted too. The message itself does not change."
             else "If the message has not been sent yet, it goes out without an image.") + " This cannot be undone.",
         "Stop tracking", { stopping = false }) { state.stop(image) }
 }

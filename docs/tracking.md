@@ -8,6 +8,14 @@ Outgoing messages include a [Sent with Spoke](https://spoke.alvinhua.ng/) link b
 
 Spoke adds the link at send time, below your text and above quoted mail. It leaves your editable text and the copy in your provider’s Drafts folder alone. Changing the default does not rewrite queued mail.
 
+## Send separately
+
+Put 2 to 25 different addresses in **To** on a new message. Leave **Cc** and **Bcc** empty. Choose **Send separately** and review the addresses. Each person gets a message with just their address in **To**. For a shared conversation, use **Send**.
+
+With image tracking on, each copy gets its own image link. **Opens** can show which copy loaded, even when the subjects match. A forwarded copy, mail proxy or scanner can load the same link. The address alone cannot identify the reader. A regular group message has one link for everyone.
+
+Until delivery starts, **Undo** and **Change time** apply to everyone. Undo restores one draft. Spoke asks before sending it as a group, even after you close and reopen it. Once delivery starts, check each message in **Outbox** or **Sent**. If one copy fails, the others can still go through. If Spoke detects a change to the original provider draft before preparing the copies, check the provider’s Drafts and Sent folders before editing or resending.
+
 ## Read receipts
 
 Read receipts are off by default. Requesting one adds a standard `Disposition-Notification-To` header. The recipient or their mail app can decline. Spoke never sends a read receipt automatically.
@@ -22,7 +30,7 @@ Only a random public image URL appears in the outgoing HTML. The service sees th
 
 ## Opens
 
-Open **Opens** from the right sidebar to see recent image loads. Each entry lists the message subject, sending mailbox and latest known load. A message addressed to a single To recipient can show the address. For group mail you see the recipient count. The app looks up these details on the device. It never lists Bcc addresses in this view.
+Open **Opens** from the right sidebar to see recent image loads. Each entry lists the message subject, sending mailbox and latest known load. A single-recipient message can show the address. For group mail you see the recipient count. The app looks up these details on the device. It never lists Bcc addresses in this view.
 
 The latest request may look like a phone, tablet, computer, proxy, scanner or AI agent. These are estimates. Forwarding and privacy features can produce loads without a person opening the message. Image blocking or caching can hide loads. A load alone cannot identify the reader.
 
@@ -61,6 +69,14 @@ Events include eventId, subject, origin, createdAt, expiresAt, firstLoadAt and s
 | `missing` | The service did not find the image on the last lookup. Keep any prior observation and allow another check or deletion. |
 | `removing` | Removal was requested locally. A network failure or restart leaves the request available for manual retry. Suppress the image on further delivery attempts. |
 | `revoked` | The service confirmed deletion. The client clears the capability and load time. |
+
+### Separate delivery
+
+An editor response can include `newComposition` and `wasSeparate`. Keep these flags out of draft content. A forward can also have no thread ID, so offer **Send separately** only for a new composition.
+
+`queueSeparately` takes the usual draft, sender, revision and timing fields plus `recipientCount` and the reviewed `delivery` settings. If the settings change before queuing, reload them and ask again. Never fall back to a group send. Outbox returns `separateCount` while one ticket still controls all copies. Each copy gets its own ticket and Message-ID when delivery begins.
+
+On a previously separate draft, ordinary `queue` and `queueAndDone` with multiple recipients require `acknowledgeGroup: true` and the exact saved revision. Ask before setting this flag. If another editor scheduled the draft separately, an older window can receive `groupConfirmationRequired` even without the hint.
 
 ### Recent activity
 

@@ -73,6 +73,8 @@ pub struct RestoreDelivery {
 #[serde(rename_all = "camelCase")]
 pub struct Event {
     pub event_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
     pub subject: String,
     pub origin: String,
     pub created_at: i64,
@@ -127,7 +129,7 @@ fn footer_override(
     Ok(explicit.then_some(enabled))
 }
 
-fn resolve(db: &Connection, draft: &str) -> Result<Settings> {
+pub(crate) fn resolve(db: &Connection, draft: &str) -> Result<Settings> {
     let mut selected = defaults(db)?;
     let choice: Option<(Option<String>, bool, Option<bool>)> = db
         .query_row(
@@ -204,7 +206,12 @@ pub(crate) fn undo_delivery(
             && requested.is_some_and(|r| r.pixel && r.origin == origin),
         receipt: receipt && requested.is_some_and(|r| r.receipt),
         spoke_footer: footer.unwrap_or(saved.spoke_footer)
-            && requested.and_then(|r| r.spoke_footer).unwrap_or(true),
+            && requested.and_then(|r| r.spoke_footer).unwrap_or(true)
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM separate_history WHERE parent=?1 AND spoke_footer=0)",
+                [draft],
+                |row| row.get::<_, bool>(0),
+            )?,
         origin,
     })
 }
@@ -229,6 +236,7 @@ pub(crate) fn capture(db: &Connection, draft: &str, internet_id: &str) -> Result
 fn event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     Ok(Event {
         event_id: row.get(0)?,
+        recipient: row.get(7)?,
         subject: row.get(1)?,
         origin: row.get(2)?,
         created_at: row.get(3)?,
@@ -239,8 +247,9 @@ fn event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
 }
 
 const EVENTS: &str =
-    "SELECT e.event,coalesce(o.subject,''),e.origin,e.created,e.expires,e.first_load,e.state
-    FROM image_events e LEFT JOIN outbox o ON o.internet_id=e.internet_id";
+    "SELECT e.event,coalesce(o.subject,''),e.origin,e.created,e.expires,e.first_load,e.state,a.recipient
+    FROM image_events e LEFT JOIN outbox o ON o.internet_id=e.internet_id
+    LEFT JOIN image_activity a ON a.event=e.event";
 
 impl Mailbox {
     pub fn tracking_settings(&self, draft: Option<&str>) -> Result<Settings> {
@@ -321,8 +330,10 @@ impl Mailbox {
                 Ok(s) => s.spoke_footer,
                 Err(Error::Unavailable) => !self.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM discard_delivery WHERE draft=?1
-                     AND spoke_footer=0 AND discarded_at BETWEEN unixepoch()-86400 AND unixepoch())",
-                    [source], |r| r.get::<_, bool>(0),
+                     AND spoke_footer=0 AND discarded_at BETWEEN unixepoch()-86400 AND unixepoch())
+                     OR EXISTS(SELECT 1 FROM separate_history WHERE parent=?1 AND spoke_footer=0)",
+                    [source],
+                    |r| r.get::<_, bool>(0),
                 )?,
                 Err(e) => return Err(e),
             };

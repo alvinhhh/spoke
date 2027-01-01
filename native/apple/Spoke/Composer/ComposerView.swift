@@ -57,6 +57,8 @@ struct ComposerView: View {
     let status: ComposerStatus
     let assistance: ComposerAssistance
     let isForward: Bool
+    /// The draft was queued with Send separately before, so a group needs a confirmation.
+    let wasSeparate: Bool
     let configureAssistance: (() -> Void)?
     let handoff: (() -> Void)?
     let showOriginal: (() -> Void)?
@@ -83,6 +85,7 @@ struct ComposerView: View {
         status: ComposerStatus = ComposerStatus(),
         assistance: ComposerAssistance = .off,
         isForward: Bool = false,
+        wasSeparate: Bool = false,
         configureAssistance: (() -> Void)? = nil,
         handoff: (() -> Void)? = nil,
         showOriginal: (() -> Void)? = nil,
@@ -104,6 +107,7 @@ struct ComposerView: View {
         self.status = status
         self.assistance = assistance
         self.isForward = isForward
+        self.wasSeparate = wasSeparate
         self.configureAssistance = configureAssistance
         self.handoff = handoff
         self.showOriginal = showOriginal
@@ -141,7 +145,7 @@ extension EnvironmentValues {
 
 /// Buttons, shortcuts and confirmations all check the writing and attachment state.
 enum ComposerSendAction {
-    case button, shortcut, confirmSubject, confirmMissing
+    case button, shortcut, confirmSubject, confirmMissing, confirmSeparate, confirmGroup
 
     @MainActor
     func perform(canEdit: Bool, importing: Bool, hold: ComposerSendHold?, isInstructing: Bool,
@@ -189,6 +193,13 @@ private struct ComposerContent: View {
     @State private var subjectConfirmation: ComposerSendConfirmation?
     /// The exact draft the engine refused because it is gone on another device, while asking about it.
     @State private var missingDraft: ComposerSendConfirmation?
+    /// Asks who can see whom, for separate messages and for a group that was separate before.
+    @State private var audienceConfirmation: ComposerSendConfirmation?
+    @State private var isReviewingSeparate = false
+    #if os(iOS)
+    /// Waits for the sheet to close, so that a question about the send can be shown.
+    @State private var approvedAudience: ComposerSendConfirmation?
+    #endif
     @State private var asksToDiscard = false
     @Environment(\.composeAccountColor) private var accountColor
     #if os(iOS)
@@ -327,10 +338,11 @@ private struct ComposerContent: View {
         .background {
             ComposerKeys { command in
                 guard canEdit, sheet == nil, !isPickingFiles, !asksToDiscard,
-                      subjectConfirmation == nil, missingDraft == nil else { return false }
+                      subjectConfirmation == nil, missingDraft == nil, audienceConfirmation == nil else { return false }
                 switch command {
                 case .send: send(.shortcut, intent: .send)
                 case .sendAndDone where canSendAndDone: send(.shortcut, intent: .sendAndDone)
+                case .sendSeparately where offersSeparateSend: send(.shortcut, intent: .sendSeparately)
                 case .cc, .bcc:
                     guard !panelVisible else { return false }
                     showCopyFields(command == .cc ? .cc : .bcc)
@@ -500,8 +512,57 @@ private struct ComposerContent: View {
         #endif
     }
 
-    var body: some View {
+    private var separatingSession: some View {
         placedSession
+        #if os(iOS)
+        // An alert is too small for 25 addresses in large text.
+        .sheet(isPresented: Binding(get: { audienceConfirmation != nil },
+                                    set: { if !$0 { audienceConfirmation = nil } }), onDismiss: {
+            let approved = approvedAudience
+            approvedAudience = nil
+            if let approved { sendConfirmed(approved) }
+        }) {
+            if let confirmation = audienceConfirmation {
+                AudienceSheet(confirmation: confirmation, sender: senderDescription, canSeparate: canSeparate) {
+                    approvedAudience = confirmation
+                }
+            }
+        }
+        #else
+        .mailPrompt(audienceConfirmation.map { $0.separate?.title(for: $0.draft) ?? GroupSend.title(for: $0.draft) } ?? "Send?",
+                    isPresented: Binding(get: { audienceConfirmation != nil },
+                                         set: { if !$0 { audienceConfirmation = nil } }),
+                    presenting: audienceConfirmation) { confirmation in
+            MailPromptAction("Cancel", role: .cancel) {}
+            MailPromptAction(confirmation.action) { sendConfirmed(confirmation) }
+                .keyboardShortcut(confirmation.isGroup ? nil : .defaultAction)
+        } message: { confirmation in
+            Text(verbatim: confirmation.separate?.details(for: confirmation.draft, from: senderDescription)
+                 ?? GroupSend.details(for: confirmation.draft, from: senderDescription, canSeparate: canSeparate))
+        }
+        #endif
+        .onChange(of: draft.revision) { _, revision in
+            if audienceConfirmation?.draft.revision != revision { audienceConfirmation = nil }
+        }
+    }
+
+    private func sendConfirmed(_ confirmation: ComposerSendConfirmation) {
+        guard draft.matchesWrite(confirmation.draft) else {
+            problem = "The draft changed. Choose \(confirmation.intent.title(for: draft)) again."
+            return
+        }
+        send(confirmation.isGroup ? .confirmGroup : .confirmSeparate, intent: confirmation.intent,
+             approved: confirmation.draft, separate: confirmation.separate, isGroup: confirmation.isGroup)
+    }
+
+    private var canSeparate: Bool { offersSeparateSend && SeparateSend.recipients(in: draft) != nil }
+
+    private var senderDescription: String {
+        host.identities.first { $0.accountId == draft.accountId }?.senderDescription ?? "an account that is not available"
+    }
+
+    var body: some View {
+        separatingSession
         .fileImporter(isPresented: $isPickingFiles, allowedContentTypes: [.data], allowsMultipleSelection: true) {
             attach($0)
         }
@@ -519,7 +580,7 @@ private struct ComposerContent: View {
         .mailPrompt((missingDraft?.action ?? "Send") + " anyway?", isPresented: Binding(get: { missingDraft != nil }, set: { if !$0 { missingDraft = nil } }),
                presenting: missingDraft) { refused in
             MailPromptAction("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
-            MailPromptAction(refused.action + " anyway", role: .destructive) { send(.confirmMissing, intent: refused.intent, approved: refused.draft) }
+            MailPromptAction(refused.action + " anyway", role: .destructive) { send(.confirmMissing, intent: refused.intent, approved: refused.draft, separate: refused.separate, isGroup: refused.isGroup) }
         } message: { _ in
             Text("The draft is missing from the server. It may have been sent on another device. Check Sent first.")
         }
@@ -1215,7 +1276,7 @@ private struct ComposerContent: View {
 
     private func showCopyFields(_ field: ComposerField) {
         guard canEdit, sheet == nil, !isPickingFiles, !asksToDiscard, !panelVisible,
-              subjectConfirmation == nil, missingDraft == nil else { return }
+              subjectConfirmation == nil, missingDraft == nil, audienceConfirmation == nil else { return }
         showsCopyFields = true
         #if os(macOS)
         bodyHandle.cancelInitialFocus()
@@ -1888,7 +1949,21 @@ private struct ComposerContent: View {
         }
     }
 
+    @ViewBuilder private var sendSeparatelyItem: some View {
+        if offersSeparateSend {
+            Button(ComposerSendIntent.sendSeparately.title(for: draft) + "…", systemImage: "person.2") {
+                send(.button, intent: .sendSeparately)
+            }
+            .disabled(imports.isLoading || hold != nil || isReviewingSeparate)
+            .accessibilityIdentifier("compose.sendSeparately")
+            .help(separateHelp)
+        }
+    }
+
     @ViewBuilder private var moreItems: some View {
+        #if os(iOS)
+        sendSeparatelyItem
+        #endif
         Button(draft.remindAt == nil ? "Remind me" : "Change reminder", systemImage: "bell") { sheet = .remind }
         if let review = host.reviewConversation {
             Button("Review conversation", systemImage: "bubble.left.and.text.bubble.right", action: review)
@@ -1941,10 +2016,11 @@ private struct ComposerContent: View {
                 }
             }
             .buttonStyle(DesktopSendButtonStyle())
-            if showOptions && canSendAndDone {
+            if showOptions && (canSendAndDone || offersSeparateSend) {
                 Rectangle().fill(MailColor.paper.opacity(0.26)).frame(width: 1, height: 15)
                 Menu {
                     sendAndDoneItem
+                    sendSeparatelyItem
                     Button(draft.sendAt == nil ? "Send later…" : "Change time…", systemImage: "clock") {
                         sheet = .sendLater
                     }
@@ -1960,7 +2036,7 @@ private struct ComposerContent: View {
                 .pointerHighlight()
                 .accessibilityLabel("More send options")
                 .accessibilityIdentifier("compose.sendOptions")
-                .help(sendDoneHelp)
+                .help(canSendAndDone ? sendDoneHelp : separateHelp)
             }
         }
         .modifier(DesktopSendGroup())
@@ -2101,6 +2177,7 @@ private struct ComposerContent: View {
             Group {
                 #if os(iOS)
                 shortcut(.send) { send(.shortcut) }
+                if offersSeparateSend { shortcut(.sendSeparately) { send(.shortcut, intent: .sendSeparately) } }
                 #endif
                 shortcut(.sendLater) { sheet = .sendLater }
                 shortcut(.remind) { sheet = .remind }
@@ -2187,6 +2264,16 @@ private struct ComposerContent: View {
         host.actions.queueSendAndDone != nil && ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: host.isForward)
     }
 
+    /// Cc and Bcc don't hide the choice. Choosing it then says what to change.
+    private var offersSeparateSend: Bool {
+        host.actions.reviewSeparately != nil && host.actions.queueSeparately != nil
+            && !host.isForward && SeparateSend.isOffered(for: draft)
+    }
+
+    private var separateHelp: String {
+        "Review a separate message for each person in To (\(ComposerCommand.sendSeparately.shortcutText))"
+    }
+
     private func missingSender(for intent: ComposerSendIntent) -> (@MainActor (ComposeDraft) async throws -> Void)? {
         intent == .sendAndDone ? host.sendMissingAndDone : host.sendMissing
     }
@@ -2197,11 +2284,15 @@ private struct ComposerContent: View {
     }
 
     /// `approved` is the refused draft the user chose to send anyway. The usual checks still apply.
-    private func send(_ action: ComposerSendAction, intent: ComposerSendIntent = .send, approved: ComposeDraft? = nil) {
+    /// `separate` is what the user confirmed for `sendSeparately`. `isGroup` says that they agreed to
+    /// one message for everyone.
+    private func send(_ action: ComposerSendAction, intent: ComposerSendIntent = .send, approved: ComposeDraft? = nil,
+                      separate: SeparateSend? = nil, isGroup: Bool = false) {
         // A fresh Send always replaces any pending confirmation, including Send & Done.
         subjectConfirmation = nil
         missingDraft = nil
-        guard intent != .sendAndDone || canSendAndDone else { return }
+        audienceConfirmation = nil
+        guard intent != .sendAndDone || canSendAndDone, intent != .sendSeparately || offersSeparateSend else { return }
         action.perform(canEdit: canEdit, importing: imports.isLoading, hold: hold, isInstructing: isInstructing,
                        announce: { AccessibilityNotification.Announcement($0).post() }, problem: { problem = $0 }) {
             guard bodyReady() else { return }
@@ -2219,15 +2310,56 @@ private struct ComposerContent: View {
                 } else {
                     announceProblem(first.message)
                 }
-            } else if action != .confirmSubject, action != .confirmMissing, draft.subject.allSatisfy(\.isWhitespace) {
+            } else if intent == .sendSeparately {
+                if let separate {
+                    submit(intent: intent, approved: approved, separate: separate, sendsMissing: action == .confirmMissing)
+                } else {
+                    reviewSeparateSend()
+                }
+            } else if host.wasSeparate, !isGroup, GroupSend.needsApproval(for: draft) {
+                // Every way to send comes through here. This question also covers a missing subject.
+                guard let reviewed = editor.apply({ _ in }) else { return }
+                audienceConfirmation = ComposerSendConfirmation(draft: reviewed, intent: intent, isGroup: true)
+            } else if action != .confirmSubject, action != .confirmMissing, action != .confirmGroup, draft.subject.allSatisfy(\.isWhitespace) {
                 subjectConfirmation = ComposerSendConfirmation(draft: draft, intent: intent)
             } else {
-                submit(intent: intent, approved: approved)
+                submit(intent: intent, approved: approved, isGroup: isGroup, sendsMissing: action == .confirmMissing)
             }
         }
     }
 
-    private func submit(intent: ComposerSendIntent, approved: ComposeDraft?) {
+    /// Shows who gets a message and the delivery options as they are now. Nothing is queued yet.
+    private func reviewSeparateSend() {
+        guard !isReviewingSeparate, let review = host.actions.reviewSeparately else { return }
+        if let reason = SeparateSend.problem(in: draft) {
+            problem = reason
+            return
+        }
+        // Confirm the bare addresses that will be sent, not the names typed with them.
+        guard let reviewed = editor.apply({ _ in }) else { return }
+        problem = nil
+        isReviewingSeparate = true
+        Task {
+            defer { isReviewingSeparate = false }
+            do {
+                let delivery = try await review()
+                // The user may have moved on. Never cover another question or sheet.
+                guard canEdit, sheet == nil, !isPickingFiles, !asksToDiscard,
+                      subjectConfirmation == nil, missingDraft == nil, audienceConfirmation == nil else { return }
+                guard editor.current?.matchesWrite(reviewed) == true,
+                      let separate = SeparateSend(reviewed, delivery: delivery) else {
+                    problem = "The draft changed. Choose Send separately again."
+                    return
+                }
+                audienceConfirmation = ComposerSendConfirmation(draft: reviewed, intent: .sendSeparately, separate: separate)
+            } catch {
+                problem = "Not sent. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func submit(intent: ComposerSendIntent, approved: ComposeDraft?, separate: SeparateSend? = nil,
+                        isGroup: Bool = false, sendsMissing: Bool = false) {
         // An empty edit still rewrites recipients the host filled in as bare addresses.
         guard let submitted = editor.apply({ _ in }) else { return }
         if let approved, !submitted.matchesWrite(approved) {
@@ -2240,7 +2372,14 @@ private struct ComposerContent: View {
         isSubmitting = true
         Task {
             do {
-                if approved != nil, let sendMissing = missingSender(for: intent) {
+                if intent == .sendSeparately {
+                    // Never fall back to one message that shows everyone's address.
+                    guard let separate, let queue = host.actions.queueSeparately else { throw MailFailure(code: "conflict") }
+                    try await queue(submitted, separate, sendsMissing)
+                } else if isGroup {
+                    guard approved != nil, let queue = host.actions.queueGroup else { throw MailFailure(code: "conflict") }
+                    try await queue(submitted, intent, sendsMissing)
+                } else if approved != nil, let sendMissing = missingSender(for: intent) {
                     try await sendMissing(submitted)
                 } else if intent == .sendAndDone, let sendAndDone = host.actions.queueSendAndDone {
                     try await sendAndDone(submitted)
@@ -2250,8 +2389,15 @@ private struct ComposerContent: View {
                 // Queuing retires the engine proposal, even after Undo Send.
                 suggestion.clear()
                 showsSuggestion = false
-            } catch let error as MailFailure where error.code == "draftMissing" && missingSender(for: intent) != nil {
-                missingDraft = ComposerSendConfirmation(draft: submitted, intent: intent)
+            } catch let error as MailFailure where error.code == "draftMissing"
+                        && (intent == .sendSeparately || isGroup || missingSender(for: intent) != nil) {
+                missingDraft = ComposerSendConfirmation(draft: submitted, intent: intent, separate: separate, isGroup: isGroup)
+            } catch let error as MailFailure where error.code == "groupConfirmationRequired"
+                        && intent != .sendSeparately && !isGroup && host.actions.queueGroup != nil {
+                // Queued separately in another window since this one opened. Nothing was sent.
+                audienceConfirmation = ComposerSendConfirmation(draft: submitted, intent: intent, isGroup: true)
+            } catch let error as MailFailure where intent == .sendSeparately {
+                problem = "Not added to the outbox. \(error.separateSendDescription)"
             } catch {
                 problem = "Not added to the outbox. \(error.localizedDescription)"
             }
@@ -2441,6 +2587,7 @@ private struct ComposerKeys: NSViewRepresentable {
                 switch flags {
                 case .command: return handle?(.send) ?? false
                 case [.command, .shift]: return handle?(.sendAndDone) ?? false
+                case [.command, .option]: return handle?(.sendSeparately) ?? false
                 default: return false
                 }
             }

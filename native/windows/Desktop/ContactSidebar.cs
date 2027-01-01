@@ -402,7 +402,7 @@ internal sealed partial class Workspace
                 draft = await Composition.Start(visit.Store, account, ComposeMode.New, null, sender, ChooseAddress);
             if (draft != null && await Confirmed())
             {
-                await Edit(draft with { To = profile.Email }, Under, here: Ready, stored: false, sender: sender, confirm: Confirmed);
+                await Edit(draft with { To = profile.Email }, Under, here: Ready, stored: false, sender: sender, confirm: Confirmed, isNew: true);
                 if (composer?.Session.Current.Id == draft.Id && visit.Store == mail)
                 {
                     CloseSidebarOverlays();

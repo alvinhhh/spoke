@@ -11,6 +11,9 @@ internal static class LibraryTests
 {
     public static readonly (string Name, Func<Task> Run)[] All =
     [
+        ("separate delivery with a scheduled draft", SeparateSendTests.Native),
+        ("separate delivery of a reopened new draft", SeparateSendTests.NativeReopened),
+        ("one message to everyone after a separate send", SeparateSendTests.NativeGroup),
         ("paired device settings", PairingSessionTests.Native),
         ("paired device settings in connected mail", PairingSessionTests.NativeConnected),
         ("inbox, search and undo", Inbox), ("draft recovery", Recovery), ("forward", Forward),

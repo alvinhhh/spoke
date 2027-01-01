@@ -320,7 +320,7 @@ struct MailList: View {
         }
         if #available(macOS 15.0, *) {
             viewport.modifier(SplitScroll(target: splitPosition, lastSelected: lastSelected, more: model.more,
-                                          restoring: $splitEdge.restoring))
+                                          searching: searching, restoring: $splitEdge.restoring))
         } else {
             viewport.scrollPosition(id: $splitPosition, anchor: restoring ? .top : lastSelected ? .bottom : nil)
                 .onChange(of: splitPosition) { _, current in
@@ -971,6 +971,7 @@ private struct SplitScroll: ViewModifier {
     let target: InboxEntry.ID?
     let lastSelected: Bool
     let more: Bool
+    let searching: Bool
     @Binding var restoring: MailKey?
     @State private var position = ScrollPosition(idType: InboxEntry.ID.self)
 
@@ -987,6 +988,15 @@ private struct SplitScroll: ViewModifier {
                         guard !Task.isCancelled, offset.key == restoring, !position.isPositionedByUser else { return }
                         position.scrollTo(point: CGPoint(x: 0, y: offset.y))
                     }
+                }
+            }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y + geometry.contentInsets.top <= 1
+            } action: { wasTop, atTop in
+                // A new query starts at the top. After paging away, let the
+                // reader keep their place when a result above them changes.
+                if searching, wasTop, !atTop, position.edge == .top {
+                    position = ScrollPosition(idType: InboxEntry.ID.self)
                 }
             }
             .onScrollGeometryChange(for: Bool.self) { geometry in

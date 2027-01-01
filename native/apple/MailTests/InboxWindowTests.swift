@@ -3121,11 +3121,17 @@ final class InboxWindowTests: XCTestCase {
         func personalVisible() -> Bool { personalY().map { abs($0) <= 1 } ?? false }
         func jumpState() -> String {
             let work = mail.inboxPlace?.arrivals.contains(rows[0].id) == true
-            return "row y \(String(describing: personalY())), list y \(scroll.documentVisibleRect.minY) from \(previous), Work pending \(work), button \(controls["inbox.newMail"] != nil)"
+            let mounted = splitScroll(host) === scroll && scroll.window === window
+            return "row y \(String(describing: personalY())), list y \(scroll.documentVisibleRect.minY) from \(previous), mounted \(mounted), Work pending \(work), button \(controls["inbox.newMail"] != nil)"
         }
         try await settledList(in: host, waitingFor: "Personal at the top of the list (\(jumpState()))") { list in
-            list === scroll && list.documentVisibleRect.minY < previous / 2 && list.documentVisibleRect.minY > 500 &&
-                personalVisible() && (controls["inbox.newMail"] != nil) == anotherAtTop
+            // A lazy stack revises heights above the viewport. Verify a full page
+            // of travel and the actual row at the top, independent of those estimates.
+            list === scroll && list.window === window && list.documentVisibleRect.maxY < previous &&
+                list.documentVisibleRect.minY > list.bounds.height && personalVisible() &&
+                mail.inboxPlace?.key == rows[34].id &&
+                (mail.inboxPlace?.arrivals.contains(rows[0].id) == true) == anotherAtTop &&
+                (controls["inbox.newMail"]?.isEmpty == false) == anotherAtTop
         }
         XCTAssertEqual(mail.selection, selection)
         XCTAssertTrue(mail.rows[34].unread)
@@ -3169,9 +3175,10 @@ final class InboxWindowTests: XCTestCase {
             }
             try await ready(waitingFor: "the original split inbox and its next arrival (\(inboxState()))") {
                 host.layoutSubtreeIfNeeded()
-                let y = self.splitScroll(host)?.documentVisibleRect.minY ?? 0
-                return y > 500 && y < previous / 2 && mail.inboxPlace?.key == rows[34].id &&
-                    personalVisible() && controls["inbox.newMail"]?.isEmpty == false
+                guard let list = self.splitScroll(host), list.window === window else { return false }
+                return list.documentVisibleRect.minY > list.bounds.height && list.documentVisibleRect.maxY < previous &&
+                    mail.inboxPlace?.key == rows[34].id && personalVisible() &&
+                    mail.inboxPlace?.arrivals.contains(rows[0].id) == true && controls["inbox.newMail"]?.isEmpty == false
             }
             scroll = try XCTUnwrap(splitScroll(host))
             XCTAssertTrue(personalVisible())
@@ -3314,27 +3321,40 @@ final class InboxWindowTests: XCTestCase {
         let rows = splitRows()
         mail.rows = rows
         mail.loading = false
-        let window = splitInbox(mail)
+        weak var laterMatch: NSView?
+        let marker = AnyView(RowMarker { laterMatch = $0 })
+        let window = splitInbox(mail, marker: (rows[23].id, marker))
         defer { window.close() }
         let host = try XCTUnwrap(window.contentView)
         try await settledList(in: host, waitingFor: "the top of the Inbox") { list in
             list.documentVisibleRect.minY <= 1 && (list.documentView?.bounds.height ?? 0) > 5000
         }
         let scroll = try XCTUnwrap(splitScroll(host))
+        let inboxHeight = try XCTUnwrap(scroll.documentView?.bounds.height)
+        func matchVisible() -> Bool {
+            guard let row = laterMatch, row.window === window, row.enclosingScrollView === scroll,
+                  row.bounds.height > 0 else { return false }
+            let clip = scroll.contentView
+            return clip.bounds.intersects(row.convert(row.bounds, to: clip))
+        }
         mail.search("Print")
         mail.rows = Array(rows.dropFirst(12))
         try await settledList(in: host, waitingFor: "the top of the results") { list in
-            list === scroll && list.documentVisibleRect.minY <= 1 && (list.documentView?.bounds.height ?? 0) > 5000
+            guard let height = list.documentView?.bounds.height else { return false }
+            return list === scroll && list.documentVisibleRect.minY <= 1 && height > 5000 && height != inboxHeight
         }
         scroll.pageDown(nil)
         try await settledList(in: host, waitingFor: "the next page") { list in
-            list === scroll && list.documentVisibleRect.minY > list.bounds.height * 0.8
+            list === scroll && list.documentVisibleRect.minY > list.bounds.height * 0.8 && matchVisible()
         }
+        let resultsHeight = try XCTUnwrap(scroll.documentView?.bounds.height)
         mail.rows.removeFirst()
         try await settledList(in: host, waitingFor: "the list without the first result") { list in
-            list === scroll && (list.documentView?.bounds.height ?? 0) > 5000
+            guard let height = list.documentView?.bounds.height else { return false }
+            return list === scroll && height > 5000 && height != resultsHeight
         }
         XCTAssertGreaterThan(scroll.documentVisibleRect.minY, scroll.bounds.height / 2)
+        XCTAssertTrue(matchVisible(), "Removing the first match must not displace the one being read")
         XCTAssertNil(mail.selection)
     }
 

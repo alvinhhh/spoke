@@ -9,7 +9,19 @@ public sealed class InboxArrivals
     private Position? position;
     public Position? Capture() => position;
     public bool Pending => position?.Waiting.Count > 0;
-    public ThreadKey? Target => Pending ? position!.Waiting[0].Key : null;
+
+    // Jump to the newest arrival that fits on the same screen as the
+    // closest one. A second press can then reach mail farther up.
+    public Arrival? Target(int visibleRows)
+    {
+        if (position?.Waiting is not { Count: > 0 } waiting) return null;
+        int nearest = waiting[^1].Index;
+        if (nearest - waiting[0].Index < visibleRows) return waiting[0];
+        // Until the last jump, the button still covers part of the bottom row.
+        int first = waiting.Count - 1;
+        while (first > 1 && nearest - waiting[first - 1].Index < visibleRows - 1) first--;
+        return waiting[first];
+    }
 
     public void Update(string? accountId, IEnumerable<Row> rows, bool atTop,
         Position? returning = null, ThreadKey? firstVisible = null)

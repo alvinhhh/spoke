@@ -229,7 +229,7 @@ internal static class ContractTests
         Combined(before);
         var both = arrivals.Capture();
         Combined(after);
-        That(arrivals.Target == home.Key, "Another mailbox can deliver mail below the newest Work row");
+        That(arrivals.Target(6)?.Key == home.Key, "Another mailbox can deliver mail below the newest Work row");
         arrivals.Reset();
         Combined(after, both);
         That(arrivals.Pending, "Return from search still surfaces the new Home message");
@@ -241,16 +241,16 @@ internal static class ContractTests
         Combined([top, reading]);
         var workOnly = arrivals.Capture();
         Combined([top, home, reading]);
-        That(arrivals.Target == home.Key, "The first delivery to a mailbox may be below the top row");
+        That(arrivals.Target(6)?.Key == home.Key, "The first delivery to a mailbox may be below the top row");
         var latest = top with { At = 130, ThreadId = "reply" };
         Combined([latest, top, home, reading]);
-        That(arrivals.Target == latest.Key, "The shortcut goes to the newest pending row");
+        That(arrivals.Target(6)?.Key == latest.Key, "The shortcut goes to the newest pending row");
         arrivals.Reached(2);
-        That(arrivals.Target == latest.Key, "Scrolling to one arrival leaves newer mail above");
+        That(arrivals.Target(6)?.Key == latest.Key, "Scrolling to one arrival leaves newer mail above");
         Combined([top, home, reading]);
         That(!arrivals.Pending, "Removing the unseen row leaves no pending arrivals");
         Combined([top, home, reading], workOnly);
-        That(arrivals.Target == home.Key, "Search history retains the page boundary");
+        That(arrivals.Target(6)?.Key == home.Key, "Search history retains the page boundary");
         arrivals.Reset();
         Combined([top, reading]);
         Combined([top, reading, older with { At = 50 }]);
@@ -258,9 +258,33 @@ internal static class ContractTests
         Combined([top, home with { Folder = "sent", InboxMembership = true }, reading]);
         That(!arrivals.Pending, "A sent reply moves the conversation quietly");
         Combined([top, home, reading]);
-        That(arrivals.Target == home.Key, "A sent reply does not suppress incoming mail");
+        That(arrivals.Target(6)?.Key == home.Key, "A sent reply does not suppress incoming mail");
         arrivals.Update(null, [top, home, reading], atTop: false, firstVisible: top.Key);
         That(!arrivals.Pending, "A visible row below a clipped head needs no shortcut");
+
+        arrivals.Reset();
+        var middle = Enumerable.Range(0, 28).Select(i => top with { At = 119 - i, ThreadId = $"other-{i}" }).ToArray();
+        Combined([top, .. middle, older, reading]);
+        Combined([top, .. middle, home, older, reading]);
+        Combined([latest, top, .. middle, home, older, reading]);
+        That(arrivals.Target(6)?.Key == home.Key, "A jump cannot skip the arrival several screens below the newest");
+        That(arrivals.Target(30)?.Key == home.Key && arrivals.Target(31)?.Key == latest.Key,
+            "Both arrivals must fit to make one jump");
+        arrivals.Reached(30);
+        var secondStop = arrivals.Capture();
+        arrivals.Reset();
+        Combined([latest, top, .. middle, home, older, reading], secondStop);
+        That(arrivals.Target(6)?.Key == latest.Key, "A search between jumps keeps the higher arrival");
+        arrivals.Reached(0);
+        That(!arrivals.Pending, "Revealing both messages clears the shortcut");
+
+        arrivals.Reset();
+        Combined([top, .. middle, older, reading]);
+        var another = home with { ThreadId = "nearby", At = home.At - 1 };
+        Combined([latest, top, .. middle, home, another, older, reading]);
+        That(arrivals.Target(2)?.Key == another.Key && arrivals.Target(3)?.Key == home.Key,
+            "An intermediate stop leaves a row for the button");
+        That(arrivals.Target(32)?.Key == latest.Key, "The final jump can use the entire list");
         return Task.CompletedTask;
     }
 

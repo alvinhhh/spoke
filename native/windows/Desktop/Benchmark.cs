@@ -7,6 +7,8 @@ using System.Text.Json;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Win32;
@@ -481,11 +483,11 @@ internal sealed partial class Workspace
                 throw new BenchmarkStop("The offscreen selection lost its Inbox position.");
             await ReturnToInbox(interrupt: true);
 
-            // A later refresh can leave one pending message well below newer
-            // rows in another mailbox. Keep the selection on the original row.
+            // Messages in two accounts can arrive several screens apart.
+            // Reach both without opening either or moving the selection.
             var entries = app.Rows.Where(e => !e.OutsidePage).ToArray();
             var selectedRow = entries.Single(e => e.Key == original.Key);
-            var target = entries.Skip(17).First(e => e.Source is Row { Folder: "inbox" } &&
+            var target = entries.Skip(24).First(e => e.Source is Row { Folder: "inbox" } &&
                 e.Key.Account != entries[0].Key.Account);
             app.list.ScrollIntoView(selectedRow);
             app.FocusList(selectedRow);
@@ -494,13 +496,29 @@ internal sealed partial class Workspace
             var seen = app.arrivals.Capture() ?? throw new BenchmarkStop("Missing Inbox history.");
             var pending = new InboxArrivals.Arrival(((Row)target.Source).Key, ((Row)target.Source).At,
                 Array.IndexOf(entries, target));
-            app.UpdateArrivals(entries, seen with { Waiting = new[] { pending } });
-            if (app.newMail.Visibility != Visibility.Visible || app.arrivals.Target != target.Thread)
+            var newest = (Row)entries[0].Source;
+            var first = new InboxArrivals.Arrival(newest.Key, newest.At, 0);
+            app.UpdateArrivals(entries, seen with { Waiting = new[] { first, pending } });
+            if (app.newMail.Visibility != Visibility.Visible || app.NewMailTarget()?.Key != target.Thread)
                 throw new BenchmarkStop("The second mailbox lost its pending message.");
-            await Do(app.ShowArrivals);
-            await Settle(() => app.FocusedRow?.Key == target.Key && app.RowTop(target, visible: true) != null &&
-                app.listScroller is { VerticalOffset: >= 1 } && app.newMail.Visibility == Visibility.Collapsed &&
-                app.Selected?.Key == original.Key, "showing the other mailbox’s new message");
+            await Settle(() => app.newMail.IsLoaded && app.newMail.ActualHeight > 0, "showing New mail");
+            if (!app.newMail.Focus(FocusState.Keyboard)) throw new BenchmarkStop("Could not focus New mail.");
+            var peer = FrameworkElementAutomationPeer.FromElement(app.newMail) ??
+                FrameworkElementAutomationPeer.CreatePeerForElement(app.newMail);
+            if (peer?.GetPattern(PatternInterface.Invoke) is not IInvokeProvider jump)
+                throw new BenchmarkStop("New mail is missing its action.");
+            bool Uncovered() => app.RowTop(target, visible: true) is double y &&
+                app.list.ContainerFromItem(target) is ListViewItem item &&
+                y + item.ActualHeight <= app.newMail.TransformToVisual(app.list).TransformPoint(default).Y;
+            jump.Invoke();
+            await Settle(() => app.HasFocus(app.newMail) && Uncovered() &&
+                app.listScroller is { VerticalOffset: >= 1 } && app.newMail.Visibility == Visibility.Visible &&
+                app.NewMailTarget()?.Key == first.Key && app.Selected?.Key == original.Key,
+                "showing the other mailbox’s new message with focus still on New mail");
+            jump.Invoke();
+            await Settle(() => app.FocusedRow?.Key == entries[0].Key && app.listScroller is { VerticalOffset: < 1 } &&
+                app.newMail.Visibility == Visibility.Collapsed && app.Selected?.Key == original.Key,
+                "showing the newest message on the second jump");
 
             // Changing mailbox can retain a matching conversation, never one from the other account.
             await Do(() => app.Find(BenchmarkFixture.Common.Query));

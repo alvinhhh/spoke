@@ -283,8 +283,8 @@ internal sealed partial class Workspace
             Children = { Theme.Icon("\uE74A"), new TextBlock { Text = "New mail" } }
         };
         newMail.HorizontalAlignment = HorizontalAlignment.Center;
-        newMail.VerticalAlignment = VerticalAlignment.Top;
-        newMail.Margin = new(0, 8, 0, 0);
+        newMail.VerticalAlignment = VerticalAlignment.Bottom;
+        newMail.Margin = new(0, 0, 0, 8);
         newMail.Padding = new(14, 6, 14, 6);
         newMail.CornerRadius = new(20);
         newMail.Visibility = Visibility.Collapsed;
@@ -323,14 +323,24 @@ internal sealed partial class Workspace
         newMail.Visibility = Visibility.Collapsed;
     }
 
+    private InboxArrivals.Arrival? NewMailTarget()
+    {
+        // The rows touching either edge can be clipped.
+        int visible = list.ItemsPanelRoot is ItemsStackPanel { FirstVisibleIndex: >= 0 } panel
+            ? panel.LastVisibleIndex - panel.FirstVisibleIndex - 1 : 1;
+        return arrivals.Target(Math.Max(1, visible));
+    }
+
     private Task ShowArrivals()
     {
-        if (arrivals.Target is ThreadKey key && ShowingInboxCoverage &&
-            Rows.FirstOrDefault(e => !e.OutsidePage && e.Thread == key) is Entry target)
+        if (NewMailTarget() is { } arrival && ShowingInboxCoverage &&
+            Rows.FirstOrDefault(e => !e.OutsidePage && e.Thread == arrival.Key) is Entry target)
         {
-            // Another account may have newer mail. Focus the arrival without
-            // opening it or changing an existing selection.
-            FocusList(target);
+            var page = arrivals.Capture();
+            // Keep Enter on New mail until every group has been visited.
+            bool keepButton = page?.Waiting is { Count: > 0 } waiting &&
+                waiting[0].Key != arrival.Key && HasFocus(newMail);
+            if (!keepButton) FocusList(target);
             if (target == Rows.FirstOrDefault()) StartResults();
             else
             {
@@ -338,11 +348,19 @@ internal sealed partial class Workspace
                 list.ScrollIntoView(target, ScrollIntoViewAlignment.Leading);
             }
             // WinUI may need a layout pass to realize and focus this row.
-            if (HasFocus(newMail) && DispatcherQueue.TryEnqueue(() =>
+            void Reached()
+            {
+                if (!ReferenceEquals(page, arrivals.Capture()) || RowTop(target, visible: true) == null) return;
+                arrivals.Reached(arrival.Index);
+                newMail.Visibility = Shown(arrivals.Pending);
+            }
+            if (!keepButton && HasFocus(newMail) && DispatcherQueue.TryEnqueue(() =>
                 {
                     if (HasFocus(newMail)) menu.Focus(FocusState.Keyboard);
-                    if (arrivals.Target == key && RowTop(target, visible: true) != null) DismissArrivals();
+                    Reached();
                 })) return Task.CompletedTask;
+            Reached();
+            return Task.CompletedTask;
         }
         DismissArrivals();
         return Task.CompletedTask;

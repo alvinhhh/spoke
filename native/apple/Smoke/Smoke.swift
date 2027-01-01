@@ -81,7 +81,53 @@ import Foundation
         } catch let failure as MailFailure where failure.code == "conflict" {}
         let restored: ComposeDraft = try await reopened.call(replacement.cancellation, lane: .write)
         precondition(restored == saved)
+        try await verifySeparateSend(reopened)
         await reopened.shutdown()
-        print("Swift sample passed: paging, messages, search, archive, undo, identity, suggestion review, recovery and outbox.")
+
+        try await verifySeparateDraftAfterRestart(directory: path, key: key)
+        print("Swift sample passed: paging, messages, search, archive, undo, identity, suggestion review, recovery, outbox and separate delivery.")
+    }
+
+    private static let recipients = "maya@paper.example, bo@paper.example"
+
+    private static func verifySeparateDraftAfterRestart(directory: URL, key: String) async throws {
+        let restarted = try await MailEngine.open(directory: directory, key: key)
+        let pending: [ComposeDraft] = try await restarted.call(.init(op: "drafts"))
+        let separate = pending.filter { $0.to == recipients }
+        precondition(separate.count == 1)
+        let row = separate[0]
+        let editor: ComposeDraft = try await restarted.call(.init(op: "openDraft", accountId: row.accountId, draftId: row.id))
+        precondition(editor.wasSeparate == true && editor.newComposition == true && editor.to == recipients)
+        // An older client may send the list entry back without the editor’s hint.
+        do {
+            let _: MailQueue = try await restarted.call(.init(op: "queue", draft: row), lane: .write)
+            preconditionFailure("A reopened draft was queued as a group without confirmation")
+        } catch let failure as MailFailure where failure.code == "groupConfirmationRequired" {}
+        let outbox: [MailQueue] = try await restarted.call(.init(op: "outbox"))
+        precondition(outbox.isEmpty)
+        await restarted.shutdown()
+    }
+
+    private static func verifySeparateSend(_ engine: MailEngine) async throws {
+        var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: "work", mode: .new))
+        draft.to = recipients
+        draft.subject = "Proofs"
+        draft.body = "Ready to review"
+        draft.revision += 1
+        let saved: ComposeDraft = try await engine.call(.init(op: "save", draft: draft), lane: .write)
+        var choice = DeliverySelection(accountId: saved.accountId, sample: true, origin: nil, pixel: false, receipt: false)
+        var request = MailRequest(op: "queueSeparately", draft: saved, expectedRevision: saved.revision, recipientCount: 2)
+        choice.spokeFooter = false
+        request.delivery = ConfirmedDelivery(choice)
+        do {
+            let _: MailQueue = try await engine.call(request, lane: .write)
+            preconditionFailure("Queued with a footer the sender did not approve")
+        } catch let failure as MailFailure where failure.code == "deliveryChanged" {}
+        choice.spokeFooter = true
+        request.delivery = ConfirmedDelivery(choice)
+        let queued: MailQueue = try await engine.call(request, lane: .write)
+        precondition(queued.draftId == saved.id && queued.separateCount == 2)
+        let restored: ComposeDraft = try await engine.call(queued.cancellation, lane: .write)
+        precondition(restored.id == saved.id && restored.wasSeparate == true && restored.to == recipients)
     }
 }

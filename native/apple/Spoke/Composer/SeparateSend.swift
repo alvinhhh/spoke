@@ -79,29 +79,7 @@ struct SeparateSend: Equatable, Sendable {
         return parts
     }
 
-    /// The approved options, which the engine compares with the current ones before it queues anything.
-    struct Delivery: Encodable, Equatable, Sendable {
-        let origin: String?
-        let pixel, receipt, spokeFooter: Bool
-
-        init(_ choice: DeliveryTracking.Selection) {
-            origin = choice.origin
-            pixel = choice.pixel
-            receipt = choice.receipt
-            spokeFooter = choice.spokeFooter
-        }
-
-        private enum CodingKeys: String, CodingKey { case origin, pixel, receipt, spokeFooter }
-
-        func encode(to encoder: Encoder) throws {
-            var fields = encoder.container(keyedBy: CodingKeys.self)
-            // No service is a choice too, so it is an explicit null.
-            try fields.encode(origin, forKey: .origin)
-            try fields.encode(pixel, forKey: .pixel)
-            try fields.encode(receipt, forKey: .receipt)
-            try fields.encode(spokeFooter, forKey: .spokeFooter)
-        }
-    }
+    typealias Delivery = ConfirmedDelivery
 }
 
 /// Addresses as entered in one field, with repeats and incomplete ones.

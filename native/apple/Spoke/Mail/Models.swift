@@ -941,6 +941,56 @@ struct ComposeSource: Encodable, Sendable, Equatable {
     let version: String?
 }
 
+/// Account and draft settings restored with a discarded message.
+struct DeliverySelection: Codable, Equatable, Sendable {
+    let accountId: String
+    let sample: Bool
+    let origin: String?
+    let pixel, receipt: Bool
+    /// The “Sent with Spoke” link. It needs no image service and no receipt.
+    var spokeFooter = true
+
+    private enum CodingKeys: String, CodingKey {
+        case accountId, sample, origin, pixel, receipt, spokeFooter
+    }
+}
+
+extension DeliverySelection {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        accountId = try fields.decode(String.self, forKey: .accountId)
+        sample = try fields.decode(Bool.self, forKey: .sample)
+        origin = try fields.decodeIfPresent(String.self, forKey: .origin)
+        pixel = try fields.decode(Bool.self, forKey: .pixel)
+        receipt = try fields.decode(Bool.self, forKey: .receipt)
+        spokeFooter = try fields.decodeIfPresent(Bool.self, forKey: .spokeFooter) ?? true
+    }
+}
+
+/// The approved options, which the engine compares with the current ones before it queues anything.
+struct ConfirmedDelivery: Encodable, Equatable, Sendable {
+    let origin: String?
+    let pixel, receipt, spokeFooter: Bool
+
+    init(_ choice: DeliverySelection) {
+        origin = choice.origin
+        pixel = choice.pixel
+        receipt = choice.receipt
+        spokeFooter = choice.spokeFooter
+    }
+
+    private enum CodingKeys: String, CodingKey { case origin, pixel, receipt, spokeFooter }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        // No service is a choice too, so it is an explicit null.
+        try fields.encode(origin, forKey: .origin)
+        try fields.encode(pixel, forKey: .pixel)
+        try fields.encode(receipt, forKey: .receipt)
+        try fields.encode(spokeFooter, forKey: .spokeFooter)
+    }
+}
+
 struct MailRequest: Encodable, Sendable {
     let op: String
     var accountId, threadId, messageId, draftId: String?
@@ -976,7 +1026,7 @@ struct MailRequest: Encodable, Sendable {
     var expectedRevision: Int64?
     var ticket: String?
     var recoveryId: String?
-    var restoreDelivery: DeliveryTracking.Selection?
+    var restoreDelivery: DeliverySelection?
     var undoDiscard: Bool? = nil
     var requireSingle: Bool?
     /// Only for the queue operations, after the user chose to send a missing draft.
@@ -986,7 +1036,7 @@ struct MailRequest: Encodable, Sendable {
     var remove: Bool?
     /// Only for `queueSeparately`, which requires both.
     var recipientCount: Int? = nil
-    var delivery: SeparateSend.Delivery? = nil
+    var delivery: ConfirmedDelivery? = nil
     /// Only for `queue` or `queueAndDone`, after the user agreed that everyone gets one message.
     var acknowledgeGroup: Bool? = nil
 }

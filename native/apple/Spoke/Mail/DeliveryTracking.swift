@@ -14,35 +14,7 @@ enum DeliveryTracking {
             : "New links last up to 14 days."
     }
 
-    struct Selection: Codable, Equatable, Sendable {
-        let accountId: String
-        let sample: Bool
-        let origin: String?
-        let pixel, receipt: Bool
-        /// The “Sent with Spoke” link. It needs no image service and no receipt.
-        var spokeFooter = true
-
-        private enum CodingKeys: String, CodingKey {
-            case accountId, sample, origin, pixel, receipt, spokeFooter
-        }
-
-        var compactRequest: String? {
-            switch (pixel, receipt) {
-            case (true, true): "Tracking + receipt"
-            case (false, false): nil
-            default: description
-            }
-        }
-
-        var description: String {
-            switch (pixel, receipt) {
-            case (true, true): "Image tracking and read receipt"
-            case (true, false): "Image tracking"
-            case (false, true): "Read receipt"
-            case (false, false): "Delivery options"
-            }
-        }
-    }
+    typealias Selection = DeliverySelection
 
     /// Only a mailbox can offer Spoke's service. The offer stays apart from the
     /// selection, so neither a request nor an Undo snapshot can contain it.
@@ -392,14 +364,21 @@ enum DeliveryTracking {
     }
 }
 
-extension DeliveryTracking.Selection {
-    init(from decoder: Decoder) throws {
-        let fields = try decoder.container(keyedBy: CodingKeys.self)
-        accountId = try fields.decode(String.self, forKey: .accountId)
-        sample = try fields.decode(Bool.self, forKey: .sample)
-        origin = try fields.decodeIfPresent(String.self, forKey: .origin)
-        pixel = try fields.decode(Bool.self, forKey: .pixel)
-        receipt = try fields.decode(Bool.self, forKey: .receipt)
-        spokeFooter = try fields.decodeIfPresent(Bool.self, forKey: .spokeFooter) ?? true
+extension DeliverySelection {
+    var compactRequest: String? {
+        switch (pixel, receipt) {
+        case (true, true): "Tracking + receipt"
+        case (false, false): nil
+        default: description
+        }
+    }
+
+    var description: String {
+        switch (pixel, receipt) {
+        case (true, true): "Image tracking and read receipt"
+        case (true, false): "Image tracking"
+        case (false, true): "Read receipt"
+        case (false, false): "Delivery options"
+        }
     }
 }

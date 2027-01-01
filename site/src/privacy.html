@@ -1,5 +1,5 @@
 <p class="lead">Spoke connects directly to your mail provider and keeps an encrypted copy of synced mail on your device. There’s no Spoke account or central mail server.</p>
-<p class="updated">Updated December 29, 2026</p>
+<p class="updated">Updated January 1, 2027</p>
 
 <h2 id="access">Mail and account access</h2>
 <p>Spoke uses your email address, profile and account ID to keep mailboxes separate and send replies from the right address. It reads messages, attachments, labels and folders to display and search mail. It syncs changes such as archiving a thread, saving a draft or sending a message.</p>
@@ -24,7 +24,12 @@
 <h2 id="tracking">Images and receipts</h2>
 <p>Spoke shows supported images attached to a message. It blocks remote images by default. You can load them once, allow them for the sender and the sites in the message, or allow them for the mailbox. Junk and Trash always ask first. Change these choices in <strong>Images</strong> for that mailbox.</p>
 <p>Spoke filters hidden pixels and known trackers. Loading an ordinary image can still reveal your IP address, the time and a unique identifier to the image host. Opening a link in your browser can also identify your visit. Spoke never sends a read receipt automatically.</p>
-<p>Outgoing image tracking is off by default. If you set up a tracking service and enable it, Spoke adds a unique image URL. Its host can see request times and IP addresses. Spoke keeps the recipient and subject on your device when matching those requests to sent mail. A proxy or scanner can load the image. A load alone cannot tell you who read the message.</p>
+<p><strong>Outgoing images.</strong> Tracking is off by default. If you turn it on, Spoke includes a unique image link in outgoing mail. The tracking service sees requests for the image. Spoke matches the link to the message on your device. It does not send the service email addresses, subjects or message text.</p>
+<p><strong>Spoke’s service.</strong> Cloudflare runs <code>spoke-open.alvinhua.ng</code> and receives the IP address and browser headers with each request. Spoke stores a random image ID, its expiry, the first and latest request times and a broad category for the latest request, such as phone or proxy. Spoke does not save IP addresses or the original browser headers.</p>
+<p>Links expire after 365 days. Revoke a link in the app to stop tracking and delete its record sooner. Turning off tracking affects future messages. Revoke old links before removing the mailbox. Cloudflare may keep recovery copies for up to seven more days. If you use a different service, its own retention policy applies.</p>
+<p>Mail apps, proxies and scanners can request images automatically. Anyone with a forwarded copy can load the same image. A load does not prove who read the message or which device they used.</p>
+<p><strong>Sending app.</strong> If a message names a mail app or an automated sender in its headers, Spoke can show that information locally. Headers can be missing or misleading. They cannot tell you who wrote the message.</p>
+<p><strong>Sent with Spoke.</strong> The optional footer links to the same homepage for everyone. It contains no message or recipient ID. You can turn it off for a mailbox or an individual draft.</p>
 <p>The <a href="https://github.com/alvinhhh/spoke/blob/main/docs/open-service.md">reference service</a> keeps the first and latest loads for up to 14 days after registration. Other hosts set their own retention periods. A standard receipt request shares a return address with the recipient, who can decline.</p>
 
 <h2 id="remove">Remove an account and its data</h2>

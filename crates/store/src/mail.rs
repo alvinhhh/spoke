@@ -29,6 +29,16 @@ pub struct Row {
     /// The newest message can be in Sent while a reply is still in the inbox.
     #[serde(default)]
     pub in_inbox: bool,
+    /// Only a live Inbox listing may supply a session-local delivery order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_arrival: Option<u64>,
+    /// A delivery in the same mailbox and second may be on a later page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_through: Option<u64>,
+    /// A Gmail search may precede history. Acknowledge this order when
+    /// visible, but wait for a confirmed delivery before breaking a tie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_candidate: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_match: Option<SearchMatch>,
     /// This conversation matched only through the local word model. Keep
@@ -192,6 +202,15 @@ pub(crate) fn insert(
     m: &Message,
     old: Option<&Message>,
 ) -> Result<String> {
+    Ok(store_message(db, account, m, old)?.0)
+}
+
+fn store_message(
+    db: &Connection,
+    account: &Account,
+    m: &Message,
+    old: Option<&Message>,
+) -> Result<(String, bool)> {
     if m.account_id != account.id {
         return Err(Error::WrongAccount);
     }
@@ -403,7 +422,7 @@ pub(crate) fn insert(
         db.prepare_cached("DELETE FROM missing_content WHERE uid=?1")?
             .execute([&mail.id])?;
     }
-    if old.is_none()
+    let incoming = old.is_none()
         && mail.folder == "inbox"
         && !(account.provider == spoke_model::Provider::Gmail
             && mail.labels.iter().any(|l| l == "SENT"))
@@ -411,7 +430,8 @@ pub(crate) fn insert(
         && !account
             .aliases
             .iter()
-            .any(|x| x.eq_ignore_ascii_case(&mail.from))
+            .any(|x| x.eq_ignore_ascii_case(&mail.from));
+    if incoming
         && db
             .prepare_cached(
                 "UPDATE threads SET snooze=0 WHERE tid=?1 AND snooze<>0 AND sent_at<=?2",
@@ -425,7 +445,7 @@ pub(crate) fn insert(
     if !outbox::local_sent::local(account, &mail.id) {
         outbox::observe(db, account, &mail)?;
     }
-    Ok(mail.thread_id)
+    Ok((mail.thread_id, incoming))
 }
 pub(crate) fn rebuild(db: &Connection, tid: &str) -> Result<()> {
     let latest:Option<(i64,String)>=db.prepare_cached("SELECT rowid,payload FROM messages WHERE tid=?1 ORDER BY folder='drafts',sent_at DESC,uid DESC LIMIT 1")?
@@ -448,15 +468,33 @@ pub(crate) fn rebuild(db: &Connection, tid: &str) -> Result<()> {
 // checkpoints may update the cache while a separate sync is still in flight.
 type Supersedes<'a> = &'a dyn Fn(&str, &str) -> bool;
 
+struct ObservedInbox<'a> {
+    qualifies: &'a dyn Fn(&Message) -> bool,
+    entries: &'a mut Vec<InboxDelivery>,
+}
+
+pub struct InboxChanges {
+    pub threads: Vec<String>,
+    pub arrivals: Vec<InboxDelivery>,
+}
+
+pub struct InboxDelivery {
+    pub id: String,
+    pub thread_id: String,
+    pub at: i64,
+}
+
 enum PageSource<'a> {
     Import(Option<(&'a str, &'a str)>),
     Search {
         checkpoint: &'a str,
         append: bool,
+        arrivals: ObservedInbox<'a>,
     },
     Sync {
         cursor: &'a str,
         complete: bool,
+        arrivals: Option<ObservedInbox<'a>>,
     },
     Imap {
         cursor: &'a str,
@@ -529,6 +567,17 @@ impl Mailbox {
         checkpoint: &str,
         append: bool,
     ) -> Result<Vec<String>> {
+        Ok(self.apply_search_changes(page, checkpoint, append)?.threads)
+    }
+
+    /// A search can be the first read of a new Inbox message. Return the
+    /// insertions separately so the caller can check the provider's feed.
+    pub fn apply_search_changes(
+        &mut self,
+        page: &Page,
+        checkpoint: &str,
+        append: bool,
+    ) -> Result<InboxChanges> {
         if self.account.sample
             || !matches!(
                 self.account.provider,
@@ -537,7 +586,19 @@ impl Mailbox {
         {
             return Err(Error::Invalid);
         }
-        self.apply_page(page, PageSource::Search { checkpoint, append })
+        let mut arrivals = Vec::new();
+        let threads = self.apply_page(
+            page,
+            PageSource::Search {
+                checkpoint,
+                append,
+                arrivals: ObservedInbox {
+                    qualifies: &|_| true,
+                    entries: &mut arrivals,
+                },
+            },
+        )?;
+        Ok(InboxChanges { threads, arrivals })
     }
 
     /// Resolve a missing MOVE mapping only after seeing possible duplicates.
@@ -547,6 +608,7 @@ impl Mailbox {
             PageSource::Sync {
                 cursor: state,
                 complete,
+                arrivals: None,
             },
         )
     }
@@ -560,6 +622,30 @@ impl Mailbox {
         folders: &[String],
     ) -> Result<Vec<String>> {
         self.apply_imap_inventory(page, state, Some(folders), None, &|_| Some(true))
+    }
+
+    /// Keep the live feed's insert decision with the transaction that
+    /// observed the old message, including pending local folder changes.
+    pub fn apply_inbox_changes(
+        &mut self,
+        page: &Page,
+        state: &str,
+        complete: bool,
+        qualifies: &dyn Fn(&Message) -> bool,
+    ) -> Result<InboxChanges> {
+        let mut arrivals = Vec::new();
+        let threads = self.apply_page(
+            page,
+            PageSource::Sync {
+                cursor: state,
+                complete,
+                arrivals: Some(ObservedInbox {
+                    qualifies,
+                    entries: &mut arrivals,
+                }),
+            },
+        )?;
+        Ok(InboxChanges { threads, arrivals })
     }
 
     /// During a UIDVALIDITY reset the adapter can identify retired UIDs.
@@ -587,7 +673,7 @@ impl Mailbox {
         )
     }
 
-    fn apply_page(&mut self, page: &Page, source: PageSource<'_>) -> Result<Vec<String>> {
+    fn apply_page(&mut self, page: &Page, mut source: PageSource<'_>) -> Result<Vec<String>> {
         #[cfg(feature = "benchmark")]
         let start = std::time::Instant::now();
         let (supersedes, same_generation) = match source {
@@ -606,7 +692,9 @@ impl Mailbox {
                 false,
                 None,
             ),
-            PageSource::Sync { cursor, complete } => (
+            PageSource::Sync {
+                cursor, complete, ..
+            } => (
                 Some(("sync", cursor)),
                 (!complete).then_some(&[][..]),
                 complete,
@@ -695,7 +783,24 @@ impl Mailbox {
                 }
                 touched.insert(prior.thread_id.clone());
             }
-            touched.insert(insert(&tx, &self.account, m, old.as_ref())?);
+            let (tid, incoming) = store_message(&tx, &self.account, m, old.as_ref())?;
+            if incoming
+                && let PageSource::Sync {
+                    arrivals: Some(observed),
+                    ..
+                }
+                | PageSource::Search {
+                    arrivals: observed, ..
+                } = &mut source
+                && (observed.qualifies)(m)
+            {
+                observed.entries.push(InboxDelivery {
+                    id: m.id.clone(),
+                    thread_id: tid.clone(),
+                    at: m.at,
+                });
+            }
+            touched.insert(tid);
             if matches!(source, PageSource::Search { .. })
                 && m.labels.iter().any(|s| s == "spoke:body-unavailable")
             {

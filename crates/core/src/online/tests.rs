@@ -177,6 +177,188 @@ impl Fixture {
 }
 
 #[test]
+fn tied_inbox_gmail_label_change_and_own_copy_are_not_arrivals() {
+    let f = Fixture::gmail();
+    let mut own = raw("own", "Sent to myself");
+    own["labelIds"] = json!(["INBOX", "SENT"]);
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({})),
+        get(
+            "history?startHistoryId=20",
+            json!({"historyId":"21","history":[{
+                "id":"21",
+                "labelsAdded":[{"message":{"id":"restored"},"labelIds":["INBOX"]}],
+                "messagesAdded":[{"message":{"id":"own"}},{"message":{"id":"received"}}]
+            }]}),
+        ),
+        get("messages/own", own),
+        get("messages/received", raw("received", "Just delivered")),
+        get("messages/restored", raw("restored", "Moved back to Inbox")),
+    ]);
+    f.sync(None).unwrap();
+    f.sync(None).unwrap();
+    let page = f
+        .engine
+        .execute(Request::List {
+            account_id: None,
+            view: Some(View::Inbox),
+            query: None,
+            limit: None,
+            offset: None,
+        })
+        .unwrap();
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let marked: Vec<_> = rows
+        .iter()
+        .filter(|r| r.get("inboxArrival").is_some())
+        .map(|r| r["threadId"].as_str().unwrap())
+        .collect();
+    assert_eq!(marked, ["received"]);
+    f.wire.done();
+}
+
+#[test]
+fn tied_inbox_search_before_gmail_history_distinguishes_arrivals_from_moves() {
+    let f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"messages":[{"id":"known"}]})),
+        get("messages/known", raw("known", "Already here")),
+        get(
+            "messages",
+            json!({"messages":[{"id":"new"},{"id":"moved"}]}),
+        ),
+        get("messages/new", raw("new", "Filing renewal")),
+        get("messages/moved", raw("moved", "Filing renewal restored")),
+        get(
+            "history?startHistoryId=20",
+            json!({"historyId":"21","history":[{
+                "id":"21",
+                "messagesAdded":[{"message":{"id":"new"}}],
+                "labelsAdded":[{"message":{"id":"moved"},"labelIds":["INBOX"]}]
+            }]}),
+        ),
+        get("messages/new", raw("new", "Filing renewal")),
+        get("messages/moved", raw("moved", "Filing renewal restored")),
+    ]);
+    f.sync(None).unwrap();
+    let page = || {
+        f.engine
+            .execute(Request::List {
+                account_id: None,
+                view: Some(View::Inbox),
+                query: None,
+                limit: None,
+                offset: None,
+            })
+            .unwrap()
+    };
+    f.sync(Some("filing renewal")).unwrap();
+    let found = page();
+    let rows = found["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.get("inboxArrival").is_none()));
+    let pending = rows.iter().find(|r| r["threadId"] == "new").unwrap()["inboxCandidate"]
+        .as_u64()
+        .unwrap();
+    f.sync(None).unwrap();
+    f.wire.done();
+    let page = page();
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row["at"], rows[0]["at"]);
+        if row["threadId"] == "new" {
+            assert_eq!(row["inboxArrival"], pending);
+            assert!(row.get("inboxCandidate").is_none());
+        }
+        assert_eq!(row.get("inboxArrival").is_some(), row["threadId"] == "new");
+    }
+}
+
+#[test]
+fn tied_inbox_deliveries_have_distinct_marks_even_in_one_gmail_thread() {
+    let mut f = Fixture::gmail();
+    let mut reply = raw("a", "Reply");
+    reply["threadId"] = json!("z");
+    reply["historyId"] = json!("22");
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"messages":[{"id":"baseline"}]})),
+        get("messages/baseline", raw("baseline", "Already here")),
+        get(
+            "history?startHistoryId=20",
+            json!({"historyId":"21","history":[
+                {"id":"21","messagesAdded":[{"message":{"id":"z"}}]}
+            ]}),
+        ),
+        get("messages/z", raw("z", "Invitation")),
+        get(
+            "history?startHistoryId=21",
+            json!({"historyId":"22","history":[
+                {"id":"22","messagesAdded":[{"message":{"id":"a"}}]}
+            ]}),
+        ),
+        get("messages/a", reply),
+        get("history?startHistoryId=22", json!({"historyId":"23"})),
+    ]);
+    let inbox = |f: &Fixture| {
+        f.engine
+            .execute(Request::List {
+                account_id: None,
+                view: Some(View::Inbox),
+                query: None,
+                limit: None,
+                offset: None,
+            })
+            .unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    f.sync(None).unwrap();
+    assert!(inbox(&f)[0].get("inboxArrival").is_none());
+    f.sync(None).unwrap();
+    let rows = inbox(&f);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["at"], rows[1]["at"]);
+    assert_eq!(rows[1]["threadId"], "z");
+    let mark = rows[1]["inboxArrival"]
+        .as_u64()
+        .expect("new inbox delivery");
+    assert!(mark > 0);
+    let front = f
+        .engine
+        .execute(Request::List {
+            account_id: None,
+            view: Some(View::Inbox),
+            query: None,
+            limit: Some(1),
+            offset: None,
+        })
+        .unwrap();
+    assert_eq!(front["rows"].as_array().unwrap().len(), 1);
+    assert!(front["rows"][0].get("inboxArrival").is_none());
+    assert_eq!(front["rows"][0]["inboxThrough"], mark);
+    f.sync(None).unwrap();
+    let updated = inbox(&f);
+    assert_eq!(updated[1]["count"], 2);
+    assert!(updated[1]["inboxArrival"].as_u64().unwrap() > mark);
+    assert!(updated[0].get("inboxArrival").is_none());
+    f.sync(None).unwrap();
+    assert_eq!(inbox(&f), updated);
+    f.wire.done();
+    f.restart();
+    assert!(
+        inbox(&f)
+            .iter()
+            .all(|row| row.get("inboxArrival").is_none())
+    );
+}
+
+#[test]
 fn gmail_delivers_new_mail_before_backfill_finishes_and_resumes_both_feeds() {
     let mut f = Fixture::gmail();
     f.wire.expect([

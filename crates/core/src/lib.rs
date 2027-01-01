@@ -1,5 +1,6 @@
 //! Application commands. Platform code schedules these on worker queues.
 //! No network task may hold the local state mutex during I/O.
+mod arrivals;
 mod assistant;
 #[cfg(feature = "benchmark")]
 mod benchmark;
@@ -168,6 +169,7 @@ struct State {
     reconnects: BTreeMap<String, ServerReconnect>,
     version: Arc<AtomicU64>,
     history: VecDeque<ChangeBatch>,
+    arrivals: arrivals::Arrivals,
 }
 impl State {
     fn changed(&mut self, keys: Vec<ThreadKey>) {
@@ -354,6 +356,7 @@ impl State {
 }
 pub struct Engine {
     readers: InboxReaders,
+    arrivals: arrivals::Arrivals,
     version: Arc<AtomicU64>,
     local: Arc<Mutex<State>>,
     busy: Mutex<HashSet<String>>,
@@ -391,14 +394,17 @@ impl Engine {
         at(Step::Readers);
         let readers = store.inbox_readers()?;
         let version = Arc::new(AtomicU64::new(1));
+        let arrivals = arrivals::Arrivals::default();
         Ok(Self {
             readers,
+            arrivals: arrivals.clone(),
             version: version.clone(),
             local: Arc::new(Mutex::new(State {
                 store,
                 reconnects: BTreeMap::new(),
                 version,
                 history: VecDeque::new(),
+                arrivals,
             })),
             busy: Mutex::default(),
             delivery_stopped: RwLock::default(),
@@ -466,6 +472,7 @@ impl Engine {
         // sidecar fails. Invalidate outstanding grants at the commit point.
         if state.store.mailbox(account_id).is_err() {
             state.reconnects.remove(account_id);
+            self.arrivals.forget(account_id);
             self.device_model.forget(account_id);
             self.pairing.forget(account_id);
             self.endpoint.forget(account_id);
@@ -714,7 +721,7 @@ impl Engine {
                 // can never be hidden behind a newer change cursor.
                 let version = self.version.load(Ordering::Acquire);
                 let spoke_store::Matches {
-                    rows,
+                    mut rows,
                     more,
                     incomplete,
                     offline,
@@ -729,6 +736,11 @@ impl Engine {
                     cancel.clone(),
                 )?;
                 check(&cancel)?;
+                if view.unwrap_or_default() == spoke_store::View::Inbox
+                    && query.as_deref().unwrap_or("").is_empty()
+                {
+                    self.arrivals.mark(&mut rows, version);
+                }
                 let mut page = json!({"rows":rows,"more":more,"incomplete":incomplete,"offline":offline,"version":version});
                 if can_try_related {
                     page["canTryRelated"] = json!(true);

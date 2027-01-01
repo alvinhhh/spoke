@@ -136,6 +136,9 @@ struct MailRow: Codable, Hashable, Identifiable, Sendable {
     var followUp: FollowUp? = nil
     var inInbox: Bool? = nil
     var related: Bool? = nil
+    var inboxArrival: UInt64? = nil
+    var inboxThrough: UInt64? = nil
+    var inboxCandidate: UInt64? = nil
     // Older responses identify only the newest message's folder.
     var isInInbox: Bool { inInbox ?? (folder == "inbox") }
 

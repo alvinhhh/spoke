@@ -180,6 +180,17 @@ impl Poll {
 }
 
 impl SyncState {
+    // A partial first listing may still contain more messages at its
+    // oldest timestamp. It only establishes a strict boundary.
+    fn inbox_boundary(&self) -> impl Fn(i64) -> bool + use<> {
+        let established = self
+            .streams
+            .iter()
+            .any(|s| s.folder == "inbox" && s.cursor.is_some());
+        let edge = self.inbox_oldest;
+        move |at| established || edge.is_some_and(|oldest| at > oldest)
+    }
+
     fn inbox_due(&self, clock: i64) -> bool {
         !(0..15).contains(&clock.saturating_sub(self.last_inbox_check))
     }
@@ -618,8 +629,25 @@ pub(super) fn commit_page(
     cursor: &str,
     more: bool,
 ) -> Result<(usize, u32)> {
+    commit_mail_page(state, id, page, cursor, more, None)
+}
+
+fn commit_mail_page(
+    state: &mut State,
+    id: &str,
+    page: &model::Page,
+    cursor: &str,
+    more: bool,
+    live_inbox: Option<&dyn Fn(&model::Message) -> bool>,
+) -> Result<(usize, u32)> {
     let m = state.store.mailbox_mut(id)?;
     let was_incomplete = m.get::<bool>("incomplete")?.unwrap_or(!m.account.sample);
+    let removed = if m.account.provider == Provider::Graph {
+        page.removed.as_slice()
+    } else {
+        &[]
+    };
+    let mut arrivals = Vec::new();
     let touched = if m.account.provider == Provider::Imap {
         let inventory = page
             .next
@@ -635,6 +663,18 @@ pub(super) fn commit_page(
             (more && inventory.has_retirements()).then_some(&replaces),
             &|uid| inventory.same_generation(uid),
         )?
+    } else if let Some(qualifies) = live_inbox {
+        let changes = m.apply_inbox_changes(page, cursor, !more, qualifies)?;
+        arrivals = changes.arrivals;
+        if m.account.provider == Provider::Gmail && !changes.threads.is_empty() {
+            state.arrivals.confirm_history(
+                id,
+                state.version.load(Ordering::Relaxed) + 1,
+                page,
+                qualifies,
+            );
+        }
+        changes.threads
     } else {
         m.apply_sync(page, cursor, !more)?
     };
@@ -647,6 +687,14 @@ pub(super) fn commit_page(
                 thread_id,
             })
             .collect();
+        // Register before publishing the change cursor. List readers can
+        // only observe arrivals up to the version captured before their read.
+        state.arrivals.record(
+            id,
+            state.version.load(Ordering::Relaxed) + 1,
+            arrivals,
+            removed,
+        );
         state.changed(keys);
     }
     let m = state.store.mailbox(id)?;
@@ -988,6 +1036,7 @@ impl Engine {
             // separately, without replacing the continuation or rotating folders.
             let clock = now();
             let fresh = cursor.front_due(poll);
+            let live = cursor.inbox_boundary();
             cursor.resume_import = true;
             let resume = cursor.inbox_scan.as_ref().map(|(_, scan)| scan);
             let at_front = cursor.reads_front(poll);
@@ -1118,12 +1167,13 @@ impl Engine {
             }
             let mut state = self.lock()?;
             check(cancel)?;
-            let (changed, _) = commit_page(
+            let (changed, _) = commit_mail_page(
                 &mut state,
                 id,
                 &page,
                 &serde_json::to_string(&cursor)?,
                 true,
+                Some(&|message| live(message.at)),
             )?;
             return Ok(json!({"more":true,"changed":changed,"incomplete":true}));
         } else if graph
@@ -1237,6 +1287,8 @@ impl Engine {
             Some(history) if reading_history => &mut history.feed,
             _ => &mut cursor.streams[i],
         };
+        let inbox_delta = graph && stream.folder == "inbox" && stream.cursor.is_some();
+        let mut added = HashSet::new();
         let first_listing = graph && stream.cursor.is_none() && stream.next.is_none();
         let fetched = if let Some(anchor) = stream.cursor.as_deref() {
             if graph && stream.folder == "inbox" {
@@ -1245,6 +1297,13 @@ impl Engine {
                         .and_then(|state| Ok(state.store.mailbox(id)?.inbox_revisions(ids)?))
                         .unwrap_or_default()
                 })
+            } else if !graph {
+                client
+                    .gmail_history(anchor, stream.next.as_deref(), limit)
+                    .map(|(page, ids)| {
+                        added = ids;
+                        page
+                    })
             } else {
                 client.changes(&stream.folder, Some(anchor), stream.next.as_deref(), limit)
             }
@@ -1467,12 +1526,13 @@ impl Engine {
             || cursor.streams.iter().any(Stream::incomplete);
         let mut s = self.lock()?;
         check(cancel)?;
-        let (n, pending) = commit_page(
+        let (n, pending) = commit_mail_page(
             &mut s,
             id,
             &page,
             &serde_json::to_string(&cursor)?,
             incomplete,
+            Some(&|message| inbox_delta || added.contains(&message.id)),
         )?;
         drop(s);
         // Only after a complete pass do unmatched IDs need their own fetch.

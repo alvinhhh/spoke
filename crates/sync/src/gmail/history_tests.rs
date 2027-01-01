@@ -53,16 +53,22 @@ fn message(id: &str, revision: &str, labels: &[&str]) -> Value {
 #[test]
 fn large_changes_are_bounded_across_restarts_and_keep_the_remote_page_token() {
     let first = client(vec![
-        (HISTORY, json!({
-            "historyId":"140","nextPageToken":"remote",
-            "history":[
-                {"id":"100","messages":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"a"}]},
-                {"id":"120","labelsAdded":[{"message":{"id":"c"},"labelIds":["STARRED"]}]}
-            ]
-        })),
+        (
+            HISTORY,
+            json!({
+                "historyId":"140","nextPageToken":"remote",
+                "history":[
+                    {"id":"100","messages":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"a"}],
+                     "messagesAdded":[{"message":{"id":"c"}}]},
+                    {"id":"120","labelsAdded":[{"message":{"id":"c"},"labelIds":["STARRED"]}]}
+                ]
+            }),
+        ),
         ("messages/a", message("a", "100", &[])),
         ("messages/b", message("b", "100", &[])),
-    ]).changes("all", Some("90"), None, 2).unwrap();
+    ])
+    .changes("all", Some("90"), None, 2)
+    .unwrap();
     assert_eq!(first.messages.len(), 2);
     assert_eq!(first.cursor, None);
     let local = first.next.as_deref();
@@ -87,7 +93,9 @@ fn large_changes_are_bounded_across_restarts_and_keep_the_remote_page_token() {
             json!({"historyId":"150"}),
         ),
     ]);
-    let c = rest.changes("all", Some("90"), local, 1).unwrap();
+    let (c, added) = rest.gmail_history("90", local, 1).unwrap();
+    assert_eq!(added.len(), 1);
+    assert!(added.contains("c"));
     assert!(c.messages[0].starred);
     assert_eq!(c.cursor, None);
     let d = rest

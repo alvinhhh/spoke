@@ -18,16 +18,24 @@ struct Pending {
 struct Change {
     id: String,
     revision: u64,
+    #[serde(default)]
+    added: bool,
     labels: Vec<(String, bool)>,
 }
 
 impl<T: Transport> Client<T> {
-    pub(crate) fn gmail_history(
+    /// Return the IDs Gmail reported as newly added alongside this page.
+    /// An uncached message fetched for a label change is not a delivery.
+    pub fn gmail_history(
         &self,
         cursor: &str,
         next: Option<&str>,
         limit: u16,
-    ) -> Result<Page> {
+    ) -> Result<(Page, HashSet<String>)> {
+        if self.account.provider != Provider::Gmail {
+            return Err(Error::AccountMismatch);
+        }
+        let limit = limit.clamp(1, 100);
         let start = history_number(cursor).map_err(|_| Error::Expired)?;
         if let Some(local) = next.and_then(|n| n.strip_prefix(LOCAL)) {
             let pending: Pending = serde_json::from_str(local).map_err(|_| Error::Expired)?;
@@ -62,6 +70,7 @@ impl<T: Transport> Client<T> {
         }
         let mut ids = Vec::new();
         let mut latest = HashMap::<&str, u64>::new();
+        let mut added = HashSet::new();
         let mut label_changes = HashMap::<(&str, u64), Vec<(&str, bool)>>::new();
         for entry in array(&v, "history")? {
             // A checkpoint can cover many changes. Without the event's
@@ -69,6 +78,9 @@ impl<T: Transport> Client<T> {
             let at = history_number(required(entry, "id")?)?;
             if at <= start || at > end {
                 return Err(Error::Protocol);
+            }
+            for change in array(entry, "messagesAdded")? {
+                added.insert(required(&change["message"], "id")?);
             }
             for id in history_ids(entry)? {
                 let required = latest.entry(id).or_insert_with(|| {
@@ -103,6 +115,7 @@ impl<T: Transport> Client<T> {
                 Change {
                     id: id.to_owned(),
                     revision,
+                    added: added.contains(id),
                     labels,
                 }
             })
@@ -116,7 +129,7 @@ impl<T: Transport> Client<T> {
         self.load_history(pending, limit)
     }
 
-    fn load_history(&self, mut pending: Pending, limit: u16) -> Result<Page> {
+    fn load_history(&self, mut pending: Pending, limit: u16) -> Result<(Page, HashSet<String>)> {
         let count = pending.changes.len().min(usize::from(limit));
         let batch: Vec<_> = pending.changes.drain(..count).collect();
         let next = if pending.changes.is_empty() {
@@ -153,6 +166,11 @@ impl<T: Transport> Client<T> {
                 return Err(Error::Protocol);
             }
         }
-        Ok(page)
+        let added = batch
+            .into_iter()
+            .filter(|c| c.added)
+            .map(|c| c.id)
+            .collect();
+        Ok((page, added))
     }
 }

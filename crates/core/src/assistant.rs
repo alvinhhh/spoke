@@ -661,6 +661,7 @@ mod tests {
             reconnects: Default::default(),
             version: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             history: VecDeque::new(),
+            arrivals: Default::default(),
         }
     }
 

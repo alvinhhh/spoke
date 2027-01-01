@@ -821,11 +821,16 @@ struct InboxArrivals {
         let accountId: String
         let incoming: Bool
     }
-    private var newest = [Source: Int64]()
+    // Only a live delivery can break a tie. Keep its order paired with
+    // its second, including after a conversation is filed or restored.
+    private typealias Seen = (at: Int64, order: UInt64)
+    private var newest = [Source: Seen]()
     private var oldest: Int64?
     private var waiting = [Arrival]()
+    private var candidates = [(key: MailKey, point: Seen, index: Int)]()
 
     var pending: Bool { !waiting.isEmpty }
+    var trackingPosition: Bool { pending || !candidates.isEmpty }
 
     // The next jump should show every arrival it passes, even if another
     // account delivered a message several screens above the closest one.
@@ -849,7 +854,9 @@ struct InboxArrivals {
 
     func contains(_ key: MailKey) -> Bool { waiting.contains { $0.key == key } }
     var keys: Set<MailKey> { Set(waiting.lazy.map(\.key)) }
-    func reachedAny(_ index: Int) -> Bool { waiting.last.map { $0.index >= index } ?? false }
+    func reachedAny(_ index: Int) -> Bool {
+        (waiting.last?.index ?? -1) >= index || (candidates.last?.index ?? -1) >= index
+    }
 
     // Return the conversations to skip when preserving the scroll position.
     // Only incoming messages belong in the New mail shortcut.
@@ -860,21 +867,38 @@ struct InboxArrivals {
             newest.removeAll()
             oldest = nil
             waiting.removeAll()
+            candidates.removeAll()
         }
+        let unvisited = Dictionary(candidates.lazy.map { ($0.key, $0.point) }, uniquingKeysWith: { _, last in last })
+        candidates.removeAll(keepingCapacity: true)
         let earlier = Dictionary(waiting.lazy.map { ($0.key, $0.at) }, uniquingKeysWith: max)
         waiting.removeAll(keepingCapacity: true)
         var moved = Set<MailKey>()
         var updated = newest
         for (index, row) in rows.enumerated() {
             let source = Source(accountId: row.accountId, incoming: row.folder == "inbox")
-            // Removal and Undo never lower a mailbox's last seen time.
-            if row.at > (updated[source] ?? .min) { updated[source] = row.at }
+            let current: Seen = (row.at, source.incoming ? row.inboxArrival ?? 0 : 0)
+            // Several Gmail search hits can have the same timestamp and order.
+            // Track each unseen row until we pass it or Gmail confirms delivery.
+            let candidate = source.incoming ? row.inboxCandidate ?? 0 : 0
+            let earlierHit = unvisited.isEmpty ? nil : unvisited[row.id]
+            let awaiting = earlierHit?.at == row.at ? earlierHit?.order : nil
+            let newTie = newest[source].map { $0.at == row.at && candidate > $0.order } ?? false
+            if !atTop, candidate > 0, newTie || candidate == awaiting {
+                candidates.append((row.id, (row.at, candidate), index))
+                // A reply can promote the row under the reader before delivery
+                // is confirmed. Keep the old neighbour as the scroll anchor.
+                if newTie { moved.insert(row.id) }
+            }
+            let through: Seen = (row.at, max(current.order, source.incoming ? row.inboxThrough ?? 0 : 0, candidate))
+            if updated[source].map({ through > $0 }) ?? true { updated[source] = through }
             guard !atTop else { continue }
             // Mailboxes absent from the last page may deliver within it. Merely
             // loading older history cannot insert a row above its old end.
-            if let previous = newest[source] ?? oldest, row.at > previous {
+            let arrived = newest[source].map { current > $0 } ?? oldest.map { row.at > $0 } ?? false
+            if arrived {
                 moved.insert(row.id)
-            } else if earlier.isEmpty || earlier[row.id].map({ row.at >= $0 }) != true {
+            } else if current.order != awaiting && (earlier.isEmpty || earlier[row.id].map({ row.at >= $0 }) != true) {
                 continue
             }
             if source.incoming { waiting.append(Arrival(key: row.id, index: index, at: row.at)) }
@@ -887,6 +911,7 @@ struct InboxArrivals {
     // Keep the rows above the reader when they reach a later arrival first.
     mutating func reached(_ index: Int) {
         while let last = waiting.last, last.index >= index { waiting.removeLast() }
+        while let last = candidates.last, last.index >= index { candidates.removeLast() }
     }
 }
 

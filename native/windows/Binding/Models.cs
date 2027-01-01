@@ -102,7 +102,12 @@ public sealed record Draft(string Id, string AccountId, string? ThreadId, string
 public sealed record Row(string AccountId, string ThreadId, string Sender, string Subject, string Preview,
     long At, bool Unread, bool Starred, int Count, bool HasAttachments, string Category, string Reason, string Folder, bool HasDraft = false,
     [property: JsonConverter(typeof(SearchMatchConverter))] SearchMatch? SearchMatch = null, FollowUp? FollowUp = null,
-    [property: JsonPropertyName("inInbox")] bool? InboxMembership = null, bool Related = false)
+    [property: JsonPropertyName("inInbox")] bool? InboxMembership = null, bool Related = false,
+    // Grows with each new message the engine sees reach this mailbox's Inbox while it runs.
+    // Missing or 0 means it has not seen this one arrive.
+    long? InboxArrival = null,
+    long? InboxThrough = null,
+    long? InboxCandidate = null)
 {
     [JsonIgnore] public ThreadKey Key => new(AccountId, ThreadId);
     [JsonIgnore] public bool InInbox => InboxMembership ?? Folder == "inbox";

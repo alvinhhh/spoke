@@ -2021,6 +2021,68 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testScrollingPastAGmailHitBeforeHistoryArrivesKeepsItQuiet() async throws {
+        try await withInbox { mail, _ in
+            var head = try XCTUnwrap(mail.rows.first)
+            head.at = 100
+            head.folder = "inbox"
+            var hit = head
+            hit.threadId = "search-hit"
+            hit.inboxCandidate = 7
+            var anchor = head
+            anchor.threadId = "reading"
+            anchor.at = 60
+            mail.rows = []
+            mail.rows = [head, anchor]
+            mail.trackVisibleRow(anchor.id, offset: 0, index: 1)
+            mail.rows = [head, hit, anchor]
+            XCTAssertFalse(mail.newMailAbove)
+            mail.restoreScroll = nil
+            mail.trackVisibleRow(hit.id, offset: 0, index: 1)
+            mail.trackVisibleRow(anchor.id, offset: 0, index: 2)
+            hit.inboxArrival = hit.inboxCandidate
+            hit.inboxCandidate = nil
+            mail.rows = [head, hit, anchor]
+            XCTAssertFalse(mail.newMailAbove)
+        }
+    }
+
+    func testSearchHitsMovingTheReadingRowDoNotAcknowledgeTheRestOfTheBatch() async throws {
+        try await withInbox { mail, _ in
+            var head = try XCTUnwrap(mail.rows.first)
+            head.at = 100
+            head.folder = "inbox"
+            var reading = head
+            reading.threadId = "reading"
+            reading.at = 60
+            var neighbor = reading
+            neighbor.threadId = "neighbor"
+            neighbor.at = 50
+            var middle = head
+            middle.threadId = "middle"
+            middle.at = 80
+            mail.rows = []
+            mail.rows = [head, middle, reading, neighbor]
+            mail.trackVisibleRow(reading.id, offset: -12, index: 2)
+            reading.at = head.at
+            reading.count += 1
+            reading.inboxCandidate = 7
+            var other = reading
+            other.threadId = "other"
+            mail.rows = [head, reading, other, middle, neighbor]
+            XCTAssertFalse(mail.newMailAbove)
+            XCTAssertEqual(mail.restoreScroll, neighbor.id)
+            mail.restoreScroll = nil
+            mail.trackVisibleRow(neighbor.id, offset: 0, index: 4)
+            other.inboxCandidate = nil
+            other.inboxArrival = 7
+            mail.rows = [head, reading, other, middle, neighbor]
+            XCTAssertTrue(mail.newMailAbove)
+            mail.showNewMail()
+            XCTAssertEqual(mail.restoreScroll, other.id)
+        }
+    }
+
     func testJumpToNewMailUsesTheMailboxThatReceivedIt() async throws {
         try await withInbox { mail, _ in
             var head = try XCTUnwrap(mail.rows.first)

@@ -1095,7 +1095,7 @@ final class Workspace {
         guard restoreScroll == nil else { return }
         firstVisible = key
         visibleOffset = offset
-        guard newMailAbove, let index = index ?? rows.firstIndex(where: { $0.id == key }),
+        guard showingInbox, arrivals.trackingPosition, let index = index ?? rows.firstIndex(where: { $0.id == key }),
               rows.indices.contains(index), rows[index].id == key, arrivals.reachedAny(index) else { return }
         arrivals.reached(index)
     }
@@ -1120,7 +1120,7 @@ final class Workspace {
         // list tells us whether we were already at the top before a refresh.
         let atTop = visible == nil || (!returning && visible == previous.first?.id)
         let moved = arrivals.update(accountId: accountId, rows: rows, atTop: atTop)
-        guard arrivals.pending || !moved.isEmpty, let visible,
+        guard arrivals.trackingPosition || !moved.isEmpty, let visible,
               let index = rows.firstIndex(where: { $0.id == visible }) else { return }
         if moved.contains(visible) {
             // A reply moved this conversation. Hold its old neighbour instead.

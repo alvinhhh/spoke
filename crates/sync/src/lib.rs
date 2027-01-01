@@ -491,9 +491,9 @@ impl<T: Transport> Client<T> {
             Provider::Imap | Provider::Pop3 => {
                 self.receive(next.or(cursor), limit).map(|pair| pair.0)
             }
-            Provider::Gmail => {
-                self.gmail_history(cursor.ok_or(Error::Expired)?, next, limit.clamp(1, 100))
-            }
+            Provider::Gmail => self
+                .gmail_history(cursor.ok_or(Error::Expired)?, next, limit)
+                .map(|(page, _)| page),
             Provider::Graph => self.graph_delta(folder, cursor, next, limit.clamp(1, 100)),
         }
     }

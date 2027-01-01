@@ -174,7 +174,7 @@ internal sealed partial class Workspace
         void Scrolled(object? sender, ScrollViewerViewChangedEventArgs args)
         {
             Reveal(null);
-            if (args.IsIntermediate || !arrivals.Pending) return;
+            if (args.IsIntermediate || !arrivals.TrackingPosition) return;
             if (listScroller is { VerticalOffset: < 1 }) DismissArrivals();
             else if (FirstVisibleInboxRow() is Entry first)
             {

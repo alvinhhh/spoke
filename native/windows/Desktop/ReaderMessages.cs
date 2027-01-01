@@ -60,6 +60,9 @@ internal sealed record ComposeTarget(ThreadKey Thread, ComposeSource? Source, bo
     internal static ComposeTarget? Select(Row row, bool useReader, ComposeTarget? reader, bool unseen, long? listVersion)
     {
         if (useReader) return !unseen && reader?.Thread == row.Key ? reader : null;
+        // Temporary Inbox arrival marks can expire without the message changing.
+        if (row.InboxArrival.HasValue || row.InboxThrough.HasValue || row.InboxCandidate.HasValue)
+            row = row with { InboxArrival = null, InboxThrough = null, InboxCandidate = null };
         return listVersion.HasValue ? new(row.Key, null, false, listVersion, row) : null;
     }
 

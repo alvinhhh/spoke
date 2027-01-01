@@ -18,6 +18,7 @@ internal static class ContractTests
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes),
         ("saving signatures during mailbox changes", SignatureDuringReload),
         ("inbox arrivals", Arrivals),
+        ("inbox arrivals in the same second", ArrivalsInOneSecond),
         ("shorter local search", ShorterLocalSearch), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
         ("show Cc for one listed draft", DraftCc), ("return to a saved draft after reordering", SavedDraftReturn),
@@ -133,6 +134,11 @@ internal static class ContractTests
         That(page.Offline && page.Incomplete && page.Rows[0].At == 4102444800 && page.Rows[0].Key != new ThreadKey("w", "a/a"),
             "Partial offline page and opaque keys");
         That(!page.CanTryRelated && !page.Rows[0].Related, "Ordinary results omit the related flags");
+        That(page.Rows[0].InboxArrival == null && Wire.Decode<MailPage>("""
+            {"ok":true,"data":{"rows":[{"accountId":"w","threadId":"a","sender":"A","subject":"Quote","preview":"",
+              "at":100,"unread":true,"starred":false,"count":1,"hasAttachments":false,"category":"","reason":"","folder":"inbox",
+              "inboxArrival":7}],"more":false,"offline":true,"incomplete":false,"version":4}}
+            """).Rows[0].InboxArrival == 7, "The arrival marker is optional");
         var emptySearch = Wire.Decode<MailPage>("""
             {"ok":true,"data":{"rows":[],"more":false,"offline":true,"incomplete":false,"version":4,"canTryRelated":true}}
             """);
@@ -285,6 +291,191 @@ internal static class ContractTests
         That(arrivals.Target(2)?.Key == another.Key && arrivals.Target(3)?.Key == home.Key,
             "An intermediate stop leaves a row for the button");
         That(arrivals.Target(32)?.Key == latest.Key, "The final jump can use the entire list");
+        return Task.CompletedTask;
+    }
+
+    private static Task ArrivalsInOneSecond()
+    {
+        var arrivals = new InboxArrivals();
+        static Row At(string thread, long at, long? marker = null, string account = "w") =>
+            ListedRow() with { AccountId = account, ThreadId = thread, At = at, InboxArrival = marker };
+        var reading = At("reading", 60);
+        var first = At("first", 100, 5);
+        var second = At("second", 100, 6);
+        void Page(Row[] rows, InboxArrivals.Position? saved = null, bool atTop = false) =>
+            arrivals.Update(null, rows, atTop, saved, atTop ? null : reading.Key);
+        void Seen(params Row[] rows)
+        {
+            arrivals.Reset();
+            Page(rows, atTop: true);
+        }
+        bool Waits(params Row[] rows) =>
+            arrivals.Capture()!.Waiting.Select(item => item.Key).SequenceEqual(rows.Select(row => row.Key));
+
+        foreach (bool above in new[] { true, false })
+        {
+            string order = above ? " (sorted above)" : " (sorted below)";
+            Row[] both = above ? [second, first, reading] : [first, second, reading];
+            Seen(reading);
+            Page([first, reading]);
+            That(Waits(first), "The first refresh delivers mail" + order);
+            Page(both);
+            That(Waits(both[..2]), "A second refresh in the same second adds its mail" + order);
+
+            arrivals.Acknowledge();
+            Page(both);
+            That(!arrivals.Pending, "Acknowledged mail stays quiet" + order);
+
+            Seen(first, reading);
+            Page(both);
+            That(Waits(second), "Only the second message is new after the first was read" + order);
+            Page([first, reading]);
+            That(!arrivals.Pending, "Removing the second message clears it" + order);
+            Page(both);
+            That(!arrivals.Pending, "Undo restores the second message quietly" + order);
+            Page([reading]);
+            Page(both);
+            That(!arrivals.Pending, "Undo of both messages is quiet" + order);
+            var third = At("third", 100, 7);
+            Page([third, .. both]);
+            That(Waits(third), "Undo does not hide a third message in that second" + order);
+
+            Seen(first, reading);
+            var beforeSearch = arrivals.Capture();
+            arrivals.Reset();
+            Page(both, beforeSearch);
+            That(Waits(second), "Returning from search surfaces the second message" + order);
+            var pending = arrivals.Capture();
+            arrivals.Reset();
+            Page(both, pending);
+            That(Waits(second), "Another search keeps it pending" + order);
+            arrivals.Acknowledge();
+            var acknowledged = arrivals.Capture();
+            arrivals.Reset();
+            Page(both, acknowledged);
+            That(!arrivals.Pending, "Search keeps the acknowledged high point" + order);
+
+            Seen(first, reading);
+            Page(both, atTop: true);
+            That(!arrivals.Pending, "Mail shown at the top needs no notice" + order);
+            Page(both);
+            That(!arrivals.Pending, "Scrolling down afterwards stays quiet" + order);
+        }
+
+        Seen(first, reading);
+        Page([first with { InboxArrival = 6, Count = 3 }, reading]);
+        That(Waits(first), "The same conversation can receive another message in that second");
+        arrivals.Acknowledge();
+        Page([first with { InboxArrival = 6, Count = 3 }, reading]);
+        That(!arrivals.Pending, "An unchanged marker does not announce the conversation again");
+
+        var hit = second with { InboxArrival = null, InboxCandidate = 6 };
+        Seen(first, reading);
+        Page([first, hit, reading]);
+        var stillBelow = arrivals.Capture();
+        arrivals.Reached(1);
+        Page([first, second, reading]);
+        That(!arrivals.Pending, "Scrolling past a search hit acknowledges it before confirmation");
+        Page([first, second, reading], stillBelow);
+        That(Waits(second), "Scrolling preserves the earlier saved position");
+        Seen(first, reading);
+        Page([first, hit, reading]);
+        arrivals.Acknowledge();
+        Page([first, second, reading]);
+        That(!arrivals.Pending, "Scrolling to the top acknowledges unconfirmed search hits");
+
+        var other = hit with { ThreadId = "other-hit" };
+        Seen(first, reading);
+        Page([first, other, hit, reading]);
+        arrivals.Reached(2);
+        Page([first, other, hit, reading]);
+        Page([first, other, second, reading]);
+        That(!arrivals.Pending, "Visiting one of two ties dismisses just that one");
+        Page([first, other with { InboxArrival = 6, InboxCandidate = null }, second, reading]);
+        That(Waits(other), "The unvisited tie from the same batch remains eligible");
+
+        Seen(first, reading);
+        Page([first, hit, reading]);
+        Page([At("recent", 102, 8), first, hit, reading]);
+        Page([first, hit, reading]);
+        That(!arrivals.Pending, "Filing the newer mail leaves only the unconfirmed search hit");
+        Page([first, second, reading]);
+        That(Waits(second), "Filing the newer mail must not dismiss a previous unvisited hit");
+        arrivals.Acknowledge();
+        Page([first, second, reading]);
+        That(!arrivals.Pending, "The previous hit is announced just once");
+        Seen(first, hit, reading);
+        Page([first, second, reading]);
+        That(!arrivals.Pending, "A confirmed search hit already seen at the top stays quiet");
+        Seen(first, reading);
+        Page([first, hit, reading]);
+        That(!arrivals.Pending, "A tie still needs confirmation");
+        Page([first, second, reading]);
+        That(Waits(second), "A confirmed search hit above the reader breaks the tie");
+        Seen(reading);
+        Page([hit, reading]);
+        That(Waits(hit), "A later timestamp already announced this hit");
+        arrivals.Acknowledge();
+        Page([second, reading]);
+        That(!arrivals.Pending, "Confirmation keeps the original delivery order");
+
+        Seen(first with { InboxThrough = 6 }, reading);
+        Page([first, second, reading]);
+        That(!arrivals.Pending, "A page of tied mail already present is not a new arrival");
+        Page([first with { InboxThrough = 7 }, second with { InboxArrival = 7 }, reading]);
+        That(Waits(second), "Only the later delivery needs a notice");
+
+        foreach (long? unproved in new long?[] { null, 0, -1, 4, 5 })
+        {
+            Seen(first, reading);
+            Page([second with { InboxArrival = unproved }, first, reading]);
+            That(!arrivals.Pending, $"Marker {unproved?.ToString() ?? "missing"} does not prove an arrival");
+        }
+        Seen(At("first", 100, -1), reading);
+        Page([At("second", 100, 0), At("first", 100), reading]);
+        That(!arrivals.Pending, "An invalid marker cannot make unproved mail look new");
+        Page([second, At("first", 100), reading]);
+        That(Waits(second), "A marker is enough when the earlier mail had none");
+
+        // The markers 8 and 9 belong to older mail, so they say nothing about this second.
+        var old = At("old", 90, 9);
+        Seen(first, old, reading);
+        Page([second, first, old, reading]);
+        That(Waits(second), "A later marker on older mail does not raise the newest second");
+        Seen(first, reading);
+        Page([first, At("old", 90, 8), reading]);
+        That(!arrivals.Pending, "An older message stays quiet with a later marker");
+        Page([second, first, reading]);
+        That(Waits(second), "That older message leaves the high point alone");
+        Seen(first, reading);
+        Page([At("newer", 101), first, reading]);
+        That(Waits(At("newer", 101)), "A later second needs no marker");
+        arrivals.Acknowledge();
+        Page([At("newer", 101), At("late", 100, 9), first, reading]);
+        That(!arrivals.Pending, "A marker cannot announce mail before the newest second");
+        Page([At("tie", 101, 2), At("newer", 101), first, reading]);
+        That(Waits(At("tie", 101, 2)), "The later second starts with its own marker");
+
+        Seen(first, reading);
+        Page([second with { Folder = "sent", InboxMembership = true }, first, reading]);
+        That(!arrivals.Pending, "Sent mail stays quiet");
+        Page([second, first, reading]);
+        That(Waits(second), "Sent mail does not use up the marker");
+
+        var home = At("home", 100, 3, Home.Id);
+        Seen(first, home, reading);
+        Page([first, home, At("home-2", 100, 4, Home.Id), reading]);
+        That(Waits(At("home-2", 100, 4, Home.Id)), "Each mailbox compares its own markers");
+        Seen(first, reading);
+        Page([first, reading, At("home", 60, 9, Home.Id)]);
+        That(!arrivals.Pending, "Paging to another mailbox stays quiet");
+        arrivals.Reset();
+        arrivals.Update(null, [first, reading], atTop: false);
+        arrivals.Update(null, [first, reading, At("home", 60, 9, Home.Id)], atTop: false);
+        That(!arrivals.Pending, "An absent mailbox still has to pass the old page end");
+        Seen(first, reading);
+        Page([first, reading, second]);
+        That(!arrivals.Pending, "Mail below the first visible row needs no shortcut");
         return Task.CompletedTask;
     }
 
@@ -2616,6 +2807,9 @@ internal static class ContractTests
         var refreshed = FromPage(ListedRow(), 42);
         That(listed.StillSelected(refreshed) && listed.ListVersion == 41,
             "An unrelated mailbox refresh keeps the original reply cursor");
+        var marked = FromPage(row with { InboxArrival = 40, InboxThrough = 41, InboxCandidate = 42 }, 41);
+        That(marked.StillSelected(refreshed) && listed.StillSelected(FromPage(row with { InboxArrival = 40 }, 42)),
+            "An arrival mark aging out or appearing on an unchanged row keeps the reply cursor");
         That(!refreshed.StillSelected(listed) && !listed.StillSelected(null) &&
             !listed.StillSelected(FromPage(row with { Count = 3 }, 42)) &&
             !listed.StillSelected(FromPage(row with { Sender = "Another sender" }, 42)) &&

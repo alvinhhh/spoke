@@ -20,7 +20,10 @@ pub mod rules;
 pub mod tracking;
 
 pub use follow_up::{FollowUp, FollowUpChange};
-pub use mail::{AttachmentInfo, PictureContext, PictureLayout, PictureSource, ReaderMessage, Row};
+pub use mail::{
+    AttachmentInfo, InboxChanges, InboxDelivery, PictureContext, PictureLayout, PictureSource,
+    ReaderMessage, Row,
+};
 pub use operations::Pending;
 pub use outbox::{
     Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, MissingCopy, Outbox,

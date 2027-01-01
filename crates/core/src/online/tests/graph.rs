@@ -819,6 +819,9 @@ fn a_moved_message_is_one_message_whichever_folder_reports_it_first() {
             let page = f.ask(json!({"op":"list","view":view})).unwrap();
             let shown = usize::from(view == folder);
             assert_eq!(page["rows"].as_array().unwrap().len(), shown);
+            if shown == 1 {
+                assert!(page["rows"][0].get("inboxArrival").is_none());
+            }
         }
     }
     f.done();

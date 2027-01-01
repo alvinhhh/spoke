@@ -163,6 +163,157 @@ fn follows_its_own_next_link_without_moving_history() {
     });
 }
 
+fn arrival_rows(f: &Fixture) -> Vec<Value> {
+    f.engine()
+        .execute(Request::List {
+            account_id: None,
+            view: Some(View::Inbox),
+            query: None,
+            limit: None,
+            offset: None,
+        })
+        .unwrap()["rows"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn tied_inbox_search_can_find_new_outlook_mail_before_the_delta() {
+    let known = mail("known", DESK, "Already here", "Earlier.");
+    let tied = mail("tied", DESK, "Filing renewal", "Just delivered.");
+    let f = Fixture::new(&[INBOX], &[&known, &tied]);
+    f.expect([
+        holds(INBOX, &[&known]),
+        get("messages", json!({"value":[tied.state()]})),
+        news(INBOX, "1", &[tied.state()], "2"),
+    ]);
+    f.sync().unwrap();
+    f.search("filing renewal").unwrap();
+    let before = arrival_rows(&f);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0]["at"], before[1]["at"]);
+    f.sync().unwrap();
+    f.done();
+    let after = arrival_rows(&f);
+    let found = |rows: &[Value]| {
+        rows.iter()
+            .find(|row| row["threadId"] == tied.thread)
+            .unwrap()["inboxArrival"]
+            .as_u64()
+    };
+    assert!(found(&before).is_some());
+    assert_eq!(found(&before), found(&after));
+}
+
+#[test]
+fn tied_inbox_search_during_the_first_outlook_import_is_history() {
+    let known = mail("known", DESK, "Already listed", "Here.");
+    let tied = mail("tied", DESK, "Filing renewal", "Still importing.");
+    let f = Fixture::new(&[INBOX], &[&known, &tied]);
+    f.expect([
+        get(listing(INBOX), partial(&[known.state()], skip(INBOX, "a"))),
+        get("messages", json!({"value":[tied.state()]})),
+    ]);
+    f.sync().unwrap();
+    f.search("filing renewal").unwrap();
+    f.done();
+    let rows = arrival_rows(&f);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.get("inboxArrival").is_none()));
+}
+
+#[test]
+fn tied_inbox_search_above_the_outlook_import_boundary_is_live() {
+    let first = mail("first", DESK, "Already listed", "New.");
+    let mut older = mail("older", DESK, "Older", "Boundary.");
+    older.at = "2026-03-02T09:30:00Z";
+    let tied = mail("tied", DESK, "Filing renewal", "Just delivered.");
+    let f = Fixture::new(&[INBOX], &[&first, &older, &tied]);
+    f.expect([
+        get(
+            listing(INBOX),
+            partial(&[first.state(), older.state()], skip(INBOX, "a")),
+        ),
+        get("messages", json!({"value":[tied.state()]})),
+    ]);
+    f.sync().unwrap();
+    f.search("filing renewal").unwrap();
+    f.done();
+    let rows = arrival_rows(&f);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["at"], rows[1]["at"]);
+    assert!(rows[1]["at"].as_i64() > rows[2]["at"].as_i64());
+    for row in rows {
+        assert_eq!(
+            row.get("inboxArrival").is_some(),
+            row["threadId"] == tied.thread
+        );
+    }
+}
+
+#[test]
+fn tied_inbox_recovery_does_not_hide_a_distinct_new_outlook_message() {
+    let restored = mail("restored", DESK, "Recovered", "Older.");
+    let delivered = mail("delivered", DESK, "New", "Same second.");
+    let f = Fixture::new(&[INBOX], &[&restored, &delivered]);
+    f.expect([
+        holds(INBOX, &[&restored]),
+        news(INBOX, "1", &[restored.gone()], "2"),
+        step(
+            Method::GET,
+            restored.path(),
+            error(404, "ErrorItemNotFound"),
+        ),
+        news(INBOX, "2", &[restored.state(), delivered.state()], "3"),
+    ]);
+    f.sync().unwrap();
+    assert_eq!(arrival_rows(&f).len(), 1);
+    f.sync().unwrap();
+    assert!(arrival_rows(&f).is_empty());
+    f.sync().unwrap();
+    f.done();
+    let rows = arrival_rows(&f);
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(
+            row.get("inboxArrival").is_some(),
+            row["threadId"] == delivered.thread
+        );
+    }
+}
+
+#[test]
+fn tied_inbox_deliveries_on_an_established_outlook_feed() {
+    let known = mail("known", DESK, "Already here", "Earlier.");
+    let tied = mail("tied", DESK, "Just delivered", "Same second.");
+    let f = Fixture::new(&[INBOX], &[&known, &tied]);
+    f.expect([
+        holds(INBOX, &[&known]),
+        news(INBOX, "1", &[tied.state()], "2"),
+        news(INBOX, "2", &[tied.state()], "3"),
+    ]);
+    f.sync().unwrap();
+    assert!(arrival_rows(&f)[0].get("inboxArrival").is_none());
+    f.sync().unwrap();
+    let rows = arrival_rows(&f);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["at"], rows[1]["at"]);
+    let delivered = rows
+        .iter()
+        .find(|row| row["threadId"] == tied.thread)
+        .unwrap();
+    assert!(delivered["inboxArrival"].as_u64().is_some_and(|v| v > 0));
+    assert!(
+        rows.iter()
+            .filter(|r| r["threadId"] != tied.thread)
+            .all(|row| row.get("inboxArrival").is_none())
+    );
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(arrival_rows(&f), rows);
+}
+
 #[test]
 fn a_cached_message_at_the_page_break_does_not_hide_a_tied_arrival() {
     let known = mail("cached", DESK, "Already here", "Yesterday.");
@@ -213,6 +364,13 @@ fn a_cached_message_at_the_page_break_does_not_hide_a_tied_arrival() {
     f.done();
     assert_eq!(f.places("tied"), ["inbox"]);
     assert_eq!(f.mailbox(|m| m.count()).unwrap(), 33);
+    // During import even a genuinely new message at the last cached
+    // second is indistinguishable from the rest of that page.
+    assert!(
+        arrival_rows(&f)
+            .iter()
+            .all(|row| row.get("inboxArrival").is_none())
+    );
     assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > earlier);
     f.tune(|sync| {
         assert!(sync.inbox_scan.is_none());

@@ -69,6 +69,10 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val count: Int, val hasAttachments: Boolean, val category: String, val reason: String,
     val folder: String, val hasDraft: Boolean = false, val searchMatch: SearchMatch? = null,
     val followUp: FollowUp? = null, val inInbox: Boolean? = null, val related: Boolean = false,
+    /** Order of confirmed new mail within its mailbox while the engine runs. Missing or 0 proves nothing. */
+    val inboxArrival: Long? = null,
+    val inboxThrough: Long? = null,
+    val inboxCandidate: Long? = null,
 ) {
     val key get() = ThreadKey(accountId, threadId)
     // Older responses omit membership; folder only describes the newest message.

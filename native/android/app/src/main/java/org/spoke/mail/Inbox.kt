@@ -65,10 +65,16 @@ internal fun Clock.inboxSections(rows: List<Row>, now: Long) = rows.groupBy { ro
     if (row.related) "Related · $date" else date
 }
 
+/** A mailbox's newest incoming second and the greatest arrival marker seen in it. Markers only break ties. */
+internal data class SeenThrough(val at: Long, val arrival: Long) : Comparable<SeenThrough> {
+    override fun compareTo(other: SeenThrough) = compareValuesBy(this, other, { it.at }, { it.arrival })
+}
+
 internal data class MailPosition(
     val key: Any?, val index: Int, val offset: Int, val listing: Any? = null,
-    val seenThrough: Map<String, Long> = emptyMap(), val pending: Map<ThreadKey, Long> = emptyMap(),
+    val seenThrough: Map<String, SeenThrough> = emptyMap(), val pending: Map<ThreadKey, Long> = emptyMap(),
     val oldestAt: Long? = null,
+    val candidates: Map<ThreadKey, SeenThrough> = emptyMap(),
 )
 
 internal class MailItems(sections: Map<String, List<Row>>, inbox: Boolean) {
@@ -93,13 +99,16 @@ internal class HeldPlace(private val list: LazyListState) {
     }
     private var listing: Any? = null
     private var items = emptyList<Any>()
-    private var seenThrough = emptyMap<String, Long>()
+    private var seenThrough = emptyMap<String, SeenThrough>()
     private var oldestAt: Long? = null
     private class Arrival(val key: ThreadKey, val at: Long, val index: Int) {
         // Keep the heading above the first message.
         val target get() = if (index == 1) 0 else index
     }
     private val pending = mutableListOf<Arrival>()
+    private class Candidate(val key: ThreadKey, val point: SeenThrough, val index: Int)
+    private val candidates = mutableListOf<Candidate>()
+    private fun candidateOrders() = if (candidates.isEmpty()) emptyMap() else candidates.associate { it.key to it.point }
     private var lead = 0
     private var hasNewMail by mutableStateOf(false)
     val jumpToNewMail: (() -> Unit)? get() = if (hasNewMail) ::jump else null
@@ -125,7 +134,7 @@ internal class HeldPlace(private val list: LazyListState) {
     private fun pendingTimes() = pending.associate { it.key to it.at }
 
     fun position() = MailPosition(spot()?.key, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset,
-        listing, seenThrough, pendingTimes(), oldestAt)
+        listing, seenThrough, pendingTimes(), oldestAt, candidateOrders())
 
     // The list keeps its first visible key when rows are inserted just above it.
     private fun firstAfterChange(next: List<Any>): Int {
@@ -141,13 +150,18 @@ internal class HeldPlace(private val list: LazyListState) {
         if (groups == null) {
             seenThrough = emptyMap()
             oldestAt = null
+            candidates.clear()
             pending.clear()
             return
         }
         val seen = origin?.seenThrough ?: if (sameList) seenThrough else emptyMap()
         val waiting = origin?.pending ?: if (sameList) pendingTimes() else emptyMap()
+        val unvisited = origin?.candidates ?: if (sameList) candidateOrders() else emptyMap()
+        candidates.clear()
         val first = (target ?: firstAfterChange(page.keys)) - lead
-        val floor = if (origin != null) origin.oldestAt else oldestAt.takeIf { sameList }
+        // No marker breaks a tie with the floor, which is not this mailbox's own mail.
+        val floor = (if (origin != null) origin.oldestAt else oldestAt.takeIf { sameList })
+            ?.let { SeenThrough(it, Long.MAX_VALUE) }
         val updated = seen.toMutableMap()
         var oldest: Row? = null
         pending.clear()
@@ -161,11 +175,22 @@ internal class HeldPlace(private val list: LazyListState) {
                 if (row.folder != "inbox") continue
                 val id = row.accountId
                 // Keep each maximum across removal and Undo, even while an arrival is pending.
-                if (row.at > (updated[id] ?: Long.MIN_VALUE)) updated[id] = row.at
+                val current = SeenThrough(row.at, row.inboxArrival ?: 0)
+                // A Gmail search can return several ties together. Remember each unseen
+                // one until we scroll past it or Gmail confirms that it was delivered.
+                val candidate = row.inboxCandidate ?: 0L
+                val latest = seen[id]
+                val awaiting = if (unvisited.isEmpty()) null else unvisited[row.key]?.takeIf { it.at == row.at }?.arrival
+                if (index < first && candidate > 0 &&
+                    (candidate == awaiting || (latest?.at == row.at && candidate > latest.arrival))) {
+                    candidates += Candidate(row.key, SeenThrough(row.at, candidate), index)
+                }
+                val through = SeenThrough(row.at, maxOf(current.arrival, row.inboxThrough ?: 0, candidate))
+                if (updated[id].let { it == null || through > it }) updated[id] = through
                 if (index < first) {
                     // A mailbox's first row can land inside the loaded range. An older page only extends it.
-                    val previous = seen[id] ?: floor
-                    val arrived = previous != null && row.at > previous
+                    val previous = latest ?: floor
+                    val arrived = (previous != null && current > previous) || current.arrival == awaiting
                     // A pending conversation may advance without overtaking the newest one.
                     val since = if (waiting.isEmpty()) null else waiting[row.key]
                     if (arrived || (since != null && row.at >= since))
@@ -179,6 +204,8 @@ internal class HeldPlace(private val list: LazyListState) {
 
     /** Pending rows are in display order. Scrolling only consumes the ones just reached. */
     fun scrolled(first: Int) {
+        while (candidates.isNotEmpty() && candidates.last().index + lead >= first)
+            candidates.removeAt(candidates.lastIndex)
         if (pending.isEmpty()) return
         while (pending.isNotEmpty() && pending.last().index + lead >= first) pending.removeAt(pending.lastIndex)
         if (pending.isEmpty()) hasNewMail = false

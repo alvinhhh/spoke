@@ -15,6 +15,7 @@ struct Fake {
     changed: Arc<AtomicUsize>,
     sent: Arc<AtomicUsize>,
     pages: Arc<AtomicUsize>,
+    second_delivery: bool,
     interrupt: Option<Cancel>,
     limited: bool,
     write_failure: Option<Remote>,
@@ -38,6 +39,7 @@ fn fake(provider: Provider) -> Fake {
         changed: Arc::default(),
         sent: Arc::default(),
         pages: Arc::default(),
+        second_delivery: false,
         interrupt: None,
         limited: false,
         write_failure: None,
@@ -93,6 +95,16 @@ impl MailProtocol for Fake {
                 ..Default::default()
             },
             Some("older") => Page {
+                cursor: Some("delta".into()),
+                ..Default::default()
+            },
+            Some("delta") if self.second_delivery => Page {
+                messages: vec![Message {
+                    id: "second".into(),
+                    internet_id: "new@example.test".into(),
+                    subject: "New arrival".into(),
+                    ..msg
+                }],
                 cursor: Some("delta".into()),
                 ..Default::default()
             },
@@ -670,6 +682,39 @@ fn queue_delivery(app: &Engine, id: &str) {
     draft.revision = 1;
     m.save(&draft, now() - 50).unwrap();
     m.queue(&draft, now() - 30).unwrap();
+}
+
+#[test]
+fn tied_inbox_pop3_requires_a_complete_listing_and_a_new_uidl() {
+    for provider in [Provider::Imap, Provider::Pop3] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Engine::open(dir.path(), &[42; 32]).unwrap();
+        let mut server = fake(provider);
+        let id = server.register(&app);
+        let list = || {
+            let request = serde_json::from_value(json!({"op":"list","view":"inbox"})).unwrap();
+            app.execute(request).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        server.refresh(&app, &id).unwrap();
+        assert!(list()[0].get("inboxArrival").is_none());
+        server.refresh(&app, &id).unwrap();
+        server.second_delivery = true;
+        server.refresh(&app, &id).unwrap();
+        let rows = list();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["at"], rows[1]["at"]);
+        for row in &rows {
+            assert_eq!(
+                row.get("inboxArrival").is_some(),
+                provider == Provider::Pop3 && row["subject"] == "New arrival"
+            );
+        }
+        server.refresh(&app, &id).unwrap();
+        assert_eq!(list(), rows);
+    }
 }
 
 #[test]

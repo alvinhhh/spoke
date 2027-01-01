@@ -148,13 +148,37 @@ pub(super) fn pull<T: Transport>(
         search.limited |= coverage.limited;
         let more = search.has_more();
         // Merge candidates into the normal index without advancing backfill.
-        let touched = m.apply_search(&page, &serde_json::to_string(&search)?, append)?;
-        let n = touched.len();
+        // Outlook skips revisions already cached by search. Use the same
+        // boundary as the Inbox scan, including during an unfinished import.
+        let graph = account.provider == Provider::Graph;
+        let feed = if graph && !page.messages.is_empty() {
+            m.get::<SyncState>("sync")?.map(|s| s.inbox_boundary())
+        } else {
+            None
+        };
+        let mut changes =
+            m.apply_search_changes(&page, &serde_json::to_string(&search)?, append)?;
+        let n = changes.threads.len();
         let incomplete = search.limited || more || m.pending_search_hits()?;
         // Even an empty replacement can retire an unverified provider hit
         // while both old and new searches have incomplete coverage.
         if n > 0 || was_incomplete != incomplete || (!append && was_incomplete) {
-            let keys = touched.into_iter().map(|tid| key(m, &tid)).collect();
+            let keys = changes
+                .threads
+                .into_iter()
+                .map(|tid| key(m, &tid))
+                .collect();
+            let version = state.version.load(Ordering::Relaxed) + 1;
+            if graph {
+                changes
+                    .arrivals
+                    .retain(|hit| feed.as_ref().is_some_and(|f| f(hit.at)));
+                state
+                    .arrivals
+                    .record(id, version, changes.arrivals, &page.removed);
+            } else {
+                state.arrivals.await_history(id, version, changes.arrivals);
+            }
             state.changed(keys);
         }
         let mut result = json!({"more":more,"changed":n,"incomplete":incomplete});

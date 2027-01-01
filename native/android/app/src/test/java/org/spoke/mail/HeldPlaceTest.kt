@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -229,6 +230,213 @@ class HeldPlaceTest {
         assertNull(held.jumpToNewMail)
         display(older, mail(35))
         assertNull(held.jumpToNewMail)
+    }
+
+    private fun marked(thread: String, arrival: Long?, age: Int = 35, account: String = "personal") =
+        mail(age, account, thread).copy(inboxArrival = arrival)
+
+    /** Visits the only waiting row, then scrolls back down. */
+    private fun visit(index: Int) {
+        checkNotNull(held.jumpToNewMail).invoke()
+        assertEquals(index, list.firstVisibleItemIndex)
+        held.scrolled(index)
+        assertNull(held.jumpToNewMail)
+        list.requestScrollToItem(8, 19)
+    }
+
+    @Test fun confirmationAfterScrollingPastAHitWithoutAnyNoticeStaysQuiet() {
+        display(older, mail(35))
+        display(older, mail(35), mail(35, thread = "second").copy(inboxCandidate = 7))
+        assertNull(held.jumpToNewMail)
+        val below = held.position()
+        held.scrolled(5)
+        held.scrolled(8)
+        display(older, mail(35), marked("second", 7))
+        assertNull(held.jumpToNewMail)
+        display(older, mail(35), marked("second", 7), returning = below)
+        assertNotNull(held.jumpToNewMail)
+    }
+
+    @Test fun scrollingToOneSearchHitDoesNotDismissAnotherFromTheSameBatch() {
+        val near = mail(35, thread = "near").copy(inboxCandidate = 7)
+        val far = mail(35, thread = "far").copy(inboxCandidate = 7)
+        display(older, mail(35))
+        display(older, mail(35), far, near)
+        held.scrolled(6)
+        held.scrolled(8)
+        display(older, mail(35), far, near)
+        assertNull(held.jumpToNewMail)
+        display(older, mail(35), far, marked("near", 7))
+        assertNull(held.jumpToNewMail)
+        display(older, mail(35), marked("far", 7), marked("near", 7))
+        visit(5)
+    }
+
+    @Test fun confirmationAfterSeeingTheSearchHitAtTheTopStaysQuiet() {
+        list.requestScrollToItem(0)
+        display(older, mail(35).copy(inboxCandidate = 7))
+        list.requestScrollToItem(8, 19)
+        display(older, mail(35).copy(inboxArrival = 7))
+        assertNull(held.jumpToNewMail)
+    }
+
+    @Test fun confirmationFindsAnUnseenTieWithoutRepeatingNewerMail() {
+        display(older, mail(35))
+        display(older, mail(35), mail(35, thread = "second").copy(inboxCandidate = 7))
+        assertNull(held.jumpToNewMail)
+        display(older, mail(35), marked("second", 7))
+        visit(5)
+        display(older, mail(25).copy(inboxCandidate = 8))
+        visit(3)
+        display(older, mail(25).copy(inboxArrival = 8))
+        assertNull(held.jumpToNewMail)
+    }
+
+    @Test fun aNewerArrivalRemovedBeforeHistoryConfirmsTheSearchHitDoesNotHideIt() {
+        val hit = mail(35, thread = "hit").copy(inboxCandidate = 7)
+        val recent = marked("recent", 8, age = 32)
+        display(older, mail(35))
+        display(older, mail(35), hit)
+        display(older, recent, mail(35), hit)
+        assertNotNull(held.jumpToNewMail)
+        display(older, mail(35), hit)
+        assertNull(held.jumpToNewMail)
+        display(older, mail(35), marked("hit", 7))
+        visit(5)
+        display(older, mail(35), marked("hit", 7))
+        assertNull(held.jumpToNewMail)
+    }
+
+    @Test fun aLaterPageWithTiedMailOnlyAnnouncesSubsequentDeliveries() {
+        val front = mail(35).copy(inboxThrough = 8)
+        display(older, front)
+        display(older, front, marked("second", 8))
+        assertNull(held.jumpToNewMail)
+        display(older, front.copy(inboxThrough = 9), marked("second", 9))
+        visit(5)
+    }
+
+    @Test fun aSecondDeliveryInTheSameSecondIsAnnouncedInEitherOrder() {
+        display(older)
+        val early = marked("early", 1, age = 45)
+        display(older, early)
+        visit(5)
+        display(older, marked("late", 2, age = 45), early)
+        visit(5)
+        val first = marked("first", 3)
+        display(older, first)
+        visit(4)
+        display(older, first, marked("second", 4))
+        visit(5)
+        display(older, marked("second", 4), first)
+        assertNull(held.jumpToNewMail)
+    }
+
+    @Test fun aDeliveryTiedWithMailFromBeforeTheSessionIsAnnounced() {
+        display(older, mail(35))
+        display(older, mail(35), marked("new", 1))
+        visit(5)
+    }
+
+    @Test fun anotherMessageInTheSameConversationAndSecondIsAnnounced() {
+        display(older)
+        display(older, marked("proof", 1))
+        visit(4)
+        display(older, marked("proof", 2))
+        visit(4)
+        display(older, marked("proof", 2).copy(unread = false))
+        assertNull(held.jumpToNewMail)
+    }
+
+    @Test fun tiesWithoutANewerArrivalMarkerStayQuiet() {
+        val known = marked("known", 5)
+        display(older, known)
+        for (arrival in listOf(null, 0L, 4L, 5L)) {
+            display(older, known, marked("tie", arrival))
+            assertNull(held.jumpToNewMail)
+        }
+        display(older, known, marked("sent", 9).copy(folder = "sent"))
+        assertNull(held.jumpToNewMail)
+        display(older, known, marked("new", 6)) // The sent row did not raise the mark.
+        visit(5)
+    }
+
+    @Test fun aMarkerDoesNotBreakATieForAMailboxNotSeenBefore() {
+        display() // The last loaded work row is 120 seconds old.
+        val rows = (work.take(3) + marked("tie", 9, age = 120) + (13..19).map { mail(10 * it, "work") })
+        held.update("all", MailItems(mapOf("Today" to rows), inbox = true), 0)
+        assertNull(held.jumpToNewMail)
+    }
+
+    @Test fun undoAndPagingKeepTheGreatestMarkerAfterRemoval() {
+        val first = marked("first", 1)
+        val second = marked("second", 2)
+        display(older, first)
+        display(older, first, second)
+        visit(5)
+        display(older)
+        display() // The mailbox can leave the list entirely.
+        display(older, first, second)
+        assertNull(held.jumpToNewMail)
+        display(older, first, second, marked("history", null), mail(180))
+        assertNull(held.jumpToNewMail)
+        display(older, first)
+        display(older, first, marked("third", 3))
+        visit(5)
+    }
+
+    @Test fun mailSeenAtTheTopIsNotAnnouncedAfterScrollingDown() {
+        list.requestScrollToItem(0)
+        val first = marked("first", 1)
+        val second = marked("second", 2)
+        display(older, first)
+        display(older, first, second)
+        assertNull(held.jumpToNewMail)
+        list.requestScrollToItem(8, 19)
+        display(older, second, first)
+        assertNull(held.jumpToNewMail)
+        display(older, second, first, marked("third", 3))
+        visit(6)
+    }
+
+    @Test fun markersAreComparedOnlyWithinTheirMailboxAndSecond() {
+        val office = marked("office", 9, age = 10, account = "work")
+        display(older, office, marked("home", 1))
+        display(older, office, marked("office tie", 2, age = 10, account = "work"), marked("home", 1))
+        assertNull(held.jumpToNewMail)
+        display(older, office, marked("home", 1), marked("home tie", 2))
+        visit(6)
+
+        display(older, mail(25)) // A newer second starts without a marker.
+        visit(3)
+        display(older, marked("late", 10), mail(25))
+        assertNull(held.jumpToNewMail)
+        display(older, mail(25), marked("next", 1, age = 25))
+        visit(4)
+    }
+
+    @Test fun searchBackKeepsTheGreatestMarker() {
+        val first = marked("first", 1)
+        val second = marked("second", 2)
+        display(older, first)
+        display(older, first, second)
+        visit(5)
+        fun search(): MailPosition {
+            val position = held.position()
+            held.update("search", MailItems(mapOf("Results" to listOf(marked("result", 9, age = 1))), inbox = false), 1)
+            list.requestScrollToItem(0)
+            return position
+        }
+        display(older, first, second, returning = search())
+        assertNull(held.jumpToNewMail)
+        display(older, first, second, marked("third", 3), returning = search())
+        visit(6)
+    }
+
+    @Test fun theArrivalMarkerIsOptionalOnTheWire() {
+        val wire = Json.encodeToJsonElement(marked("m", 7)).jsonObject
+        assertEquals(7L, Json.decodeFromJsonElement<Row>(wire).inboxArrival)
+        assertNull(Json.decodeFromJsonElement<Row>(JsonObject(wire - "inboxArrival")).inboxArrival)
     }
 }
 

@@ -2500,6 +2500,166 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertTrue(mail.rows[0].unread)
     }
 
+    func testGmailConfirmationOnlyRevealsAnUnseenTie() {
+        var arrivals = InboxArrivals()
+        let rows = splitRows()
+        let first = rows[0]
+        var hit = rows[2]
+        hit.at = first.at
+        hit.inboxCandidate = 7
+        var confirmed = hit
+        confirmed.inboxCandidate = nil
+        confirmed.inboxArrival = 7
+
+        arrivals.update(accountId: nil, rows: [first], atTop: true)
+        arrivals.update(accountId: nil, rows: [first, hit], atTop: false)
+        XCTAssertFalse(arrivals.pending)
+        arrivals.update(accountId: nil, rows: [first, confirmed], atTop: false)
+        XCTAssertEqual(arrivals.keys, [hit.id])
+
+        arrivals = InboxArrivals()
+        arrivals.update(accountId: nil, rows: [first, hit], atTop: true)
+        arrivals.update(accountId: nil, rows: [first, confirmed], atTop: false)
+        XCTAssertFalse(arrivals.pending, "The search hit was visible at the top")
+
+        arrivals = InboxArrivals()
+        arrivals.update(accountId: nil, rows: [first], atTop: true)
+        arrivals.update(accountId: nil, rows: [first, hit], atTop: false)
+        let stillBelow = arrivals
+        arrivals.reached(1)
+        arrivals.update(accountId: nil, rows: [first, confirmed], atTop: false)
+        XCTAssertFalse(arrivals.pending, "The user scrolled past the match before history caught up")
+        arrivals = stillBelow
+        arrivals.reached(2)
+        arrivals.update(accountId: nil, rows: [first, confirmed], atTop: false)
+        XCTAssertEqual(arrivals.keys, [hit.id])
+
+        var other = hit
+        other.threadId = "other-hit"
+        arrivals = InboxArrivals()
+        arrivals.update(accountId: nil, rows: [first], atTop: true)
+        arrivals.update(accountId: nil, rows: [first, other, hit], atTop: false)
+        XCTAssertTrue(arrivals.reachedAny(2))
+        arrivals.reached(2)
+        arrivals.update(accountId: nil, rows: [first, other, hit], atTop: false)
+        XCTAssertFalse(arrivals.reachedAny(2))
+        arrivals.update(accountId: nil, rows: [first, other, confirmed], atTop: false)
+        XCTAssertFalse(arrivals.pending)
+        other.inboxArrival = other.inboxCandidate
+        other.inboxCandidate = nil
+        arrivals.update(accountId: nil, rows: [first, other, confirmed], atTop: false)
+        XCTAssertEqual(arrivals.keys, [other.id], "The other hit from the same batch is still above us")
+
+        arrivals = InboxArrivals()
+        arrivals.update(accountId: nil, rows: [first], atTop: true)
+        hit.at += 1
+        confirmed.at = hit.at
+        arrivals.update(accountId: nil, rows: [hit, first], atTop: false)
+        XCTAssertEqual(arrivals.keys, [hit.id])
+        arrivals.reached(0)
+        arrivals.update(accountId: nil, rows: [confirmed, first], atTop: false)
+        XCTAssertFalse(arrivals.pending, "Visiting the newer row already acknowledged the delivery")
+    }
+
+    func testConfirmingAnUnvisitedTieAfterNewerMailLeaves() {
+        var arrivals = InboxArrivals()
+        let rows = splitRows()
+        let first = rows[0]
+        var hit = rows[2]
+        hit.at = first.at - 60
+        arrivals.update(accountId: nil, rows: [first, hit], atTop: true)
+        hit.at = first.at
+        hit.inboxCandidate = 7
+        let moved = arrivals.update(accountId: nil, rows: [first, hit], atTop: false)
+        XCTAssertEqual(moved, [hit.id], "Skip the promoted conversation when holding the reading position")
+        XCTAssertFalse(arrivals.pending)
+
+        var newer = rows[1]
+        newer.at = first.at + 1
+        arrivals.update(accountId: nil, rows: [newer, first, hit], atTop: false)
+        XCTAssertEqual(arrivals.keys, [newer.id])
+        arrivals.update(accountId: nil, rows: [first, hit], atTop: false)
+        XCTAssertFalse(arrivals.pending)
+        hit.inboxArrival = hit.inboxCandidate
+        hit.inboxCandidate = nil
+        arrivals.update(accountId: nil, rows: [first, hit], atTop: false)
+        XCTAssertEqual(arrivals.keys, [hit.id])
+        arrivals.reached(0)
+        arrivals.update(accountId: nil, rows: [first, hit], atTop: false)
+        XCTAssertFalse(arrivals.pending)
+    }
+
+    func testTiedMailOnALaterPageIsAlreadyKnown() {
+        let rows = splitRows()
+        var first = rows[0], second = rows[2]
+        first.inboxThrough = 8
+        second.at = first.at
+        second.inboxArrival = 8
+        var arrivals = InboxArrivals()
+        arrivals.update(accountId: nil, rows: [first], atTop: false)
+        arrivals.update(accountId: nil, rows: [first, second], atTop: false)
+        XCTAssertFalse(arrivals.pending)
+        second.inboxArrival = 9
+        first.inboxThrough = 9
+        arrivals.update(accountId: nil, rows: [first, second], atTop: false)
+        XCTAssertEqual(arrivals.keys, [second.id])
+    }
+
+    func testNewMailAcrossRefreshesInTheSameSecond() {
+        let rows = splitRows()
+        var first = rows[0], second = rows[2]
+        first.inboxArrival = 7
+        second.at = first.at
+        second.inboxArrival = 8
+        for pair in [[second, first], [first, second]] {
+            var arrivals = InboxArrivals()
+            arrivals.update(accountId: nil, rows: [rows[4]], atTop: false)
+            arrivals.update(accountId: nil, rows: [first, rows[4]], atTop: false)
+            XCTAssertEqual(arrivals.keys, [first.id])
+            arrivals.update(accountId: nil, rows: pair + [rows[4]], atTop: false)
+            XCTAssertEqual(arrivals.keys, [first.id, second.id])
+            XCTAssertEqual(arrivals.target(visibleRows: 3)?.key, pair[0].id)
+
+            arrivals.reached(0)
+            arrivals.update(accountId: nil, rows: [first, rows[4]], atTop: false)
+            arrivals.update(accountId: nil, rows: pair + [rows[4]], atTop: false)
+            XCTAssertFalse(arrivals.pending, "Filing and undoing do not announce an arrival twice")
+
+            var reply = first
+            reply.count += 1
+            let changed = [reply, second, rows[4]]
+            arrivals.update(accountId: nil, rows: changed, atTop: false)
+            XCTAssertFalse(arrivals.pending, "A count alone can mean older history")
+            reply.inboxArrival = 9
+            arrivals.update(accountId: nil, rows: [reply, second, rows[4]], atTop: false)
+            XCTAssertEqual(arrivals.keys, [reply.id])
+        }
+    }
+
+    func testTiedMailUsesTheRightAccountAndSecond() {
+        var arrivals = InboxArrivals()
+        let rows = splitRows()
+        var work = rows[0], personal = rows[1]
+        work.inboxArrival = 15
+        personal.at = work.at
+        personal.inboxArrival = 11
+        arrivals.update(accountId: nil, rows: [work, personal], atTop: true)
+        var older = rows[3], unconfirmed = rows[5]
+        older.inboxArrival = 42
+        unconfirmed.at = personal.at
+        arrivals.update(accountId: nil, rows: [work, personal, unconfirmed, older], atTop: false)
+        XCTAssertFalse(arrivals.pending)
+        personal.inboxArrival = 12
+        arrivals.update(accountId: nil, rows: [work, personal, unconfirmed, older], atTop: false)
+        XCTAssertEqual(arrivals.keys, [personal.id])
+        work.at += 1
+        work.inboxArrival = nil
+        arrivals.update(accountId: nil, rows: [work, personal], atTop: true)
+        work.inboxArrival = 1
+        arrivals.update(accountId: nil, rows: [work, personal], atTop: false)
+        XCTAssertEqual(arrivals.keys, [work.id])
+    }
+
     func testNewMailTracksArrivalsWithinOneInbox() {
         var arrivals = InboxArrivals()
         let template = splitRows()[0]

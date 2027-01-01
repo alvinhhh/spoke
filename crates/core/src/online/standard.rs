@@ -379,6 +379,10 @@ impl Engine {
                     .mailbox(id)?
                     .get("sync")?
                     .unwrap_or_default();
+                // A POP3 cursor covers the previous listing of this maildrop.
+                // Use it only after that listing finished, never for import pages.
+                let live_maildrop =
+                    provider == Provider::Pop3 && saved.anchor.is_some() && !saved.incomplete;
                 let position = saved.next.as_deref().or(saved.anchor.as_deref());
                 client.set_content_retry(saved.failures >= 2);
                 let got = client.receive(position, if position.is_none() { 16 } else { 100 });
@@ -447,13 +451,13 @@ impl Engine {
                 incomplete = saved.incomplete || saved.next.is_some();
                 let mut state = self.lock()?;
                 check(cancel)?;
-                let (n, pending) = commit_page(
-                    &mut state,
-                    id,
-                    &page,
-                    &serde_json::to_string(&saved)?,
-                    incomplete,
-                )?;
+                let cursor = serde_json::to_string(&saved)?;
+                let (n, pending) = if live_maildrop {
+                    commit_mail_page(&mut state, id, &page, &cursor, incomplete, Some(&|_| true))?
+                } else {
+                    // An IMAP move back to Inbox also issues a new UID.
+                    commit_page(&mut state, id, &page, &cursor, incomplete)?
+                };
                 changed += n;
                 more = saved.next.is_some() || (pending > 0 && mode != SyncMode::ReceiveOnly);
                 if saved.next.is_none() {

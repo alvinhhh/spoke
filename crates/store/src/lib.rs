@@ -192,6 +192,13 @@ fn apply_schema(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("schema.sql"))?;
     db.execute_batch(include_str!("follow_up.sql"))?;
     tracking::install_footer(db)?;
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('recheck') WHERE name='failures')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute_batch("ALTER TABLE recheck ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")?;
+    }
     // A constant default leaves existing mail in place. Readers derive old
     // previews on demand until the message is next synced.
     if !db.query_row(
@@ -668,7 +675,8 @@ impl Mailbox {
         Ok((
             self.get("incomplete")?.unwrap_or(!self.account.sample)
                 || self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM missing_content) OR EXISTS(SELECT 1 FROM recheck) OR EXISTS(SELECT 1 FROM imap_moves)",
+                    "SELECT EXISTS(SELECT 1 FROM missing_content) OR EXISTS(SELECT 1 FROM recheck)
+                         OR EXISTS(SELECT 1 FROM deferred_reads) OR EXISTS(SELECT 1 FROM imap_moves)",
                     [],
                     |r| r.get::<_, bool>(0),
                 )?,

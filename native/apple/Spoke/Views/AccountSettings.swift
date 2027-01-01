@@ -154,6 +154,9 @@ struct AccountSummary: View {
                 Text(verbatim: account.shortName).mailAddressLayout().fontWeight(.medium).foregroundStyle(MailColor.ink)
                 Text(verbatim: account.sample ? "Sample · \(account.email)" : account.provider.title)
                     .mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
+                if let note = model.coverageNote(account) {
+                    Text(verbatim: note).font(.caption).foregroundStyle(MailColor.secondary)
+                }
                 if let message = AccountAttention.summary(for: account, offer: model.addressChanges[account.id],
                                                           issue: model.syncIssues[account.id],
                                                           status: model.mailFailures[account.id]) {
@@ -283,6 +286,9 @@ struct AccountSettings: View {
                 Text(account.sample ? "Sample account" : account.provider.title)
                     .font(.callout).foregroundStyle(MailColor.secondary)
                 if let note = model.lastSyncNote(account) {
+                    Text(verbatim: note).font(.footnote).foregroundStyle(MailColor.secondary)
+                }
+                if let note = model.coverageNote(account) {
                     Text(verbatim: note).font(.footnote).foregroundStyle(MailColor.secondary)
                 }
             }.fixedSize(horizontal: false, vertical: true)

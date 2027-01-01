@@ -558,6 +558,12 @@ struct AddressChange: Decodable, Equatable, Sendable {
 struct MailStatus: Decodable, Sendable {
     var addressChange: AddressChange?
     let incomplete, offline, localAI: Bool
+    var historyPending: Bool?
+    /// All cached messages in this mailbox, including recent arrivals.
+    var historyMessages: Int?
+    /// An expired checkpoint can require a new pass over existing mail.
+    var historyChecked: Int?
+    var historyStalled: Bool?
     let deviceModel: Bool?
     let pending, failed: Int
     var lostEdits: Int?
@@ -568,6 +574,27 @@ struct MailStatus: Decodable, Sendable {
     var nextSendAt: Int64?
     var lastSyncedAt: Int64?
     var inboxCheckedAt: Int64?
+
+    struct Coverage: Equatable {
+        let historyPending: Bool
+        let messages: Int?
+        let rechecked: Int?
+        let stalled: Bool
+        let offline: Bool
+        let retryAfter: Int64?
+        let outgoingIssue: String?
+
+        init?(_ status: MailStatus) {
+            guard status.incomplete || status.historyPending == true || status.historyStalled == true else { return nil }
+            historyPending = status.historyPending == true
+            stalled = status.historyStalled == true
+            rechecked = status.historyChecked.flatMap { $0 >= 0 ? $0 : nil }
+            messages = historyPending ? status.historyMessages.flatMap { $0 >= 0 ? $0 : nil } : nil
+            offline = status.offline
+            retryAfter = status.retryAfter
+            outgoingIssue = status.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
+        }
+    }
 
     struct Check: Equatable, Sendable {
         let date: Date
@@ -635,6 +662,8 @@ struct ProviderResult: Decodable, Sendable {
     var outgoingError: String?
     /// Earliest time to request the next page, in Unix seconds.
     var resumeAt: Int64?
+    /// Cached messages may be verified without changing any thread.
+    var checked: Int?
 }
 
 /// When to read a mailbox again after a provider limit or a spent read budget.

@@ -16,7 +16,10 @@ enum Call {
     Write(&'static str, Mutation, spoke_sync::Result<Option<String>>),
     Pull(Page),
     Limited(Page),
+    Deadline(Option<Cancel>),
+    RetryHeader(Page),
     Check(&'static str, spoke_sync::Result<bool>),
+    Repair(&'static str),
     Missing(&'static str),
 }
 use Call::*;
@@ -46,25 +49,47 @@ impl MailProtocol for Imap {
     fn receive(
         &self,
         id: &str,
-        _: Option<&str>,
+        cursor: Option<&str>,
         _: u16,
-        _: bool,
+        skip_failing: bool,
     ) -> spoke_sync::Result<(Page, Coverage)> {
         let (mut page, limited) = match self.next() {
             Pull(page) => (page, false),
             Limited(page) => (page, true),
+            Deadline(stop) => {
+                assert_eq!(cursor, Some("older"));
+                assert!(!skip_failing);
+                if let Some(stop) = stop {
+                    stop.store(true, Ordering::Release);
+                }
+                return Err(Remote::WindowClosed);
+            }
+            RetryHeader(page) => {
+                assert_eq!(cursor, Some("older"));
+                assert!(skip_failing);
+                (page, true)
+            }
             other => panic!("unexpected pull before {other:?}"),
         };
         for m in &mut page.messages {
             m.account_id = id.into();
         }
-        Ok((
-            page,
-            Coverage {
-                limited,
-                ..Coverage::default()
-            },
-        ))
+        let coverage = Coverage {
+            limited,
+            ..Coverage::of(&page)
+        };
+        Ok((page, coverage))
+    }
+    fn find(&self, account_id: &str, uid: &str) -> spoke_sync::Result<Message> {
+        let Repair(expected) = self.next() else {
+            panic!("unexpected IMAP body lookup of {uid}")
+        };
+        assert_eq!(uid, expected);
+        Ok(Message {
+            account_id: account_id.into(),
+            thread_id: uid.into(),
+            ..mail(uid)
+        })
     }
     fn imap_present(&self, _: &str, uid: &str) -> spoke_sync::Result<bool> {
         let (expected, result) = match self.next() {
@@ -108,18 +133,27 @@ impl MailProtocol for Imap {
     }
 }
 
-fn refresh<const N: usize>(app: &Engine, id: &str, calls: [Call; N], more: bool, incomplete: bool) {
+fn run<const N: usize>(
+    app: &Engine,
+    id: &str,
+    calls: [Call; N],
+    mode: SyncMode,
+    cancel: &Cancel,
+) -> Result<Value> {
     let calls = Arc::new(Mutex::new(VecDeque::from(calls)));
-    let status = app
-        .refresh_servers(id, SyncMode::Foreground, &Arc::default(), |settings, _| {
-            Ok(Imap {
-                settings,
-                calls: calls.clone(),
-            })
+    let status = app.refresh_servers(id, mode, cancel, |settings, _| {
+        Ok(Imap {
+            settings,
+            calls: calls.clone(),
         })
-        .unwrap();
+    });
     let remaining = calls.lock().unwrap();
     assert!(remaining.is_empty(), "missing IMAP calls: {remaining:?}");
+    status
+}
+
+fn refresh<const N: usize>(app: &Engine, id: &str, calls: [Call; N], more: bool, incomplete: bool) {
+    let status = run(app, id, calls, SyncMode::Foreground, &Arc::default()).unwrap();
     assert_eq!(status["more"], more);
     assert_eq!(status["incomplete"], incomplete);
 }
@@ -198,6 +232,168 @@ fn check_restored(app: &Engine, id: &str) {
     assert_eq!(thread.len(), 1);
     assert_eq!(thread[0].id, RESTORED);
     assert_eq!(thread[0].folder, "inbox");
+}
+
+#[test]
+fn imap_deadlines_retry_headers_across_restarts_and_keep_repair_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Engine::open(dir.path(), &KEY).unwrap();
+    let app = open();
+    let id = fake(Provider::Imap).register(&app);
+    let first = Pull(Page {
+        messages: vec![Message {
+            internet_id: "first@example.test".into(),
+            ..mail(RESTORED)
+        }],
+        next: Some("older".into()),
+        ..Page::default()
+    });
+    let status = run(
+        &app,
+        &id,
+        [first, Deadline(None)],
+        SyncMode::Background,
+        &Arc::default(),
+    )
+    .unwrap();
+    assert_eq!(status["changed"], 1);
+    assert_eq!(status["more"], true);
+    assert_eq!(status["incomplete"], true);
+    drop(app);
+
+    let app = open();
+    let stop = Cancel::default();
+    assert_eq!(
+        run(
+            &app,
+            &id,
+            [Deadline(Some(stop.clone()))],
+            SyncMode::Foreground,
+            &stop,
+        ),
+        Err(Error::Cancelled)
+    );
+    {
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox(&id).unwrap();
+        assert_eq!(m.message(RESTORED).unwrap().body, mail(RESTORED).body);
+        assert_eq!(m.get::<Checkpoint>("sync").unwrap().unwrap().failures, 1);
+        assert!(!settling(m, now()).unwrap());
+    }
+    assert_eq!(
+        run(
+            &app,
+            &id,
+            [Deadline(None)],
+            SyncMode::Foreground,
+            &Arc::default(),
+        ),
+        Err(Error::Offline)
+    );
+    drop(app);
+
+    let app = open();
+    let mut header = mail(SOURCE);
+    header.body.clear();
+    header.labels.push(spoke_sync::BODY_UNAVAILABLE.into());
+    let partial = RetryHeader(Page {
+        messages: vec![header],
+        next: Some("remaining".into()),
+        ..Page::default()
+    });
+    refresh(&app, &id, [partial], true, true);
+    drop(app);
+
+    let app = open();
+    {
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox(&id).unwrap();
+        let saved = m.get::<Checkpoint>("sync").unwrap().unwrap();
+        assert_eq!(saved.next.as_deref(), Some("remaining"));
+        assert_eq!(saved.failures, 0);
+        let header = m.message(SOURCE).unwrap();
+        assert!(spoke_sync::body_unavailable(&header) && header.body.is_empty());
+        assert_eq!(header.subject, mail(SOURCE).subject);
+        assert_eq!(m.next_recheck(i64::MAX).unwrap().as_deref(), Some(SOURCE));
+    }
+    // The interrupted page leaves the pass limited. Later mail arrives
+    // before a clean pass can repair the stalled body.
+    let later = Message {
+        internet_id: "later@example.test".into(),
+        ..mail(ARCHIVED)
+    };
+    refresh(&app, &id, [page(vec![later])], false, true);
+    {
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox(&id).unwrap();
+        assert_eq!(
+            m.message(ARCHIVED).unwrap().internet_id,
+            "later@example.test"
+        );
+        assert!(spoke_sync::body_unavailable(&m.message(SOURCE).unwrap()));
+    }
+    refresh(&app, &id, [page(vec![]), Repair(SOURCE)], false, false);
+    let state = app.lock().unwrap();
+    let m = state.store.mailbox(&id).unwrap();
+    assert_eq!(m.message(SOURCE).unwrap().body, mail(SOURCE).body);
+    assert_eq!(m.next_recheck(i64::MAX).unwrap(), None);
+}
+
+#[test]
+fn imap_deadlines_preserve_the_original_live_alert_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let id = fake(Provider::Imap).register(&app);
+    refresh(&app, &id, [page(vec![])], false, false);
+    let live = Pull(Page {
+        next: Some("older".into()),
+        ..Page::default()
+    });
+    refresh(&app, &id, [live], true, true);
+    let start = {
+        let state = app.lock().unwrap();
+        change_started(state.store.mailbox(&id).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    run(
+        &app,
+        &id,
+        [Deadline(None)],
+        SyncMode::ReceiveOnly,
+        &Arc::default(),
+    )
+    .unwrap();
+    let state = app.lock().unwrap();
+    let m = state.store.mailbox(&id).unwrap();
+    assert!(settling(m, start + 44).unwrap());
+    assert!(!settling(m, start + 45).unwrap());
+}
+
+#[test]
+fn a_completed_imap_listing_can_repair_a_missing_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let id = fake(Provider::Imap).register(&app);
+    let mut placeholder = mail(SOURCE);
+    placeholder.body.clear();
+    placeholder.labels.push(spoke_sync::BODY_UNAVAILABLE.into());
+    refresh(
+        &app,
+        &id,
+        [page(vec![placeholder]), Repair(SOURCE)],
+        false,
+        false,
+    );
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let state = app.lock().unwrap();
+    let store = state.store.mailbox(&id).unwrap();
+    let repaired = store.message(SOURCE).unwrap();
+    assert_eq!(repaired.body, mail(SOURCE).body);
+    assert_eq!(repaired.thread_id, THREAD);
+    assert!(!store.status().unwrap().0);
+    assert_eq!(store.next_recheck(i64::MAX).unwrap(), None);
 }
 
 #[test]

@@ -51,7 +51,7 @@ internal sealed partial class Workspace
     private readonly StackPanel notes = new() { Spacing = 4 }, strip = new() { Orientation = Orientation.Horizontal };
     private readonly TextBlock coverage = Theme.Text("", Theme.Secondary), syncNote = Theme.Text("", Theme.Secondary);
     private Flow syncRow = null!;
-    private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary);
+    private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary), historyNote = Theme.Text("", Theme.Secondary);
     private (Location Place, MailPage? Page)? coverageResult;
     private Button inboxLink = null!, newMail = null!;
     private readonly InboxArrivals arrivals = new();
@@ -145,7 +145,7 @@ internal sealed partial class Workspace
         syncRow = Line(syncNote);
         syncRow.Visibility = Visibility.Collapsed;
         syncNote.VerticalAlignment = VerticalAlignment.Center;
-        foreach (var note in new[] { coverage, providerNote, syncNote })
+        foreach (var note in new[] { coverage, providerNote, historyNote, syncNote })
         {
             SetNote(note, "");
             AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
@@ -641,6 +641,7 @@ internal sealed partial class Workspace
         more.Visibility = Visibility.Collapsed;
         coverageResult = null;
         ShowCoverage("");
+        SetNote(historyNote, "");
         providerSearch = null;
         findMore.Visibility = Visibility.Collapsed;
         SetNote(providerNote, "");
@@ -1092,13 +1093,22 @@ internal sealed partial class Workspace
         inboxLink.Visibility = Shown(action != InboxEmptyAction.None);
     }
 
+    // A metadata recheck can advance without changing the page. In All Accounts
+    // the page can also be offline or incomplete because of a different mailbox.
+    private void ShowHistoryProgress()
+    {
+        var text = place.Kind == Kind.Mail && Query == "" && results.Matches(mail, accounts, AccountId, Query)
+            && pump.HistoryNote(Scope) is string progress ? progress + "." : "";
+        if (historyNote.Text != text) SetNote(historyNote, text);
+    }
+
     private string Coverage(Kind kind, MailPage? page)
     {
         var parts = new List<string>();
         if (page?.Offline == true) parts.Add("Offline.");
         bool partial = providerSearch?.IncompleteAfter(page?.Incomplete) ?? (page?.Incomplete == true);
-        if (partial && providerSearch?.Pending != true && providerSearch?.Limited != true)
-            parts.Add(Query == "" ? "Older mail is still loading." : "Search results may be incomplete.");
+        if (partial && Query != "" && providerSearch?.Pending != true && providerSearch?.Limited != true)
+            parts.Add("Search results may be incomplete.");
         if (!Rows.Any()) parts.Add(kind switch
         {
             Kind.Drafts => "No drafts.", Kind.Outbox => "Nothing is waiting to send.", Kind.Reminders => "No follow-ups.",

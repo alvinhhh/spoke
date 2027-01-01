@@ -85,6 +85,19 @@ impl MailProtocol for Fake {
             ..Default::default()
         };
         let page = match cursor {
+            None if self.second_delivery => Page {
+                messages: vec![
+                    Message {
+                        id: "second".into(),
+                        internet_id: "new@example.test".into(),
+                        subject: "New arrival".into(),
+                        ..msg.clone()
+                    },
+                    msg,
+                ],
+                next: Some("older".into()),
+                ..Default::default()
+            },
             None => Page {
                 messages: vec![msg],
                 next: Some("older".into()),
@@ -847,6 +860,59 @@ fn only_a_multi_page_refresh_can_defer_an_alert_on_standard_accounts() {
         assert!(waiting());
         server.refresh(&app, &id).unwrap();
         assert!(!waiting());
+    }
+}
+
+#[test]
+fn recurring_expirations_wait_across_restart_and_reset_only_on_completion() {
+    for kind in [Provider::Imap, Provider::Pop3] {
+        let root = tempfile::tempdir().unwrap();
+        let key = [84; 32];
+        let mut app = Engine::open(root.path(), &key).unwrap();
+        let mut server = fake(kind);
+        let id = server.register(&app);
+        let tune = |app: &Engine, change: fn(&mut Checkpoint)| {
+            let state = app.lock().unwrap();
+            let m = state.store.mailbox(&id).unwrap();
+            let mut saved = m.get::<Checkpoint>("sync").unwrap().unwrap_or_default();
+            change(&mut saved);
+            m.set("sync", &saved).unwrap();
+        };
+        let expire = |s: &mut Checkpoint| s.next = Some("expired".into());
+        tune(&app, expire);
+        assert_eq!(server.refresh(&app, &id).unwrap()["recovering"], true);
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+        tune(&app, expire);
+        let paused = server.refresh(&app, &id).unwrap();
+        assert_eq!(paused["more"], false);
+        assert!(paused.get("resumeAt").is_none());
+        let attempts = server.pages.load(Ordering::Relaxed);
+        drop(app);
+        app = Engine::open(root.path(), &key).unwrap();
+        server.second_delivery = true;
+        for n in 1..=2 {
+            let front = server.refresh(&app, &id).unwrap();
+            assert_eq!(front["more"], false);
+            assert_eq!(front["incomplete"], true);
+            assert_eq!(server.pages.load(Ordering::Relaxed), attempts + n);
+            tune(&app, |s| {
+                assert!(s.retry_after > now());
+                assert_eq!(s.expirations, 2);
+                assert_eq!(s.rechecked, Some(2));
+                assert_eq!(s.next.as_deref(), Some("older"));
+            });
+        }
+        {
+            let state = app.lock().unwrap();
+            let m = state.store.mailbox(&id).unwrap();
+            assert_eq!(m.message("second").unwrap().subject, "New arrival");
+            let progress = mailbox_progress(m, now()).unwrap();
+            assert!(progress.stalled && progress.messages.is_none());
+            assert!(!settling(m, now()).unwrap());
+        }
+        tune(&app, |s| s.retry_after = now() - 1);
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], false);
+        tune(&app, |s| assert_eq!(s.expirations, 0));
     }
 }
 

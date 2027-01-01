@@ -858,6 +858,50 @@ fn mail_that_cannot_be_loaded_becomes_a_placeholder_and_stops_nothing_else() {
 }
 
 #[test]
+fn imap_deadlines_keep_the_header_and_resume_past_the_interrupted_body() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 3);
+    server.borrow_mut().mail("INBOX", 2).size = Some(20 << 20);
+    let mut store = Store::default();
+    store.call(Connection::new(&server), 1, false).unwrap();
+    let cursor = store.cursor.clone();
+    let interrupted = || {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("UID FETCH 2 (UID BODY.PEEK[])");
+        io.cut_reply = Some("* 2 FETCH (UID 2 BODY[] {20971520}\r\npartial");
+        io.error = Some(Error::WindowClosed);
+        io
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            store.call(interrupted(), 100, false),
+            Err(Error::WindowClosed)
+        );
+        assert_eq!(store.cursor, cursor);
+    }
+    let stuck = id("INBOX", 11, 2);
+    let (ids, coverage) = store.call(interrupted(), 100, true).unwrap();
+    assert_eq!(ids, std::slice::from_ref(&stuck));
+    assert!(coverage.limited && !store.done);
+    assert_eq!(coverage.unavailable, 1);
+    let header = &store.mail[&stuck];
+    assert_eq!(header.subject, "INBOX 002");
+    assert!(body_unavailable(header) && header.body.is_empty());
+
+    // Keep cutting the same UID. Neither the remaining history nor a new
+    // delivery should need another attempt at its body.
+    let new = server.borrow_mut().deliver("INBOX", "New arrival");
+    let (ids, _) = store.call(interrupted(), 100, false).unwrap();
+    assert_eq!(ids, [id("INBOX", 11, new), id("INBOX", 11, 1)]);
+    assert!(store.done);
+    assert_eq!(store.received, 4);
+    let repaired = message(Connection::new(&server), "ada", "pw", "acct", &stuck).unwrap();
+    store.mail.insert(stuck, repaired);
+    assert_same(&store, &server);
+    assert_harmless(&server);
+}
+
+#[test]
 fn a_message_above_the_size_limit_is_listed_without_its_content() {
     let server = shared(MODERN);
     fill(&server, "INBOX", 3);

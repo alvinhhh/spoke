@@ -1348,13 +1348,16 @@ impl Engine {
                 let m = state.store.mailbox(&account_id)?;
                 let (part, offline) = m.status()?;
                 let (pending, failed) = m.pending_counts()?;
+                let progress = online::mailbox_progress(m, clock)?;
                 return Ok(json!({
                     "addressChange":online::address_offer(m)?,"incomplete":part,"offline":offline,
                     "pending":pending,"failed":failed,"lostEdits":m.lost_edits()?,"conflicts":m.conflicts()?,
                     "localAI":assistant::enabled(m)?,"deviceModel":device_model::enabled(m)?,
                     "retryAfter":m.get::<i64>("retryAfter")?,"outgoingError":m.get::<String>("outgoingError")?,
                     "lastSyncedAt":m.last_synced_at(clock)?,
-                    "inboxCheckedAt":online::inbox_checked_at(m, clock)?,
+                    "inboxCheckedAt":progress.inbox_checked_at,
+                    "historyPending":progress.messages.is_some(),"historyMessages":progress.messages,
+                    "historyChecked":progress.rechecked,"historyStalled":progress.stalled,
                     "nextSendAt":online::next_send_at(m)?
                 }));
             }

@@ -10,7 +10,10 @@ use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
 use serde_json::json;
+use spoke_model::GmailRevision;
 use std::collections::HashSet;
+
+type Rechecks<'a> = &'a dyn Fn(&[&str]) -> HashMap<String, GmailRevision>;
 
 const FOLDERS: [(&str, &str); 5] = [
     ("TRASH", "trash"),
@@ -117,6 +120,10 @@ fn source(message: &Value) -> Option<Vec<u8>> {
     engine.decode(encoded).ok()
 }
 
+fn decoded_body(item: &Value) -> Option<Message> {
+    source(item).and_then(|raw| parse_mime(&raw).ok())
+}
+
 fn headers<'a>(message: &'a Value, name: &str) -> Result<Vec<&'a str>> {
     Ok(array(&message["payload"], "headers")?
         .iter()
@@ -218,6 +225,38 @@ impl<T: Transport> Client<T> {
         self.gmail_body(id, self.transport.read_content(self.raw_request(id)?))
     }
 
+    pub(super) fn gmail_recheck(&self, id: &str) -> Result<Message> {
+        let item = match self.transport.read_content(self.raw_request(id)?) {
+            Ok(Some(reply)) => serde_json::from_slice::<Value>(&reply).ok(),
+            Ok(None)
+            | Err(
+                Error::Server
+                | Error::Offline
+                | Error::Forbidden
+                | Error::Protocol
+                | Error::Invalid
+                | Error::TooLarge,
+            ) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(item) = item
+            && let Ok(actual) = required(&item, "id")
+        {
+            if actual != id {
+                return Err(Error::Protocol);
+            }
+            if let Some(message) = decoded_body(&item) {
+                match self.gmail_state(message, &item) {
+                    Err(Error::Protocol) => {}
+                    result => return result,
+                }
+            }
+        }
+        // A truncated reply can still have readable metadata. The reservation
+        // covers only one fallback, even if that response is also damaged.
+        self.gmail_body(id, Ok(None))
+    }
+
     fn raw_request(&self, id: &str) -> Result<Request> {
         Ok(self
             .request(Method::GET, &["messages", id])?
@@ -225,6 +264,15 @@ impl<T: Transport> Client<T> {
     }
 
     fn gmail_body(&self, id: &str, result: Result<Option<Vec<u8>>>) -> Result<Message> {
+        self.gmail_body_with_summary(id, result, None)
+    }
+
+    fn gmail_body_with_summary(
+        &self,
+        id: &str,
+        result: Result<Option<Vec<u8>>>,
+        summary: Option<Result<Value>>,
+    ) -> Result<Message> {
         let mut loaded = None;
         if let Some(reply) = self.usable_body(result)? {
             let item: Value = serde_json::from_slice(&reply).map_err(|_| Error::Protocol)?;
@@ -232,14 +280,19 @@ impl<T: Transport> Client<T> {
                 return Err(Error::Protocol);
             }
             // The reply is sound, so mail that cannot be read now never will be.
-            loaded = source(&item)
-                .and_then(|raw| parse_mime(&raw).ok())
-                .map(|m| (m, item));
+            loaded = decoded_body(&item).map(|m| (m, item));
         }
         if let Some((m, item)) = loaded {
+            if let Some(Ok(probe)) = &summary
+                && let Ok(revision) = required(probe, "historyId").and_then(history_number)
+                && history_number(required(&item, "historyId")?)? < revision
+            {
+                return Err(Error::Protocol);
+            }
             return self.gmail_state(m, &item);
         }
-        let item = self.gmail_summary("messages", id, "metadata")?;
+        // A probe and a raw GET have already used this item's reservation.
+        let item = summary.unwrap_or_else(|| self.gmail_summary("messages", id, "metadata"))?;
         self.gmail_state(envelope(&item)?, &item).map(placeholder)
     }
 
@@ -272,6 +325,14 @@ impl<T: Transport> Client<T> {
         let mut seen = HashSet::new();
         let mut ids = ids;
         ids.retain(|id| seen.insert(*id));
+        if sync && self.retry.allows_headers() && self.window.is_none() {
+            let mut retry = coverage::ImportRetry::new(self.retry);
+            self.load_page_ids(page, &ids, |id, _| {
+                let body = self.transport.read_content(self.raw_request(id)?);
+                retry.message(id, body, |body| self.gmail_body(id, body))
+            })?;
+            return retry.finish(page, ids.len(), self);
+        }
         if sync && self.can_pair_reads(ids.len()) {
             return self.download_page(
                 page,
@@ -288,6 +349,29 @@ impl<T: Transport> Client<T> {
         query: Option<&str>,
         next: Option<&str>,
         limit: u16,
+    ) -> Result<Page> {
+        self.gmail_list_with_cache(query, next, limit, None)
+    }
+
+    /// Recheck only complete messages covered by a lost listing or history token.
+    pub fn gmail_backfill_cached(
+        &self,
+        next: Option<&str>,
+        limit: u16,
+        rechecks: Rechecks<'_>,
+    ) -> Result<Page> {
+        if self.account.provider != Provider::Gmail || self.window.is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.gmail_list_with_cache(None, next, limit.clamp(1, 100), Some(rechecks))
+    }
+
+    fn gmail_list_with_cache(
+        &self,
+        query: Option<&str>,
+        next: Option<&str>,
+        limit: u16,
+        rechecks: Option<Rechecks<'_>>,
     ) -> Result<Page> {
         // Snapshot before the first list. Carry this exact anchor across pagination,
         // so changes during a long initial sync are replayed by history.list.
@@ -328,15 +412,99 @@ impl<T: Transport> Client<T> {
             next,
             ..Default::default()
         };
-        self.gmail_load(
-            &mut page,
-            array(&v, "messages")?
-                .iter()
-                .map(|m| required(m, "id"))
-                .collect::<Result<_>>()?,
-            query.is_none(),
-        )?;
+        let mut ids = array(&v, "messages")?
+            .iter()
+            .map(|m| required(m, "id"))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(rechecks) = rechecks {
+            if ids.len() > usize::from(limit) {
+                return Err(Error::Protocol);
+            }
+            // Repeated failures use the existing raw-first, deferrable import.
+            if !self.retry.allows_headers() {
+                let cached = rechecks(&ids);
+                if !cached.is_empty() {
+                    let mut seen = HashSet::new();
+                    ids.retain(|id| seen.insert(*id));
+                    self.gmail_relist(&mut page, &ids, &cached)?;
+                    return Ok(page);
+                }
+            }
+        }
+        self.gmail_load(&mut page, ids, query.is_none())?;
         Ok(page)
+    }
+
+    fn gmail_revision(&self, item: &Value) -> Result<GmailRevision> {
+        // Start with no MIME date. Only Gmail's internalDate can verify it.
+        let mut state = self.gmail_state(Message::default(), item)?;
+        history_number(&state.revision)?;
+        if state.at <= 0 || state.labels.iter().any(|label| label == "DRAFT") {
+            return Err(Error::Protocol);
+        }
+        state.labels.sort_unstable();
+        Ok(GmailRevision {
+            account_id: state.account_id,
+            id: state.id,
+            thread_id: state.thread_id,
+            revision: state.revision,
+            at: state.at,
+            folder: state.folder,
+            unread: state.unread,
+            starred: state.starred,
+            labels: state.labels,
+        })
+    }
+
+    fn gmail_relist(
+        &self,
+        page: &mut Page,
+        ids: &[&str],
+        cached: &HashMap<String, GmailRevision>,
+    ) -> Result<()> {
+        let mut verified = Vec::new();
+        let mut prepare = |id: &str| {
+            let Some(previous) = cached.get(id) else {
+                return Ok(Some((self.raw_request(id)?, None)));
+            };
+            let summary = self.gmail_summary("messages", id, "metadata");
+            if let Ok(item) = &summary
+                && let Ok(revision) = self.gmail_revision(item)
+                && &revision == previous
+            {
+                verified.push(revision);
+                return Ok(None);
+            }
+            // A malformed reply still allows a raw read. A refusal, deletion
+            // or provider pause must reach the normal page handler.
+            if let Err(e) = &summary
+                && *e != Error::Protocol
+            {
+                return Err(*e);
+            }
+            Ok(Some((self.raw_request(id)?, Some(summary))))
+        };
+        if self.can_pair_reads(ids.len()) {
+            self.download_page(page, ids, prepare, |id, summary, body| {
+                self.gmail_body_with_summary(id, body, summary)
+            })?;
+        } else {
+            self.load_page_ids(page, ids, |id, _| {
+                let Some((request, summary)) = prepare(id)? else {
+                    return Ok(None);
+                };
+                self.gmail_body_with_summary(id, self.transport.read_content(request), summary)
+                    .map(Some)
+            })?;
+        }
+        page.gmail_revalidated = verified;
+        // Removals and placeholders already include a metadata read.
+        page.gmail_extra_metadata = page
+            .messages
+            .iter()
+            .filter(|m| cached.contains_key(&m.id) && !body_unavailable(m))
+            .count();
+        Ok(())
     }
 
     pub(super) fn gmail_mutate(&self, id: &str, op: &Mutation) -> Result<()> {

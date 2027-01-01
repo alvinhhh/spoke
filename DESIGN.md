@@ -10,6 +10,7 @@ Keep the first account in the main window. Focus the email field, look up settin
 
 ## Inbox
 
+- In All accounts, identify the mailbox that still has older pages. Keep the progress line stable between pages. Show a count of messages checked on a repeat pass. A single missing body belongs in that message and in search coverage, without a permanent sync indicator.
 - On Mac, the default inbox is a single-line list grouped by day, with sender, account, subject and preview followed by attachments, star and time. Opening a conversation replaces the center list. Escape returns to the preserved scroll position and selection. The optional reading pane is resizable. The list and reader sit side by side at a center width of 728 pt or more and stack below that.
 - Show mailbox and account navigation on the left and account-scoped contact history on the right. Both sidebars can be hidden. On Mac, mailbox labels occupy 184–220 pt and the contact sidebar 230–292 pt. In split view, the mailbox sidebar can become a 52 pt rail. Narrow windows keep a separate contact visibility setting. The Inbox menu selects inbox views. The Mailboxes menu remains available when the sidebar is hidden.
 - Mac single-line rows are 40 pt high, or 27 pt with Compact rows enabled. Sender and subject use 13.5 pt system type, preview 12.5 pt, and time 12 pt with tabular digits. Unread senders are semibold and subjects medium. Read mail uses regular weight and a quieter text color. Account names remain visible without relying on color. Draft labels do not expose saved reply text.

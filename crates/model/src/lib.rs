@@ -197,11 +197,36 @@ pub enum Mutation {
     Label { label: String, value: bool },
 }
 
+/// Gmail state compared before skipping a raw read and again at page commit.
+/// Labels are sorted because their order is not part of the revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GmailRevision {
+    pub account_id: String,
+    pub id: String,
+    pub thread_id: String,
+    pub revision: String,
+    pub at: i64,
+    pub folder: String,
+    pub unread: bool,
+    pub starred: bool,
+    pub labels: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Page {
     pub messages: Vec<Message>,
     pub removed: Vec<String>,
+    /// Listed IDs whose content and metadata could not be read on a retry.
+    /// The store records them for repair alongside the provider continuation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred: Vec<String>,
+    /// Only a live relist can attest to a cached revision.
+    #[serde(skip)]
+    pub gmail_revalidated: Vec<GmailRevision>,
+    /// Successful full reads that also used a metadata probe.
+    #[serde(skip)]
+    pub gmail_extra_metadata: usize,
     pub next: Option<String>,
     pub cursor: Option<String>,
 }

@@ -495,6 +495,457 @@ fn failing_content_is_skipped_only_on_request_and_while_metadata_loads() {
 }
 
 #[test]
+fn import_retry_defers_only_unreadable_ids_and_preserves_the_next_page() {
+    for provider in BOTH {
+        let listing = match provider {
+            Gmail => vec![
+                ok(json!({"historyId":"7"})),
+                ok(
+                    json!({"messages":[{"id":"bad"},{"id":"good"},{"id":"bad"}],"nextPageToken":"2"}),
+                ),
+            ],
+            Graph => vec![
+                ok(
+                    json!({"value":[item("good","Work="),item("bad","Work=")],"@odata.nextLink":NEXT}),
+                ),
+                ok(json!({"id":"Work="})),
+            ],
+            _ => unreachable!(),
+        };
+        let mut replies = listing;
+        replies.extend([reply(500, ""), reply(503, "")]);
+        let folder = match provider {
+            Gmail => {
+                replies.extend([
+                    gmail("good", GOOD),
+                    ok(json!({"messages":[{"id":"last"}]})),
+                    gmail("last", GOOD),
+                ]);
+                "all"
+            }
+            Graph => {
+                replies.extend([
+                    reply(200, GOOD),
+                    ok(json!({"value":[{"id":"last"}],"@odata.deltaLink":WORK_DELTA})),
+                    ok(item("last", "Work=")),
+                    reply(200, GOOD),
+                ]);
+                "Work="
+            }
+            _ => unreachable!(),
+        };
+        let (mut client, script) = Script::client(provider, replies);
+        client.set_content_retry(true);
+        let page = client.backfill(folder, None, 10).unwrap();
+        assert_eq!(page.deferred, ["bad"]);
+        assert!(page.removed.is_empty());
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].id, "good");
+        assert_eq!(Coverage::of(&page).unavailable, 1);
+        assert!(page.next.is_some());
+        client.set_content_retry(false);
+        let last = client.backfill(folder, page.next.as_deref(), 10).unwrap();
+        assert_eq!(last.messages[0].id, "last");
+        assert!(last.deferred.is_empty() && last.next.is_none());
+        assert_eq!(
+            last.cursor.as_deref(),
+            Some(if provider == Gmail { "7" } else { WORK_DELTA })
+        );
+        script.done();
+    }
+}
+
+#[test]
+fn import_retry_gives_an_outage_extra_attempts_then_preserves_the_listed_ids() {
+    for provider in BOTH {
+        for (count, failures) in [(1, 2), (2, 2), (2, 3), (2, 4)] {
+            let ids = &["bad", "other"][..count];
+            let mut replies = if provider == Gmail {
+                let entries: Vec<_> = ids.iter().map(|id| json!({"message":{"id":id}})).collect();
+                vec![ok(
+                    json!({"historyId":"11","history":[{"id":"10","messagesAdded":entries}]}),
+                )]
+            } else {
+                let entries: Vec<_> = ids.iter().map(|id| item(id, "In")).collect();
+                vec![
+                    ok(json!({"value":entries,"@odata.deltaLink":DELTA})),
+                    ok(json!({"id":"In"})),
+                ]
+            };
+            for _ in ids {
+                replies.extend([reply(500, ""), reply(503, "")]);
+            }
+            let (client, script) = Script::client(provider, replies);
+            let mut client = client;
+            client.set_import_attempt(failures);
+            let result = if provider == Gmail {
+                client.changes("all", Some("9"), None, 10)
+            } else {
+                client.changes("In", None, None, 10)
+            };
+            if count == 1 || failures >= 4 {
+                let page = result.unwrap();
+                let mut deferred = page.deferred;
+                deferred.sort();
+                assert_eq!(deferred, ids);
+                assert!(page.messages.is_empty() && page.removed.is_empty());
+                assert_eq!(
+                    page.cursor.as_deref(),
+                    Some(if provider == Gmail { "11" } else { DELTA })
+                );
+            } else {
+                assert_eq!(result, Err(Error::Server));
+            }
+            script.done();
+        }
+    }
+}
+
+#[test]
+fn repeated_item_refusals_do_not_pin_verified_siblings_or_hide_connection_loss() {
+    for provider in BOTH {
+        for reason in [Error::Offline, Error::Forbidden] {
+            for (sibling, probe) in [
+                (true, None),
+                (false, None),
+                (false, Some(Error::Offline)),
+                (false, Some(Error::Unauthorized)),
+                (false, Some(Error::RateLimited { retry_after: 90 })),
+            ] {
+                let mut replies = if provider == Gmail {
+                    let mut ids = vec![json!({"id":"bad"})];
+                    if sibling {
+                        ids.push(json!({"id":"good"}));
+                    }
+                    vec![ok(json!({"historyId":"7"})), ok(json!({"messages":ids}))]
+                } else {
+                    let mut entries = vec![item("bad", "In")];
+                    if sibling {
+                        entries.insert(0, item("good", "In"));
+                    }
+                    vec![
+                        ok(json!({"value":entries,"@odata.deltaLink":DELTA})),
+                        ok(json!({"id":"In"})),
+                    ]
+                };
+                replies.extend([
+                    Err(reason),
+                    if sibling { reply(503, "") } else { Err(reason) },
+                ]);
+                replies.push(if sibling {
+                    if provider == Gmail {
+                        gmail("good", GOOD)
+                    } else {
+                        reply(200, GOOD)
+                    }
+                } else if let Some(error) = probe {
+                    Err(error)
+                } else if provider == Gmail {
+                    ok(json!({"emailAddress":"me@example.test"}))
+                } else {
+                    ok(json!({"id":"subject","mail":"me@example.test"}))
+                });
+                let (mut client, script) = Script::client(provider, replies);
+                client.set_import_attempt(4);
+                let folder = if provider == Gmail { "all" } else { "In" };
+                let result = client.backfill(folder, None, 10);
+                if let Some(error) = probe {
+                    assert_eq!(result, Err(error));
+                } else {
+                    let page = result.unwrap();
+                    assert_eq!(page.deferred, ["bad"]);
+                    assert!(page.removed.is_empty());
+                    assert_eq!(page.messages.len(), usize::from(sibling));
+                    if sibling {
+                        assert_eq!(page.messages[0].id, "good");
+                    }
+                    assert!(page.cursor.is_some());
+                }
+                script.done();
+            }
+        }
+    }
+}
+
+#[test]
+fn import_retry_requires_an_envelope_and_a_verified_folder() {
+    let damaged = || reply(500, r#"{"error":{"code":"ErrorItemCorrupt"}}"#);
+    let listing = || ok(json!({"value":[item("bad","In")],"@odata.deltaLink":DELTA}));
+    let (mut client, script) = Script::client(
+        Graph,
+        vec![
+            listing(),
+            ok(json!({"id":"In"})),
+            damaged(),
+            damaged(),
+            listing(),
+            damaged(),
+            damaged(),
+        ],
+    );
+    assert_eq!(client.backfill("In", None, 10), Err(Error::Server));
+    client.set_content_retry(true);
+    let page = client.backfill("In", None, 10).unwrap();
+    assert_eq!(page.deferred, ["bad"]);
+    assert!(page.messages.is_empty() && page.removed.is_empty());
+    script.done();
+
+    let (client, script) = Script::client(Graph, vec![listing(), reply(500, "")]);
+    assert_eq!(
+        client.skip_failing_content().backfill("In", None, 10),
+        Err(Error::Server)
+    );
+    script.done();
+}
+
+#[test]
+fn import_retry_does_not_treat_a_possible_graph_move_as_a_deletion() {
+    let (client, script) = Script::client(Graph, vec![removed_item(), reply(503, "")]);
+    let page = client
+        .skip_failing_content()
+        .changes("Work=", None, None, 10)
+        .unwrap();
+    assert_eq!(page.deferred, ["m"]);
+    assert_eq!(page.cursor.as_deref(), Some(WORK_DELTA));
+    assert!(page.messages.is_empty() && page.removed.is_empty());
+    assert!(script.done()[1].url().path().ends_with("/messages/m"));
+}
+
+#[test]
+fn import_retry_accepts_verified_headers_after_a_body_timeout_or_refusal() {
+    for provider in BOTH {
+        for reason in [Error::Offline, Error::Forbidden] {
+            let mut replies = if provider == Gmail {
+                vec![
+                    ok(json!({"historyId":"7"})),
+                    ok(json!({"messages":[{"id":"bad"},{"id":"good"}]})),
+                    Err(reason),
+                    gmail_metadata("bad"),
+                    gmail("good", GOOD),
+                ]
+            } else {
+                vec![
+                    ok(
+                        json!({"value":[item("good","In"),item("bad","In")],"@odata.deltaLink":DELTA}),
+                    ),
+                    ok(json!({"id":"In"})),
+                    Err(reason),
+                    graph_metadata("bad"),
+                    reply(200, GOOD),
+                ]
+            };
+            if provider == Graph {
+                replies.push(ok(item("bad", "In")));
+            }
+            replies.push(Err(reason));
+            replies.push(if provider == Gmail {
+                gmail_metadata("bad")
+            } else {
+                graph_metadata("bad")
+            });
+            let (client, script) = Script::client(provider, replies);
+            let client = client.skip_failing_content();
+            let folder = if provider == Gmail { "all" } else { "In" };
+            let page = client.backfill(folder, None, 10).unwrap();
+            assert!(page.deferred.is_empty() && page.removed.is_empty());
+            assert_eq!(page.messages.len(), 2);
+            assert_placeholder(page.messages.iter().find(|m| m.id == "bad").unwrap());
+            assert_eq!(
+                page.messages.iter().find(|m| m.id == "good").unwrap().body,
+                "Readable"
+            );
+            assert_placeholder(&client.recheck_message("bad").unwrap());
+            script.done();
+        }
+    }
+}
+
+fn recheck_state(provider: Provider) -> Vec<Result<Response>> {
+    if provider == Graph {
+        vec![ok(item("bad", "In")), ok(json!({"id":"In"}))]
+    } else {
+        vec![]
+    }
+}
+
+#[test]
+fn recheck_uses_verified_headers_without_enabling_import_retry() {
+    for provider in BOTH {
+        for error in [
+            Error::Server,
+            Error::Offline,
+            Error::Forbidden,
+            Error::Protocol,
+            Error::Invalid,
+            Error::TooLarge,
+        ] {
+            let mut replies = recheck_state(provider);
+            replies.push(Err(error));
+            replies.push(if provider == Gmail {
+                gmail_metadata("bad")
+            } else {
+                graph_metadata("bad")
+            });
+            let (client, script) = Script::client(provider, replies);
+            let message = client.recheck_message("bad").unwrap();
+            assert_placeholder(&message);
+            assert_eq!(message.id, "bad");
+            assert_eq!(message.folder, "inbox");
+            let requests = script.done();
+            if provider == Gmail {
+                assert_eq!(queries(&requests[0], "format"), ["raw"]);
+                assert_eq!(queries(&requests[1], "format"), ["metadata"]);
+            } else {
+                assert!(requests[2].url().path().ends_with("/messages/bad/$value"));
+                assert!(queries(&requests[3], "$select")[0].contains("subject"));
+            }
+        }
+    }
+}
+
+#[test]
+fn recheck_preserves_access_errors_and_requires_matching_metadata() {
+    for provider in BOTH {
+        for error in [
+            Error::Unauthorized,
+            Error::RateLimited { retry_after: 120 },
+            Error::Certificate,
+            Error::WindowClosed,
+            Error::AccountMismatch,
+        ] {
+            for metadata in [false, true] {
+                let mut replies = recheck_state(provider);
+                if metadata {
+                    replies.push(Err(Error::Offline));
+                }
+                replies.push(match (provider, error) {
+                    (Gmail, Error::RateLimited { retry_after }) => Ok(Response {
+                        status: 403,
+                        retry_after: Some(retry_after),
+                        body: br#"{"error":{"errors":[{"reason":"quotaExceeded"}]}}"#.to_vec(),
+                    }),
+                    _ => Err(error),
+                });
+                let (client, script) = Script::client(provider, replies);
+                assert_eq!(client.recheck_message("bad"), Err(error));
+                script.done();
+            }
+        }
+        let mut replies = recheck_state(provider);
+        replies.push(Err(Error::Server));
+        replies.push(if provider == Gmail {
+            gmail_metadata("other")
+        } else {
+            graph_metadata("other")
+        });
+        let (client, script) = Script::client(provider, replies);
+        assert_eq!(client.recheck_message("bad"), Err(Error::Protocol));
+        script.done();
+    }
+}
+
+#[test]
+fn gmail_recheck_never_retries_metadata_after_a_damaged_reply() {
+    let (client, script) = Script::client(
+        Gmail,
+        vec![
+            reply(200, "{"),
+            gmail_metadata("bad"),
+            ok(json!({"id":"bad","raw":URL_SAFE_NO_PAD.encode(GOOD)})),
+            gmail_metadata("bad"),
+            reply(503, ""),
+            reply(200, "{"),
+            gmail("other", GOOD),
+            gmail("bad", GOOD),
+        ],
+    );
+    assert_placeholder(&client.recheck_message("bad").unwrap());
+    assert_placeholder(&client.recheck_message("bad").unwrap());
+    assert_eq!(client.recheck_message("bad"), Err(Error::Protocol));
+    assert_eq!(client.recheck_message("bad"), Err(Error::Protocol));
+    assert_eq!(client.recheck_message("bad").unwrap().body, "Readable");
+    script.done();
+}
+
+#[test]
+fn import_retry_rechecks_graph_content_without_inventing_headers_or_deletions() {
+    let (client, script) = Script::client(
+        Graph,
+        vec![
+            ok(item("bad", "In")),
+            ok(json!({"id":"In"})),
+            reply(413, ""),
+            reply(413, ""),
+            ok(item("bad", "In")),
+            reply(404, ""),
+            graph_metadata("bad"),
+            ok(item("bad", "In")),
+            reply(200, GOOD),
+        ],
+    );
+    let client = client.skip_failing_content();
+    assert_eq!(client.recheck_message("bad"), Err(Error::TooLarge));
+    assert_placeholder(&client.recheck_message("bad").unwrap());
+    assert_eq!(client.recheck_message("bad").unwrap().body, "Readable");
+    script.done();
+}
+
+#[test]
+fn import_retry_does_not_defer_access_failures_backoff_or_wrong_identity() {
+    for provider in BOTH {
+        for error in [
+            Error::Unauthorized,
+            Error::Forbidden,
+            Error::Offline,
+            Error::WindowClosed,
+            Error::RateLimited { retry_after: 120 },
+            Error::AccountMismatch,
+            Error::Certificate,
+            Error::Protocol,
+        ] {
+            for metadata in [false, true] {
+                if error == Error::Protocol && !metadata {
+                    continue;
+                }
+                let mut replies = if provider == Gmail {
+                    vec![
+                        ok(json!({"historyId":"7"})),
+                        ok(json!({"messages":[{"id":"bad"}]})),
+                    ]
+                } else {
+                    vec![
+                        ok(json!({"value":[item("bad","In")],"@odata.deltaLink":DELTA})),
+                        ok(json!({"id":"In"})),
+                    ]
+                };
+                if metadata {
+                    replies.push(reply(500, ""));
+                }
+                replies.push(match error {
+                    Error::Protocol => ok(json!({"id":"other"})),
+                    Error::RateLimited { retry_after } => Ok(Response {
+                        status: 503,
+                        retry_after: Some(retry_after),
+                        body: vec![],
+                    }),
+                    _ => Err(error),
+                });
+                if matches!(error, Error::Offline | Error::Forbidden) && !metadata {
+                    replies.push(reply(503, ""));
+                }
+                let (client, script) = Script::client(provider, replies);
+                let folder = if provider == Gmail { "all" } else { "In" };
+                assert_eq!(
+                    client.skip_failing_content().backfill(folder, None, 10),
+                    Err(error)
+                );
+                script.done();
+            }
+        }
+    }
+}
+
+#[test]
 fn only_a_missing_message_is_removed() {
     // `Expired` would make the caller restart the whole stream.
     for status in [404, 410] {

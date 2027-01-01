@@ -53,6 +53,78 @@ internal data class Health(val refreshProblem: String? = null, val status: Statu
     val problem get() = refreshProblem ?: status?.outgoingError
 }
 
+/** Missing individual messages do not mean a mailbox is importing history. */
+internal fun Status.historyNote(now: Long): String? {
+    val pending = if (historyPending) listingNote(now) else null
+    val stalled = if (historyStalled) "Some folders couldn’t update" else null
+    return listOfNotNull(pending, stalled).joinToString(" · ").ifEmpty { null }
+}
+
+private fun Status.listingNote(now: Long): String {
+    val paused = (retryAfter ?: 0) > now
+    val verifying = historyChecked != null && historyChecked >= 0
+    val title = when {
+        verifying && paused -> "Mail recheck paused"
+        verifying -> "Mail recheck pending"
+        paused -> "Older mail paused"
+        else -> "Older mail pending"
+    }
+    val count = (if (verifying) historyChecked else historyMessages)?.takeIf { it >= 0 } ?: return title
+    val unit = if (count == 1L) "message" else "messages"
+    val detail = if (verifying) "checked" else "on device"
+    return "$title · ${java.text.NumberFormat.getIntegerInstance().format(count)} $unit $detail"
+}
+
+internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long): String? {
+    val visible = accounts.filter { !it.sample && (scope == null || scope == it.id) }
+    val progress = visible.mapNotNull { account ->
+        val state = health[account.id] ?: return@mapNotNull null
+        val status = state.status ?: return@mapNotNull null
+        if (state.refreshProblem != null || !status.historyPending && !status.historyStalled) return@mapNotNull null
+        account to status
+    }
+    fun named(account: Account, text: String) = if (visible.size == 1) text else "${account.email} · $text"
+    progress.singleOrNull()?.let { (account, status) -> return status.historyNote(now)?.let { named(account, it) } }
+    val pending = progress.filter { it.second.historyPending && (it.second.retryAfter ?: 0) <= now }
+    val listing = when (pending.size) {
+        0 -> null
+        1 -> named(pending.first().first, pending.first().second.listingNote(now))
+        else -> combinedListing(pending.map { it.second })
+    }
+    val stalled = progress.filter { it.second.historyStalled }
+    val problem = when (stalled.size) {
+        0 -> null
+        1 -> named(stalled.first().first, "Some folders couldn’t update")
+        else -> "Folder sync issues in ${stalled.size} accounts"
+    }
+    return listOfNotNull(listing, problem).joinToString("\n").ifEmpty { null }
+}
+
+private fun combinedListing(statuses: List<Status>): String {
+    val title = "Older mail in ${statuses.size} accounts"
+    val checking = statuses.all { (it.historyChecked ?: -1) >= 0 }
+    var total = 0L
+    for (status in statuses) {
+        val value = (if (checking) status.historyChecked else status.historyMessages) ?: return title
+        if (value < 0 || value > Long.MAX_VALUE - total) return title
+        total += value
+    }
+    val suffix = if (checking) "checked" else "on device"
+    return "$title · ${java.text.NumberFormat.getIntegerInstance().format(total)} $suffix"
+}
+
+// Old engines and saved pages can report an incomplete list without an
+// account status. Once we know the cause, never turn a single missing body
+// or a separately displayed refresh error into a perpetual import notice.
+internal fun incompleteMailNote(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long): String? {
+    historyNotice(accounts, scope, health, now)?.let { return it }
+    val visible = accounts.filter { scope == null || scope == it.id }
+    return if (visible.any { account ->
+        val state = health[account.id]
+        account.sample || state?.status == null && state?.refreshProblem == null
+    }) "Some mail has not been downloaded yet." else null
+}
+
 /**
  * Keeps connected mailboxes current while a window is visible. WorkManager covers the rest of the time.
  * [changed] runs after every part of a sync, because a sync also sends mail and uploads drafts.

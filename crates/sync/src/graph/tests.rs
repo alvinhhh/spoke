@@ -153,7 +153,7 @@ fn mailbox(entries: Value, lookup: Option<Result<Value>>, more: bool) -> Client<
             ("drafts".into(), "Drafts".into()),
             ("spam".into(), "Spam".into()),
         ])),
-        skip_failing: false,
+        retry: crate::ContentRetry::Strict,
         window: None,
     }
 }

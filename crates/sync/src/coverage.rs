@@ -1,5 +1,5 @@
 //! Mail whose content cannot be loaded, and what a result leaves out.
-use crate::{Error, Result};
+use crate::{Client, ContentRetry, Error, Result, Transport};
 use serde::{Deserialize, Serialize};
 use spoke_model::{Message, Page};
 
@@ -19,23 +19,113 @@ pub fn body_unavailable(message: &Message) -> bool {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
-    /// Messages without their body and attachments.
+    /// Messages without their body and attachments, including deferred IDs.
     pub unavailable: usize,
     /// The provider reached its result limit, so older matches can be missing.
     pub limited: bool,
 }
 
 impl Coverage {
-    /// Counts the placeholders in a page of any kind.
+    /// Counts unavailable messages in a page of any kind.
     pub fn of(page: &Page) -> Self {
         Self {
-            unavailable: page.messages.iter().filter(|m| body_unavailable(m)).count(),
+            unavailable: page.messages.iter().filter(|m| body_unavailable(m)).count()
+                + page.deferred.len(),
             limited: false,
         }
     }
 
     pub fn is_complete(self) -> bool {
         self.unavailable == 0 && !self.limited
+    }
+}
+
+/// Only item GETs on a repeatedly failed import can be deferred. Listing,
+/// folder and identity checks must still succeed before committing the page.
+pub(super) struct ImportRetry {
+    deferred: Vec<String>,
+    failure: Option<Error>,
+    defer_page: bool,
+    verify_access: bool,
+}
+
+impl ImportRetry {
+    pub fn new(retry: ContentRetry) -> Self {
+        Self {
+            deferred: Vec::new(),
+            failure: None,
+            defer_page: retry == ContentRetry::DeferPage,
+            verify_access: false,
+        }
+    }
+
+    pub fn message(
+        &mut self,
+        id: &str,
+        body: Result<Option<Vec<u8>>>,
+        load: impl FnOnce(Result<Option<Vec<u8>>>) -> Result<Message>,
+    ) -> Result<Option<Message>> {
+        // A provider can refuse a body or time out while transferring it.
+        // Only accept a verified fallback. An inaccessible mailbox or a
+        // lost connection must not turn into a page of deferred IDs.
+        let result = match body {
+            Err(original @ (Error::Forbidden | Error::Offline)) => match load(body) {
+                Err(Error::Server | Error::TooLarge | Error::Invalid) => Err(original),
+                other => other,
+            },
+            other => load(other),
+        };
+        self.item(id, result)
+    }
+
+    pub fn item<T>(&mut self, id: &str, result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Err(e)
+                if crate::transport::valid_path_segment(id)
+                    && (matches!(e, Error::Server | Error::TooLarge | Error::Invalid)
+                        || self.defer_page && matches!(e, Error::Offline | Error::Forbidden)) =>
+            {
+                self.verify_access |= matches!(e, Error::Offline | Error::Forbidden);
+                self.failure.get_or_insert(e);
+                self.deferred.push(id.to_owned());
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
+    }
+
+    pub fn finish(
+        self,
+        page: &mut Page,
+        listed: usize,
+        client: &Client<impl Transport>,
+    ) -> Result<()> {
+        // A verified unchanged sibling counts even when it required no
+        // write. Give a widespread outage extra attempts before advancing.
+        if self.deferred.len() > 1
+            && self.deferred.len() == listed
+            && !self.defer_page
+            && let Some(error) = self.failure
+        {
+            return Err(error);
+        }
+        // On a singleton or an entire page of refusals we have no successful
+        // sibling to distinguish an item failure from a lost connection.
+        // Recheck the authenticated mailbox before checkpointing those IDs.
+        if self.verify_access && self.deferred.len() == listed {
+            let account = &client.account;
+            let profile = crate::profile_with(
+                &client.transport,
+                account.provider,
+                false,
+                Some(&account.email),
+            )?;
+            if !profile.email.eq_ignore_ascii_case(&account.email) {
+                return Err(Error::AccountMismatch);
+            }
+        }
+        page.deferred = self.deferred;
+        Ok(())
     }
 }
 

@@ -128,7 +128,7 @@ struct InboxActivity: View {
     @Environment(Workspace.self) private var model
     var body: some View {
         ZStack {
-            if model.syncing || model.fetching { MailProgress() }
+            if model.showsRefreshProgress || model.fetching { MailProgress() }
         }
         .frame(width: 16, height: 16)
     }

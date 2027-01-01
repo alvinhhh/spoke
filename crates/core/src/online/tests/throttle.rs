@@ -306,6 +306,420 @@ fn inbox_checked_at(f: &Fixture) -> Value {
     status.get("inboxCheckedAt").unwrap().clone()
 }
 
+#[test]
+fn all_accounts_settles_after_both_listings_even_when_one_body_needs_repair() {
+    let mut f = Fixture::gmail();
+    let home = Account {
+        id: identity(Provider::Gmail, "home@example.org"),
+        email: "home@example.org".into(),
+        name: "Home".into(),
+        ..f.account.clone()
+    };
+    f.engine
+        .lock()
+        .unwrap()
+        .store
+        .register(home.clone())
+        .unwrap();
+    let home_wire = Wire::new();
+    home_wire.expect([
+        get("profile", json!({"emailAddress":home.email})),
+        get("profile", json!({"historyId":"30"})),
+        get(
+            "messages",
+            json!({"messages":[{"id":"same"}],"nextPageToken":"home-more"}),
+        ),
+        get("messages/same", raw("same", "At home")),
+        get(
+            "messages?pageToken=home-more",
+            json!({"messages":[{"id":"older"}]}),
+        ),
+        get("messages/older", raw("older", "Home receipt")),
+    ]);
+    let client = Client::with_transport(home.clone(), TransportFixture(home_wire.clone())).unwrap();
+    let home_page = |f: &Fixture| {
+        f.engine
+            .pull(&home, &client, None, &Cancel::default())
+            .unwrap()
+    };
+    let status = |f: &Fixture, id: &str| {
+        f.engine
+            .execute(Request::Status {
+                account_id: id.into(),
+            })
+            .unwrap()
+    };
+    let all = |f: &Fixture| {
+        f.engine
+            .execute(Request::List {
+                account_id: None,
+                view: Some(View::Inbox),
+                query: None,
+                limit: None,
+                offset: None,
+            })
+            .unwrap()
+    };
+    let stub = || get("messages/same?format=raw", json!({"id":"same","raw":null}));
+    let envelope = || {
+        get(
+            "messages/same?format=metadata",
+            gmail_relist::metadata("same"),
+        )
+    };
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"messages":[{"id":"same"}]})),
+        stub(),
+        envelope(),
+        stub(),
+        envelope(),
+        get("history?startHistoryId=20", json!({"historyId":"21"})),
+        get("messages/same?format=raw", raw("same", "Work receipt")),
+    ]);
+    assert_eq!(home_page(&f)["more"], true);
+    assert_eq!(f.sync(None).unwrap()["more"], false);
+    f.restart();
+    assert_eq!(status(&f, &home.id)["historyPending"], true);
+    assert_eq!(status(&f, &f.account.id)["historyPending"], false);
+    assert_eq!(all(&f)["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(home_page(&f)["more"], false);
+    f.restart();
+    assert_eq!(all(&f)["incomplete"], true);
+    for id in [&home.id, &f.account.id] {
+        let progress = status(&f, id);
+        assert_eq!(progress["historyPending"], false);
+        assert_eq!(progress["historyStalled"], false);
+    }
+    f.engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox(&f.account.id)
+        .unwrap()
+        .defer_recheck("same", now())
+        .unwrap();
+    assert_eq!(f.sync(None).unwrap()["more"], false);
+    let settled = all(&f);
+    assert_eq!(settled["incomplete"], false);
+    let rows = settled["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (id, subject) in [(&home.id, "At home"), (&f.account.id, "Work receipt")] {
+        assert!(
+            rows.iter()
+                .any(|row| row["accountId"] == *id && row["subject"] == subject)
+        );
+    }
+    f.wire.done();
+    home_wire.done();
+}
+
+#[test]
+fn history_progress_stops_at_the_end_of_the_listing_even_with_a_missing_body() {
+    let mut f = Fixture::gmail();
+    let status = |f: &Fixture| {
+        f.engine
+            .execute(Request::Status {
+                account_id: f.account.id.clone(),
+            })
+            .unwrap()
+    };
+    let mut stub = raw("receipt", "Fictional receipt");
+    stub["raw"] = Value::Null;
+    let mut envelope = stub.clone();
+    envelope["payload"] = json!({"headers":[{"name":"Subject","value":"Fictional receipt"}]});
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get(
+            "messages",
+            json!({"messages":[{"id":"letter"}],"nextPageToken":"older"}),
+        ),
+        get("messages/letter", raw("letter", "Travel letter")),
+        get(
+            "messages?pageToken=older",
+            json!({"messages":[{"id":"receipt"}]}),
+        ),
+        get("messages/receipt", stub.clone()),
+        get("messages/receipt", envelope.clone()),
+        get("messages/receipt", stub),
+        get("messages/receipt", envelope),
+        get(
+            "history?startHistoryId=20",
+            json!({"historyId":"22","nextPageToken":"live"}),
+        ),
+        get(
+            "history?startHistoryId=20&pageToken=live",
+            json!({"historyId":"23"}),
+        ),
+    ]);
+    assert_eq!(status(&f)["historyPending"], false);
+    assert_eq!(f.sync(None).unwrap()["more"], true);
+    f.restart();
+    let listing = status(&f);
+    assert_eq!(listing["historyPending"], true);
+    assert_eq!(listing["historyMessages"], 1);
+    let last = f.sync(None).unwrap();
+    assert_eq!(last["more"], false);
+    assert_eq!(last["incomplete"], true);
+    f.restart();
+    let gap = status(&f);
+    assert_eq!(gap["incomplete"], true);
+    assert_eq!(gap["historyPending"], false);
+    assert!(gap["historyMessages"].is_null());
+    assert_eq!(
+        f.page("Fictional receipt")["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(f.sync(None).unwrap()["more"], true);
+    assert_eq!(status(&f)["historyPending"], false);
+    assert_eq!(f.sync(None).unwrap()["more"], false);
+    assert_eq!(status(&f)["historyPending"], false);
+    f.wire.done();
+}
+
+#[test]
+fn a_bad_message_does_not_prevent_a_durable_listing_or_a_later_repair() {
+    let mut f = Fixture::gmail();
+    let first = || {
+        get(
+            "messages",
+            json!({"messages":[{"id":"bad"},{"id":"normal"}],"nextPageToken":"next"}),
+        )
+    };
+    let bad = || reply(Method::GET, "messages/bad", 500, json!({}));
+    let profile = || get("profile", json!({"historyId":"20"}));
+    f.wire.expect([
+        profile(),
+        first(),
+        bad(),
+        profile(),
+        first(),
+        bad(),
+        profile(),
+        first(),
+        bad(),
+        bad(),
+        get("messages/normal", raw("normal", "Island timetable")),
+        get(
+            "messages?pageToken=next",
+            json!({"messages":[{"id":"older"}]}),
+        ),
+        get("messages/older", raw("older", "Earlier timetable")),
+        bad(),
+        get(
+            "messages/bad?format=metadata",
+            gmail_relist::metadata("bad"),
+        ),
+        get("history?startHistoryId=20", json!({"historyId":"23"})),
+    ]);
+    let refresh = |f: &mut Fixture| {
+        f.engine.foreground_page(
+            &f.account,
+            &mut f.client,
+            None,
+            &Cancel::default(),
+            SyncMode::Foreground,
+        )
+    };
+    for _ in 0..2 {
+        assert!(refresh(&mut f).is_err());
+        f.restart();
+    }
+    assert_eq!(refresh(&mut f).unwrap()["more"], true);
+    assert_eq!(count(&f), 1);
+    f.restart();
+    let complete = refresh(&mut f).unwrap();
+    assert_eq!(complete["more"], false);
+    assert_eq!(complete["incomplete"], true);
+    assert_eq!(count(&f), 3);
+    assert_eq!(f.page("invoice")["rows"][0]["threadId"], "bad");
+    f.restart();
+    assert_eq!(refresh(&mut f).unwrap()["more"], false);
+    {
+        let state = f.engine.lock().unwrap();
+        let m = state.store.mailbox(&f.account.id).unwrap();
+        assert!(m.next_recheck(now()).unwrap().is_none());
+        assert_eq!(
+            m.next_recheck(now() + 3610).unwrap().as_deref(),
+            Some("bad")
+        );
+        m.defer_recheck("bad", now()).unwrap();
+    }
+    f.wire.expect([
+        get("history?startHistoryId=23", json!({"historyId":"24"})),
+        get("messages/bad", raw("bad", "Restored timetable")),
+    ]);
+    let fixed = refresh(&mut f).unwrap();
+    assert_eq!(fixed["incomplete"], false);
+    assert_eq!(fixed["more"], false);
+    assert_eq!(count(&f), 3);
+    f.wire.done();
+}
+
+#[test]
+fn a_broken_body_yields_to_other_repairs_and_a_missing_id_clears_the_gap() {
+    for reason in [
+        Remote::Forbidden,
+        Remote::Offline,
+        Remote::Conflict,
+        Remote::Protocol,
+    ] {
+        let mut f = Fixture::gmail();
+        let repair = |f: &Fixture| {
+            f.engine
+                .recover_one(&f.account.id, &f.client, &Cancel::default())
+        };
+        {
+            let mut state = f.engine.lock().unwrap();
+            let m = state.store.mailbox_mut(&f.account.id).unwrap();
+            m.set("incomplete", &false).unwrap();
+            m.apply(
+                &model::Page {
+                    deferred: vec!["bad".into(), "next".into()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        }
+        f.wire.expect([Exchange {
+            verb: Method::GET,
+            suffix: "messages/bad?format=raw",
+            reply: Err(reason),
+        }]);
+        if reason != Remote::Conflict {
+            f.wire.expect([Exchange {
+                verb: Method::GET,
+                suffix: "messages/bad?format=metadata",
+                reply: Err(reason),
+            }]);
+        }
+        f.wire.expect([
+            get("messages/next", raw("next", "Sunday lunch")),
+            reply(Method::GET, "messages/bad", 404, json!({})),
+        ]);
+        assert_eq!(repair(&f).unwrap(), (0, true));
+        f.restart();
+        assert_eq!(repair(&f).unwrap(), (1, false));
+        let version = {
+            let state = f.engine.lock().unwrap();
+            let m = state.store.mailbox(&f.account.id).unwrap();
+            assert!(m.status().unwrap().0);
+            assert!(m.next_recheck(now()).unwrap().is_none());
+            assert_eq!(
+                m.next_recheck(now() + 3610).unwrap().as_deref(),
+                Some("bad")
+            );
+            assert_eq!(m.message("next").unwrap().subject, "Sunday lunch");
+            m.defer_recheck("bad", now()).unwrap();
+            state.version.load(Ordering::Relaxed)
+        };
+        assert_eq!(repair(&f).unwrap(), (0, false));
+        let state = f.engine.lock().unwrap();
+        assert!(
+            !state
+                .store
+                .mailbox(&f.account.id)
+                .unwrap()
+                .status()
+                .unwrap()
+                .0
+        );
+        assert!(state.version.load(Ordering::Relaxed) > version);
+        f.wire.done();
+    }
+}
+
+#[test]
+fn failed_body_repair_keeps_the_cached_text_and_applies_verified_flags() {
+    let mut f = Fixture::gmail();
+    let mut metadata = gmail_relist::metadata("copy");
+    metadata["historyId"] = json!("22");
+    metadata["labelIds"] = json!(["STARRED"]);
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"messages":[{"id":"copy"}]})),
+        get("messages/copy?format=raw", raw("copy", "Keep a copy")),
+        reply(Method::GET, "messages/copy?format=raw", 503, json!({})),
+        get("messages/copy?format=metadata", metadata),
+    ]);
+    f.sync(None).unwrap();
+    f.engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox(&f.account.id)
+        .unwrap()
+        .mark_gap(None)
+        .unwrap();
+    assert_eq!(
+        f.engine
+            .recover_one(&f.account.id, &f.client, &Cancel::default())
+            .unwrap(),
+        (1, false)
+    );
+    f.restart();
+    let state = f.engine.lock().unwrap();
+    let m = state.store.mailbox(&f.account.id).unwrap();
+    let copy = m.message("copy").unwrap();
+    assert!(copy.starred && !copy.unread && copy.folder == "archive");
+    assert_eq!(copy.subject, "Keep a copy");
+    assert!(copy.body.contains("Renew before Friday"));
+    assert_eq!(m.next_recheck(now()).unwrap(), None);
+    assert_eq!(
+        m.next_recheck(now() + 3610).unwrap().as_deref(),
+        Some("copy")
+    );
+    f.wire.done();
+}
+
+#[test]
+fn repeated_timeout_verifying_a_cached_message_does_not_erase_it_or_spin() {
+    let mut f = Fixture::gmail();
+    let interrupted = || Exchange {
+        verb: Method::GET,
+        suffix: "messages/copy",
+        reply: Err(Remote::Offline),
+    };
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"messages":[{"id":"copy"}]})),
+        get("messages/copy", raw("copy", "Keep a copy")),
+        interrupted(),
+        interrupted(),
+        interrupted(),
+        interrupted(),
+    ]);
+    f.sync(None).unwrap();
+    f.engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox(&f.account.id)
+        .unwrap()
+        .mark_gap(None)
+        .unwrap();
+    let repair = |f: &Fixture| {
+        f.engine
+            .recover_one(&f.account.id, &f.client, &Cancel::default())
+    };
+    assert_eq!(repair(&f), Err(Error::Offline));
+    f.restart();
+    assert_eq!(repair(&f).unwrap(), (0, false));
+    assert_eq!(repair(&f).unwrap(), (0, false));
+    let state = f.engine.lock().unwrap();
+    let m = state.store.mailbox(&f.account.id).unwrap();
+    assert_eq!(m.message("copy").unwrap().subject, "Keep a copy");
+    assert_eq!(
+        m.next_recheck(now() + 3610).unwrap().as_deref(),
+        Some("copy")
+    );
+    f.wire.done();
+}
+
 // Make a same-second rewrite observable without sleeping or moving the cursors.
 fn backdate_inbox_check(f: &Fixture) -> i64 {
     let mut sync = saved::<Value>(f, "sync").unwrap();

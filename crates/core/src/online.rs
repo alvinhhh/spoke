@@ -25,6 +25,14 @@ struct Stream {
     rounds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     change_started: Option<i64>,
+    // This count belongs to one replacement listing. New arrivals and
+    // other folders can advance independently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rechecked: Option<u64>,
+    #[serde(default)]
+    expirations: u8,
+    #[serde(default)]
+    retry_after: i64,
     // An Inbox delta only covers that folder. A rule can move a reply into
     // another folder before we see it. Remember which feeds still need a poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +42,9 @@ struct Stream {
     checked_at: Option<i64>,
     #[serde(default)]
     failures: u8,
+    // One short outage needn't cost a listing an entire folder rotation.
+    #[serde(default)]
+    retry_listing: bool,
 }
 impl Stream {
     fn incomplete(&self) -> bool {
@@ -47,6 +58,12 @@ impl Stream {
     /// continuation, but it leads to older mail. A failing feed waits its turn.
     fn live(&self) -> bool {
         self.failures == 0 && self.cursor.is_some() && self.next.is_some()
+    }
+    fn listing_ready(&self, clock: i64) -> bool {
+        self.cursor.is_none()
+            && self.next.is_some()
+            && self.retry_after <= clock
+            && (self.failures == 0 || self.retry_listing)
     }
     /// The provider dropped the cursor, so the feed is listed again from its
     /// newest mail. A first listing has no start time.
@@ -75,15 +92,37 @@ impl GmailHistory {
     }
 }
 
+/// Graph continuations share extra pages independently of the full folder pass.
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+struct ListingSchedule {
+    turn: usize,
+    borrowed: u8,
+    // Other accounts can take longer than the Inbox interval between pages.
+    resume_after_inbox: bool,
+}
+
+#[derive(Default)]
+struct FolderPage {
+    index: usize,
+    next_turn: usize,
+    listings: ListingSchedule,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct SyncState {
     streams: Vec<Stream>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gmail_history: Option<GmailHistory>,
     turn: usize,
+    #[serde(default)]
+    listings: ListingSchedule,
     discovered: i64,
     #[serde(default)]
     retry_discovery: i64,
+    /// A reserved retry can also mean the operating system ended a wake.
+    /// Only count completed, unsuccessful folder walks.
+    #[serde(default)]
+    discovery_failures: u8,
     /// A write or folder walk took the entire last wake. The next wake
     /// can arrive long after the retry time, so reserve a read across restarts.
     #[serde(default)]
@@ -224,7 +263,12 @@ impl SyncState {
         let clock = match poll {
             // Check the newest mail even if the last automatic poll was recent.
             // The next ordinary page still owes the Inbox its saved continuation.
-            Poll::InboxFirst { .. } => return self.paging_inbox(),
+            Poll::InboxFirst { .. } => return self.paging_inbox(now(), true),
+            Poll::Foreground(clock)
+                if self.listings.resume_after_inbox && !self.listings_paused(clock) =>
+            {
+                return false;
+            }
             Poll::Foreground(clock) => clock,
             Poll::Wake
             | Poll::ReceiveOnly(Slot::Inbox | Slot::Live | Slot::AfterRotation)
@@ -236,18 +280,18 @@ impl SyncState {
         if self.inbox_scan.is_some() && self.discovery_due(clock) && self.discover_before(poll) {
             return false;
         }
-        !self.resume_import
-            && (self.inbox_due(clock)
-                || (self.inbox_scan.is_some() && self.inbox_failures(poll) == 0))
-            && self.paging_inbox()
+        (self.inbox_due(clock) || (self.inbox_scan.is_some() && self.inbox_failures(poll) == 0))
+            && self.paging_inbox(clock, false)
     }
 
-    fn paging_inbox(&self) -> bool {
+    fn paging_inbox(&self, clock: i64, explicit: bool) -> bool {
         // A saved nextLink can belong to the first import or to a later
         // batch of changes. Neither can see arrivals after the batch began.
-        self.streams
-            .iter()
-            .any(|stream| stream.folder == "inbox" && stream.next.is_some())
+        self.streams.iter().any(|s| {
+            s.folder == "inbox"
+                && (s.next.is_some() && s.retry_after <= clock && (explicit || !self.resume_import)
+                    || s.next.is_none() && s.cursor.is_none() && s.retry_after > clock)
+        })
     }
 
     fn discovery_due(&self, clock: i64) -> bool {
@@ -280,45 +324,140 @@ impl SyncState {
         }
     }
 
-    fn index(&self, poll: Poll) -> usize {
-        let turn = self.turn % self.streams.len().max(1);
+    // A background check can start before the client evaluates its alert.
+    // Check for a due reminder even when no hold has been recorded yet.
+    fn awaiting_reply(&self, mailbox: &Mailbox, clock: i64) -> Result<bool> {
+        if !self.streams.iter().any(|s| {
+            s.retry_after <= clock && s.pending_since.is_some_and(|at| settle_window(at, clock))
+        }) {
+            return Ok(false);
+        }
+        let alert = mailbox.reminder_alert(clock)?;
+        Ok(alert.notify
+            && mailbox
+                .get::<Hold>(ALERT_HOLD)?
+                .is_none_or(|hold| Some(hold.id) != alert.id || settle_window(hold.since, clock)))
+    }
+
+    fn index(&self, poll: Poll, mailbox: &Mailbox) -> Result<FolderPage> {
+        let count = self.streams.len();
+        if count <= 1 {
+            return Ok(FolderPage::default());
+        }
+        let clock = match poll {
+            Poll::Foreground(time) => time,
+            _ => now(),
+        };
+        let available = |&i: &usize| self.streams[i].retry_after <= clock;
+        let turn = self.turn % count;
+        let wrapped = self.unchecked_after_wrap(clock);
+        let regular = wrapped
+            .or_else(|| (turn..count).chain(0..turn).find(available))
+            .unwrap_or(turn);
+        let mut listings = self.listings;
         let slot = match poll {
             Poll::InboxFirst { .. } | Poll::Wake => Slot::Inbox,
             Poll::Continue(slot) | Poll::ReceiveOnly(slot) => slot,
             // A slow front read may already have consumed the full interval.
             // Give the saved rotation a page even if Inbox is due again.
-            Poll::Foreground(time) if !self.resume_import && self.inbox_due(time) => Slot::Inbox,
+            Poll::Foreground(time)
+                if !self.resume_import && !listings.resume_after_inbox && self.inbox_due(time) =>
+            {
+                Slot::Inbox
+            }
+            Poll::Foreground(_) if regular != 0 => Slot::Live,
             Poll::Foreground(_) => Slot::Rotation,
         };
-        match slot {
-            Slot::Inbox => self.streams.iter().position(|s| s.folder == "inbox"),
-            Slot::Live | Slot::AfterRotation => self.live(turn),
+        // A full wake has three live slots across its boundary (6, 7, 1).
+        // Bound shorter wakes too, even if they never reach a fixed rotation slot.
+        let limit = if poll.foreground() { 2 } else { 3 };
+        let priority = match slot {
+            Slot::Inbox => self
+                .streams
+                .iter()
+                .position(|s| s.folder == "inbox" && s.retry_after <= clock),
+            Slot::Live | Slot::AfterRotation if listings.borrowed < limit => {
+                let live = self.live(turn, clock);
+                let start = listings.turn % count;
+                let listing = (start..count)
+                    .chain(0..start)
+                    .find(|&i| self.streams[i].listing_ready(clock));
+                // A live delta gets the first extra page. An endless feed
+                // shares the next one with any healthy listing.
+                let before_discovery = !poll.foreground()
+                    && matches!(slot, Slot::Live)
+                    && self.resume_import
+                    && self.discovery_due(self.last_inbox_check);
+                if let Some(i) = listing
+                    && (live.is_none() || listings.borrowed == 1)
+                    && !before_discovery
+                    && !self.awaiting_reply(mailbox, clock)?
+                {
+                    listings.turn = (i + 1) % count;
+                    Some(i)
+                } else if poll.foreground() && count == 2 && listing.is_none() {
+                    // With only two folders the delta already gets every
+                    // other page. Keep the other folder's turn after a peek.
+                    None
+                } else {
+                    live
+                }
+            }
             Slot::Spare => self.stale_folder(),
-            Slot::Rotation => None,
+            _ => None,
+        };
+        let index = priority.unwrap_or(regular);
+        let stream = &self.streams[index];
+        // A borrowed check must give back the next page, including when a
+        // folder is still waiting for its very first listing.
+        listings.resume_after_inbox = stream.folder == "inbox"
+            && stream.next.is_none()
+            && (index != regular
+                || self
+                    .streams
+                    .iter()
+                    .any(|s| s.live() || s.listing_ready(clock)));
+        if index == regular {
+            listings.borrowed = 0;
+        } else if matches!(slot, Slot::Live | Slot::AfterRotation) {
+            listings.borrowed += 1;
         }
-        .unwrap_or_else(|| self.unchecked_after_wrap().unwrap_or(turn))
+        // A borrowed page never advances the interrupted folder pass.
+        let next_turn = if index == regular && wrapped.is_none() {
+            (index + 1..count).find(available).unwrap_or(0)
+        } else {
+            turn
+        };
+        Ok(FolderPage {
+            index,
+            next_turn,
+            listings,
+        })
     }
 
     // A new Inbox check can interrupt a rotation after earlier folders have
     // already had their turn. Finish those feeds after wrapping back to Inbox.
-    fn unchecked_after_wrap(&self) -> Option<usize> {
+    fn unchecked_after_wrap(&self, clock: i64) -> Option<usize> {
         if self.turn != 0 {
             return None;
         }
-        self.streams.iter().position(|s| s.pending_since.is_some())
+        self.streams
+            .iter()
+            .position(|s| s.pending_since.is_some() && s.retry_after <= clock)
     }
 
     /// The inbox first, then the feed that started last. An older one may be
     /// endless. Equal feeds follow the rotation.
-    fn live(&self, turn: usize) -> Option<usize> {
+    fn live(&self, turn: usize, clock: i64) -> Option<usize> {
         let count = self.streams.len();
         (0..count)
             .map(|step| (turn + step) % count)
             .filter(|&i| {
                 let stream = &self.streams[i];
                 // Read the newest page immediately after a cursor expires.
-                // Older pages can go back to the normal folder rotation.
-                stream.live() || (stream.relisting() && stream.next.is_none())
+                // Older pages share the listing rotation.
+                stream.retry_after <= clock
+                    && (stream.live() || (stream.relisting() && stream.next.is_none()))
             })
             .min_by_key(|&i| {
                 let stream = &self.streams[i];
@@ -329,17 +468,15 @@ impl SyncState {
     fn begin_folder_pass(&mut self, clock: i64) {
         // A borrowed check shortly after the last one continues the same
         // pass. After a long suspension earlier folders need a fresh check.
-        if self
-            .streams
-            .iter()
-            .any(|s| s.pending_since.is_some_and(|at| settle_window(at, clock)))
-        {
+        if self.streams.iter().any(|s| {
+            s.retry_after <= clock && s.pending_since.is_some_and(|at| settle_window(at, clock))
+        }) {
             return;
         }
         // Each wake starts with Inbox. After wrapping, only renew the wait
         // for the folders still outstanding. Reopening the entire pass on
         // every wake would prevent larger accounts from ever reaching rest.
-        let finishing = self.unchecked_after_wrap().is_some();
+        let finishing = self.unchecked_after_wrap(clock).is_some();
         for stream in &mut self.streams {
             if finishing && stream.pending_since.is_none() {
                 continue;
@@ -347,6 +484,7 @@ impl SyncState {
             // Paged deltas have their own wait. Initial backfill and broken
             // feeds keep their turn but must not hold up an alert.
             stream.pending_since = (stream.folder != "inbox"
+                && stream.retry_after <= clock
                 && stream.cursor.is_some()
                 && stream.next.is_none()
                 && stream.failures == 0)
@@ -358,6 +496,7 @@ impl SyncState {
     // Use any leftover pages for the oldest checks, without reopening the
     // rotation. A large, quiet mailbox must still reach more=false.
     fn stale_folder(&self) -> Option<usize> {
+        let clock = now();
         let inbox = self.streams.iter().find(|s| s.folder == "inbox")?;
         if inbox.failures != 0 || inbox.cursor.is_none() {
             return None;
@@ -367,6 +506,7 @@ impl SyncState {
             .enumerate()
             .filter(|(_, s)| {
                 s.folder != "inbox"
+                    && s.retry_after <= clock
                     && s.failures == 0
                     && s.cursor.is_some()
                     && s.next.is_none()
@@ -380,15 +520,40 @@ impl SyncState {
             .map(|(index, _)| index)
     }
 
+    fn listings_paused(&self, clock: i64) -> bool {
+        !self.streams.is_empty() && self.streams.iter().all(|s| s.retry_after > clock)
+    }
+
+    fn reading_history(&self, poll: Poll) -> bool {
+        let Some(history) = &self.gmail_history else {
+            return false;
+        };
+        // A list page can expire independently of Gmail's changes feed.
+        // Keep receiving new mail until the list can restart with a new
+        // anchor, then give that first page the next turn.
+        self.listings_paused(now())
+            || self
+                .streams
+                .first()
+                .is_some_and(|s| s.next.is_some() && history.due(poll))
+    }
+
     fn more(&self, graph: bool) -> bool {
+        let clock = now();
+        if self.listings_paused(clock) {
+            return self.gmail_history.as_ref().is_some_and(|h| h.feed.live());
+        }
         if !graph {
             // A successful page can hand off to a feed that still needs a retry.
             return self.streams.iter().any(Stream::incomplete);
         }
         (self.discovered == 0 && self.retry_discovery == 0)
             || self.streams.iter().any(|stream| {
-                stream.pending_since.is_some()
-                    || (stream.failures == 0 && (stream.cursor.is_none() || stream.next.is_some()))
+                stream.retry_after <= clock
+                    && (stream.pending_since.is_some()
+                        || stream.listing_ready(clock)
+                        || (stream.failures == 0
+                            && (stream.cursor.is_none() || stream.next.is_some())))
             })
             || self.turn != 0
     }
@@ -431,10 +596,14 @@ fn content_failures(m: &Mailbox, poll: Poll) -> Result<u8> {
     if cursor.check_head(poll) {
         return Ok(cursor.inbox_failures(poll));
     }
-    if let Some(history) = cursor.gmail_history.as_ref().filter(|h| h.due(poll)) {
+    if let Some(history) = cursor
+        .gmail_history
+        .as_ref()
+        .filter(|_| cursor.reading_history(poll))
+    {
         return Ok(history.feed.failures);
     }
-    let index = cursor.index(poll);
+    let index = cursor.index(poll, m)?.index;
     Ok(cursor
         .streams
         .get(index)
@@ -500,6 +669,23 @@ fn relist_start(previous: Option<i64>, had_cursor: bool, clock: i64) -> Option<i
     if had_cursor { Some(clock) } else { previous }
 }
 
+// One lost token is routine. If the replacement listing also loses its
+// continuation, don't keep downloading page one on every refresh. Only
+// committing the final cursor proves the listing can finish.
+fn restart_listing(expirations: &mut u8, clock: i64) -> i64 {
+    *expirations = expirations.saturating_add(1);
+    if *expirations == 1 {
+        return 0;
+    }
+    clock.saturating_add((60_i64 << (*expirations - 2).min(6)).min(3600))
+}
+
+fn paused_listing(changed: usize) -> Value {
+    // The retry deadline belongs to an older listing. A mailbox-wide
+    // resumeAt would suppress fresh mail and requests to check the Inbox.
+    json!({"changed":changed,"more":false,"incomplete":true})
+}
+
 /// How long an alert may wait for a feed that is still delivering changes.
 const SETTLE_SECONDS: i64 = 45;
 const ALERT_HOLD: &str = "reminderAlertHold.v1";
@@ -560,23 +746,103 @@ fn settling(m: &Mailbox, clock: i64) -> Result<bool> {
     Ok(m.get::<SyncState>("sync")?.is_some_and(|sync| {
         let history = sync.gmail_history.iter().map(|h| &h.feed);
         sync.streams.iter().chain(history).any(|s| {
-            recent(s.pending_since) || ((s.live() || s.relisting()) && recent(s.change_started))
+            s.retry_after <= clock
+                && (recent(s.pending_since)
+                    || ((s.live() || s.relisting()) && recent(s.change_started)))
         }) || (settle_window(sync.last_inbox_check, clock) && sync.stale_folder().is_some())
     }))
 }
 
-pub(super) fn inbox_checked_at(m: &Mailbox, clock: i64) -> Result<Option<i64>> {
-    if m.account.sample || m.account.provider.is_standard() {
-        return Ok(None);
+fn verified_items(page: &model::Page) -> u64 {
+    (page.messages.len() + page.removed.len() + page.gmail_revalidated.len()) as u64
+}
+
+#[derive(Default)]
+pub(super) struct MailboxProgress {
+    pub inbox_checked_at: Option<i64>,
+    pub messages: Option<i64>,
+    pub rechecked: Option<u64>,
+    pub stalled: bool,
+}
+
+/// History pages, deltas and individual repairs can all set `incomplete`.
+/// Only an unfinished listing is evidence that older mail is still coming.
+pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgress> {
+    use serde::de::IgnoredAny;
+    if m.account.sample {
+        return Ok(MailboxProgress::default());
     }
-    // Status only needs the time. Skip allocating folder and history cursors.
+    // Do not allocate opaque provider tokens, which can include an entire IMAP
+    // inventory. A non-null value is enough to distinguish a list from a delta.
+    #[derive(Deserialize)]
+    struct Feed {
+        cursor: Option<IgnoredAny>,
+        change_started: Option<IgnoredAny>,
+        rechecked: Option<u64>,
+        #[serde(default)]
+        retry_after: i64,
+        #[serde(default)]
+        failures: u8,
+    }
     #[derive(Deserialize)]
     struct Check {
         inbox_checked_at: Option<i64>,
+        #[serde(default)]
+        discovery_failures: u8,
+        #[serde(default)]
+        streams: Vec<Feed>,
+        anchor: Option<IgnoredAny>,
+        next: Option<IgnoredAny>,
+        change_started: Option<IgnoredAny>,
+        rechecked: Option<u64>,
+        #[serde(default)]
+        retry_after: i64,
+        #[serde(default)]
+        failures: u8,
     }
-    Ok(m.get::<Check>("sync")?
-        .and_then(|s| s.inbox_checked_at)
-        .filter(|at| *at > 0 && *at <= clock))
+    let Some(check) = m.get::<Check>("sync")? else {
+        return Ok(MailboxProgress::default());
+    };
+    let (checked, listing, rechecked, stalled) = if m.account.provider.is_standard() {
+        let verifying = check.change_started.is_some() || check.rechecked.is_some();
+        let stalled = check.anchor.is_none() && (check.failures >= 2 || check.retry_after > clock);
+        let listing = !stalled && check.anchor.is_none() && (check.next.is_some() || verifying);
+        (
+            None,
+            listing,
+            (listing && verifying).then_some(check.rechecked.unwrap_or_default()),
+            stalled,
+        )
+    } else {
+        let active = |s: &Feed| s.cursor.is_none() && s.failures < 2 && s.retry_after <= clock;
+        let rechecked = check
+            .streams
+            .iter()
+            .filter(|s| active(s))
+            .filter_map(|s| {
+                s.rechecked
+                    .or_else(|| s.change_started.is_some().then_some(0))
+            })
+            .reduce(u64::saturating_add);
+        (
+            check.inbox_checked_at.filter(|at| *at > 0 && *at <= clock),
+            check.streams.iter().any(active),
+            rechecked,
+            check.discovery_failures >= 2
+                || check.streams.iter().any(|s| {
+                    // Give a transient failure one turn to recover.
+                    s.retry_after > clock
+                        || (s.failures >= 2
+                            && (s.cursor.is_none() || m.account.provider == Provider::Graph))
+                }),
+        )
+    };
+    Ok(MailboxProgress {
+        inbox_checked_at: checked,
+        messages: listing.then(|| m.count()).transpose()?,
+        rechecked,
+        stalled,
+    })
 }
 
 fn record_refresh(m: &Mailbox, result: &Result<Value>) -> Result<()> {
@@ -642,6 +908,7 @@ fn commit_mail_page(
 ) -> Result<(usize, u32)> {
     let m = state.store.mailbox_mut(id)?;
     let was_incomplete = m.get::<bool>("incomplete")?.unwrap_or(!m.account.sample);
+    let had_gap = !page.deferred.is_empty() && m.status()?.0;
     let removed = if m.account.provider == Provider::Graph {
         page.removed.as_slice()
     } else {
@@ -679,7 +946,8 @@ fn commit_mail_page(
         m.apply_sync(page, cursor, !more)?
     };
     let n = touched.len();
-    if n != 0 || was_incomplete != more {
+    if n != 0 || was_incomplete != more || (!page.deferred.is_empty() && !had_gap && m.status()?.0)
+    {
         let keys = touched
             .into_iter()
             .map(|thread_id| ThreadKey {
@@ -939,7 +1207,7 @@ impl Engine {
                 }
                 (Poll::ReceiveOnly(Slot::Spare), 0)
             };
-            client.set_content_retry(failures >= 2);
+            client.set_import_attempt(failures);
             result = match self.pull_page(a, client, None, cancel, poll) {
                 Err(Error::Cancelled) if !cancel.load(Ordering::Acquire) => break,
                 other => other?,
@@ -970,7 +1238,7 @@ impl Engine {
         };
         if query.is_none() {
             let failures = content_failures(self.lock()?.store.mailbox(&account.id)?, poll)?;
-            client.set_content_retry(failures >= 2);
+            client.set_import_attempt(failures);
         }
         self.pull_page(account, client, query, cancel, poll)
     }
@@ -1037,7 +1305,16 @@ impl Engine {
             let clock = now();
             let fresh = cursor.front_due(poll);
             let live = cursor.inbox_boundary();
-            cursor.resume_import = true;
+            // A paused Inbox has no continuation to repay. Other folders
+            // cannot clear that debt on a background or reply check.
+            cursor.resume_import = cursor
+                .streams
+                .iter()
+                .any(|s| s.folder == "inbox" && s.next.is_some());
+            // While the Inbox listing is paused, share ordinary foreground
+            // pages with the other folders. Wakes have separate rotation slots.
+            cursor.listings.resume_after_inbox =
+                !cursor.resume_import && !cursor.listings_paused(clock);
             let resume = cursor.inbox_scan.as_ref().map(|(_, scan)| scan);
             let at_front = cursor.reads_front(poll);
             // An automatic poll alternates the newest arrivals with saved gaps.
@@ -1175,7 +1452,8 @@ impl Engine {
                 true,
                 Some(&|message| live(message.at)),
             )?;
-            return Ok(json!({"more":true,"changed":changed,"incomplete":true}));
+            let more = !cursor.listings_paused(clock) || cursor.inbox_scan.is_some();
+            return Ok(json!({"more":more,"changed":changed,"incomplete":true}));
         } else if graph
             && !read_first
             && !sent_yielded
@@ -1191,6 +1469,7 @@ impl Engine {
                 Ok(folders) => {
                     cursor.discovered = now();
                     cursor.retry_discovery = 0;
+                    cursor.discovery_failures = 0;
                     cursor.read_first = false;
                     folders
                 }
@@ -1209,6 +1488,7 @@ impl Engine {
                     // permission and availability boundaries. Keep polling
                     // the streams we already know about.
                     cursor.retry_discovery = now() + 300;
+                    cursor.discovery_failures = cursor.discovery_failures.saturating_add(1);
                     cursor.read_first = false;
                     Vec::new()
                 }
@@ -1226,28 +1506,40 @@ impl Engine {
             self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
         }
         check(cancel)?;
+        if graph && cursor.listings_paused(now()) {
+            return Ok(paused_listing(0));
+        }
         let previous = cursor.turn % cursor.streams.len();
-        let i = cursor.index(poll);
+        let FolderPage {
+            index: i,
+            next_turn,
+            listings,
+        } = cursor.index(poll, self.lock()?.store.mailbox(id)?)?;
         // A continuation may have only a fraction of a second left. It can
         // finish a history page but mustn't use up the next full attempt.
-        if cursor.resume_import
+        let resume = cursor.resume_import
             && (matches!(poll, Poll::Foreground(_))
                 || (cursor.streams[i].folder == "inbox"
                     && matches!(
                         poll,
                         Poll::InboxFirst { .. } | Poll::Wake | Poll::ReceiveOnly(Slot::Inbox)
-                    )))
-        {
+                    )));
+        if resume {
             cursor.resume_import = false;
+        }
+        // Charge borrowed attempts before network I/O. A slow continuation
+        // can outlast every wake. Leave its token and the regular turn intact.
+        // Save a return to the regular turn too. If that read times out on
+        // every wake, other folders still get their next borrowed attempts.
+        let reserved = listings != cursor.listings;
+        cursor.listings = listings;
+        if resume || reserved {
             self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
         }
-        // A priority poll borrows a slot. Resume the interrupted rotation.
-        let next_turn = if i == previous && cursor.unchecked_after_wrap().is_none() {
-            (i + 1) % cursor.streams.len()
-        } else {
-            previous
-        };
-        let reading_history = cursor.gmail_history.as_ref().is_some_and(|h| h.due(poll));
+        let reading_history = cursor.reading_history(poll);
+        if !reading_history && !graph && cursor.streams[i].next.is_none() {
+            cursor.gmail_history = None;
+        }
         let limit = if reading_history || cursor.streams[i].cursor.is_some() {
             16
         } else {
@@ -1268,6 +1560,9 @@ impl Engine {
             if let Some(history) = &mut cursor.gmail_history {
                 if reading_history {
                     history.listed = 0;
+                    // Reserve the next listing attempt even if the operating
+                    // system interrupts this history read before it commits.
+                    mailbox.set("sync", &cursor)?;
                 } else {
                     history.listed = history.listed.saturating_add(1);
                     if history.listed == 1 {
@@ -1307,6 +1602,12 @@ impl Engine {
             } else {
                 client.changes(&stream.folder, Some(anchor), stream.next.as_deref(), limit)
             }
+        } else if a.provider == Provider::Gmail {
+            client.gmail_backfill_cached(stream.next.as_deref(), limit, &|ids| {
+                self.lock()
+                    .and_then(|state| Ok(state.store.mailbox(id)?.gmail_rechecks(ids)?))
+                    .unwrap_or_default()
+            })
         } else {
             client.backfill(&stream.folder, stream.next.as_deref(), limit)
         };
@@ -1331,13 +1632,24 @@ impl Engine {
         }
         // Only successful pages and handled errors save this new state.
         let confirming = stream.pending_since.take().is_some();
-        let page = match fetched {
+        // A provider must make forward progress. Give a stuck continuation
+        // the same failure accounting and rotation as a malformed response.
+        let page = match fetched.and_then(|page| {
+            if page.next.is_some() && page.next == stream.next {
+                Err(Remote::Protocol)
+            } else {
+                Ok(page)
+            }
+        }) {
             Ok(p) => p,
-            Err(Remote::Expired) if reading_history && stream.next.is_some() => {
+            Err(Remote::Expired)
+                if reading_history && stream.next.is_some() && stream.expirations == 0 =>
+            {
                 // Retry the last committed history anchor before discarding a
                 // valid listing. Replaying the intervening pages is idempotent.
                 stream.next = None;
                 stream.failures = 0;
+                stream.expirations = 1;
                 if let Some(history) = &mut cursor.gmail_history {
                     history.listed = GMAIL_LIST_PAGES;
                 }
@@ -1345,15 +1657,27 @@ impl Engine {
                 return Ok(json!({"more":true,"changed":0,"recovering":true}));
             }
             Err(Remote::Expired) => {
-                // A lost list token or history anchor invalidates the pair.
-                cursor.gmail_history = None;
+                // Discard a lost history anchor. A valid changes feed can
+                // still be used while only the old listing is paused.
+                if reading_history {
+                    cursor.gmail_history = None;
+                }
                 let stream = &mut cursor.streams[i];
                 let scope = graph.then(|| stream.folder.clone());
                 if graph && stream.folder == "inbox" {
+                    cursor.resume_import = false;
                     // The relist replaces any saved scan. Its first page
                     // alone cannot vouch for mail just beyond that scan.
                     cursor.inbox_gap |=
                         confirming || cursor.inbox_scan.is_some() || cursor.front_pending;
+                }
+                // Losing a live anchor starts a new listing. Only repeated
+                // failures of the listing itself warrant slowing it down.
+                if stream.cursor.is_none() {
+                    stream.retry_after = restart_listing(&mut stream.expirations, now());
+                } else {
+                    stream.expirations = 0;
+                    stream.retry_after = 0;
                 }
                 stream.change_started =
                     relist_start(stream.change_started, stream.cursor.is_some(), now());
@@ -1361,20 +1685,46 @@ impl Engine {
                 stream.next = None;
                 stream.rounds = 0;
                 stream.failures = 0;
+                stream.retry_listing = false;
                 let mut s = self.lock()?;
                 s.mark_incomplete(id)?;
                 let m = s.store.mailbox(id)?;
+                // The first listing can expire before a live anchor exists.
+                // Start this folder's count over. Other listings and the
+                // original deadline for the reminder are unaffected.
+                stream.rechecked = (stream.change_started.is_some() || m.count()? > 0).then_some(0);
+                let clock = now();
+                if stream.retry_after > clock {
+                    cursor.turn = next_turn;
+                } else {
+                    cursor.gmail_history = None;
+                }
                 m.mark_gap(scope.as_deref())?;
                 m.set("sync", &cursor)?;
+                if cursor.listings_paused(clock) {
+                    return Ok(paused_listing(0));
+                }
                 return Ok(json!({"more":true,"changed":0,"recovering":true}));
             }
             Err(Remote::NotFound) if graph && stream.folder != "inbox" => {
                 // A deleted folder has no continuation. Other folders must
                 // continue, even if a mailbox move is still propagating.
                 let gone = cursor.streams.remove(i);
+                // A newly discovered folder can return 404 before it is
+                // available on this server. Verify the folder list again
+                // before certifying coverage of a folder we have never read.
+                if first_listing && gone.checked_at.is_none() && gone.change_started.is_none() {
+                    cursor.discovered = 0;
+                    if cursor.retry_discovery == 0 {
+                        cursor.retry_discovery = now() + 60;
+                    }
+                }
                 // A priority poll can remove a folder on either side of
                 // the next regular one. Keep that folder in line.
                 cursor.turn = (previous - usize::from(i < previous)) % cursor.streams.len().max(1);
+                if i < cursor.listings.turn {
+                    cursor.listings.turn -= 1;
+                }
                 let mut state = self.lock()?;
                 state.mark_incomplete(id)?;
                 let m = state.store.mailbox(id)?;
@@ -1392,6 +1742,11 @@ impl Engine {
                 // Count interrupted pages after identity verification. The
                 // retry still reads the body before falling back to headers.
                 if !matches!(e, Remote::Unauthorized | Remote::AccountMismatch) {
+                    stream.retry_listing = graph
+                        && stream.failures == 0
+                        && stream.cursor.is_none()
+                        && stream.next.is_some()
+                        && matches!(e, Remote::Server | Remote::Offline);
                     stream.failures = stream.failures.saturating_add(1);
                     cursor.turn = next_turn;
                     m.set("sync", &cursor)?;
@@ -1406,9 +1761,6 @@ impl Engine {
                 return Err(e.into());
             }
         };
-        if page.next.is_some() && stream.next == page.next {
-            return Err(Error::Unavailable);
-        }
         // Listing starts with the newest messages. Later pages only fetch
         // older mail. A change feed catches up on its final page instead.
         // A completed older feed supersedes the scan's links but not its
@@ -1469,7 +1821,14 @@ impl Engine {
             && stream.folder == "inbox"
             && stream.next.is_none()
             && (stream.cursor.is_some() || stream.change_started.is_some());
+        if stream.cursor.is_none()
+            && (stream.change_started.is_some() || stream.rechecked.is_some())
+        {
+            let total = stream.rechecked.get_or_insert(0);
+            *total = total.saturating_add(verified_items(&page));
+        }
         stream.failures = 0;
+        stream.retry_listing = false;
         stream.change_started = change_start(
             stream.change_started,
             stream.cursor.is_some(),
@@ -1479,6 +1838,9 @@ impl Engine {
         stream.next = page.next.clone();
         if stream.next.is_none() {
             stream.cursor = Some(page.cursor.clone().ok_or(Error::Unavailable)?);
+            stream.rechecked = None;
+            stream.expirations = 0;
+            stream.retry_after = 0;
             if stream.folder == "inbox" {
                 cursor.inbox_head.clear();
                 cursor.inbox_ties_checked = None;
@@ -1535,17 +1897,48 @@ impl Engine {
             Some(&|message| inbox_delta || added.contains(&message.id)),
         )?;
         drop(s);
-        // Only after a complete pass do unmatched IDs need their own fetch.
-        // A 404 for the message itself is evidence for removal. Its absence
-        // from a list, a partial page, or a failed request never is.
-        let (repaired, remains) = if more {
+        // A failed folder or discovery walk must not block repairs in healthy
+        // folders. Absence from a listing never proves deletion. Each
+        // unmatched ID still needs its own provider read.
+        let writes = pending > 0 && !matches!(poll, Poll::ReceiveOnly(_));
+        let clock = now();
+        let routine = graph
+            && !cursor.streams.iter().any(|s| {
+                s.failures == 0
+                    && s.retry_after <= clock
+                    && (s.cursor.is_none() || s.next.is_some())
+            });
+        let (repaired, remains) = if writes || (more && !routine) || cursor.listings_paused(clock) {
             (0, false)
         } else {
-            self.recover_one(id, client, cancel)?
+            // A background wake already calls pull_page up to eight times.
+            // In the foreground retire a short run of confirmed changes
+            // without another profile and history request for every item.
+            let started = Instant::now();
+            let mut total = 0;
+            let mut again = false;
+            for _ in 0..8 {
+                let (count, pending) = self.recover_one(id, client, cancel)?;
+                total += count;
+                again = pending;
+                if !poll.foreground()
+                    || !pending
+                    || count == 0
+                    || started.elapsed() >= Duration::from_secs(1)
+                {
+                    break;
+                }
+            }
+            (total, again)
         };
         let incomplete = incomplete || remains || self.lock()?.store.mailbox(id)?.status()?.0;
-        let writes = pending > 0 && !matches!(poll, Poll::ReceiveOnly(_));
-        Ok(json!({"more":more||writes||remains,"changed":n+repaired,"incomplete":incomplete}))
+        let mut response =
+            json!({"more":more||writes||remains,"changed":n+repaired,"incomplete":incomplete});
+        // A whole page can be verified without rewriting a single message.
+        if !page.gmail_revalidated.is_empty() {
+            response["checked"] = verified_items(&page).into();
+        }
+        Ok(response)
     }
 
     fn recover_one<T: Transport>(
@@ -1574,22 +1967,43 @@ impl Engine {
             uid
         };
         let mut page = spoke_model::Page::default();
-        match client.message(&uid) {
+        match client.recheck_message(&uid) {
             Ok(mail) if mail.account_id == id && mail.id == uid => page.messages.push(mail),
             Ok(_) => return Err(Error::WrongAccount),
             Err(Remote::NotFound) => page.removed.push(uid.clone()),
-            Err(e) if temporary(e) => return Err(self.network_error(id, e)),
-            Err(_) => {} // Postpone a permanently unreadable body.
+            // A failed item after a successful list must not monopolize every
+            // subsequent repair. Keep the ID and any good cached copy.
+            Err(Remote::Offline) => {
+                check(cancel)?;
+                let retry_now = self
+                    .lock()?
+                    .store
+                    .mailbox(id)?
+                    .retry_first_timeout(&uid, now())?;
+                if retry_now {
+                    return Err(self.network_error(id, Remote::Offline));
+                }
+            }
+            Err(
+                Remote::Server
+                | Remote::TooLarge
+                | Remote::Invalid
+                | Remote::Protocol
+                | Remote::Forbidden
+                | Remote::Conflict,
+            ) => {}
+            Err(e) => return Err(self.network_error(id, e)),
         }
         check(cancel)?;
         let mut state = self.lock()?;
         let m = state.store.mailbox_mut(id)?;
+        let was_incomplete = m.status()?.0;
         let touched = m.apply(&page, None)?;
-        m.defer_recheck(&uid, now() + 3600)?;
+        m.postpone_recheck(&uid, now())?;
         let remains = m.next_recheck(now())?.is_some()
             || (m.get::<i64>("writeRetryAfter")?.unwrap_or(0) <= now() && m.ready_edits()? > 0);
         let count = touched.len();
-        if count > 0 {
+        if count > 0 || was_incomplete != m.status()?.0 {
             state.changed(
                 touched
                     .into_iter()

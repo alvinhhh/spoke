@@ -620,6 +620,7 @@ internal sealed partial class Workspace
     private void UpdateMailboxScope()
     {
         RefreshMailboxSidebar();
+        ShowSync();
         // A reload can add or remove an account without resizing the pane.
         if (multipleMailboxes != (accounts.Length > 1) && listPane.ActualWidth > 0)
         {

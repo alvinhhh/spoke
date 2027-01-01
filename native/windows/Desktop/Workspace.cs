@@ -429,7 +429,6 @@ internal sealed partial class Workspace : Window
         pump = new(mail, auth.Secret);
         pump.SetActive(windowActive);
         if (previous == null && !sample) pump.RequestRefresh(accounts);
-        pump.Started += RefreshInboxCoverage;
         StartAlerts();
         (last, version) = (null, 0);
         notice.IsOpen = false;
@@ -528,36 +527,53 @@ internal sealed partial class Workspace : Window
         if (mail == null || sample || accounts.Length == 0 || pump.Running) return;
         var current = pump;
         var before = current.Revision;
+        var token = work.Token;
+        bool Current() => current == pump && !token.IsCancellationRequested && !closing;
         void Checking()
         {
-            if (current != pump || closing) return;
+            if (!Current()) return;
+            RefreshInboxCoverage();
             UpdateMailboxCaption();
             if (syncRow.Visibility == Visibility.Visible) ShowSync();
         }
+        void Progress()
+        {
+            if (!Current()) return;
+            RefreshOpenChoices();
+            ShowSync();
+        }
         void Checked(string accountId)
         {
-            if (current != pump || closing) return;
+            if (!Current()) return;
             UpdateMailboxCaption();
             // A slow second mailbox must not leave the previous Retry on screen.
             ShowSync();
             if (!MailShown) refreshMailboxSettings?.Invoke(accountId);
         }
         current.Started += Checking;
-        current.InboxCheckSaved += RefreshOpenChoices;
+        current.InboxCheckSaved += Progress;
         current.MailboxChecked += Checked;
-        try { await current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token); }
+        try
+        {
+            await current.Run(accounts, () => Run(async () =>
+            {
+                if (!Current()) return;
+                CheckAlerts();
+                await ReloadAfterSync();
+            }), token);
+        }
         finally
         {
             current.Started -= Checking;
-            current.InboxCheckSaved -= RefreshOpenChoices;
+            current.InboxCheckSaved -= Progress;
             current.MailboxChecked -= Checked;
         }
-        if (current == pump && !current.Running)
+        if (Current() && !current.Running)
         {
-            // Even an idle tick can rebind a displayed warning after a signature edit.
-            if (current.Revision != before || syncRow.Visibility == Visibility.Visible) ShowSync();
+            // Even an idle tick can rebind progress or a warning after a signature edit.
+            ShowSync();
             if (current.Revision == before) return;
-            if (!closing && !MailShown) refreshMailboxSettings?.Invoke(null);
+            if (!MailShown) refreshMailboxSettings?.Invoke(null);
             // The last change callback runs before the pump settles its status.
             // Even a page with no changed rows can finish initial Inbox coverage.
             if (ShowingInboxCoverage && !Rows.Any()) await ReloadAfterSync();
@@ -574,7 +590,8 @@ internal sealed partial class Workspace : Window
 
     private void ShowSync()
     {
-        var (text, action) = pump.InboxNotice(accounts, Accounts.Configured);
+        ShowHistoryProgress();
+        var (text, action) = pump.InboxNotice(Scope.ToArray(), Accounts.Configured);
         if (syncNote.Text != text) SetNote(syncNote, text);
         if (syncRow.Children.Count > 1 && syncRow.Children[1] is Button previous)
         {
@@ -586,7 +603,7 @@ internal sealed partial class Workspace : Window
         if (action == null) return;
         var button = Action(action.Label, action.Name, () =>
             MailShown && listPane.Visibility == Visibility.Visible && dialog == null && CanConnect(mail)
-                ? action.Run(pump, accounts, Sync, target => FindAddress(() => SignInAgain(target)))
+                ? action.Run(pump, Scope.ToArray(), Sync, target => FindAddress(() => SignInAgain(target)))
                 : Task.CompletedTask);
         button.Tag = action;
         syncRow.Children.Add(button);

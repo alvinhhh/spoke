@@ -24,6 +24,8 @@ internal static class SyncScheduleTests
         await OfflineReadBudget(gmail);
         await RefreshOneMailbox(gmail, outlook);
         await InboxNotice(gmail, outlook);
+        await MailboxHistory(gmail, outlook);
+        await HistoryProgress(gmail, outlook);
         await ReplacedLogin(outlook);
         await ConfirmedAddress(outlook, gmail);
         await RefreshDuringFollowUp(gmail, outlook, refresh: outlook);
@@ -751,6 +753,133 @@ internal static class SyncScheduleTests
         await Run();
         That(pump.PausedUntil(outlook.Id) == null && reads.Count(id => id == outlook.Id) == 1,
             "The queued refresh runs once when the pause ends");
+    }
+
+    private static async Task MailboxHistory(Account gmail, Account outlook)
+    {
+        var clock = new Clock(1_800_000_000);
+        var gap = new MailStatus(0, true, false, false, 0, null);
+        var checking = gap with { HistoryPending = true, HistoryChecked = 12, HistoryMessages = 90 };
+        var stalled = gap with { HistoryStalled = true };
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        That(gap.HistoryNote(clock.Now, culture) == null &&
+            (checking with { HistoryChecked = null }).HistoryNote(clock.Now, culture) == "Older mail pending · 90 messages on device" &&
+            (checking with { RetryAfter = clock.Now + 30 }).HistoryNote(clock.Now, culture) == "Mail recheck paused · 12 messages checked",
+            "A single missing message never describes an active import and a relist counts verified mail.");
+        Account[] accounts = [gmail, outlook];
+        var engine = new Recorder(new Script()
+            .On("sync", _ => new SyncPage(false, 0, Incomplete: true))
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("status", request => request.GetProperty("accountId").GetString() == gmail.Id ? checking : stalled));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fixture"), clock);
+        await pump.Run(accounts, () => Task.CompletedTask, default);
+        var issue = pump.InboxNotice(accounts, _ => true);
+        That(issue.Text.Contains(outlook.Email) && !issue.Text.Contains(gmail.Email) &&
+            issue.Action?.Label == "Retry" && pump.InboxNotice([gmail], _ => true).Text == "",
+            "Only the account with an interrupted folder gets a Retry action.");
+        That(pump.HistoryNote(accounts) == $"{gmail.Email} · Mail recheck pending · 12 messages checked" &&
+            pump.HistoryNote([gmail]) == "Mail recheck pending · 12 messages checked" &&
+            pump.HistoryNote([outlook]) == null,
+            "Mailbox recheck progress stays with the selected account.");
+        await issue.Action!.Run(pump, [gmail], () => throw new Exception("Switched scope"), _ => throw new Exception("Unexpected login"));
+        async Task<string?> Combined(MailStatus second)
+        {
+            stalled = second;
+            clock.Now += 300;
+            await pump.Run(accounts, () => Task.CompletedTask, default);
+            return pump.HistoryNote(accounts);
+        }
+        That(await Combined(checking) == "Older mail in 2 accounts · 24 checked" &&
+            await Combined(checking with { HistoryChecked = null }) == "Older mail in 2 accounts · 180 on device" &&
+            await Combined(checking with { HistoryChecked = null, HistoryMessages = null }) == "Older mail in 2 accounts" &&
+            await Combined(checking with { HistoryChecked = long.MaxValue }) == "Older mail in 2 accounts",
+            "Combined progress counts comparable messages only and omits partial totals.");
+    }
+
+    private static async Task HistoryProgress(Account gmail, Account outlook)
+    {
+        var clock = new Clock(1_800_000_000);
+        Account[] accounts = [gmail, outlook];
+        var gap = new MailStatus(0, true, false, false, 0, null);
+        var home = gap with { HistoryPending = true, HistoryChecked = 10 };
+        var work = gap with { HistoryStalled = true };
+        bool readable = true;
+        int remaining = 0, reloads = 0;
+        bool Home(JsonElement request) => request.GetProperty("accountId").GetString() == gmail.Id;
+        var engine = new Recorder(new Script()
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("sync", request =>
+            {
+                if (!Home(request)) return new SyncPage(false, 0, Incomplete: work.Incomplete);
+                if (remaining > 0)
+                {
+                    home = home with { HistoryChecked = home.HistoryChecked + 10 };
+                    remaining--;
+                }
+                return new SyncPage(remaining > 0, 0, Incomplete: home.Incomplete);
+            })
+            .On("status", request => !readable ? throw new MailException("unavailable") : Home(request) ? home : work));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fixture"), clock);
+        Task Tick() => pump.Run(accounts, () => { reloads++; return Task.CompletedTask; }, default);
+        await Tick();
+        reloads = 0;
+        List<string?> progress = [];
+        string? warning = null;
+        void Show()
+        {
+            progress.Add(pump.HistoryNote(accounts));
+            warning = pump.InboxNotice(accounts, _ => true).Text;
+        }
+        pump.InboxCheckSaved += Show;
+        pump.MailboxChecked += _ => Show();
+        remaining = 3;
+        pump.RequestMailbox(gmail);
+        await Tick();
+        That(reloads == 0 && progress.SequenceEqual(new[] { 20, 30, 40 }.Select(count =>
+                $"{gmail.Email} · Mail recheck pending · {count} messages checked")) &&
+            warning == $"{outlook.Email} · Some folders couldn’t update",
+            "Each metadata-only page updates progress beside the other mailbox's warning without reloading rows");
+
+        progress.Clear();
+        home = gap;
+        pump.RequestMailbox(gmail);
+        await Tick();
+        That(reloads == 0 && progress.Count == 1 && progress[0] == null && warning!.Contains(outlook.Email),
+            "An unrelated coverage gap cannot keep a completed recheck on screen");
+
+        home = gap with { HistoryPending = true, RetryAfter = clock.Now + 90 };
+        work = gap with { HistoryPending = true, HistoryMessages = 50 };
+        pump.Request();
+        await Tick();
+        That(reloads == 0 && progress.Last() == $"{outlook.Email} · Older mail pending · 50 messages on device" &&
+            warning!.Contains(gmail.Email), "The paused mailbox does not mask a different mailbox's progress");
+        work = gap with { Incomplete = false };
+        pump.RequestMailbox(outlook);
+        await Tick();
+        That(reloads == 1 && progress.Last() == null && warning!.Contains(gmail.Email),
+            "The final status clears progress after the coverage reload even while another mailbox remains paused");
+
+        work = gap with { HistoryPending = true, HistoryMessages = 60, InboxCheckedAt = clock.Now };
+        pump.RequestMailbox(outlook);
+        await Tick();
+        readable = false;
+        pump.RequestMailbox(outlook);
+        await Tick();
+        That(progress[^2]?.Contains("60 messages") == true && progress.Last() == null &&
+            pump.MailboxNote(outlook) == work.LastSyncNote(outlook, clock.Now, System.Globalization.CultureInfo.CurrentCulture),
+            "An unavailable status cannot keep an old progress count alive or erase the last Inbox check");
+
+        // Change the login after the pull starts but before its status returns.
+        progress.Clear();
+        var replacement = outlook with { Email = "new@example.org" };
+        readable = true;
+        pump.RequestMailbox(outlook);
+        pump.Started += () => pump.RequestRefresh([replacement]);
+        await Tick();
+        That(progress.Count == 0 && pump.HistoryNote([replacement]) == null && pump.HistoryNote([outlook]) == null,
+            "A retired login cannot publish a completion or supply progress to a replacement with the same ID");
     }
 
     private static async Task InboxNotice(Account gmail, Account outlook)

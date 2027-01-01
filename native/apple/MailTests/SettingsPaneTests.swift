@@ -106,11 +106,24 @@ final class SettingsPaneTests: XCTestCase {
         defer { settings.removePersistentDomain(forName: settingsName) }
         settings.set(true, forKey: "readerBesideList")
         settings.set(false, forKey: "showContactSidebar")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let engine = try await MailEngine.open(directory: directory, key: Data(repeating: 84, count: 32).base64EncodedString())
+        addTeardownBlock {
+            await engine.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let mail = Workspace()
-        mail.accounts = [account("home"), account("work")]
+        mail.engine = engine
+        let sample: [MailAccount] = try await engine.call(.init(op: "sample"), lane: .write)
+        mail.accounts = sample.map { account($0.id) }
         mail.connected = true
         mail.loading = false
-        mail.syncing = true
+        let (held, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        mail.refresh(only: ["work"]) { _, _, _, _ in
+            for await _ in held {}
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
         let host = NSHostingView(rootView: DesktopMail().environment(mail).defaultAppStorage(settings))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1340, height: 680),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
@@ -139,7 +152,8 @@ final class SettingsPaneTests: XCTestCase {
         try await expectProgress(true)
         mail.query = "is:unread"
         try await expectProgress(true)
-        mail.syncing = false
+        release.finish()
+        await mail.waitForRefresh()
         try await expectProgress(false)
         mail.fetching = true
         try await expectProgress(true)

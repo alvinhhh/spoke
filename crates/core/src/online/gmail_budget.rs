@@ -62,7 +62,12 @@ impl Reads {
                     .count();
                 // A body or its metadata fallback can have disappeared.
                 RAW * (page.messages.len() + page.removed.len())
-                    + METADATA * (envelopes + page.removed.len())
+                    + METADATA
+                        * (envelopes
+                            + page.removed.len()
+                            + page.gmail_revalidated.len()
+                            + page.gmail_extra_metadata)
+                    + (RAW + METADATA) * page.deferred.len()
             }
             // A page can fail on its final GET. Count the attempt even when
             // the caller cancelled or the cursor cannot be advanced.

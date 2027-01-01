@@ -164,7 +164,7 @@ mod tests {
             },
             transport: Never,
             folder_ids: Default::default(),
-            skip_failing: true,
+            retry: crate::ContentRetry::Headers,
             window: Some(Window {
                 until: Instant::now(),
                 pending: OnceLock::new(),
@@ -202,7 +202,7 @@ mod tests {
             account: limited().account,
             transport: Listed,
             folder_ids: Default::default(),
-            skip_failing: true,
+            retry: crate::ContentRetry::Headers,
             window: limited().window,
         };
         let page = pass.search("result", None, 20).unwrap();
@@ -308,7 +308,7 @@ mod tests {
             account: limited().account,
             transport: Unavailable,
             folder_ids: Default::default(),
-            skip_failing: false,
+            retry: crate::ContentRetry::Strict,
             window: None,
         };
         let cancel = std::sync::atomic::AtomicBool::new(false);

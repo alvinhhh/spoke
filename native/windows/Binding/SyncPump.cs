@@ -121,8 +121,38 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         if (account.Sample || CurrentLane(account) is not { } lane) return null;
         long now = clock.GetUtcNow().ToUnixTimeSeconds();
         var synced = lane.LastStatus?.LastSyncNote(account, now, CultureInfo.CurrentCulture);
-        var issue = MailboxIssue(account, lane, now).Issue;
+        var issue = MailboxIssue(account, lane, now).Issue ?? lane.LastStatus?.HistoryNote(now, CultureInfo.CurrentCulture);
         return issue == null ? synced : synced == null ? issue : issue + "\n" + synced;
+    }
+
+    public string? HistoryNote(IEnumerable<Account> scope)
+    {
+        long now = clock.GetUtcNow().ToUnixTimeSeconds();
+        var visible = scope.Where(a => !a.Sample).ToArray();
+        List<(Account Account, MailStatus Status)> pending = [];
+        foreach (var account in visible)
+        {
+            if (CurrentLane(account) is not { Problem: null, LastStatus: { HistoryStalled: false, HistoryPending: true } status }
+                || status.Offline || status.RetryAfter > now || PausedUntil(account.Id) != null) continue;
+            pending.Add((account, status));
+        }
+        if (pending.Count == 0) return null;
+        if (pending.Count == 1)
+        {
+            var (account, status) = pending[0];
+            var note = status.HistoryNote(now, CultureInfo.CurrentCulture);
+            return visible.Length > 1 ? $"{account.Email} · {note}" : note;
+        }
+        var title = $"Older mail in {pending.Count} accounts";
+        bool checking = pending.All(item => item.Status.HistoryChecked >= 0);
+        long total = 0;
+        foreach (var (_, status) in pending)
+        {
+            if ((checking ? status.HistoryChecked : status.HistoryMessages) is not long value ||
+                value < 0 || value > long.MaxValue - total) return title;
+            total += value;
+        }
+        return $"{title} · {total:N0} {(checking ? "checked" : "on device")}";
     }
 
     // An open menu can outlive a sync, the account or the store that supplied it.
@@ -147,7 +177,17 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 lines.Add($"{account.Email}: the provider asked Spoke to wait until {until.ToLocalTime():t}.");
                 continue;
             }
-            if (CurrentLane(account) is not { Problem: string code } lane) continue;
+            if (CurrentLane(account) is not { } lane) continue;
+            if (lane.Problem is not string code)
+            {
+                if (lane.LastStatus is not { HistoryStalled: true, Offline: false } stalled) continue;
+                lines.Add($"{account.Email} · Some folders couldn’t update");
+                if (lines.Count == 1 && !CheckingMailbox(account) && account.Kind is Provider kind &&
+                    (account.Standard || configured(kind)) &&
+                    stalled.AddressChange?.Fits(account, clock.GetUtcNow().ToUnixTimeSeconds()) != true)
+                    action = new(this, account, false, configured);
+                continue;
+            }
             lines.Add($"{account.Email}: {new MailException(code).Message}");
             if (lines.Count != 1 || CheckingMailbox(account) || code == "addressChanged" ||
                 account.Kind is not Provider provider || (!account.Standard && !configured(provider)) ||
@@ -522,7 +562,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             await Pull(account, lane, Changed, () => Waiting(account), inboxFirst, firstPull, ct);
                             lane.LastAttempt = clock.GetUtcNow();
                             lane.Completed = ++revision;
-                            MailboxChecked?.Invoke(account.Id);
+                            if (lane.HasCurrentResult && !ct.IsCancellationRequested) MailboxChecked?.Invoke(account.Id);
                         }
                         finally
                         {
@@ -665,9 +705,10 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         {
             // A schedule lookup failure must not count as a failure of this mailbox.
             if (page > 0 && await waiting()) break;
-            // A provider can record a successful Inbox check on page one.
-            // Show it in the picker even if older mail takes minutes to download.
-            if (page == 1 && !account.Standard && await ReadStatus(account.Id, lane) != null)
+            // Publish the first Inbox check and any further history progress
+            // before waiting for another page. A recheck need not change rows.
+            if (page > 0 && ((page == 1 && !account.Standard) || lane.Incomplete || lane.LastStatus?.HistoryPending == true)
+                && await ReadStatus(account.Id, lane) != null && lane.HasCurrentResult && !ct.IsCancellationRequested)
                 InboxCheckSaved?.Invoke();
             try
             {
@@ -741,7 +782,14 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             lane.LastStatus = status;
             return status;
         }
-        catch (MailException) { return null; } // Keep the previous check without extending an old pause.
+        catch (MailException)
+        {
+            // Keep the last Inbox check and warnings. A previous page's count
+            // cannot establish that history is still being fetched.
+            if (lane.LastStatus is { HistoryPending: true } previous)
+                lane.LastStatus = previous with { HistoryPending = false, HistoryChecked = null, HistoryMessages = null };
+            return null;
+        }
     }
 
     private async Task Pause(string accountId, Lane lane, bool limited, DateTimeOffset now)

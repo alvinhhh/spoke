@@ -481,6 +481,8 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
         val note = when {
             vm.providerLimited -> "Some mail couldn’t be searched online."
             vm.providerPending || (page.rows.isEmpty() && vm.incompleteSearch) -> null
+            page.incomplete && !page.offline && vm.terms.isEmpty() ->
+                incompleteMailNote(vm.accounts, vm.folderAccount, vm.sync.health, vm.now())
             page.incomplete || vm.incompleteSearch -> "Some mail has not been downloaded yet."
             else -> null
         }
@@ -721,12 +723,14 @@ private fun Account.switcherProvider(name: String): String? {
         else -> "Couldn’t refresh Inbox"
     }
     val refreshing = account.id in vm.sync.refreshingAccounts || account.id in vm.sync.checkingOnOpen
-    if (provider == null && stamp == null && warning == null && !refreshing) return
+    val history = if (warning == null) health?.status?.historyNote(vm.now()) else null
+    if (provider == null && stamp == null && warning == null && !refreshing && history == null) return
     val style = MaterialTheme.typography.bodySmall
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (provider != null) Text(provider, Modifier.clearAndSetSemantics { stateDescription = provider },
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
         if (warning != null) Text(warning, color = MaterialTheme.colorScheme.error, style = style)
+        if (history != null) Text(history, color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
         if (refreshing) Text("Refreshing…", color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
         if (stamp != null) Text(stamp, color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
     }

@@ -278,8 +278,23 @@ public sealed class GoogleTokens
     public required long ExpiresAt { get; init; }
 }
 public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool Offline, int Pending, long? RetryAfter, int LostEdits = 0, string? OutgoingError = null,
-    AddressChange? AddressChange = null, long? LastSyncedAt = null, long? InboxCheckedAt = null)
+    AddressChange? AddressChange = null, long? LastSyncedAt = null, long? InboxCheckedAt = null,
+    bool HistoryPending = false, long? HistoryMessages = null, long? HistoryChecked = null, bool HistoryStalled = false)
 {
+    public string? HistoryNote(long now, CultureInfo culture)
+    {
+        if (HistoryStalled) return "Some folders couldn’t update";
+        if (!HistoryPending) return null;
+        bool paused = Offline || RetryAfter > now;
+        bool checking = HistoryChecked >= 0;
+        var title = checking ? paused ? "Mail recheck paused" : "Mail recheck pending"
+            : paused ? "Older mail paused" : "Older mail pending";
+        if ((checking ? HistoryChecked : HistoryMessages) is not long count || count < 0) return title;
+        var noun = count == 1 ? "message" : "messages";
+        var suffix = checking ? "checked" : "on device";
+        return $"{title} · {count.ToString("N0", culture)} {noun} {suffix}";
+    }
+
     public string? LastSyncNote(Account account, long now, CultureInfo culture)
     {
         if (account.Sample) return null;

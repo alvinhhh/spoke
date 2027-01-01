@@ -2,8 +2,8 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use spoke_model::{Attachment, Message, Page};
-use std::collections::BTreeSet;
+use spoke_model::{Attachment, GmailRevision, Message, Page};
+use std::collections::{BTreeSet, HashMap};
 
 mod pictures;
 pub use pictures::{PictureContext, PictureLayout, PictureSource};
@@ -382,6 +382,19 @@ fn store_message(
     }
     db.prepare_cached("INSERT OR REPLACE INTO search(rowid,sender,recipients,subject,body,filename) VALUES(?1,?2,?3,?4,?5,?6)")?
         .execute(params![rid,format!("{} {}",mail.from,sender),format!("{} {}",mail.to.join(" "),mail.cc.join(" ")),mail.subject,mail.body,mail.attachments.iter().map(|a|a.name.as_str()).collect::<Vec<_>>().join(" ")])?;
+    if old.is_none() {
+        // Progress from an ID to metadata is still a failed body read.
+        // Preserve the original deadline and attempt count across queues.
+        if placeholder {
+            db.prepare_cached(
+                "INSERT OR IGNORE INTO recheck(uid,retry_after,failures)
+                 SELECT uid,retry_after,failures FROM deferred_reads WHERE uid=?1",
+            )?
+            .execute([&mail.id])?;
+        }
+        db.prepare_cached("DELETE FROM deferred_reads WHERE uid=?1")?
+            .execute([&mail.id])?;
+    }
     if placeholder {
         if old.is_some() && prior.is_none() {
             // Drafts are mutable. A replacement or a different message at
@@ -504,7 +517,69 @@ enum PageSource<'a> {
     },
 }
 
+// Use the same test before the GET and under the cursor transaction. Check
+// each attachment position without reading the blobs into memory.
+fn gmail_rechecks(
+    db: &Connection,
+    account: &Account,
+    ids: &[&str],
+) -> Result<HashMap<String, GmailRevision>> {
+    let mut cached = HashMap::new();
+    if account.provider != spoke_model::Provider::Gmail || ids.is_empty() {
+        return Ok(cached);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT m.uid,m.tid,m.sent_at,m.folder,m.unread,m.starred,m.labels,
+                json_extract(m.payload,'$.revision')
+         FROM json_each(?1) ids CROSS JOIN recheck r CROSS JOIN messages m
+         WHERE r.uid=ids.value AND m.uid=r.uid
+           AND m.folder NOT IN ('drafts','outbox') AND m.sent_at>0 AND m.tid<>''
+           AND NOT EXISTS(SELECT 1 FROM missing_content WHERE uid=m.uid)
+           AND NOT EXISTS(SELECT 1 FROM changes WHERE uid=m.uid
+                          AND status IN ('pending','applying','checking','failed'))
+           AND json_extract(m.payload,'$.accountId')=?2 AND json_extract(m.payload,'$.id')=m.uid
+           AND json_type(m.payload,'$.body')='text' AND json_type(m.payload,'$.attachments')='array'
+           AND NOT EXISTS(SELECT 1 FROM json_each(m.payload,'$.attachments') a
+                          WHERE NOT EXISTS(SELECT 1 FROM files WHERE uid=m.uid AND position=a.key))",
+    )?;
+    let mut rows = stmt.query(params![json(&ids)?, account.id])?;
+    while let Some(row) = rows.next()? {
+        let Some(revision) = row.get::<_, Option<String>>(7)? else {
+            continue;
+        };
+        let mut labels: Vec<String> = parse(&row.get::<_, String>(6)?)?;
+        if !revision.parse::<u64>().is_ok_and(|n| n > 0)
+            || labels
+                .iter()
+                .any(|s| matches!(s.as_str(), "DRAFT" | "spoke:body-unavailable"))
+        {
+            continue;
+        }
+        labels.sort_unstable();
+        let id: String = row.get(0)?;
+        cached.insert(
+            id.clone(),
+            GmailRevision {
+                account_id: account.id.clone(),
+                id,
+                thread_id: row.get(1)?,
+                at: row.get(2)?,
+                folder: row.get(3)?,
+                unread: row.get(4)?,
+                starred: row.get(5)?,
+                labels,
+                revision,
+            },
+        );
+    }
+    Ok(cached)
+}
+
 impl Mailbox {
+    pub fn gmail_rechecks(&self, ids: &[&str]) -> Result<HashMap<String, GmailRevision>> {
+        gmail_rechecks(&self.db, &self.account, ids)
+    }
+
     /// Record the IDs affected by an expired checkpoint. A subsequent page
     /// clears the IDs it actually covers in the same transaction as its cursor.
     pub fn mark_gap(&self, folder: Option<&str>) -> Result<()> {
@@ -526,8 +601,10 @@ impl Mailbox {
         Ok(self
             .db
             .query_row(
-                "SELECT uid FROM recheck WHERE retry_after<=?1
+                "SELECT uid,retry_after FROM recheck WHERE retry_after<=?1
                  AND NOT EXISTS(SELECT 1 FROM imap_moves WHERE imap_moves.uid=recheck.uid)
+                 UNION ALL
+                 SELECT uid,retry_after FROM deferred_reads WHERE retry_after<=?1
                  ORDER BY retry_after,uid LIMIT 1",
                 [clock],
                 |row| row.get(0),
@@ -536,10 +613,39 @@ impl Mailbox {
     }
 
     pub fn defer_recheck(&self, id: &str, until: i64) -> Result<()> {
-        self.db.execute(
-            "UPDATE recheck SET retry_after=?2 WHERE uid=?1",
-            params![id, until],
-        )?;
+        self.schedule_recheck(id, until, "SET retry_after=?2 WHERE uid=?1")
+    }
+
+    /// One timeout while verifying a good cached copy can mean the connection
+    /// just dropped. Give it a prompt retry behind the other new IDs. Bodies
+    /// already known to be unreadable use the regular backoff immediately.
+    pub fn retry_first_timeout(&self, id: &str, clock: i64) -> Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE recheck SET retry_after=?2 WHERE uid=?1 AND retry_after=0
+             AND NOT EXISTS(SELECT 1 FROM missing_content WHERE uid=?1)",
+            params![id, clock],
+        )? != 0)
+    }
+
+    /// A failed background read waits one hour, doubling up to one week.
+    /// A successful read or removal has already retired the ID. A repeated
+    /// notification before the deadline must not count as another attempt.
+    pub fn postpone_recheck(&self, id: &str, clock: i64) -> Result<()> {
+        self.schedule_recheck(
+            id,
+            clock,
+            "SET retry_after=CAST(?2 + min(3600 << failures, 604800) AS INTEGER),
+                 failures=min(failures+1, 8) WHERE uid=?1 AND retry_after<=?2",
+        )
+    }
+
+    fn schedule_recheck(&self, id: &str, time: i64, update: &str) -> Result<()> {
+        for table in ["recheck", "deferred_reads"] {
+            let sql = format!("UPDATE {table} {update}");
+            if self.db.prepare_cached(&sql)?.execute(params![id, time])? != 0 {
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -713,6 +819,36 @@ impl Mailbox {
         let imap = self.account.provider == spoke_model::Provider::Imap;
         let tx = self.db.transaction()?;
         let mut touched = BTreeSet::new();
+        if matches!(source, PageSource::Sync { .. }) && !page.gmail_revalidated.is_empty() {
+            let ids: Vec<_> = page
+                .gmail_revalidated
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect();
+            let current = gmail_rechecks(&tx, &self.account, &ids)?;
+            let mut retire = tx.prepare_cached("DELETE FROM recheck WHERE uid=?1")?;
+            for verified in &page.gmail_revalidated {
+                if current.get(&verified.id) == Some(verified) {
+                    retire.execute([&verified.id])?;
+                }
+            }
+        }
+        // Queue before applying positive evidence from this page. Keep an
+        // older copy searchable, and never reset a scheduled retry on replay.
+        for id in &page.deferred {
+            if id.is_empty() || id.len() > 4096 {
+                return Err(Error::Invalid);
+            }
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM messages WHERE uid=?1",
+            )?
+            .execute([id])?;
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO deferred_reads(uid)
+                 SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM messages WHERE uid=?1)",
+            )?
+            .execute([id])?;
+        }
         if matches!(checkpoint, Some(("remoteSearch", _)))
             && !matches!(source, PageSource::Search { append: true, .. })
         {
@@ -733,6 +869,8 @@ impl Mailbox {
         }
         let may_merge = |id: &str| same_generation.is_none_or(|check| check(id) == Some(true));
         for id in page.removed.iter().chain(&retired) {
+            tx.prepare_cached("DELETE FROM deferred_reads WHERE uid=?1")?
+                .execute([id])?;
             // Removing an obsolete UID during a rebuild says nothing about
             // whether a pending MOVE reached its destination.
             if imap && may_merge(id) && operations::moves::missing(&tx, id)? {
@@ -1136,6 +1274,9 @@ impl Mailbox {
         parse(&raw)
     }
 }
+
+#[cfg(test)]
+mod repair_tests;
 
 #[cfg(test)]
 mod checkpoint_tests {

@@ -622,6 +622,12 @@ enum Listing {
     DeltaContinuation,
 }
 
+enum Hydration {
+    Item,
+    Collection,
+    Delta,
+}
+
 impl<T: Transport> Client<T> {
     /// Returns a remembered folder. An empty ID stands for a missing one.
     fn cached_folder(&self, key: &str) -> Result<Option<String>> {
@@ -854,24 +860,24 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    fn hydrate(&self, item: &Value, folder: String, collection: bool) -> Result<Message> {
+    fn hydrate(&self, item: &Value, folder: String, source: Hydration) -> Result<Message> {
         let id = required(item, "id")?;
         let body = self
             .transport
             .read_content(self.request(Method::GET, &["messages", id, "$value"])?);
-        self.hydrate_body(item, folder, collection, body)
+        self.hydrate_body(item, folder, source, body)
     }
 
     fn hydrate_body(
         &self,
         item: &Value,
         folder: String,
-        collection: bool,
+        source: Hydration,
         body: Result<Option<Vec<u8>>>,
     ) -> Result<Message> {
         let id = required(item, "id")?;
         // A refusal still needs an envelope check before using a placeholder.
-        let mut inline = collection
+        let mut inline = matches!(source, Hydration::Collection)
             && !matches!(body, Err(Error::Forbidden))
             && ENVELOPE.split(',').any(|key| item.get(key).is_some());
         let loaded = match self.usable_body(body) {
@@ -887,6 +893,11 @@ impl<T: Transport> Client<T> {
         let msg = match loaded {
             Some(msg) => msg,
             None if inline => Self::envelope(item),
+            // A delta may replace a good cached copy. Require actual metadata
+            // before writing a placeholder, even for a permanent MIME refusal.
+            None if matches!(source, Hydration::Delta) => {
+                Self::envelope(&self.graph_meta(id, &format!("id,{ENVELOPE}"))?)
+            }
             None => self.graph_envelope(id)?,
         };
         self.assemble_message(item, folder, msg, complete)
@@ -980,7 +991,7 @@ impl<T: Transport> Client<T> {
         if folder == "drafts" {
             return Err(Error::Ambiguous);
         }
-        self.hydrate(&item, folder, false)
+        self.hydrate(&item, folder, Hydration::Item)
             .map(Some)
             .map_err(after_hit)
     }
@@ -1000,6 +1011,27 @@ impl<T: Transport> Client<T> {
 
     pub(super) fn graph_message(&self, id: &str) -> Result<Message> {
         self.message_by_id(id, false)
+    }
+
+    pub(super) fn graph_recheck(&self, id: &str) -> Result<Message> {
+        let item = self.graph_meta(id, FIELDS)?;
+        let folder = self.visible_folder(required(&item, "parentFolderId")?)?;
+        let request = self.request(Method::GET, &["messages", id, "$value"])?;
+        let body = match self.transport.read_content(request) {
+            // Keep the verified state and require a separate envelope. A
+            // missing MIME part alone does not prove deletion.
+            Err(
+                Error::NotFound
+                | Error::Server
+                | Error::Offline
+                | Error::Forbidden
+                | Error::Protocol
+                | Error::Invalid
+                | Error::TooLarge,
+            ) => None,
+            other => other?,
+        };
+        self.hydrate_body(&item, folder, Hydration::Delta, Ok(body))
     }
 
     pub(super) fn message_by_id(&self, id: &str, collection: bool) -> Result<Message> {
@@ -1022,7 +1054,12 @@ impl<T: Transport> Client<T> {
             self.graph_meta(id, FIELDS)?
         };
         let folder = self.visible_folder(required(&item, "parentFolderId")?)?;
-        self.hydrate(&item, folder, collection)
+        let source = if collection {
+            Hydration::Collection
+        } else {
+            Hydration::Item
+        };
+        self.hydrate(&item, folder, source)
     }
 
     /// Also returns the number of entries that the provider sent, with repeated ones.
@@ -1161,11 +1198,20 @@ impl<T: Transport> Client<T> {
             .filter(|_| !ids.is_empty())
             .map(|read| read(&ids))
             .unwrap_or_default();
-        let resolve = |id: &str| {
+        let resolve = |id: &str, retry: Option<&mut coverage::ImportRetry>| {
             use std::borrow::Cow;
             let item = match current_item(id) {
                 Some(item) => Cow::Borrowed(item),
-                None => Cow::Owned(self.graph_meta(id, FIELDS)?),
+                None => {
+                    let result = self.graph_meta(id, FIELDS);
+                    let Some(item) = (match retry {
+                        Some(retry) => retry.item(id, result)?,
+                        None => Some(result?),
+                    }) else {
+                        return Ok(None);
+                    };
+                    Cow::Owned(item)
+                }
             };
             let folder = self.visible_folder(required(&item, "parentFolderId")?)?;
             if folder == "inbox" && cached.get(id).is_some_and(|old| same_revision(&item, old)) {
@@ -1173,18 +1219,30 @@ impl<T: Transport> Client<T> {
             }
             Ok(Some((item, folder)))
         };
-        if delta && self.can_pair_reads(ids.len()) {
+        if delta && self.retry.allows_headers() && self.window.is_none() {
+            let mut retry = coverage::ImportRetry::new(self.retry);
+            self.load_page_ids(&mut page, &ids, |id, _| {
+                let Some((item, folder)) = resolve(id, Some(&mut retry))? else {
+                    return Ok(None);
+                };
+                let request = self.request(Method::GET, &["messages", id, "$value"])?;
+                retry.message(id, self.transport.read_content(request), |body| {
+                    self.hydrate_body(&item, folder, Hydration::Delta, body)
+                })
+            })?;
+            retry.finish(&mut page, ids.len(), self)?;
+        } else if delta && self.can_pair_reads(ids.len()) {
             self.download_page(
                 &mut page,
                 &ids,
                 |id| {
-                    let Some(context) = resolve(id)? else {
+                    let Some(context) = resolve(id, None)? else {
                         return Ok(None);
                     };
                     let request = self.request(Method::GET, &["messages", id, "$value"])?;
                     Ok(Some((request, context)))
                 },
-                |_, (item, folder), body| self.hydrate_body(&item, folder, false, body),
+                |_, (item, folder), body| self.hydrate_body(&item, folder, Hydration::Delta, body),
             )?;
         } else {
             let mut resolved = HashMap::<&str, String>::new();
@@ -1193,8 +1251,8 @@ impl<T: Transport> Client<T> {
                     if !allow_request {
                         return Err(Error::WindowClosed);
                     }
-                    return resolve(id)?
-                        .map(|(item, folder)| self.hydrate(&item, folder, false))
+                    return resolve(id, None)?
+                        .map(|(item, folder)| self.hydrate(&item, folder, Hydration::Delta))
                         .transpose();
                 }
                 if let Some(item) = current_item(id) {
@@ -1213,7 +1271,7 @@ impl<T: Transport> Client<T> {
                     }
                     let folder = self.visible_folder(parent)?;
                     resolved.insert(parent, folder.clone());
-                    self.hydrate(item, folder, true).map(Some)
+                    self.hydrate(item, folder, Hydration::Collection).map(Some)
                 } else if allow_request {
                     self.message_by_id(id, true).map(Some)
                 } else {

@@ -34,7 +34,7 @@ impl<T: Transport> Client<T> {
         // before we accept headers alone. Don't leave that response idle
         // while another message is still being read.
         count > 1
-            && !self.skip_failing
+            && !self.retry.allows_headers()
             && self.window.is_none()
             && self.transport.concurrent_reads()
     }

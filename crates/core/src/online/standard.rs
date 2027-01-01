@@ -25,11 +25,20 @@ struct Checkpoint {
     anchor: Option<String>,
     next: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    rechecked: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     change_started: Option<i64>,
     #[serde(default)]
     incomplete: bool,
     #[serde(default)]
     failures: u8,
+    // Running out of time alone doesn't end a live refresh's alert hold.
+    #[serde(default)]
+    only_deadlines: bool,
+    #[serde(default)]
+    expirations: u8,
+    #[serde(default)]
+    retry_after: i64,
 }
 
 fn can_start_page(provider: Provider, remaining: Duration) -> bool {
@@ -45,7 +54,7 @@ fn can_start_page(provider: Provider, remaining: Duration) -> bool {
 
 pub(super) fn change_started(m: &Mailbox) -> Result<Option<i64>> {
     Ok(m.get::<Checkpoint>("sync")?
-        .filter(|s| s.failures == 0)
+        .filter(|s| (s.failures == 0 || s.only_deadlines) && s.retry_after <= now())
         .and_then(|s| s.change_started))
 }
 
@@ -379,15 +388,31 @@ impl Engine {
                     .mailbox(id)?
                     .get("sync")?
                     .unwrap_or_default();
+                // A lost import cursor doesn't prevent checking for new mail.
+                // Keep one fresh first page and defer its continuation.
+                let latest_only = saved.retry_after > now();
                 // A POP3 cursor covers the previous listing of this maildrop.
                 // Use it only after that listing finished, never for import pages.
                 let live_maildrop =
                     provider == Provider::Pop3 && saved.anchor.is_some() && !saved.incomplete;
-                let position = saved.next.as_deref().or(saved.anchor.as_deref());
+                let position = if latest_only {
+                    None
+                } else {
+                    saved.next.as_deref().or(saved.anchor.as_deref())
+                };
                 client.set_content_retry(saved.failures >= 2);
                 let got = client.receive(position, if position.is_none() { 16 } else { 100 });
                 check(cancel)?;
-                let (page, coverage) = match got {
+                let (page, coverage) = match got.and_then(|(page, coverage)| {
+                    if position.is_some()
+                        && page.next.is_some()
+                        && (page.next == saved.next || page.next == saved.anchor)
+                    {
+                        Err(Remote::Protocol)
+                    } else {
+                        Ok((page, coverage))
+                    }
+                }) {
                     Err(Remote::Expired) if position.is_some() => {
                         let mut s = self.lock()?;
                         s.mark_incomplete(id)?;
@@ -397,28 +422,58 @@ impl Engine {
                         if m.account.provider == Provider::Imap {
                             m.mark_gap(None)?;
                         }
-                        // Only the start of the wait outlives the old position.
+                        let clock = now();
                         let start =
-                            relist_start(saved.change_started, saved.anchor.is_some(), now());
+                            relist_start(saved.change_started, saved.anchor.is_some(), clock);
+                        let retry_after = if saved.anchor.is_none() {
+                            restart_listing(&mut saved.expirations, clock)
+                        } else {
+                            saved.expirations = 0;
+                            0
+                        };
                         m.set(
                             "sync",
                             &Checkpoint {
                                 change_started: start,
+                                expirations: saved.expirations,
+                                retry_after,
+                                // An interrupted first import also walks cached
+                                // messages, but it must never hold new alerts.
+                                rechecked: (start.is_some() || m.count()? > 0).then_some(0),
                                 ..Default::default()
                             },
                         )?;
+                        if retry_after > clock {
+                            return Ok(paused_listing(changed));
+                        }
                         return Ok(
                             json!({"more":true,"changed":changed,"incomplete":true,"recovering":true}),
                         );
                     }
-                    Err(Remote::WindowClosed) if background => break,
-                    Err(Remote::WindowClosed) => return Err(Error::Offline),
+                    Err(Remote::WindowClosed) => {
+                        // Cancellation was checked after receive. IMAP returns
+                        // a page for partial progress, so this deadline left
+                        // the same cursor stuck. Enable its header retry even
+                        // when each attempt runs in a different process.
+                        if imap {
+                            let state = self.lock()?;
+                            check(cancel)?;
+                            saved.only_deadlines |= saved.failures == 0;
+                            saved.failures = saved.failures.saturating_add(1);
+                            state.store.mailbox(id)?.set("sync", &saved)?;
+                        }
+                        if background {
+                            break;
+                        }
+                        return Err(Error::Offline);
+                    }
                     Err(e) => {
                         self.lock()?.mark_incomplete(id)?;
                         if matches!(
                             e,
                             Remote::Protocol | Remote::Offline | Remote::TooLarge | Remote::Server
                         ) {
+                            saved.only_deadlines = false;
                             saved.failures = saved.failures.saturating_add(1);
                             self.lock()?.store.mailbox(id)?.set("sync", &saved)?;
                         }
@@ -426,10 +481,19 @@ impl Engine {
                     }
                     Ok(value) => value,
                 };
-                if page.next.is_some() && (page.next == saved.next || page.next == saved.anchor) {
-                    return Err(Error::Unavailable);
-                }
                 saved.failures = 0;
+                saved.only_deadlines = false;
+                saved.rechecked = (saved.anchor.is_none()
+                    && (saved.change_started.is_some() || saved.rechecked.is_some())
+                    && page.next.is_some())
+                .then(|| {
+                    let prior = if latest_only {
+                        0
+                    } else {
+                        saved.rechecked.unwrap_or_default()
+                    };
+                    prior.saturating_add(verified_items(&page))
+                });
                 // A limited page only applies to the current pass. Individual
                 // missing bodies and stale UIDs have durable repair records.
                 saved.incomplete = coverage.limited || (saved.next.is_some() && saved.incomplete);
@@ -441,6 +505,8 @@ impl Engine {
                 );
                 saved.next.clone_from(&page.next);
                 if saved.next.is_none() {
+                    saved.expirations = 0;
+                    saved.retry_after = 0;
                     saved.anchor = Some(
                         page.cursor
                             .clone()
@@ -459,6 +525,9 @@ impl Engine {
                     commit_page(&mut state, id, &page, &cursor, incomplete)?
                 };
                 changed += n;
+                if latest_only && saved.next.is_some() {
+                    return Ok(paused_listing(changed));
+                }
                 more = saved.next.is_some() || (pending > 0 && mode != SyncMode::ReceiveOnly);
                 if saved.next.is_none() {
                     break;

@@ -88,7 +88,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | connectStandard | settings, appPassword, expectedId? | Older clients only. Returns Account and resumes sync immediately. |
 | syncStandard | accountId, appPassword, background?:Bool | Sync the account using its stored IMAP or POP3 and SMTP settings. |
 | connect | provider (gmail or graph), token:String, expectedId?:String | Account verified by profile. Token lives only in memory. |
-| sync | accountId, token:String | {more:Bool,changed:Int,incomplete?:Bool,partial?:Bool,resumeAt?:Int64} for one page. Graph checks overdue inbox mail first, then continues the saved folder rotation. A partial result means one folder failed while other folders can still load. Gmail can return a time to resume the import. |
+| sync | accountId, token:String | {more:Bool,changed:Int,checked?:Int,incomplete?:Bool,partial?:Bool,resumeAt?:Int64} for one page. Graph checks overdue inbox mail first, then continues the saved folder rotation. A partial result means one folder failed while other folders can still load. Gmail can return a time to resume the import. |
 | checkReplies | accountId and exactly one of token:String or appPassword:String (incoming only) | Read incoming mail using the mailbox’s own provider. Uses the background page and time limits, with no submission, draft upload or remote mailbox edits. The response has the same shape as sync. Never fall back to sync if this operation fails. |
 | backgroundSync | accountId, token:String | Same response as sync. Call once per mailbox per background wake. Checks the inbox before resuming other folders, using up to eight pages and a 20-second HTTP budget. Commits each completed page separately. A write interrupted after dispatch can require reconciliation. |
 | remoteSearch | accountId, token:String, query:String | {more:Bool,changed:Int,incomplete:Bool,limited?:Bool}. Relist even if changed is zero. |
@@ -112,6 +112,14 @@ A Page is {rows:Row[],more:Bool,incomplete:Bool,offline:Bool,version:Long,canTry
 The Done folder uses `archive` on the wire. It includes conversations with at least one archived message and no message in Inbox. The latest message can be in Sent. Use `inInbox` to decide whether to offer Done. For Undo Send retain the exact account, draft and ticket from the queue result. Never substitute a newer ticket for the same draft.
 
 For a binding smoke test, use `spoke_open` in an isolated directory. Call sample, list(limit 2), thread, mutate(archive), undo, list, compose(reply), save, close and reopen, drafts. First row is work/quote, corrected price USD 650. Personal/renewal is in newsletters and searchable across accounts. Never pass real credentials into sample mode.
+
+## Mailbox progress
+
+Use each account’s `status` to explain older mail in a combined inbox. `historyPending` marks an unfinished listing. `historyMessages` counts messages on this device while it runs. After a listing restarts, `historyChecked` counts messages checked even when the local total stays the same. `historyStalled` reports repeated failures to list mail, check a folder or discover folders. One account can have both flags when another folder is making progress. A single failed request or a cancelled background check does not trigger a stall.
+
+When a provider repeatedly expires a listing, the engine pauses that listing and keeps checking for recent mail. Clients can continue polling on their usual schedule. Only a mailbox-wide read pause returns `resumeAt`.
+
+The list’s `incomplete` flag also covers missing bodies and gaps in search. It can remain true after all listings finish. Keep those warnings in search and account details. Use `checked` on a sync response to recognize a productive recheck when `changed` is zero. A page that lists a message but cannot read it can commit its ID for a later repair. That repair retains any usable cached copy and has its own retry time.
 
 ## Gmail import pauses
 

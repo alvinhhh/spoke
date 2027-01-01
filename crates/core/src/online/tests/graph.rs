@@ -1707,6 +1707,90 @@ fn a_reply_read_on_another_device_ends_the_follow_up() {
 }
 
 #[test]
+fn a_new_folder_missing_on_its_first_read_needs_another_folder_walk() {
+    let mut f = Fixture::new(&[INBOX, FILINGS], &[]);
+    f.expect([
+        holds(INBOX, &[]),
+        step(
+            Method::GET,
+            listing(FILINGS),
+            error(404, "ErrorFolderNotFound"),
+        ),
+    ]);
+    f.settle();
+    f.done();
+    f.restart();
+    assert_eq!(f.status()["incomplete"], true);
+    assert!(
+        f.mailbox(|m| m.get::<i64>("lastFullRefresh"))
+            .unwrap()
+            .is_none()
+    );
+    f.tune(|sync| {
+        assert!(sync.retry_discovery > now());
+        sync.retry_discovery = now() - 1;
+    });
+    f.expect([holds(FILINGS, &[])]);
+    f.settle();
+    f.done();
+    assert_eq!(f.status()["incomplete"], false);
+    assert!(f.cursor(FILINGS).is_some());
+}
+
+#[test]
+fn removed_folder_checks_each_message_before_the_next_rotation_finishes() {
+    let a = mail("a", DESK, "Filed April", "April").moved(ARCHIVE);
+    let b = mail("b", DESK, "Filed May", "May").moved(ARCHIVE);
+    let c = mail("c", DESK, "Filed June", "June").moved(ARCHIVE);
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT, TRASH], &[&a, &b, &c]);
+    f.expect([
+        holds(INBOX, &[]),
+        holds(ARCHIVE, &[&a, &b, &c]),
+        holds(SENT, &[]),
+        holds(TRASH, &[]),
+    ]);
+    f.settle();
+    f.tune(|sync| {
+        sync.turn = 1;
+        sync.last_inbox_check = now();
+        let archive = &mut sync.streams[1];
+        assert_eq!(archive.cursor, Some(delta(ARCHIVE, "1")));
+        archive.cursor = None;
+        archive.change_started = Some(now());
+    });
+    f.expect([
+        step(
+            Method::GET,
+            listing(ARCHIVE),
+            error(404, "ErrorFolderNotFound"),
+        ),
+        step(Method::GET, a.path(), error(404, "ErrorItemNotFound")),
+        step(Method::GET, b.path(), error(404, "ErrorItemNotFound")),
+        step(Method::GET, c.path(), error(404, "ErrorItemNotFound")),
+    ]);
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    f.restart();
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 3);
+    // If the last feed always fails, no successful request ever wraps
+    // the rotation. A healthy page can still confirm these removals.
+    f.tune(|sync| {
+        let last = sync.streams.last_mut().unwrap();
+        assert_eq!(last.folder, "trash");
+        last.failures = 2;
+    });
+    f.server().broken = Some((TRASH, 403, "ErrorAccessDenied"));
+    let checked = f.sync().unwrap();
+    assert_eq!(checked["changed"], 3);
+    assert_eq!(checked["more"], true, "the folder pass still has work");
+    assert_eq!(checked["incomplete"], true);
+    f.done();
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 0);
+    f.server().broken = None;
+    f.settle();
+    assert_eq!(f.status()["incomplete"], false);
+}
+
+#[test]
 fn mail_deleted_between_a_search_and_the_first_listing_of_its_folder_disappears() {
     let renewal = Mail {
         folder: FILINGS,
@@ -1829,6 +1913,7 @@ fn a_folder_that_keeps_failing_neither_holds_up_the_inbox_nor_looks_complete() {
         assert_eq!(partial["partial"], true);
         assert_eq!(partial["incomplete"], true);
         assert_ne!(f.status()["offline"], true);
+        assert_eq!(f.status()["historyStalled"], false);
         let last = f.server().calls.last().unwrap().url.to_string();
         assert_eq!(last, delta(ARCHIVE, "1"));
         // New mail arrives while the archive fails. No round may forget that something is missing.
@@ -1840,6 +1925,7 @@ fn a_folder_that_keeps_failing_neither_holds_up_the_inbox_nor_looks_complete() {
         }
         f.done();
         assert_eq!(f.places("lunch"), ["inbox"], "{code}");
+        assert_eq!(f.status()["historyStalled"], true);
         // The archive goes on from where it was.
         f.server().broken = None;
         f.expect([news(ARCHIVE, "1", &[filed.state()], "2")]);
@@ -1850,6 +1936,7 @@ fn a_folder_that_keeps_failing_neither_holds_up_the_inbox_nor_looks_complete() {
         f.settle();
         assert_eq!(f.places("filed"), ["archive"]);
         assert_eq!(f.status()["incomplete"], false);
+        assert_eq!(f.status()["historyStalled"], false);
     }
 }
 
@@ -1876,6 +1963,18 @@ fn a_folder_list_that_keeps_failing_does_not_hold_up_the_inbox() {
             ["inbox"],
             "after {code} in the folder list"
         );
+        assert_eq!(f.status()["historyStalled"], false, "allow one failed walk");
+        f.tune(|sync| sync.retry_discovery = 0);
+        for _ in 0..4 {
+            let _ = f.sync();
+        }
+        assert_eq!(f.status()["historyStalled"], true);
+        f.server().broken = None;
+        f.tune(|sync| sync.retry_discovery = 0);
+        for _ in 0..4 {
+            f.sync().unwrap();
+        }
+        assert_eq!(f.status()["historyStalled"], false);
         f.done();
     }
 }
@@ -2314,6 +2413,7 @@ fn an_interrupted_folder_walk_leaves_the_next_refresh_for_new_mail() {
     });
     f.expect([step(Method::GET, "mailFolders", Err(Remote::WindowClosed))]);
     assert!(f.sync().is_err());
+    assert_eq!(f.status()["historyStalled"], false);
     f.done();
     // The next background run may be much later than the five-minute retry.
     f.mailbox(|m| {
@@ -2328,6 +2428,7 @@ fn an_interrupted_folder_walk_leaves_the_next_refresh_for_new_mail() {
     f.sync().unwrap();
     f.done();
     assert_eq!(f.places("fresh"), ["inbox"]);
+    assert_eq!(f.status()["historyStalled"], false);
     assert_eq!(
         f.server()
             .calls
@@ -2548,6 +2649,24 @@ fn foreground_refresh_rechecks_an_overdue_inbox_without_skipping_a_folder() {
 }
 
 #[test]
+fn a_slow_combined_refresh_reaches_new_folders_even_when_inbox_is_always_due() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, FILINGS], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[]), holds(FILINGS, &[])]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    for _ in 0..10 {
+        // Another mailbox can occupy the client between any two pages.
+        sleep_between_checks(&mut f);
+        if f.sync().unwrap()["more"] == false {
+            f.done();
+            assert_eq!(f.status()["incomplete"], false);
+            assert_eq!(f.status()["historyPending"], false);
+            return;
+        }
+    }
+    panic!("the combined refresh never reached the end of the folder pass");
+}
+
+#[test]
 fn a_routine_folder_rotation_does_not_look_like_backfill() {
     let f = Fixture::new(&[INBOX, ARCHIVE], &[]);
     f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
@@ -2557,6 +2676,630 @@ fn a_routine_folder_rotation_does_not_look_like_backfill() {
     assert_eq!(routine["more"], true);
     assert_eq!(routine["incomplete"], false);
     assert_eq!(f.status()["incomplete"], false);
+    f.done();
+}
+
+fn add_quiet_folders(sync: &mut SyncState) {
+    let quiet = (0..36).map(|n| {
+        let folder = format!("project{n}");
+        Stream {
+            cursor: Some(delta(&folder, "1")),
+            checked_at: Some(now()),
+            folder,
+            ..Default::default()
+        }
+    });
+    sync.streams.splice(1..1, quiet);
+}
+
+/// Two saved listings behind 36 quiet feeds. Sent is replacing a lost cursor.
+fn parallel_listings() -> Fixture {
+    let f = Fixture::new(&[INBOX, ARCHIVE, SENT], &[]);
+    f.expect([INBOX, ARCHIVE, SENT].map(|folder| holds(folder, &[])));
+    f.settle();
+    f.tune(|sync| {
+        for (stream, folder) in sync.streams[1..].iter_mut().zip([ARCHIVE, SENT]) {
+            stream.cursor = None;
+            stream.next = Some(skip(folder, "a"));
+            stream.change_started = (folder == SENT).then(now);
+        }
+        add_quiet_folders(sync);
+    });
+    f
+}
+
+#[test]
+fn a_paused_inbox_listing_still_receives_new_mail() {
+    let mut f = Fixture::new(&[INBOX], &[]);
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    let retry = now() + 300;
+    f.tune(|sync| {
+        let stream = &mut sync.streams[0];
+        stream.cursor = None;
+        stream.retry_after = retry;
+        stream.expirations = 2;
+        stream.change_started = Some(now() - 90);
+        sync.last_inbox_check = now();
+    });
+    f.restart();
+    let letter = mail("receipt", DESK, "Receipt", "Arrived while waiting.");
+    f.know(&letter);
+    f.expect([get(
+        listing(INBOX),
+        complete(&[letter.state()], delta(INBOX, "front")),
+    )]);
+    let front = f.check(SyncMode::BackgroundInboxFirst).unwrap();
+    assert_eq!(front["more"], false);
+    assert!(front.get("resumeAt").is_none());
+    assert_eq!(f.places("receipt"), ["inbox"]);
+    assert_eq!(f.status()["historyStalled"], true);
+    assert!(f.cursor("inbox").is_none());
+    f.tune(|s| {
+        assert_eq!(s.streams[0].retry_after, retry);
+        s.streams[0].retry_after = now() - 1;
+    });
+    f.expect([get(
+        listing(INBOX),
+        complete(&[letter.state()], delta(INBOX, "2")),
+    )]);
+    f.settle();
+    assert_eq!(f.status()["historyStalled"], false);
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "2")));
+    f.done();
+}
+
+#[test]
+fn a_paused_inbox_yields_slow_foreground_pages_to_archive() {
+    for importing in [false, true] {
+        let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+        f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+        f.settle();
+        f.tune(|sync| {
+            let inbox = &mut sync.streams[0];
+            inbox.cursor = None;
+            inbox.retry_after = now() + 3600;
+            inbox.expirations = 8;
+            inbox.change_started = Some(now() - 90);
+            if importing {
+                sync.streams[1].cursor = None;
+                sync.streams[1].next = Some(skip(ARCHIVE, "a"));
+            }
+        });
+        let page = if importing {
+            skip(ARCHIVE, "a")
+        } else {
+            delta(ARCHIVE, "1")
+        };
+        f.expect([
+            get(listing(INBOX), complete(&[], delta(INBOX, "front"))),
+            get(page, complete(&[], delta(ARCHIVE, "2"))),
+        ]);
+        sleep_between_checks(&mut f);
+        assert_eq!(f.sync().unwrap()["more"], true);
+        sleep_between_checks(&mut f);
+        let last = f.sync().unwrap();
+        assert_eq!(last["more"], false);
+        assert_eq!(last["incomplete"], true);
+        f.done();
+        assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "2")));
+    }
+}
+
+#[test]
+fn a_throttled_archive_does_not_keep_the_next_inbox_turn() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    f.settle();
+    f.tune(|s| {
+        s.turn = 1;
+        s.listings.resume_after_inbox = true;
+    });
+    sleep_between_checks(&mut f);
+    f.expect([throttled(Method::GET, delta(ARCHIVE, "1"))]);
+    assert_eq!(f.sync(), Err(Error::RateLimited));
+    f.done();
+    f.mailbox(|m| m.clear("retryAfter")).unwrap();
+    sleep_between_checks(&mut f);
+    let start = f.server().calls.len();
+    f.sync().unwrap();
+    assert_eq!(f.feeds(start), [delta(INBOX, "1")]);
+}
+
+#[test]
+fn a_paused_inbox_keeps_receiving_during_archive_and_reply_checks() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    f.settle();
+    f.tune(|sync| {
+        let inbox = &mut sync.streams[0];
+        inbox.cursor = None;
+        inbox.retry_after = now() + 3600;
+        inbox.expirations = 8;
+        inbox.change_started = Some(now() - 90);
+    });
+    for (i, mode) in [
+        SyncMode::Background,
+        SyncMode::Background,
+        SyncMode::ReceiveOnly,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sleep_between_checks(&mut f);
+        let subject = format!("Delivery{i}");
+        let letter = mail(
+            &format!("note{i}"),
+            DESK,
+            &subject,
+            "New mail during a pause",
+        );
+        f.know(&letter);
+        f.expect([get(
+            listing(INBOX),
+            complete(&[letter.state()], delta(INBOX, "front")),
+        )]);
+        let result = f.check(mode).unwrap();
+        f.done();
+        assert_eq!(result["incomplete"], true);
+        assert_eq!(f.places(&subject), ["inbox"]);
+        assert_eq!(f.status()["historyStalled"], true);
+        assert!(f.cursor("inbox").is_none());
+    }
+}
+
+#[test]
+fn inbox_listing_gets_five_pages_after_an_explicit_front_check() {
+    let f = Fixture::new(&[INBOX], &[]);
+    f.expect([get(listing(INBOX), partial(&[], skip(INBOX, "0")))]);
+    f.sync().unwrap();
+    f.tune(|sync| {
+        add_quiet_folders(sync);
+        sync.discovered = now();
+        sync.turn = 1;
+    });
+    let start = f.server().calls.len();
+    f.expect([get(listing(INBOX), complete(&[], delta(INBOX, "front")))]);
+    f.expect((0..5).map(|n| {
+        get(
+            skip(INBOX, &n.to_string()),
+            partial(&[], skip(INBOX, &(n + 1).to_string())),
+        )
+    }));
+    assert_eq!(
+        f.check(SyncMode::BackgroundInboxFirst).unwrap()["more"],
+        true
+    );
+    f.done();
+    assert_eq!(
+        f.feeds(start),
+        [
+            skip(INBOX, "0"),
+            delta("project0", "1"),
+            skip(INBOX, "1"),
+            skip(INBOX, "2"),
+            delta("project1", "1"),
+            skip(INBOX, "3"),
+            skip(INBOX, "4"),
+        ]
+    );
+}
+
+#[test]
+fn parallel_listings_share_slow_foreground_pages_across_restarts() {
+    let mut f = parallel_listings();
+    let start = f.server().calls.len();
+    f.expect([ARCHIVE, SENT].map(|folder| get(skip(folder, "a"), partial(&[], skip(folder, "b")))));
+    let mut client =
+        Client::with_transport_bound(f.account.clone(), Wire(f.server.clone()), SUBJECT).unwrap();
+    f.engine()
+        .foreground_page(
+            &f.account,
+            &mut client,
+            None,
+            &Arc::default(),
+            SyncMode::InboxFirst,
+        )
+        .unwrap();
+    // Work on other accounts makes Inbox due before every ordinary page.
+    for page in 0..5 {
+        if page % 2 == 0 {
+            f.restart();
+        }
+        f.tune(|sync| sync.last_inbox_check -= 60);
+        assert_eq!(f.sync().unwrap()["more"], true);
+    }
+    f.done();
+    assert_eq!(
+        f.feeds(start),
+        [
+            delta(INBOX, "1"),
+            skip(ARCHIVE, "a"),
+            delta(INBOX, "1"),
+            skip(SENT, "a"),
+            delta(INBOX, "1"),
+            delta("project0", "1"),
+        ]
+    );
+}
+
+#[test]
+fn parallel_listings_use_spare_live_pages_and_finish_within_the_wake_budget() {
+    for mode in [
+        SyncMode::Background,
+        SyncMode::BackgroundInboxFirst,
+        SyncMode::ReceiveOnly,
+    ] {
+        let f = parallel_listings();
+        f.tune(|sync| {
+            let live = &mut sync.streams[21];
+            live.next = Some(skip("project20", "news"));
+            live.change_started = Some(now());
+        });
+        let start = f.server().calls.len();
+        f.expect([
+            get(
+                skip("project20", "news"),
+                complete(&[], delta("project20", "2")),
+            ),
+            get(skip(ARCHIVE, "a"), partial(&[], skip(ARCHIVE, "b"))),
+            get(skip(SENT, "a"), partial(&[], skip(SENT, "b"))),
+            get(skip(ARCHIVE, "b"), complete(&[], delta(ARCHIVE, "2"))),
+            get(skip(SENT, "b"), complete(&[], delta(SENT, "2"))),
+        ]);
+        let result = f.check(mode).unwrap();
+        f.done();
+        assert_eq!(
+            f.feeds(start),
+            [
+                delta(INBOX, "1"),
+                skip("project20", "news"),
+                delta("project0", "1"),
+                skip(ARCHIVE, "a"),
+                skip(SENT, "a"),
+                delta("project1", "1"),
+                skip(ARCHIVE, "b"),
+                skip(SENT, "b"),
+            ]
+        );
+        // The listings finished. Only the ordinary folder pass remains.
+        assert_eq!(result["incomplete"], false);
+        assert_eq!(result["more"], true);
+        let next = f.server().calls.len();
+        f.sync().unwrap();
+        assert_eq!(f.feeds(next), [delta("project2", "1")]);
+        assert!(f.writes().is_empty());
+    }
+}
+
+#[test]
+fn one_transient_listing_failure_gets_a_retry_before_the_rest_of_the_rotation() {
+    for (error, recovered) in [
+        (Remote::Offline, true),
+        (Remote::Server, true),
+        (Remote::Server, false),
+    ] {
+        let mut f = parallel_listings();
+        f.tune(|sync| sync.turn = 1);
+        let start = f.server().calls.len();
+        let retry = if recovered {
+            get(skip(ARCHIVE, "a"), complete(&[], delta(ARCHIVE, "2")))
+        } else {
+            step(Method::GET, skip(ARCHIVE, "a"), Err(Remote::Server))
+        };
+        f.expect([
+            step(Method::GET, skip(ARCHIVE, "a"), Err(error)),
+            get(skip(SENT, "a"), complete(&[], delta(SENT, "2"))),
+            retry,
+        ]);
+        let first = f.sync();
+        if matches!(error, Remote::Offline) {
+            assert!(matches!(first, Err(Error::Offline)));
+        } else {
+            assert_eq!(first.unwrap()["partial"], true);
+        }
+        f.restart();
+        f.sync().unwrap();
+        f.sync().unwrap();
+        assert_eq!(f.sync().unwrap()["incomplete"], !recovered);
+        assert_eq!(f.status()["historyStalled"], !recovered);
+        f.sync().unwrap();
+        f.done();
+        assert_eq!(
+            f.feeds(start),
+            [
+                skip(ARCHIVE, "a"),
+                skip(SENT, "a"),
+                delta("project0", "1"),
+                skip(ARCHIVE, "a"),
+                delta("project1", "1"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn parallel_listings_leave_a_failed_page_for_its_regular_turn() {
+    let mut f = parallel_listings();
+    f.tune(|sync| sync.turn = 1);
+    let start = f.server().calls.len();
+    f.expect([
+        step(
+            Method::GET,
+            skip(ARCHIVE, "a"),
+            error(403, "ErrorAccessDenied"),
+        ),
+        get(skip(SENT, "a"), partial(&[], skip(SENT, "b"))),
+        get(skip(SENT, "b"), complete(&[], delta(SENT, "2"))),
+    ]);
+    assert_eq!(f.sync().unwrap()["partial"], true);
+    f.restart();
+    for _ in 0..3 {
+        assert_eq!(f.sync().unwrap()["incomplete"], true);
+    }
+    f.done();
+    assert_eq!(
+        f.feeds(start),
+        [
+            skip(ARCHIVE, "a"),
+            skip(SENT, "a"),
+            delta("project0", "1"),
+            skip(SENT, "b"),
+        ]
+    );
+    f.tune(|sync| sync.turn = sync.streams.len() - 2);
+    f.expect([get(skip(ARCHIVE, "a"), complete(&[], delta(ARCHIVE, "2")))]);
+    assert_eq!(f.sync().unwrap()["incomplete"], false);
+    assert_eq!(f.sync().unwrap()["more"], false);
+    f.done();
+}
+
+#[test]
+fn foreground_delta_advances_after_a_front_check_without_an_active_listing() {
+    let f = Fixture::new(&[INBOX], &[]);
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    f.tune(|sync| {
+        add_quiet_folders(sync);
+        sync.turn = 1;
+        sync.last_inbox_check -= 60;
+        sync.streams[0].next = Some(skip(INBOX, "a"));
+        sync.streams[0].change_started = Some(now());
+    });
+    let start = f.server().calls.len();
+    f.expect([
+        get(listing(INBOX), complete(&[], delta(INBOX, "peek"))),
+        get(skip(INBOX, "a"), partial(&[], skip(INBOX, "b"))),
+        get(skip(INBOX, "b"), partial(&[], skip(INBOX, "c"))),
+    ]);
+    for _ in 0..4 {
+        f.sync().unwrap();
+    }
+    f.done();
+    assert_eq!(
+        f.feeds(start),
+        [skip(INBOX, "a"), skip(INBOX, "b"), delta("project0", "1")]
+    );
+}
+
+fn busy_delta(sync: &mut SyncState) {
+    let live = &mut sync.streams[21];
+    live.next = Some(skip("project20", "a"));
+    live.change_started = Some(now());
+}
+
+#[test]
+fn parallel_listings_and_a_long_delta_share_a_full_wake() {
+    let f = parallel_listings();
+    f.tune(busy_delta);
+    let start = f.server().calls.len();
+    f.expect([
+        get(skip("project20", "a"), partial(&[], skip("project20", "b"))),
+        get(skip("project20", "b"), partial(&[], skip("project20", "c"))),
+        get(skip(ARCHIVE, "a"), partial(&[], skip(ARCHIVE, "b"))),
+        get(skip("project20", "c"), partial(&[], skip("project20", "d"))),
+        get(skip(SENT, "a"), partial(&[], skip(SENT, "b"))),
+    ]);
+    assert_eq!(f.check(SyncMode::Background).unwrap()["more"], true);
+    f.done();
+    assert_eq!(
+        f.feeds(start),
+        [
+            delta(INBOX, "1"),
+            skip("project20", "a"),
+            delta("project0", "1"),
+            skip("project20", "b"),
+            skip(ARCHIVE, "a"),
+            delta("project1", "1"),
+            skip("project20", "c"),
+            skip(SENT, "a"),
+        ]
+    );
+}
+
+#[test]
+fn a_regular_timeout_after_borrowed_pages_cannot_occupy_every_short_wake() {
+    let mut f = parallel_listings();
+    f.tune(|sync| {
+        busy_delta(sync);
+        sync.turn = 1;
+        sync.listings.borrowed = 3;
+    });
+    let start = f.server().calls.len();
+    f.expect([
+        step(
+            Method::GET,
+            delta("project0", "1"),
+            Err(Remote::WindowClosed),
+        ),
+        get(skip("project20", "a"), partial(&[], skip("project20", "b"))),
+        get(skip(ARCHIVE, "a"), complete(&[], delta(ARCHIVE, "2"))),
+    ]);
+    for wake in 0..3 {
+        let client =
+            Client::with_transport_bound(f.account.clone(), Wire(f.server.clone()), SUBJECT)
+                .unwrap();
+        let read = |poll| {
+            f.engine()
+                .pull_page(&f.account, &client, None, &Arc::default(), poll)
+        };
+        read(Poll::Wake).unwrap();
+        let next = read(Poll::Continue(Slot::of(1)));
+        if wake == 0 {
+            assert_eq!(next, Err(Error::Cancelled));
+        } else {
+            next.unwrap();
+        }
+        f.restart();
+    }
+    f.done();
+    assert_eq!(
+        f.feeds(start)
+            .into_iter()
+            .skip(1)
+            .step_by(2)
+            .collect::<Vec<_>>(),
+        [
+            delta("project0", "1"),
+            skip("project20", "a"),
+            skip(ARCHIVE, "a")
+        ]
+    );
+    f.tune(|sync| {
+        assert_eq!(
+            sync.turn, 1,
+            "the interrupted folder is still owed its page"
+        )
+    });
+}
+
+#[test]
+fn two_page_wakes_resume_after_a_borrowed_listing_times_out() {
+    let mut f = parallel_listings();
+    f.tune(busy_delta);
+    let start = f.server().calls.len();
+    f.expect([
+        get(skip("project20", "a"), partial(&[], skip("project20", "b"))),
+        step(Method::GET, skip(ARCHIVE, "a"), Err(Remote::WindowClosed)),
+        get(skip("project20", "b"), partial(&[], skip("project20", "c"))),
+        get(skip("project20", "c"), partial(&[], skip("project20", "d"))),
+        get(skip(SENT, "a"), partial(&[], skip(SENT, "b"))),
+    ]);
+    for wake in 0..6 {
+        let client =
+            Client::with_transport_bound(f.account.clone(), Wire(f.server.clone()), SUBJECT)
+                .unwrap();
+        let read = |poll| {
+            f.engine()
+                .pull_page(&f.account, &client, None, &Arc::default(), poll)
+        };
+        read(Poll::Wake).unwrap();
+        let second = read(Poll::Continue(Slot::of(1)));
+        if wake == 1 {
+            assert_eq!(second, Err(Error::Cancelled));
+        } else {
+            second.unwrap();
+        }
+        f.restart();
+    }
+    f.done();
+    let feeds = f.feeds(start);
+    assert_eq!(feeds.len(), 12);
+    assert!(feeds.iter().step_by(2).all(|url| *url == delta(INBOX, "1")));
+    assert_eq!(
+        feeds.into_iter().skip(1).step_by(2).collect::<Vec<_>>(),
+        [
+            skip("project20", "a"),
+            skip(ARCHIVE, "a"),
+            skip("project20", "b"),
+            delta("project0", "1"),
+            skip("project20", "c"),
+            skip(SENT, "a"),
+        ]
+    );
+    f.tune(|sync| {
+        let archive = &sync.streams[sync.streams.len() - 2];
+        assert_eq!(archive.next, Some(skip(ARCHIVE, "a")));
+        assert_eq!(archive.failures, 0);
+    });
+}
+
+#[test]
+fn a_stale_archive_does_not_restart_other_folders_or_count_their_first_import() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[]), holds(SENT, &[])]);
+    f.settle();
+    f.tune(|sync| {
+        sync.turn = 1;
+        sync.last_inbox_check = now();
+        let archive = &mut sync.streams[1];
+        archive.cursor = None;
+        archive.change_started = Some(now());
+        archive.next = Some(skip(ARCHIVE, "lost"));
+        archive.rechecked = Some(72);
+        archive.expirations = 1;
+        let sent = &mut sync.streams[2];
+        sent.cursor = None;
+        sent.next = Some(skip(SENT, "older"));
+    });
+    assert_eq!(f.status()["historyChecked"], 72);
+    f.expect([
+        step(
+            Method::GET,
+            skip(ARCHIVE, "lost"),
+            error(410, "SyncStateNotFound"),
+        ),
+        get(skip(SENT, "older"), complete(&[], delta(SENT, "2"))),
+    ]);
+    let recovery = f.sync().unwrap();
+    assert!(recovery["resumeAt"].is_null());
+    assert_eq!(recovery["more"], true);
+    f.restart();
+    let while_importing = f.status();
+    assert_eq!(while_importing["historyPending"], true);
+    assert_eq!(while_importing["historyStalled"], true);
+    assert!(while_importing["historyChecked"].is_null());
+    f.settle();
+    f.done();
+    assert_eq!(f.cursor("sent"), Some(delta(SENT, "2")));
+    assert_eq!(f.status()["historyPending"], false);
+    f.tune(|sync| {
+        assert_eq!(sync.streams[1].rechecked, Some(0));
+        sync.streams[1].retry_after = now() - 1;
+    });
+    f.expect([get(listing(ARCHIVE), complete(&[], delta(ARCHIVE, "3")))]);
+    f.settle();
+    f.done();
+    assert_eq!(f.status()["incomplete"], false);
+    f.tune(|sync| {
+        assert_eq!(sync.streams[1].expirations, 0);
+        assert_eq!(sync.streams[1].rechecked, None);
+    });
+}
+
+#[test]
+fn paused_streams_yield_inbox_live_listing_and_regular_pages() {
+    let f = parallel_listings();
+    f.tune(|sync| {
+        let pause = now() + 3600;
+        sync.turn = 1;
+        sync.streams[0].next = Some(skip(INBOX, "paused"));
+        sync.streams[0].retry_after = pause;
+        sync.streams[1].next = Some(skip("project0", "paused"));
+        sync.streams[1].retry_after = pause;
+        let archive = sync.streams.len() - 2;
+        sync.streams[archive].retry_after = pause;
+    });
+    let start = f.server().calls.len();
+    f.expect([get(skip(SENT, "a"), complete(&[], delta(SENT, "2")))]);
+    f.check(SyncMode::BackgroundInboxFirst).unwrap();
+    f.done();
+    let feeds = f.feeds(start);
+    assert_eq!(&feeds[..2], [delta("project1", "1"), skip(SENT, "a")]);
+    assert_eq!(feeds.len(), 8);
+    f.tune(|sync| sync.streams[0].retry_after = now() - 1);
+    f.expect([step(Method::GET, listing(INBOX), Err(Remote::WindowClosed))]);
+    f.check(SyncMode::BackgroundInboxFirst).unwrap();
     f.done();
 }
 
@@ -2599,6 +3342,75 @@ fn awaited(folders: &[&str]) -> (Fixture, Mail) {
     f.done();
     f.mailbox(|m| m.set_reminder_alerts(true)).unwrap();
     (f, answer)
+}
+
+#[test]
+fn a_due_reminder_checks_filed_replies_before_borrowing_history() {
+    for foreground in [false, true] {
+        let (f, answer) = awaited(&[INBOX, ARCHIVE, SENT, TRASH, FILINGS]);
+        let answer = answer.moved(FILINGS);
+        f.know(&answer);
+        f.tune(|sync| {
+            sync.streams[1].cursor = None;
+            sync.streams[1].next = Some(skip(ARCHIVE, "a"));
+        });
+        let start = f.server().calls.len();
+        f.expect([
+            get(skip(ARCHIVE, "a"), partial(&[], skip(ARCHIVE, "b"))),
+            news(FILINGS, "1", &[answer.state()], "2"),
+        ]);
+        if foreground {
+            f.sync().unwrap();
+            assert_eq!(f.alert()["notify"], false);
+            for _ in 0..4 {
+                f.sync().unwrap();
+            }
+        } else {
+            // No alert evaluation yet. The OS can start a reply check first.
+            f.expect([step(
+                Method::GET,
+                skip(ARCHIVE, "b"),
+                Err(Remote::WindowClosed),
+            )]);
+            f.check(SyncMode::ReceiveOnly).unwrap();
+        }
+        f.done();
+        assert_eq!(
+            &f.feeds(start)[..5],
+            [
+                delta(INBOX, "1"),
+                skip(ARCHIVE, "a"),
+                delta(SENT, "1"),
+                delta(TRASH, "1"),
+                delta(FILINGS, "1"),
+            ]
+        );
+        assert!(f.alert()["id"].is_null());
+    }
+}
+
+#[test]
+fn an_expired_reminder_hold_allows_listing_pages_during_a_fresh_folder_pass() {
+    let (f, _) = awaited(&[INBOX, ARCHIVE, SENT, TRASH]);
+    f.tune(|sync| {
+        sync.streams[1].cursor = None;
+        sync.streams[1].next = Some(skip(ARCHIVE, "a"));
+    });
+    f.sync().unwrap();
+    assert_eq!(f.alert()["notify"], false);
+    f.mailbox(|m| {
+        let mut hold = m.get::<Hold>(ALERT_HOLD).unwrap().unwrap();
+        hold.since -= SETTLE_SECONDS;
+        m.set(ALERT_HOLD, &hold).unwrap();
+    });
+    f.expect([
+        get(skip(ARCHIVE, "a"), partial(&[], skip(ARCHIVE, "b"))),
+        get(skip(ARCHIVE, "b"), complete(&[], delta(ARCHIVE, "2"))),
+    ]);
+    f.sync().unwrap();
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.alert()["notify"], true);
 }
 
 #[test]

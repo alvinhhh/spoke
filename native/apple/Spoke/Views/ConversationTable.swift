@@ -82,12 +82,25 @@ private extension Workspace.SearchControl {
     }
 }
 
+extension Workspace {
+    var coverageMessage: String? {
+        if offline { return "Offline. Showing cached mail." }
+        if providerSearch == .searching || providerSearch == .interrupted || hasMoreOnline { return nil }
+        if onlineSearchLimited { return "The provider limited this search." }
+        if remoteLimited || (incomplete && !query.isEmpty) { return "Results may be incomplete." }
+        return nil
+    }
+}
+
 struct CoverageNotice: View {
     @Environment(Workspace.self) private var model
     var body: some View {
         let issues = model.visibleSyncIssues
         let warning = issues.first
-        if let message = warning?.message ?? coverageMessage {
+        let visible = model.visibleHistory
+        let importing = visible.filter { model.historyProgress($0)?.state != .stalled }
+        let history = importing.isEmpty ? visible : importing
+        if let message = warning?.message ?? model.coverageMessage {
             HStack(spacing: 8) {
                 Image(systemName: model.offline ? "wifi.slash" : "arrow.triangle.2.circlepath")
                     .accessibilityHidden(true)
@@ -139,6 +152,49 @@ struct CoverageNotice: View {
             .font(.callout).foregroundStyle(MailColor.secondary)
             .padding(.horizontal, 22).padding(.vertical, 9)
         }
+        if let first = history.first, let progress = model.historyProgress(first) {
+            let count = history.count == 1 ? progress.count :
+                Workspace.HistoryProgress.combinedCount(history.compactMap { model.historyProgress($0) })
+            Button { model.openHistorySettings() } label: {
+                HStack(spacing: 5) {
+                    if !importing.isEmpty, visible.contains(where: { model.historyProgress($0)?.stalled == true }) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .accessibilityLabel("Some folders couldn’t update")
+                            .help("Some folders couldn’t update. Show account status.")
+                    }
+                    if history.count > 1 {
+                        if progress.state == .stalled {
+                            Text("Folder sync issues in \(history.count) accounts")
+                        } else {
+                            Text("Older mail in \(history.count) accounts").layoutPriority(1)
+                        }
+                    } else {
+                        Text(verbatim: progress.inboxTitle).layoutPriority(1)
+                        if model.accountId == nil && model.accounts.count > 1 {
+                            Text("·")
+                            Text(verbatim: first.shortName).truncationMode(.middle).layoutPriority(1)
+                        }
+                    }
+                    if let count {
+                        ViewThatFits(in: .horizontal) {
+                            Text(verbatim: "· \(count)").monospacedDigit().fixedSize()
+                            Color.clear.frame(width: 0, height: 0)
+                        }
+                        .layoutPriority(-1)
+                    }
+                    Image(systemName: "chevron.right").accessibilityHidden(true)
+                }
+                .font(.caption).foregroundStyle(MailColor.secondary).lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 22).padding(.vertical, 6)
+                #if os(iOS)
+                .frame(minHeight: 44)
+                #endif
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Show account status")
+        }
         let controls = model.onlineControls
         if model.providerSearch == .searching || !controls.isEmpty {
             HStack(spacing: 16) {
@@ -166,14 +222,6 @@ struct CoverageNotice: View {
             .frame(minHeight: 44)
             #endif
         }
-    }
-
-    private var coverageMessage: String? {
-        if model.offline { return "Offline. Showing cached mail." }
-        if model.providerSearch == .searching || model.providerSearch == .interrupted || model.hasMoreOnline { return nil }
-        if model.onlineSearchLimited { return "The provider limited this search." }
-        if model.remoteLimited || (model.incomplete && !model.query.isEmpty) { return "Results may be incomplete." }
-        return model.incomplete ? "Syncing older mail. Results may be incomplete." : nil
     }
 }
 

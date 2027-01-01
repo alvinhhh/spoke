@@ -139,13 +139,26 @@ pub struct Folder {
     pub name: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContentRetry {
+    Strict,
+    Headers,
+    DeferPage,
+}
+
+impl ContentRetry {
+    fn allows_headers(self) -> bool {
+        self != Self::Strict
+    }
+}
+
 pub struct Client<T = Http> {
     account: Account,
     transport: T,
     // Graph folder IDs are mailbox-specific, including well-known folders. Custom
     // folders map to themselves once seen. Missing or hidden folders map to "".
     folder_ids: Mutex<HashMap<String, String>>,
-    skip_failing: bool,
+    retry: ContentRetry,
     window: Option<search::Window>,
 }
 
@@ -355,14 +368,13 @@ impl<T: Transport> Client<T> {
             account,
             transport,
             folder_ids: Mutex::default(),
-            skip_failing: false,
+            retry: ContentRetry::Strict,
             window: None,
         })
     }
 
-    /// Also returns a placeholder when the content of one message keeps failing for
-    /// an unknown reason while its metadata loads. The provider may still recover,
-    /// so use this for a single page that has failed repeatedly, not by default.
+    /// Retry a repeatedly failed page. Keep verified headers when possible.
+    /// Imports can also return IDs in Page.deferred for durable rechecking.
     pub fn skip_failing_content(mut self) -> Self {
         self.set_content_retry(true);
         self
@@ -380,14 +392,29 @@ impl<T: Transport> Client<T> {
             account: self.account.clone(),
             transport: transport::SearchTransport::new(&self.transport, cancel),
             folder_ids: Mutex::default(),
-            skip_failing: true,
+            retry: ContentRetry::Headers,
             window: Some(search::Window::new()),
         }
     }
 
     /// A client can serve multiple folders within one background refresh.
     pub fn set_content_retry(&mut self, repeated_failure: bool) {
-        self.skip_failing = repeated_failure;
+        self.retry = if repeated_failure {
+            ContentRetry::Headers
+        } else {
+            ContentRetry::Strict
+        };
+    }
+
+    /// Use verified headers after two failures on this stream. If two more
+    /// attempts fail, a successful list can advance even if every item on
+    /// the page needs a separate, durable retry.
+    pub fn set_import_attempt(&mut self, failures: u8) {
+        self.retry = match failures {
+            0..=1 => ContentRetry::Strict,
+            2..=3 => ContentRetry::Headers,
+            _ => ContentRetry::DeferPage,
+        };
     }
 
     fn request(&self, method: Method, path: &[&str]) -> Result<Request> {
@@ -431,9 +458,8 @@ impl<T: Transport> Client<T> {
 
     fn usable_body(&self, result: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
         match result {
-            Err(e) if self.skip_failing => match e {
-                // A broken transfer can still have readable headers. The
-                // metadata request must succeed before advancing the cursor.
+            Err(e) if self.retry.allows_headers() => match e {
+                // A broken transfer can still have readable headers.
                 Error::Server
                 | Error::Protocol
                 | Error::Forbidden
@@ -553,6 +579,17 @@ impl<T: Transport> Client<T> {
             // Match the normal page path. A provider-local UID is not a thread.
             message.thread_id.clear();
         }
+        Ok(coverage::Budget::default().admit(message))
+    }
+
+    /// Repair a queued provider ID independently of the preceding page's
+    /// retry mode. A failed transfer stays queued until a later attempt.
+    pub fn recheck_message(&self, id: &str) -> Result<Message> {
+        let message = match self.account.provider {
+            Provider::Gmail => self.gmail_recheck(id)?,
+            Provider::Graph => self.graph_recheck(id)?,
+            Provider::Imap | Provider::Pop3 => return self.message(id),
+        };
         Ok(coverage::Budget::default().admit(message))
     }
 

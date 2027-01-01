@@ -304,7 +304,8 @@ internal sealed partial class Workspace
             {
                 notes.Add(note);
                 if (snapshot.LastSyncNote(account, Now, CultureInfo.CurrentCulture) is string synced) notes.Add(synced);
-                if (snapshot.Incomplete) notes.Add("older mail is still loading");
+                if (snapshot.HistoryNote(Now, CultureInfo.CurrentCulture) is string progress) notes.Add(progress);
+                else if (snapshot.Incomplete) notes.Add("Some mail may be missing on this device");
                 if (account.Standard) notes.Add(account.Kind == Provider.Pop3 ? "drafts and changes stay on this device" : "drafts stay on this device");
             }
             if (snapshot.Pending > 0) notes.Add(snapshot.Pending == 1 ? "1 change waiting" : $"{snapshot.Pending} changes waiting");

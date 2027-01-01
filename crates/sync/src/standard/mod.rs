@@ -93,7 +93,7 @@ impl Client<Direct> {
             account,
             transport: Direct(Box::new(protocol)),
             folder_ids: Default::default(),
-            skip_failing: false,
+            retry: crate::ContentRetry::Strict,
             window: None,
         })
     }
@@ -130,7 +130,7 @@ impl<T: Transport> Client<T> {
             &self.account.id,
             cursor,
             limit.clamp(1, 100),
-            self.skip_failing,
+            self.retry.allows_headers(),
         )?;
         if page
             .messages

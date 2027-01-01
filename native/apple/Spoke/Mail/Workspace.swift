@@ -99,6 +99,8 @@ final class Workspace {
             if engine !== oldValue {
                 invalidateSavedSearches()
                 lastChecks.removeAll()
+                mailboxCoverage.removeAll()
+                activePulls.removeAll()
                 readerImageChanges.removeAll()
                 resetReadVisit()
                 if oldValue != nil {
@@ -162,6 +164,8 @@ final class Workspace {
                     $0.email == previous.email && $0.sample == previous.sample
                 }) {
                     lastChecks.removeValue(forKey: previous.id)
+                    mailboxCoverage.removeValue(forKey: previous.id)
+                    activePulls.removeValue(forKey: previous.id)
                     syncIssues.removeValue(forKey: previous.id)
                     pendingInboxChecks.removeValue(forKey: previous.id)
                 }
@@ -326,6 +330,108 @@ final class Workspace {
     var syncIssues = [String: String]()
     var mailFailures = [String: MailStatus]()
     private var lastChecks = [String: MailStatus.Check]()
+    private var mailboxCoverage = [String: MailStatus.Coverage]()
+    // The refresh queue also includes mailboxes waiting for an available slot.
+    private var activePulls = [String: RefreshTarget]()
+
+    struct HistoryProgress: Equatable {
+        enum State { case pending, refreshing, paused, stalled }
+        let state: State
+        let stalled: Bool
+        let messages: Int?
+        let rechecked: Int?
+
+        init?(coverage: MailStatus.Coverage, blocked: Bool, refreshing: Bool, at now: Date) {
+            guard coverage.historyPending || coverage.stalled else { return nil }
+            stalled = coverage.stalled
+            messages = coverage.messages
+            rechecked = coverage.rechecked
+            if blocked || coverage.offline || TimeInterval(coverage.retryAfter ?? 0) > now.timeIntervalSince1970 {
+                state = .paused
+            } else if coverage.stalled && !coverage.historyPending {
+                state = .stalled
+            } else {
+                state = refreshing ? .refreshing : .pending
+            }
+        }
+
+        var count: String? {
+            if state == .stalled { return nil }
+            if let rechecked {
+                return rechecked == 1 ? "1 message checked" : "\(rechecked.formatted()) messages checked"
+            }
+            guard let messages else { return nil }
+            return messages == 1 ? "1 message on device" : "\(messages.formatted()) messages on device"
+        }
+
+        // A verified message can already be on the device. Use one measure
+        // across the entire selection and omit incomplete totals.
+        static func combinedCount(_ items: [Self]) -> String? {
+            guard items.count > 1, items.allSatisfy({ $0.state == .pending || $0.state == .refreshing }) else { return nil }
+            let checking = items.allSatisfy { $0.rechecked != nil }
+            var total = 0
+            for item in items {
+                guard let value = checking ? item.rechecked : item.messages, value <= Int.max - total else { return nil }
+                total += value
+            }
+            return checking ? "\(total.formatted()) checked" : "\(total.formatted()) on device"
+        }
+
+        var title: String {
+            switch state {
+            case .pending: rechecked == nil ? "Older mail pending" : "Mail recheck pending"
+            case .refreshing: rechecked == nil ? "Refreshing mailbox" : "Rechecking mail"
+            case .paused: rechecked == nil ? "Older mail paused" : "Mail recheck paused"
+            case .stalled: "Some folders couldn’t update"
+            }
+        }
+
+        // A short wait between pages shouldn't change the inbox caption.
+        // Settings still reports whether a request is running right now.
+        var inboxTitle: String {
+            switch state {
+            case .pending, .refreshing: rechecked == nil ? "Older mail" : "Mail recheck"
+            case .paused, .stalled: title
+            }
+        }
+
+        var note: String {
+            let issue = stalled && state != .stalled ? "Some folders couldn’t update" : nil
+            return [title, count, issue].compactMap { $0 }.joined(separator: " · ")
+        }
+    }
+
+    func historyProgress(_ account: MailAccount, at now: Date = .now) -> HistoryProgress? {
+        guard let coverage = mailboxCoverage[account.id], isCurrent(account) else { return nil }
+        // A sending error alone doesn't stop incoming mail.
+        let blocked = syncIssues[account.id].map { $0 != coverage.outgoingIssue } ?? false
+        return HistoryProgress(coverage: coverage, blocked: blocked || pausedByProvider(at: now).contains(account.id)
+            || addressChanges[account.id]?.matches(account, at: now) == true,
+            refreshing: activePulls[account.id] == RefreshTarget(account), at: now)
+    }
+
+    func coverageNote(_ account: MailAccount) -> String? {
+        if let progress = historyProgress(account) { return progress.note }
+        guard mailboxCoverage[account.id] != nil, isCurrent(account) else { return nil }
+        return "Some mail may be missing on this device."
+    }
+
+    var visibleHistory: [MailAccount] {
+        guard incomplete, !offline, query.isEmpty else { return [] }
+        return accounts.filter { account in
+            guard accountId == nil || accountId == account.id, let progress = historyProgress(account) else { return false }
+            return progress.state != .paused
+        }
+    }
+
+    func openHistorySettings() {
+        let visible = visibleHistory
+        guard sheet == nil, !visible.isEmpty else { return }
+        let stalled = visible.filter { historyProgress($0)?.stalled == true }
+        let targets = stalled.isEmpty ? visible : stalled
+        syncSettingsAccount = targets.count == 1 ? targets.first?.id : nil
+        sheet = .accounts
+    }
 
     func lastSyncNote(_ account: MailAccount, at now: Date = .now) -> String? {
         guard !account.sample, isCurrent(account) else { return nil }
@@ -333,7 +439,11 @@ final class Workspace {
     }
 
     func noteLastCheck(_ status: MailStatus, for account: MailAccount, at now: Date = .now) {
-        guard isCurrent(account), let check = status.lastSync(for: account, at: now) else { return }
+        guard isCurrent(account), !account.sample else { return }
+        // A mailbox may have coverage information before its first Inbox check.
+        let coverage = MailStatus.Coverage(status)
+        if mailboxCoverage[account.id] != coverage { mailboxCoverage[account.id] = coverage }
+        guard let check = status.lastSync(for: account, at: now) else { return }
         if let old = lastChecks[account.id], old.inbox && old.date <= now {
             // A slow or incomplete status read must not replace an Inbox check
             // with an earlier one or the time for downloading old mail.
@@ -422,6 +532,7 @@ final class Workspace {
     }
 
     var syncing = false
+    private(set) var showsRefreshProgress = false
     private var refreshingMailboxes = Set<String>()
     private struct RefreshTarget: Equatable {
         let email: String
@@ -1424,6 +1535,7 @@ final class Workspace {
         undoEntries.removeAll { $0.accounts.contains(account.id) }
         syncIssues.removeValue(forKey: account.id)
         lastChecks.removeValue(forKey: account.id)
+        mailboxCoverage.removeValue(forKey: account.id)
         mailFailures.removeValue(forKey: account.id)
         previousSearchFocus = nil
         clearNotice()
@@ -3382,7 +3494,13 @@ extension Workspace {
         return syncRecovery.takeDue(at: now)
     }
 
-    func checkForMail(background: Bool, returning: Bool = false, now: Date = .now) {
+    struct CatchUpClock {
+        var instant: () -> ContinuousClock.Instant = { .now }
+        var date: () -> Date = { .now }
+    }
+
+    func checkForMail(background: Bool, returning: Bool = false, now: Date = .now,
+                      clock: CatchUpClock = .init(), pull: MailPull? = nil) {
         guard connected, !initializing, !removingAccount, !changingAddress else { return }
         if returning { syncRecovery.connectionReturned() }
         if returning && pullingForAlerts {
@@ -3396,7 +3514,8 @@ extension Workspace {
         var due = syncRecovery.due(accounts, at: now, background: background, returning: returning)
         due.formUnion(dueForRecovery(at: now))
         guard !due.isEmpty else { return }
-        refresh(background: background, only: due, intent: .automatic)
+        let intent: RefreshIntent = background || returning ? .automatic : .timer(clock)
+        refresh(background: background, only: due, intent: intent, pull: pull)
     }
 
     func updateAfterSync(_ account: MailAccount, now: Date = .now) async throws {
@@ -3503,7 +3622,36 @@ extension Workspace {
 
     enum RefreshIntent {
         case manual, automatic
+        case timer(CatchUpClock)
         case inboxes(Set<String>)
+    }
+
+    private enum PageContinuation {
+        case stop, full, productive
+
+        func accepts(_ page: ProviderResult) -> Bool {
+            guard page.more else { return false }
+            switch self {
+            case .stop: return false
+            case .full: return true
+            case .productive:
+                // "more" can also mean pending writes or a routine folder rotation.
+                return page.incomplete == true && (page.changed > 0 || (page.checked ?? 0) > 0) && page.resumeAt == nil
+                    && page.limited != true && page.outgoingError == nil
+            }
+        }
+    }
+
+    private static let concurrentPulls = 4
+
+    private var canContinueImport: Bool {
+        guard !syncsForAlerts, !removingAccount, !changingAddress, !signingIn, !working,
+              pendingRefresh == nil, requestedMailboxes.isEmpty, pendingInboxChecks.isEmpty else { return false }
+        #if os(iOS)
+        return UIApplication.shared.applicationState == .active
+        #else
+        return true
+        #endif
     }
 
     enum PageMode: Equatable, Sendable {
@@ -3526,11 +3674,20 @@ extension Workspace {
         var initial = active.filter { !paused.contains($0.id) }
         guard !initial.isEmpty else { return }
         if !background {
+            // A manual check may join a routine pass that's already running.
+            // Keep that request visible until the pass finishes.
+            if !pullingForAlerts {
+                switch intent {
+                case .manual: showsRefreshProgress = true
+                case .inboxes(let ids) where !ids.isEmpty: showsRefreshProgress = true
+                default: break
+                }
+            }
             // A page started before sign-in can't check the new credentials.
             // Repeated taps on Gmail's Refresh can still share the current read.
             for account in initial where account.provider == .graph || account.provider == .gmail {
                 switch intent {
-                case .automatic: continue
+                case .automatic, .timer: continue
                 case .manual where account.provider != .graph: continue
                 case .inboxes(let ids) where !ids.contains(account.id): continue
                 default: pendingInboxChecks[account.id] = RefreshTarget(account)
@@ -3570,6 +3727,7 @@ extension Workspace {
             defer {
                 syncTask = nil
                 syncing = false
+                showsRefreshProgress = false
                 refreshingMailboxes.removeAll()
                 let requested = takeMailboxRequests()
                 let intent = takeInboxChecks()
@@ -3591,24 +3749,65 @@ extension Workspace {
                     }
                 }
             }
-            var todo = initial
-            // An outbox wake needs a foreground send budget but only one page.
-            // A recovering mailbox also reads one, so it can't hold up a send in another.
-            let singlePass = background || requested != nil
-            for _ in 0..<(singlePass ? 1 : 12) {
-                if Task.isCancelled { return }
-                if !singlePass { todo = await refreshBatch(todo, active: active, at: .now) }
-                todo = await refreshPages(todo, engine: engine, background: background, singlePass: singlePass, pull: pull)
-                guard !Task.isCancelled, self.engine === engine else { return }
-                guard !todo.isEmpty else { break }
-                try? await Task.sleep(for: .milliseconds(350))
+            if case .timer(let clock) = intent, !background {
+                await refreshTimer(initial, engine: engine, clock: clock, pull: pull)
+            } else {
+                var todo = initial
+                // Core already batches background reads. A targeted refresh
+                // (including an Outbox wake) gets one pass.
+                let singlePass = background || requested != nil
+                for _ in 0..<(singlePass ? 1 : 12) {
+                    if Task.isCancelled { return }
+                    if !singlePass { todo = await refreshBatch(todo, active: active, at: .now) }
+                    todo = await refreshPages(todo, engine: engine, background: background,
+                                              continuation: singlePass ? .stop : .full, pull: pull)
+                    guard !Task.isCancelled, self.engine === engine else { return }
+                    guard !todo.isEmpty else { break }
+                    try? await Task.sleep(for: .milliseconds(350))
+                }
+                // A long import has more to fetch, but its alerts have waited enough.
+                for account in todo { alertSync.finished(account.id) }
             }
-            // A long import has more to fetch, but its alerts have waited enough.
-            for account in todo { alertSync.finished(account.id) }
+            guard !Task.isCancelled, self.engine === engine else { return }
             try? await loadSideLists()
             await editor?.reconcile(outbox)
             if !background || syncsForAlerts { checkAlerts() }
         }
+    }
+
+    // Core picks the next Inbox or folder checkpoint. Give every due account
+    // its normal turn before admitting up to two more productive rounds.
+    private func refreshTimer(_ initial: [MailAccount], engine: MailEngine, clock: CatchUpClock,
+                              pull: @escaping MailPull) async {
+        let deadline = clock.instant().advanced(by: .seconds(2))
+        var todo = await refreshPages(initial, engine: engine, background: false, continuation: .productive, pull: pull)
+        for _ in 0..<2 {
+            guard !Task.isCancelled, self.engine === engine else { return }
+            // Only start a round that fits in the available slots. No mailbox
+            // should queue behind a slow extra page after the deadline.
+            guard !todo.isEmpty, todo.count <= Self.concurrentPulls, canContinueImport,
+                  clock.instant() < deadline else { break }
+
+            // The next send or Inbox check can belong to a mailbox outside
+            // the original batch. Give it a single pass and end the burst.
+            let now = clock.date()
+            guard var due = try? await dueForDelivery(at: now, duringRefresh: true) else { break }
+            guard !Task.isCancelled, self.engine === engine else { return }
+            if due.isEmpty {
+                due = syncRecovery.due(accounts, at: now, background: false, returning: false)
+                due.formUnion(syncRecovery.takeDue(at: now))
+            }
+            let priority = accounts.filter { !$0.sample && due.contains($0.id) }
+            if !priority.isEmpty {
+                for account in todo { alertSync.finished(account.id) }
+                _ = await refreshPages(priority, engine: engine, background: false, continuation: .stop, pull: pull)
+                return
+            }
+            guard canContinueImport, clock.instant() < deadline else { break }
+            todo = await refreshPages(todo, engine: engine, background: false, continuation: .productive, pull: pull)
+        }
+        guard !Task.isCancelled, self.engine === engine else { return }
+        for account in todo { alertSync.finished(account.id) }
     }
 
     private enum RefreshTrigger {
@@ -3635,24 +3834,25 @@ extension Workspace {
     // Network waits can overlap. Apply completed pages one at a time so the inbox,
     // delivery queue and reminder checks see the same order of changes.
     private func refreshPages(
-        _ batch: [MailAccount], engine: MailEngine, background: Bool, singlePass: Bool,
+        _ batch: [MailAccount], engine: MailEngine, background: Bool, continuation: PageContinuation,
         pull: @escaping MailPull
     ) async -> [MailAccount] {
         let (events, sink) = AsyncStream<RefreshEvent>.makeStream()
         refreshEvents = sink
         refreshingMailboxes = Set(batch.map(\.id))
         if pendingRefresh != nil || !requestedMailboxes.isEmpty { sink.yield(.check) }
-        defer { refreshEvents = nil; refreshingMailboxes.removeAll(); sink.finish() }
+        defer { refreshEvents = nil; refreshingMailboxes.removeAll(); activePulls.removeAll(); sink.finish() }
         return await withDiscardingTaskGroup { group in
             var waiting = batch
             var running = Set<String>()
             var reconnected = Set<String>()
             var dueWhileRunning = Set<String>()
             var more = Set<String>()
+            var interrupted = false
             defer { for id in running { alerts?.endChecking(id) } }
             var next = events.makeAsyncIterator()
             while !Task.isCancelled, self.engine === engine {
-                while running.count < 4, !waiting.isEmpty {
+                while running.count < Self.concurrentPulls, !waiting.isEmpty {
                     let account = waiting.removeFirst()
                     guard isCurrent(account), !running.contains(account.id) else { continue }
                     let requested = pendingInboxChecks.removeValue(forKey: account.id) == RefreshTarget(account)
@@ -3662,6 +3862,7 @@ extension Workspace {
                     }
                     let mode: PageMode
                     if requested {
+                        interrupted = true
                         mode = account.provider == .graph ? .inboxFirst : .foreground
                     } else if syncRecovery.retryInbox(account) {
                         mode = background ? .backgroundInboxFirst : .inboxFirst
@@ -3669,6 +3870,7 @@ extension Workspace {
                         mode = background ? .background : .foreground
                     }
                     running.insert(account.id)
+                    activePulls[account.id] = RefreshTarget(account)
                     alerts?.beginChecking(account.id)
                     group.addTask { [access] in
                         let started = Date.now
@@ -3684,6 +3886,7 @@ extension Workspace {
                 // A slow page or password prompt mustn't mask the next check of
                 // an account that already finished, including a newly due send.
                 guard case .page(let account, let mode, let started, let result) = event else {
+                    interrupted = true
                     let trigger = pendingRefresh
                     pendingRefresh = nil
                     let requested = takeMailboxRequests()
@@ -3713,6 +3916,7 @@ extension Workspace {
                     continue
                 }
                 running.remove(account.id)
+                activePulls.removeValue(forKey: account.id)
                 let retryOffline = reconnected.remove(account.id) != nil
                 let sendCameDue = dueWhileRunning.remove(account.id) != nil
                 defer {
@@ -3726,7 +3930,7 @@ extension Workspace {
                 guard !Task.isCancelled, self.engine === engine, isCurrent(account) else { continue }
                 do {
                     let data = try result.get()
-                    if data.more && !singlePass && batch.contains(where: { $0.id == account.id }) {
+                    if continuation.accepts(data) && batch.contains(where: { $0.id == account.id }) {
                         more.insert(account.id)
                     } else { more.remove(account.id); alertSync.finished(account.id) }
                     syncSucceeded(account, data)
@@ -3764,6 +3968,10 @@ extension Workspace {
                     let alerts = alerts
                     Task { await alerts?.reconcile() }
                 }
+            }
+            if interrupted && continuation == .productive {
+                for id in more { alertSync.finished(id) }
+                return []
             }
             return batch.filter { more.contains($0.id) }
         }

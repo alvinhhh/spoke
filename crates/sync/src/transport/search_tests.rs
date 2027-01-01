@@ -25,7 +25,7 @@ fn gmail(f: impl Fn(Request) -> Result<Response> + Send + Sync) -> Client<impl T
         },
         transport: Wire(f),
         folder_ids: Mutex::default(),
-        skip_failing: false,
+        retry: crate::ContentRetry::Strict,
         window: None,
     }
 }

@@ -136,9 +136,18 @@ DELETE FROM discard_delivery WHERE discarded_at NOT BETWEEN unixepoch()-86400 AN
 -- remains searchable until the provider positively reports its removal.
 CREATE TABLE IF NOT EXISTS recheck (
     uid TEXT PRIMARY KEY REFERENCES messages(uid) ON DELETE CASCADE,
-    retry_after INTEGER NOT NULL DEFAULT 0
+    retry_after INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS recheck_due ON recheck(retry_after, uid);
+-- A listing can prove an ID exists before even its headers are readable.
+-- Keep only those IDs here until the first cached copy or confirmed removal.
+CREATE TABLE IF NOT EXISTS deferred_reads (
+    uid TEXT PRIMARY KEY NOT NULL,
+    retry_after INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS deferred_reads_due ON deferred_reads(retry_after, uid);
 CREATE INDEX IF NOT EXISTS reply_origins ON origins(tid,id);
 
 -- Draft preferences and submission choices have different lifetimes.

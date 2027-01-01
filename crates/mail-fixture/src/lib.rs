@@ -1414,9 +1414,8 @@ pub fn fixture_page(account: &Account, start: usize, len: usize, anchor: i64) ->
     }
     Page {
         messages,
-        removed: vec![],
         next: Some((start + len).to_string()),
-        cursor: None,
+        ..Default::default()
     }
 }
 

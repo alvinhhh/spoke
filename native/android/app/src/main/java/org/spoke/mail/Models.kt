@@ -243,6 +243,8 @@ enum class Group(val title: String) {
     val lastSyncedAt: Long? = null,
     /** The Inbox can be checked while older mail is still being imported. */
     val inboxCheckedAt: Long? = null,
+    val historyPending: Boolean = false, val historyMessages: Long? = null,
+    val historyChecked: Long? = null, val historyStalled: Boolean = false,
 )
 @Serializable data class FollowUp(
     val draftId: String, val revision: String, val due: Long, val recipient: String? = null, val count: Int = 1,

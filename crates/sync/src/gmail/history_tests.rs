@@ -38,7 +38,7 @@ fn client(steps: Vec<(&'static str, Value)>) -> Client<Script> {
         },
         transport: Script(Mutex::new(steps.into())),
         folder_ids: Mutex::default(),
-        skip_failing: false,
+        retry: crate::ContentRetry::Strict,
         window: None,
     }
 }
@@ -369,4 +369,94 @@ fn history_requires_inbox_changes_at_the_reported_revision() {
     let page = newer.changes("all", Some("90"), next, 1).unwrap();
     assert_eq!(page.messages[0].folder, "archive");
     assert_eq!(page.cursor.as_deref(), Some("110"));
+}
+
+#[test]
+fn gmail_relist_requires_matching_metadata_before_skipping_raw() {
+    let cached = |_: &[&str]| {
+        let revision = GmailRevision {
+            account_id: "work".into(),
+            id: "m".into(),
+            thread_id: "t".into(),
+            revision: "87".into(),
+            at: 1234,
+            folder: "inbox".into(),
+            unread: false,
+            starred: false,
+            labels: vec!["INBOX".into()],
+        };
+        HashMap::from([("m".into(), revision)])
+    };
+    let summary = json!({"id":"m","threadId":"t","historyId":"87","internalDate":"1234000","labelIds":["INBOX"]});
+    for (key, value) in [
+        ("id", json!("other")),
+        ("threadId", json!("other")),
+        ("historyId", json!("86")),
+        ("historyId", Value::Null),
+        ("internalDate", json!("1235000")),
+        ("internalDate", Value::Null),
+        ("labelIds", json!(["INBOX", "UNREAD"])),
+        ("labelIds", json!(["INBOX", "STARRED"])),
+        ("labelIds", json!(["INBOX", "custom"])),
+        ("labelIds", json!(["DRAFT"])),
+    ] {
+        let mut probe = summary.clone();
+        if value.is_null() {
+            probe.as_object_mut().unwrap().remove(key);
+        } else {
+            probe[key] = value;
+        }
+        let sync = client(vec![
+            ("profile", json!({"historyId":"90"})),
+            ("messages", json!({"messages":[{"id":"m"}]})),
+            ("messages/m?format=metadata", probe),
+            ("messages/m?format=raw", message("m", "88", &["INBOX"])),
+        ]);
+        let page = sync.gmail_backfill_cached(None, 1, &cached).unwrap();
+        assert!(page.gmail_revalidated.is_empty(), "{key}");
+        assert_eq!(page.gmail_extra_metadata, 1);
+        assert_eq!(page.messages[0].revision, "88");
+        assert!(sync.transport.0.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn gmail_relist_rejects_a_raw_reply_older_than_the_probe_and_retries_raw_first() {
+    let stale = client(vec![
+        ("profile", json!({"historyId":"90"})),
+        ("messages", json!({"messages":[{"id":"m"}]})),
+        (
+            "messages/m?format=metadata",
+            json!({
+                "id":"m","threadId":"t","historyId":"89","internalDate":"1234000"
+            }),
+        ),
+        ("messages/m?format=raw", message("m", "87", &[])),
+    ]);
+    let previous = stale
+        .gmail_revision(&json!({
+            "id":"m","threadId":"t","historyId":"87","internalDate":"1234000"
+        }))
+        .unwrap();
+    assert_eq!(
+        stale.gmail_backfill_cached(None, 1, &|_| HashMap::from([(
+            "m".into(),
+            previous.clone()
+        )])),
+        Err(Error::Protocol)
+    );
+    assert!(stale.transport.0.lock().unwrap().is_empty());
+
+    let retry = client(vec![
+        ("profile", json!({"historyId":"90"})),
+        ("messages", json!({"messages":[{"id":"m"}]})),
+        ("messages/m?format=raw", message("m", "89", &[])),
+    ])
+    .skip_failing_content();
+    let page = retry
+        .gmail_backfill_cached(None, 1, &|_| panic!("no probe on a repeated failure"))
+        .unwrap();
+    assert_eq!(page.messages[0].revision, "89");
+    assert_eq!(page.gmail_extra_metadata, 0);
+    assert!(retry.transport.0.lock().unwrap().is_empty());
 }

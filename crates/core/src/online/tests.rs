@@ -1,6 +1,7 @@
 //! Deterministic provider exchanges over the actual scheduler, store and adapter.
 //! Unlisted requests fail the test. The transport has no network fallback.
 mod address;
+mod gmail_relist;
 mod graph;
 mod reconcile;
 mod scheduled_graph;
@@ -67,7 +68,7 @@ impl Transport for TransportFixture {
         let (path, query) = call.suffix.split_once('?').unwrap_or((call.suffix, ""));
         assert_eq!(request.url().path(), format!("/gmail/v1/users/me/{path}"));
         if !query.is_empty() {
-            for key in ["pageToken", "startHistoryId"] {
+            for key in ["pageToken", "startHistoryId", "format"] {
                 let expected = query
                     .split('&')
                     .filter_map(|part| part.split_once('='))
@@ -449,6 +450,32 @@ fn gmail_reply_check_shares_eight_pages_and_keeps_the_advanced_anchor() {
 }
 
 #[test]
+fn an_interrupted_history_request_leaves_the_next_wake_for_the_saved_list() {
+    let mut f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"nextPageToken":"a"})),
+        Exchange {
+            verb: Method::GET,
+            suffix: "history?startHistoryId=20",
+            reply: Err(Remote::WindowClosed),
+        },
+        get("messages?pageToken=a", json!({"nextPageToken":"b"})),
+        get("history?startHistoryId=20", json!({"historyId":"21"})),
+        get("messages?pageToken=b", json!({})),
+        get("history?startHistoryId=21", json!({"historyId":"22"})),
+    ]);
+    f.sync(None).unwrap();
+    assert_eq!(f.wake_page(), Err(Error::Cancelled));
+    f.restart();
+    assert_eq!(f.wake_page().unwrap()["more"], true);
+    assert_eq!(f.wake_page().unwrap()["more"], true);
+    assert_eq!(f.wake_page().unwrap()["more"], false);
+    assert_eq!(f.wake_page().unwrap()["incomplete"], false);
+    f.wire.done();
+}
+
+#[test]
 fn a_failed_gmail_history_check_yields_to_the_list_and_keeps_its_retry() {
     let mut f = Fixture::gmail();
     f.wire.expect([
@@ -518,7 +545,10 @@ fn expired_gmail_anchor_during_backfill_replaces_both_checkpoints() {
             "messages?pageToken=new",
             json!({"messages":[{"id":"kept"}]}),
         ),
-        get("messages/kept", raw("kept", "Saved invoice")),
+        get(
+            "messages/kept?format=metadata",
+            gmail_relist::metadata("kept"),
+        ),
         get("history?startHistoryId=42", json!({"historyId":"43"})),
     ]);
     f.sync(None).unwrap();
@@ -894,6 +924,11 @@ fn a_history_gap_rechecks_ids_missing_from_the_new_listing_before_removal() {
         Exchange {
             verb: Method::GET,
             suffix: "messages/filing",
+            reply: Err(Remote::Offline),
+        },
+        Exchange {
+            verb: Method::GET,
+            suffix: "messages/filing?format=metadata",
             reply: Err(Remote::Offline),
         },
         get("history", json!({"historyId":"44"})),

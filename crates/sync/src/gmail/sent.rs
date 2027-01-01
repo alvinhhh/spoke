@@ -411,7 +411,7 @@ mod verify_sent_headers {
             },
             transport: Metadata(Mutex::new(item)),
             folder_ids: Mutex::default(),
-            skip_failing: false,
+            retry: crate::ContentRetry::Strict,
             window: None,
         }
     }

@@ -2,6 +2,26 @@ namespace Spoke;
 
 public static class PaletteSearch
 {
+    // Settings covers the list. Build its commands from navigation alone, without a selection or an undo step.
+    public static List<(string Name, string Keys, T Run)> SettingsCommands<T>(T back, T search,
+        IEnumerable<(string Name, string Keys, T Run)> folders) =>
+        [("Back", "Esc", back), ("Search", "Ctrl+F", search), .. folders.Select(f => ("Go to " + f.Name, f.Keys, f.Run))];
+
+    // Keep every target, including non-mail entries. A partial selection would describe the wrong action.
+    public static string? SelectionLabel(bool visible, (ThreadKey? Thread, Row? Mail)[] targets,
+        IReadOnlyDictionary<string, string> mailboxes)
+    {
+        if (!visible || targets.Length == 0 || targets.Any(t =>
+            t.Mail == null || t.Mail.Folder == "drafts" || t.Mail.Key != t.Thread)) return null;
+        if (targets.Length > 1) return $"{targets.Length} conversations";
+
+        var row = targets[0].Mail!;
+        string[] fields = [mailboxes.GetValueOrDefault(row.AccountId, ""), row.Sender, row.Subject];
+        var label = string.Join(" · ", fields.Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => string.Join(" ", s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))));
+        return label.Length == 0 ? null : label;
+    }
+
     private static bool IsDone(string query) => query.Equals("done", StringComparison.OrdinalIgnoreCase) ||
         query.Equals("archive", StringComparison.OrdinalIgnoreCase);
 

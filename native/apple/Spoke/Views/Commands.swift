@@ -438,15 +438,19 @@ struct PaletteHover {
 }
 #endif
 
-// A refresh must not redirect Return or a deferred command to a different
-// conversation, a new reply, or the opposite of the displayed action.
+// Return and deferred commands must still act on the target the user chose.
 struct PaletteEntry: Identifiable, Equatable {
     let command: MailCommand
     private enum Target: Equatable {
         case mailbox
-        case rows(Workspace.ActionSelection?)
+        case rows(Workspace.ActionSelection)
+        case followUp(store: ObjectIdentifier, key: MailKey, draftId: String, revision: String)
+        case undo(UUID)
+        #if os(macOS)
+        case draftUndo(notice: UUID, receipt: String)
+        #endif
     }
-    private let target: Target
+    private let target: Target?
     private let source: ComposeSource?
     private let flagLabel: String?
     var id: String { command.id }
@@ -462,7 +466,24 @@ struct PaletteEntry: Identifiable, Equatable {
         switch command {
         case .archive, .moveToInbox, .move, .trash, .snooze, .read, .star,
              .reply, .replyAll, .forward, .replyFrom, .replyAllFrom, .forwardFrom, .summarize:
-            target = .rows(selection ?? model.actionSelection(for: model.activeKeys))
+            target = (selection ?? model.actionSelection(for: model.activeKeys)).map(Target.rows)
+        case .followUpDone, .followUpLater:
+            if let reminder = model.commandFollowUp, let engine = model.engine {
+                target = .followUp(store: ObjectIdentifier(engine), key: reminder.key,
+                                   draftId: reminder.followUp.draftId, revision: reminder.followUp.revision)
+            } else {
+                target = nil
+            }
+        #if os(macOS)
+        case .undo where model.sheet == .drafts:
+            if let notice = model.notice, let receipt = model.draftUndoReceipt {
+                target = .draftUndo(notice: notice.id, receipt: receipt)
+            } else {
+                target = nil
+            }
+        #endif
+        case .undo:
+            target = model.undoToken.map(Target.undo)
         default:
             target = .mailbox
         }
@@ -470,8 +491,8 @@ struct PaletteEntry: Identifiable, Equatable {
     }
 
     @MainActor func resolve(in model: Workspace) -> MailCommand? {
-        if case .rows(nil) = target { return nil }
-        return self == PaletteEntry(command, in: model) ? command : nil
+        guard target != nil, self == PaletteEntry(command, in: model) else { return nil }
+        return command
     }
 }
 

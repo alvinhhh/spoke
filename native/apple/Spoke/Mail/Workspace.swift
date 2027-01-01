@@ -1061,10 +1061,12 @@ final class Workspace {
     @ObservationIgnored private var sendOutcomes = [(account: MailAccount, canceled: Bool)]()
     @ObservationIgnored private var sendOffer: Task<Void, Never>?
     var undo: [String] { undoEntries.filter { $0.applies(to: accountId) }.compactMap(\.id) }
-    var canUndo: Bool {
-        guard let entry = nextUndo(nil) else { return false }
-        return canRequestUndo(entry)
+    // The token stays with a queued edit when its receipt arrives.
+    var undoToken: UUID? {
+        guard let entry = nextUndo(nil), canRequestUndo(entry) else { return nil }
+        return entry.token
     }
+    var canUndo: Bool { undoToken != nil }
     // After the notice closes, offer the same move only while it is still the
     // next undo in this mailbox. A different edit must never inherit its button.
     var lastDoneMove: (receipt: String, description: String)? {

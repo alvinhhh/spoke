@@ -36,6 +36,11 @@ internal enum class MailCommand(val title: String, val shortcut: String = "", va
     Trash("Go to Trash", aliases = "deleted bin", folder = Folder.trash),
     Refresh("Refresh", aliases = "check mail sync"),
     Settings("Settings", aliases = "accounts preferences");
+
+    val actsOnConversation get() = when (this) {
+        Reply, ReplyAll, Forward, Done, Snooze, Move, Labels, Restore, Star, Unstar, MarkRead, MarkUnread -> true
+        else -> false
+    }
 }
 
 internal fun List<MailCommand>.matchingCommands(query: String, reading: Boolean = false): List<MailCommand> {
@@ -127,8 +132,13 @@ internal class FilingTarget(private val vm: Mailbox, val target: Target.One, pri
     }
 }
 
+internal class CommandSelection(val mailbox: String, val conversation: String)
+
+private val headerSpaces = Regex("""[\p{Z}\p{Cc}]+""")
+private fun String.headerLine() = replace(headerSpaces, " ").trim()
+
 /** Keep a menu stable while typing. A refresh must never silently retarget a command. */
-internal class CommandSession(vm: Mailbox, host: SnackbarHostState) {
+internal class CommandSession(private val vm: Mailbox, host: SnackbarHostState) {
     private val place = vm.place
     private val listing = vm.listing
     private val visit = vm.visit
@@ -158,6 +168,19 @@ internal class CommandSession(vm: Mailbox, host: SnackbarHostState) {
     }
 
     fun current(vm: Mailbox) = vm.place == place && vm.visit === visit && vm.listing == listing && vm.acceptsCommands()
+
+    // A row can describe an unsent draft. Only name the delivered message held by this menu.
+    val selection: CommandSelection? get() {
+        if (place != Place.Mail || !current(vm) || anchor == null || latest == null || latest.isUnsent ||
+            vm.threadProblem != null || vm.account(anchor.owner.id) != anchor.owner || vm.readerFlags()?.seen != true) return null
+        val now = vm.replyTarget() ?: return null
+        if (now.isUnsent || !anchor.answers(now) || now.sender != latest.sender || now.subject != latest.subject) return null
+        val mailbox = anchor.owner.email.headerLine()
+        val conversation = listOf(latest.sender, latest.subject).map { it.headerLine() }
+            .filter { it.isNotEmpty() }.joinToString(" · ")
+        if (mailbox.isEmpty() || conversation.isEmpty()) return null
+        return CommandSelection(mailbox, conversation)
+    }
 
     fun perform(command: MailCommand, vm: Mailbox, host: SnackbarHostState,
                 menu: MailCommandMenu? = null, chooseSender: () -> Unit): Boolean {

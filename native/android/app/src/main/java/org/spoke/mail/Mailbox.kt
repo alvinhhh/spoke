@@ -973,8 +973,13 @@ internal class Mailbox(
 
     fun canRestoreToInbox(key: ThreadKey): Boolean {
         val row = page?.rows?.find { it.key == key }
-        return !inInbox(key) && (row?.let { it.folder == "archive" || folder == Folder.archive }
-            ?: (opened == key && messages.any { it.folder == "archive" }))
+        if (row?.isInInbox == true) return false
+        // Only the unfiltered Done list guarantees an archived message behind a newer Sent reply.
+        if (row != null && terms.isEmpty()) return folder == Folder.archive || row.folder == "archive"
+        if (opened == key && messages.isNotEmpty()) {
+            return messages.none { it.folder == "inbox" } && messages.any { it.folder == "archive" }
+        }
+        return row?.folder == "archive" || row?.matchFor(terms)?.folder == "archive"
     }
 
     fun act(target: Target, action: Mutation) {

@@ -72,6 +72,25 @@ internal static class PaletteTests
             var result = PaletteSearch.Filter(names, name => name, query, targeted);
             return result.Matches.ElementAtOrDefault(result.SelectedIndex);
         }
+        foreach (bool targeted in new[] { false, true })
+        {
+            var empty = PaletteSearch.Filter(new[] { "Send this draft", "Done", "Go to Done" }, name => name, "zzzz", targeted);
+            That(empty.Matches.Count == 0 && empty.SelectedIndex == -1, "no fallback command for an unmatched query");
+        }
+        var settings = PaletteSearch.SettingsCommands("back", "search",
+            [("Inbox", "G then I", "inbox folder"), ("Done", "G then E", "done folder"),
+                ("Trash", "", "trash folder"), ("Starred", "G then S", "starred folder")]);
+        string? InSettings(string query)
+        {
+            var result = PaletteSearch.Filter(settings, c => c.Name, query, hasTarget: false);
+            return result.Matches.ElementAtOrDefault(result.SelectedIndex).Run;
+        }
+        That(InSettings("") == "back" && InSettings("search") == "search" && InSettings("inbox") == "inbox folder" &&
+            InSettings("done") == "done folder" && InSettings("trash") == "trash folder" && InSettings("star") == "starred folder",
+            "Settings only navigates, even for a folder named like a mail action");
+        foreach (var query in new[] { "move to trash", "undo", "reply", "forward", "remove star", "mark as read",
+            "snooze", "label", "summarize", "open draft", "next message", "clear selection" })
+            That(InSettings(query) == null, "no command for hidden mail in Settings: " + query);
         foreach (var query in new[] { "Done", "done", "don", "archive", "arch", "  ARCHIVE  ", "archive done" })
         {
             That(First(query, true, "Reply", "Go to Inbox", "Go to Done") == null,
@@ -131,6 +150,22 @@ internal static class PaletteTests
         static Row Item(int i, long at, long? due = null) => new("work", i.ToString(), "", "", "", at,
             false, false, 1, false, "", "", "inbox", FollowUp: due is long d ? new("d", "r", d, 1) : null);
         var original = Item(1, 100);
+        var mailboxes = new Dictionary<string, string> { ["work"] = "Work", ["home"] = "Home" };
+        var mail = original with { Sender = "  Sam\t Lee ", Subject = "Trip\r\nplans", Preview = "Private body", HasDraft = true };
+        var home = mail with { AccountId = "home" };
+        That(PaletteSearch.SelectionLabel(true, [(mail.Key, mail)], mailboxes) == "Work · Sam Lee · Trip plans",
+            "one line of mailbox, sender and subject only");
+        That(PaletteSearch.SelectionLabel(true, [(home.Key, home), (mail.Key, mail)], mailboxes) == "2 conversations",
+            "only the conversation count across mailboxes");
+        That(PaletteSearch.SelectionLabel(false, [(mail.Key, mail)], mailboxes) == null &&
+            PaletteSearch.SelectionLabel(false, [(home.Key, home), (mail.Key, mail)], mailboxes) == null &&
+            PaletteSearch.SelectionLabel(true, [], mailboxes) == null, "hidden or absent selection");
+        That(PaletteSearch.SelectionLabel(true, [(home.Key, mail)], mailboxes) == null &&
+            PaletteSearch.SelectionLabel(true, [(mail.Key, mail with { Folder = "drafts" })], mailboxes) == null &&
+            PaletteSearch.SelectionLabel(true, [(null, null), (mail.Key, mail)], mailboxes) == null,
+            "never describe another mailbox, a draft or part of a selection");
+        That(PaletteSearch.SelectionLabel(true, [(mail.Key, mail with { Sender = " ", Subject = "" })], mailboxes) == "Work",
+            "omit missing fields without falling back to the preview");
         var outside = Item(2, 99) with { Folder = "archive" };
         That(FilingSelection.Matches([original, outside], [outside, original with { Unread = true }]),
             "reordering and read flags preserve the filing targets");

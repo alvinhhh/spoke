@@ -6,6 +6,7 @@ import android.view.KeyEvent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.text.TextLayoutResult
@@ -60,6 +61,16 @@ class ConversationActionsScreenTest {
     private fun row() = rule.onNode(hasText(subject) and hasClickAction())
     private fun button(text: String) = rule.onNode(hasText(text) and hasClickAction())
     private fun done() = rule.onNode(hasContentDescription("Done") and hasClickAction())
+    private fun reader() = rule.onNode(hasScrollToIndexAction())
+    private fun readerDone() = reader().fetchSemanticsNode().config.getOrNull(SemanticsActions.CustomActions)
+        .orEmpty().singleOrNull { it.label == "Done" }?.action
+    private fun swipeReader(toRight: Boolean = false) {
+        reader().performTouchInput {
+            val start = Offset(width * (if (toRight) 0.2f else 0.8f), center.y)
+            swipe(start, Offset(width - start.x, center.y))
+        }
+        rule.waitForIdle()
+    }
     private fun rowDone() = rule.onNode(hasContentDescription("Done: $subject") and hasClickAction())
     private fun archiveRequests() = fake.operations("mutate").filter {
         it.getValue("action").jsonObject["kind"] == JsonPrimitive("archive")
@@ -147,10 +158,33 @@ class ConversationActionsScreenTest {
 
     @Test fun readerDoneArchivesOneThreadAndKeepsUndo() {
         open()
+        done().assertDoesNotExist()
+        rule.onNodeWithText("Done").assertDoesNotExist()
+        reader().performTouchInput {
+            down(center)
+            moveBy(Offset(-width * 0.4f, 0f), 200)
+        }
+        rule.onNodeWithText("Done").assertIsDisplayed().assertHasNoClickAction()
         assertLabelFits("Done")
-        done().assertHeightIsAtLeast(48.dp)
-        done().assertIsDisplayed().performTouchInput { click() }
+        assertTrue(archiveRequests().isEmpty())
+        reader().performTouchInput { cancel() }
         rule.waitForIdle()
+        rule.onNodeWithText("Done").assertDoesNotExist()
+        reader().performTouchInput {
+            down(center)
+            moveBy(Offset(-width * 0.25f, 0f), 40)
+            up()
+        }
+        rule.waitForIdle()
+        reader().performTouchInput {
+            down(center)
+            moveBy(Offset(-width * 0.4f, 0f), 160)
+            moveBy(Offset(width * 0.25f, 0f), 100)
+            up()
+        }
+        rule.waitForIdle()
+        assertTrue(archiveRequests().isEmpty())
+        swipeReader()
         assertArchivedOnlyThisThread()
         rule.runOnIdle { assertNull(vm.opened) }
         button("Undo").assertIsDisplayed().performTouchInput { click() }
@@ -158,6 +192,71 @@ class ConversationActionsScreenTest {
         assertEquals(1, fake.operations("undo").size)
         assertTrue(fake.thread(key).all { it.folder == "inbox" })
         row().assertIsDisplayed()
+    }
+
+    @Test fun readerHonorsDoneDirectionAndLeavesBackEdgesAndLongPressAlone() {
+        host.settings = host.settings.copy(left = Swipe.Trash, right = Swipe.Archive)
+        open()
+        swipeReader()
+        reader().performTouchInput {
+            swipe(Offset(1f, center.y), Offset(width * 0.8f, center.y))
+            // Start in the top padding so text selection doesn't consume this
+            // gesture before the reader can enforce its long-press timeout.
+            down(Offset(width * 0.3f, 2f))
+            advanceEventTime(650)
+            moveBy(Offset(width * 0.4f, 0f))
+            up()
+        }
+        rule.waitForIdle()
+        assertTrue(fake.operations("mutate").isEmpty())
+        rule.runOnIdle { assertEquals(key, vm.opened) }
+        swipeReader(toRight = true)
+        assertArchivedOnlyThisThread()
+    }
+
+    @Test fun disabledReaderSwipesKeepDoneAccessibleAndInMore() {
+        host.settings = host.settings.copy(left = Swipe.Off, right = Swipe.Off)
+        open()
+        swipeReader()
+        swipeReader(toRight = true)
+        assertTrue(archiveRequests().isEmpty())
+        assertNotNull(readerDone())
+        rule.onNodeWithContentDescription("More").performClick()
+        button("Move to Done").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertNull(vm.opened)
+        assertTrue(fake.thread(key).all { it.folder == "archive" })
+    }
+
+    @Config(qualifiers = "w1000dp-h700dp-land-240dpi")
+    @Test fun splitReaderSwipeUsesTheWidthOfTheReaderAndLeavesTheListAlone() {
+        open()
+        val body = rule.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText(subject) and isHeading()))
+        val before = row().getBoundsInRoot()
+        body.performTouchInput {
+            down(Offset(width * 0.75f, center.y))
+            moveBy(Offset(-width * 0.4f, 0f), 200)
+        }
+        assertEquals(before, row().getBoundsInRoot())
+        body.performTouchInput { up() }
+        rule.waitForIdle()
+        assertArchivedOnlyThisThread()
+        row().assertDoesNotExist()
+        button("Undo").assertIsDisplayed()
+    }
+
+    @Test fun verticalReaderScrollCannotTurnIntoDone() {
+        open { deliver(thread(key).last().copy(body = (1..90).joinToString("\n") { "Reading line $it" })) }
+        reader().performTouchInput {
+            down(Offset(width * 0.8f, height * 0.8f))
+            moveBy(Offset(0f, -height * 0.4f), 100)
+            moveBy(Offset(-width * 0.55f, -height * 0.25f), 100)
+            up()
+        }
+        rule.waitForIdle()
+        rule.onNode(hasText(subject) and isHeading()).assertIsNotDisplayed()
+        assertTrue(archiveRequests().isEmpty())
+        rule.runOnIdle { assertEquals(key, vm.opened) }
     }
 
     @Test fun swipeRevealsDoneWithoutAButtonAndArchivesOnlyOnCommit() {
@@ -221,7 +320,8 @@ class ConversationActionsScreenTest {
         assertTrue(row().fetchSemanticsNode().config[SemanticsActions.CustomActions].any { it.label == "Done" })
         row().performClick()
         rule.waitForIdle()
-        done().assertIsDisplayed().performClick()
+        val performDone = requireNotNull(readerDone())
+        rule.runOnIdle { assertTrue(performDone()) }
         rule.waitForIdle()
         assertEquals("sent", fake.thread(key).last().folder)
         assertTrue(fake.thread(key).dropLast(1).all { it.folder == "archive" })
@@ -267,6 +367,7 @@ class ConversationActionsScreenTest {
         row().performClick()
         rule.waitForIdle()
         done().assertDoesNotExist()
+        assertNull(readerDone())
         rule.onNode(hasContentDescription("Move to Inbox") and hasClickAction()).assertIsDisplayed().performClick()
         rule.waitForIdle()
         assertRestoredOnlyThisThread()
@@ -284,6 +385,9 @@ class ConversationActionsScreenTest {
         row().performClick()
         rule.waitForIdle()
         done().assertDoesNotExist()
+        assertNull(readerDone())
+        swipeReader()
+        assertTrue(archiveRequests().isEmpty())
     }
 
     @Test fun capturedReaderDoneCannotArchiveAfterANewerMessageIsLoadedUntilItIsVisible() {
@@ -307,7 +411,7 @@ class ConversationActionsScreenTest {
             rule.onAllNodes(hasStateDescription("Collapsed")).onLast().performClick()
             rule.waitForIdle()
         }
-        val stale = done().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        val stale = requireNotNull(readerDone())
         rule.runOnIdle {
             if (headerFirst) {
                 assertTrue("spoke:body-unavailable" in vm.messages.last().labels)
@@ -321,15 +425,17 @@ class ConversationActionsScreenTest {
         rule.runOnIdle {
             assertEquals("New arrival body", vm.messages.last().body)
             assertTrue(vm.visit!!.hasNewMessage)
-            stale()
+            assertFalse(stale())
         }
         rule.waitForIdle()
         assertTrue(archiveRequests().isEmpty())
         done().assertDoesNotExist()
+        assertNull(readerDone())
         rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("New arrival body"))
         rule.waitForIdle()
         rule.runOnIdle { assertFalse(vm.visit!!.hasNewMessage) }
-        done().assertIsDisplayed().performClick()
+        val performDone = requireNotNull(readerDone())
+        rule.runOnIdle { assertTrue(performDone()) }
         rule.waitForIdle()
         assertEquals(Json.encodeToJsonElement(listOf(key)), archiveRequests().single()["keys"])
     }
@@ -421,7 +527,7 @@ class ConversationActionsScreenTest {
         for (leave in departures) {
             rule.runOnIdle { vm.choose(null, Folder.inbox); vm.open(key) }
             rule.waitForIdle()
-            val held = mutableListOf(done().tap(), button("Reply").tap(), button("Forward").tap(),
+            val held = mutableListOf(requireNotNull(readerDone()), button("Reply").tap(), button("Forward").tap(),
                 rule.onNode(hasContentDescription("Move to Trash") and hasClickAction()).tap())
             more.performClick()
             rule.waitForIdle()
@@ -468,6 +574,9 @@ class ConversationActionsScreenTest {
         row().performClick()
         rule.waitForIdle()
         done().assertDoesNotExist()
+        assertNull(readerDone())
+        swipeReader()
+        assertTrue(archiveRequests().isEmpty())
     }
 
     @Test fun selectingKeepsTheTextColumnSteadyAndBlocksDoneGestures() {
@@ -498,7 +607,9 @@ class ConversationActionsScreenTest {
         rule.waitForIdle()
         val root = rule.onRoot().getBoundsInRoot()
         val labels = listOf("Reply", "Reply all", "Forward")
-        val controls = labels.map { it to button(it) } + ("Done" to done())
+        done().assertDoesNotExist()
+        assertNotNull(readerDone())
+        val controls = labels.map { it to button(it) }
         val bounds = controls.map { (label, control) ->
             control.assertIsDisplayed().assertIsEnabled().getBoundsInRoot().also {
                 assertTrue("$label needs a 48 dp target, got $it", it.width >= 48.dp && it.height >= 48.dp)

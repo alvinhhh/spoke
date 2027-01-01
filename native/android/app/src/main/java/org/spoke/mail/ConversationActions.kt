@@ -1,27 +1,15 @@
 package org.spoke.mail
 
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 /** Only show Reply all when it adds a visible recipient to an ordinary reply.
@@ -47,14 +35,13 @@ internal val ReplyAllIcon: ImageVector by lazy {
         ).toNodes(), fill = SolidColor(Color.Black)).build()
 }
 
-@Composable private fun ThreadActionButton(restore: Boolean, modifier: Modifier = Modifier,
-                                          subject: String? = null, onClick: () -> Unit) {
-    val label = if (restore) "Move to Inbox" else "Done"
+@Composable private fun RestoreInboxButton(subject: String? = null, onClick: () -> Unit) {
+    val label = "Move to Inbox"
     val description = if (subject == null) label else "$label: ${subject.ifBlank { "No subject" }}"
-    Hint(label, modifier) {
+    Hint(label) {
         // Sizing the tooltip alone leaves the clickable icon smaller than 48 dp.
         IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
-            Icon(if (restore) Icons.Outlined.Email else Icons.Outlined.Check, description, Modifier.size(22.dp))
+            Icon(Symbols.MoveToInbox, description, Modifier.size(22.dp))
         }
     }
 }
@@ -79,6 +66,11 @@ internal class ReaderActions(private val vm: Mailbox, private val key: ThreadKey
 
     fun reply(mode: Mode) { if (current() && anchor != null) vm.reply(anchor, mode) }
     fun act(action: Mutation) { if (current()) vm.act(target, action) }
+    fun done(): Boolean {
+        if (!current() || !vm.canDone(target)) return false
+        vm.act(target, Mutation.archive)
+        return true
+    }
     // The label named one direction. Refuse it once a refresh has changed the flag.
     fun toggleStar() { if (starredNow() == starred) act(Mutation.star(!starred)) }
     fun toggleRead() {
@@ -89,32 +81,16 @@ internal class ReaderActions(private val vm: Mailbox, private val key: ThreadKey
     fun guard(item: Item) = Item(item.text, item.enabled) { if (current()) item.action() }
 }
 
-@Composable internal fun ConversationDone(vm: Mailbox, key: ThreadKey, compact: Boolean, modifier: Modifier = Modifier,
-                                          current: () -> Boolean) {
-    val target = Target.One(key)
-    if (vm.canDone(target)) {
-        val done = {
-            if (current() && vm.canDone(target)) vm.act(target, Mutation.archive)
-        }
-        if (compact || LocalDensity.current.fontScale >= 1.4f) {
-            ThreadActionButton(restore = false, modifier = modifier, onClick = done)
-        } else {
-            TextButton(onClick = done, modifier = modifier.heightIn(min = 48.dp).semantics { contentDescription = "Done" },
-                contentPadding = PaddingValues(horizontal = 8.dp)) {
-                Icon(Icons.Outlined.Check, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Done", maxLines = 1)
-            }
-        }
-    } else if (vm.canRestoreToInbox(key)) ThreadActionButton(restore = true, modifier = modifier) {
-        if (current() && vm.canRestoreToInbox(key)) vm.act(target, Mutation.move("inbox"))
+@Composable internal fun ConversationRestore(vm: Mailbox, key: ThreadKey, current: () -> Boolean) {
+    if (vm.canRestoreToInbox(key)) RestoreInboxButton {
+        if (current() && vm.canRestoreToInbox(key)) vm.act(Target.One(key), Mutation.move("inbox"))
     }
 }
 
 /** Keep the text column steady while selecting in Done. Inbox rows need no trailing control. */
 @Composable internal fun RestoreInboxRow(vm: Mailbox, row: Row, modifier: Modifier = Modifier) {
     Box(modifier.size(48.dp)) {
-        if (vm.selected == null) ThreadActionButton(restore = true, subject = row.subject) {
+        if (vm.selected == null) RestoreInboxButton(subject = row.subject) {
             vm.rowAction(row, Mutation.move("inbox"))
         }
     }

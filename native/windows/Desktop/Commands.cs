@@ -1,6 +1,7 @@
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -193,7 +194,7 @@ internal sealed partial class Workspace
         // An open list of suggestions closes first, by itself.
         if (key == VirtualKey.Escape && !shift)
             return searching && search.IsSuggestionListOpen && HasFocus(search) ? null : StepBack();
-        if (editing || !MailShown && !ctrl) return null;
+        if (editing || !MailShown && action is not (MailShortcut.Commands or MailShortcut.Search)) return null;
         if (key == VirtualKey.Down && !shift) return Selected == null && FocusedRow != null ? () => Navigate(1) : null;
         if (key == VirtualKey.Delete && !shift) return HasFocus(list) || HasFocus(readerPane) ? Trash : null;
         if (action == MailShortcut.Open)
@@ -338,8 +339,42 @@ internal sealed partial class Workspace
         FocusList();
     }
 
+    private ListViewItem PaletteItem(string name, string keys)
+    {
+        var grid = new Grid { ColumnSpacing = 10 };
+        grid.ColumnDefinitions.Add(new());
+        var title = Theme.Text(name);
+        title.TextWrapping = TextWrapping.Wrap;
+        title.MaxLines = 2;
+        title.TextTrimming = TextTrimming.CharacterEllipsis;
+        title.VerticalAlignment = VerticalAlignment.Center;
+        Place(grid, title, 0);
+        if (keys.Length > 0)
+        {
+            grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto, MaxWidth = DialogWidth * .45 });
+            var hint = Theme.Text(keys, Theme.Secondary);
+            hint.VerticalAlignment = VerticalAlignment.Center;
+            hint.TextWrapping = TextWrapping.Wrap;
+            hint.TextAlignment = TextAlignment.Right;
+            Place(grid, hint, 0, 1);
+        }
+        var item = new ListViewItem { Content = grid, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new(8, 4, 8, 4) };
+        AutomationProperties.SetName(item, keys.Length > 0 ? $"{name}  ({keys})" : name);
+        title.IsTextTrimmedChanged += (_, _) => ToolTipService.SetToolTip(item, title.IsTextTrimmed ? name : null);
+        return item;
+    }
+
     private async Task Palette()
     {
+        if (!MailShown)
+        {
+            var owner = mail;
+            var navigation = PaletteSearch.SettingsCommands<Func<Task>>(CloseSettings, OpenSearch,
+                Places.Select(p => (p.Name, MailShortcuts.Hint(Destination(p)), (Func<Task>)(() => Go(p)))));
+            var navigate = await ChooseCommand(navigation, hasTarget: false);
+            if (navigate != null && !closing && !MailShown && owner == mail) await navigate();
+            return;
+        }
         var rows = Targets;
         var check = CheckSelection(rows);
         var restoreFocus = CaptureMailFocus();
@@ -367,10 +402,8 @@ internal sealed partial class Workspace
             ("Back", "Esc", () => StepBack()?.Invoke() ?? Task.CompletedTask), ("Next area of the window", "F6", Do(() => NextPane(false))),
             ("Search", "/ or Ctrl+F", OpenSearch), ("Search filters…", "", () => ChooseFilters(restoreFocus)), ("Save this search…", "", SaveSearch),
             (look.ReadingPane ? "Hide reading pane" : "Show reading pane", "P", TogglePane),
-            ("Refresh", "F5", Refresh), ("Settings", "Ctrl+,", ShowSettings)
+            ("Refresh", "F5", Refresh), ("Summarize", "", Summarize), ("Settings", "Ctrl+,", ShowSettings)
         };
-        // Settings covers the selected conversation.
-        if (MailShown) commands.Insert(commands.Count - 1, ("Summarize", "", Summarize));
         if (!inReply && rows is [{ Thread: not null }])
         {
             commands.InsertRange(2, new (string Name, string Keys, Func<Task> Run)[] {
@@ -475,16 +508,41 @@ internal sealed partial class Workspace
             commands.Insert(1, ("Show unread mail", "", () => Go(UnreadInbox)));
         foreach (var p in Places)
             if (!filtered || p != Inbox) commands.Add(("Go to " + p.Name, MailShortcuts.Hint(Destination(p)), () => Go(p)));
+        // Targets uses the open conversation in a full-page reader, otherwise the list selection.
+        bool visible = stage.Children.Contains(desk) && composer == null && !OverlayOpen &&
+            (!panes && detail ? readingNow : listPane.Visibility == Visibility.Visible && results.Matches(mail, accounts, AccountId, Query));
+        var label = PaletteSearch.SelectionLabel(visible, [.. rows.Select(r => (r.Thread, r.Source as Row))], compactLabels);
+        var chosen = await ChooseCommand(commands, rows.Length > 0 || composer != null, label, inReply);
+        if (chosen == null) restoreFocus?.Invoke();
+        else if (MailShown && check()) await chosen();
+    }
+
+    private async Task<Func<Task>?> ChooseCommand(List<(string Name, string Keys, Func<Task> Run)> commands,
+        bool hasTarget, string? label = null, bool inReply = false)
+    {
         var filter = Input("Find a command");
-        var choices = new ListView { MaxHeight = 360, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.Single };
-        AutomationProperties.SetName(choices, "Commands");
+        var intro = Column(8, filter);
+        if (label != null)
+        {
+            var context = Theme.Text(label, Theme.Secondary);
+            context.TextWrapping = TextWrapping.NoWrap;
+            context.TextTrimming = TextTrimming.CharacterEllipsis;
+            AutomationProperties.SetName(context, $"Selected: {label}");
+            intro.Children.Add(context);
+        }
+        var choices = ToolList("Commands");
+        choices.IsItemClickEnabled = true;
+        var empty = Theme.Text("No matching commands", Theme.Secondary);
+        empty.TextWrapping = TextWrapping.Wrap;
+        empty.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetLiveSetting(empty, AutomationLiveSetting.Polite);
         var matches = commands;
         var help = Theme.Text(inReply ? "Enter returns to the open reply." :
             $"Enter opens a row or replies while reading. {MailShortcuts.Hint(MailShortcut.DoneFolder)} opens Done.", Theme.Secondary);
         help.TextWrapping = TextWrapping.Wrap;
         var form = new ContentDialog
         {
-            Title = "Commands", Content = Column(8, filter, choices, help), PrimaryButtonText = "Run",
+            Title = "Commands", Content = ToolContent(intro, choices, Column(0, empty, help)), PrimaryButtonText = "Run",
             CloseButtonText = "Close", DefaultButton = ContentDialogButton.Primary
         };
         Func<Task>? chosen = null;
@@ -498,10 +556,20 @@ internal sealed partial class Workspace
         }
         void Filter()
         {
-            var result = PaletteSearch.Filter(commands, c => c.Name, filter.Text, hasTarget: rows.Length > 0 || composer != null);
+            var result = PaletteSearch.Filter(commands, c => c.Name, filter.Text, hasTarget);
             matches = result.Matches;
-            choices.ItemsSource = matches.Select(c => c.Keys.Length > 0 ? $"{c.Name}  ({c.Keys})" : c.Name).ToArray();
+            choices.Items.Clear();
+            foreach (var command in matches) choices.Items.Add(PaletteItem(command.Name, command.Keys));
             choices.SelectedIndex = result.SelectedIndex;
+            bool noMatches = matches.Count == 0;
+            choices.Visibility = Shown(!noMatches);
+            help.Visibility = Shown(!noMatches && MailShown);
+            if (noMatches && empty.Visibility == Visibility.Collapsed)
+            {
+                empty.Visibility = Visibility.Visible;
+                FrameworkElementAutomationPeer.CreatePeerForElement(empty)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            }
+            else if (!noMatches) empty.Visibility = Visibility.Collapsed;
             form.IsPrimaryButtonEnabled = CanRun();
             if (CanRun()) choices.ScrollIntoView(choices.SelectedItem);
         }
@@ -510,7 +578,8 @@ internal sealed partial class Workspace
         form.PreviewKeyDown += (_, e) =>
         {
             if (e.Key != VirtualKey.Enter || enteringText) return;
-            if (e.KeyStatus.WasKeyDown || Down(VirtualKey.Control) || Down(VirtualKey.Menu) || Down(VirtualKey.Shift))
+            if (e.KeyStatus.WasKeyDown || Down(VirtualKey.Control) || Down(VirtualKey.Menu) || Down(VirtualKey.Shift) ||
+                !CanRun() && HasFocus(filter))
                 e.Handled = true;
             else mailKeys.ClaimActivation(ConsoleKey.Enter);
         };
@@ -537,8 +606,7 @@ internal sealed partial class Workspace
         Filter();
         Steer(filter, choices);
         await Show(form);
-        if (chosen == null) restoreFocus?.Invoke();
-        else if (check()) await chosen();
+        return chosen;
     }
 
     // The arrow keys move the selection of a list while the focus stays in the field that filters it.

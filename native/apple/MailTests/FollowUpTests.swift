@@ -212,6 +212,45 @@ final class FollowUpTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testPaletteUndoTracksThePendingEditAcrossDismissalAndReceiptArrival() async throws {
+        try await withInbox { mail, key, mailman in
+            mail.changeFollowUp(followUp(0), in: key, to: nil) {
+                mailman.receipt = "first"
+                return try mailman.send($0)
+            }
+            mail.sheet = .commands
+            let first = PaletteEntry(.undo, in: mail)
+            XCTAssertEqual(first.resolve(in: mail), .undo)
+            mail.afterSheet = .undo
+            mail.sheet = nil
+
+            // Both edits are queued on the same conversation, neither has a receipt yet.
+            mail.changeFollowUp(followUp(hour, draft: "b", revision: "r2"), in: key, to: nil) {
+                mailman.receipt = "second"
+                return try mailman.send($0)
+            }
+            let second = PaletteEntry(.undo, in: mail)
+            XCTAssertNil(PaletteSelection.selected(first).active(in: [second]))
+            XCTAssertNil(first.resolve(in: mail))
+            mail.sheetDismissed()
+            XCTAssertNil(mail.afterSheet)
+
+            mail.sheet = .commands
+            mail.afterSheet = .undo
+            mail.sheet = nil
+            try await settle(mail)
+            XCTAssertEqual(mailman.sent.map(\.action), [.dismiss, .dismiss])
+            XCTAssertEqual(mail.undo, ["first", "second"])
+            XCTAssertEqual(second.resolve(in: mail), .undo)
+            XCTAssertEqual(PaletteSelection.selected(second).active(in: [PaletteEntry(.undo, in: mail)]), second)
+            mail.sheetDismissed()
+            try await settle(mail)
+            XCTAssertEqual(mailman.sent.map(\.action), [.dismiss, .dismiss, .undo])
+            XCTAssertEqual(mailman.sent.last?.receipt, "second")
+            XCTAssertEqual(mail.undo, ["first"])
+        }
+    }
+
     func testImmediateUndoWaitsForItsReceiptAndASecondPressSendsNothing() async throws {
         try await withInbox { mail, key, mailman in
             let item = followUp(0)
@@ -283,6 +322,46 @@ final class FollowUpTests: XCTestCase {
             XCTAssertEqual(mailman.sent.map(\.action), [.dismiss])
             XCTAssertNil(mail.notice)
             XCTAssertTrue(mail.canUndo)
+        }
+    }
+
+    func testPaletteReminderRejectsAnotherDraftOrRevisionOnTheSameRowAfterDismissal() async throws {
+        try await withInbox { mail, key, _ in
+            let index = try XCTUnwrap(mail.rows.firstIndex { $0.id == key })
+            let first = followUp(0)
+            mail.rows[index].followUp = first
+            mail.readerPresented = true
+            for command in [MailCommand.followUpDone, .followUpLater] {
+                mail.threadFollowUps = nil
+                mail.sheet = .commands
+                let entry = PaletteEntry(command, in: mail)
+                let selection = PaletteSelection.selected(entry)
+                // The reader can confirm the row's reminder before replacing it.
+                mail.threadFollowUps = ThreadFollowUps(key: key, items: [first])
+                XCTAssertEqual(selection.active(in: [PaletteEntry(command, in: mail)]), entry)
+                XCTAssertEqual(entry.resolve(in: mail), command)
+                mail.afterSheet = command
+                mail.sheet = nil
+                for replacement in [followUp(0, draft: "b"), followUp(0, revision: "r2")] {
+                    mail.threadFollowUps?.items = [replacement]
+                    XCTAssertTrue(command.available(in: mail))
+                    XCTAssertNil(selection.active(in: [PaletteEntry(command, in: mail)]))
+                    XCTAssertNil(entry.resolve(in: mail))
+                }
+                mail.sheetDismissed()
+                XCTAssertNil(mail.afterSheet)
+                XCTAssertNil(mail.sheet)
+                XCTAssertNil(mail.followUpTarget)
+                XCTAssertFalse(mail.hasPendingEdits)
+            }
+
+            mail.sheet = .commands
+            mail.afterSheet = .followUpLater
+            mail.sheet = nil
+            mail.sheetDismissed()
+            XCTAssertEqual(mail.sheet, .followUp)
+            XCTAssertEqual(mail.followUpTarget?.key, key)
+            XCTAssertEqual(mail.followUpTarget?.followUp, followUp(0, revision: "r2"))
         }
     }
 

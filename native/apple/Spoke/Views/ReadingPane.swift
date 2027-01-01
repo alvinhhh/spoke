@@ -517,11 +517,14 @@ struct ReadingPane: View {
                 .padding(.top, 15).padding(.horizontal, 21).padding(.bottom, 32)
                 .frame(maxWidth: 640, alignment: .leading)
                 .frame(maxWidth: .infinity)
+                .background { ReaderDoneSwipe(actions: ReaderActions(row, in: model)) }
                 #endif
             }
             #if os(macOS)
             .modifier(ThreadFrame(height: current?.height, replying: replying && pinned, scroll: scroll,
                                   nextPage: $nextPage, replyTarget: replyTarget))
+            #else
+            .accessibilityIdentifier("reader.conversation")
             #endif
             .id(arrival)
                 .onDisappear { history.cancelScroll(for: arrival) }
@@ -762,6 +765,9 @@ struct ReaderActions {
     private let visit: UInt64
     private let key: MailKey
     private let source: ComposeSource?
+    #if os(iOS)
+    private let target: MailRow.ActionTarget
+    #endif
     private let starred: Bool
     private let unread: Bool
 
@@ -770,6 +776,9 @@ struct ReaderActions {
         visit = model.readerVisitID
         key = row.id
         source = model.composeSource
+        #if os(iOS)
+        target = row.actionTarget
+        #endif
         starred = row.starred
         unread = row.unread
     }
@@ -780,8 +789,20 @@ struct ReaderActions {
             && model.editor == nil && model.pendingEditor == nil && model.replyReview == nil
     }
 
+    #if os(iOS)
+    // A gesture or menu can span a refresh within the same reader visit.
+    var canMarkDone: Bool {
+        enabled && target.inInbox && model.selectedRow?.actionTarget == target
+            && model.canFileConversations && source != nil && source == model.composeSource
+            && model.threadFailure == nil && target.count <= model.messages.count
+    }
+    #endif
+
     func run(_ command: SwipeCommand) {
         guard enabled, let current = model.selectedRow else { return }
+        #if os(iOS)
+        if command == .archive && !canMarkDone { return }
+        #endif
         // Keep the intent of the displayed label if a refresh changed a flag.
         if command == .star && current.starred != starred { return }
         if command == .read && (current.unread != unread || unread && model.hasNewMessage) { return }
@@ -808,7 +829,7 @@ private struct ReaderFiling: View {
     var body: some View {
         let actions = ReaderActions(row, in: model)
         HStack(spacing: 6) {
-            ReaderDoneButton(row: row, actions: actions)
+            if !row.isInInbox { ReaderDoneButton(row: row, actions: actions) }
             Button { actions.run(.snooze) } label: {
                 Label("Snooze", systemImage: "clock").labelStyle(.iconOnly).touchTarget()
             }
@@ -881,6 +902,12 @@ struct ReaderControls: View {
                     Button(row.starred ? "Remove star" : "Star") { actions.run(.star) }
                     Divider()
                 }
+                #else
+                if row.isInInbox {
+                    Button("Done") { actions.run(.archive) }
+                        .accessibilityIdentifier("reader.done")
+                        .disabled(!actions.canMarkDone)
+                }
                 #endif
                 Button(row.unread ? "Mark as read" : "Mark as unread") { actions.run(.read) }
                 if !row.isInInbox && SwipeCommand.filing(row, in: model) == nil {
@@ -923,6 +950,14 @@ struct ReaderControls: View {
             } label: { icon("ellipsis") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel("More actions")
+            #if os(iOS)
+            .accessibilityIdentifier("reader.more")
+            .accessibilityActions {
+                if actions.canMarkDone {
+                    Button("Done") { actions.run(.archive) }
+                }
+            }
+            #endif
         }
         .disabled(!actions.enabled)
         .foregroundStyle(MailColor.secondary)

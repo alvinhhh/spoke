@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -43,6 +44,7 @@ import androidx.compose.ui.window.DialogProperties
     var index by remember(session) { mutableIntStateOf(0) }
     // Edits and Enter can arrive in the same frame.
     val matches by remember(session) { derivedStateOf { session.commands.matchingCommands(query, session.reading) } }
+    val selection = session.selection
     val focus = remember { FocusRequester() }
     var finished by remember { mutableStateOf(false) }
 
@@ -80,10 +82,19 @@ import androidx.compose.ui.window.DialogProperties
                 }, shape = MaterialTheme.shapes.large) {
                 BoxWithConstraints {
                     val scroll = rememberScrollState()
-                    // Let the search field scroll away if the keyboard leaves less than one row.
-                    val compact = maxHeight < 120.dp
+                    // Keep the same scroll container while filtering, even when the context disappears.
+                    val type = MaterialTheme.typography
+                    val stacked = maxWidth < 440.dp || LocalDensity.current.fontScale > 1.2f
+                    val compact = with(LocalDensity.current) {
+                        val line = type.bodyLarge.lineHeight.toDp()
+                        val lines = if (stacked) 2 else 1
+                        val context = if (selection == null) 0.dp else type.bodyMedium.lineHeight.toDp() * lines + 8.dp
+                        val searchAndRow = maxOf(52.dp, line) + maxOf(48.dp, line + 16.dp)
+                        maxHeight < searchAndRow + context + 20.dp
+                    }
                     Column(if (compact) Modifier.verticalScroll(scroll) else Modifier) {
                         CommandSearch(query, matches.getOrNull(index), focus, ::edit, ::submit) { finish() }
+                        if (selection != null && matches.any { it.actsOnConversation }) CommandContext(selection, stacked)
                         HorizontalDivider()
                         val results = if (compact) Modifier else Modifier.weight(1f, fill = false).verticalScroll(scroll)
                         Column(results.padding(vertical = 4.dp)) {
@@ -104,6 +115,21 @@ import androidx.compose.ui.window.DialogProperties
                 }
             }
         }
+    }
+}
+
+@Composable private fun CommandContext(selection: CommandSelection, stacked: Boolean) {
+    val color = MaterialTheme.colorScheme.onSurfaceVariant
+    val style = MaterialTheme.typography.bodyMedium
+    val context = Modifier.fillMaxWidth().padding(start = 50.dp, end = 16.dp, bottom = 8.dp)
+        .semantics(mergeDescendants = true) { contentDescription = "Selected: ${selection.mailbox} · ${selection.conversation}" }
+    if (stacked) Column(context) {
+        Text(selection.mailbox, color = color, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(selection.conversation, color = color, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    } else HStack(context) {
+        Text(selection.mailbox, Modifier.maxShare(0.55f), color, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(" · ", color = color, style = style, maxLines = 1)
+        Rest(selection.conversation, style, color = color, lines = 1)
     }
 }
 

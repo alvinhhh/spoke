@@ -49,6 +49,8 @@ Use space to separate groups of controls. Reserve shadows for surfaces that sit 
 
 ## Reading and writing
 
+On touch screens, Done follows the assigned swipe direction. Show the action while dragging and let the reader cancel by sliding back. Keep the screen edge free for Back, provide the same action to assistive technology and leave Undo available after filing.
+
 Keep a readable line length, visible sender address and date. Tapping a source opens its original message. The composer displays the full sending address before the user edits a reply. Original opens the referenced message. If another message has arrived since, show the count beside the original. Proposals are reviewed separately, with a way back to the untouched draft.
 
 Keep controls for reading the original with that message, above the reply. A file on the original stays separate from outgoing attachments. When the reader closes, return focus to the last field the sender used.

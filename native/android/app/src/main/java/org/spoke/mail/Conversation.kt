@@ -179,7 +179,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     reveal(if (backToMatch) match else latest)
                     backToMatch = !backToMatch
                 }
-                ConversationDone(vm, key, compact = earlier, current = actions::current)
+                ConversationRestore(vm, key, current = actions::current)
                 if (!earlier) Action(Icons.Outlined.Delete, "Move to Trash") { actions.act(Mutation.trash) }
                 Overflow((listOfNotNull(
                     if (earlier) Item("Move to Trash") { actions.act(Mutation.trash) } else null,
@@ -227,7 +227,8 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             }
         }
     }, snackbarHost = { messages?.let { SnackbarHost(it) } }) { padding ->
-        LazyColumn(Modifier.fillMaxSize().padding(padding), list, PaddingValues(bottom = 24.dp)) {
+        val done = remember(vm, key, visit, account) { actions::done }
+        ConversationList(vm, list, padding, done.takeIf { draftOnly == null && vm.canDone(target) }) {
             item("subject") {
                 Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 8.dp, bottom = 8.dp)) {
                     if (draftOnly != null) Heading("Draft")

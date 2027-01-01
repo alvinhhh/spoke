@@ -851,7 +851,7 @@ private final class InboxScroll: NSScrollView {
                 let view = rows[row.id] ?? spare.popLast() ?? waitingRows.popLast() ?? InboxRow(frame: .zero)
                 let frame = NSRect(x: 0, y: layout.origin(of: index, day: day), width: width, height: layout.height(of: index))
                 if view.frame != frame { view.frame = frame }
-                view.show(TableEntry(model: page.model, row: row, due: row.followUp?.isDue(at: page.now) == true,
+                view.show(TableEntry(source: view, model: page.model, row: row, due: row.followUp?.isDue(at: page.now) == true,
                                      queuedReply: page.queuedReplyKeys.contains(row.id), columns: columns,
                                      account: page.accounts.first { $0.id == row.accountId },
                                      accountMark: marks[row.accountId],
@@ -965,6 +965,7 @@ private struct DayHeading: View, Equatable {
 
 @MainActor
 private struct TableEntry {
+    weak var source: NSView?
     let model: Workspace
     let row: MailRow
     let due, queuedReply: Bool
@@ -1021,21 +1022,38 @@ private struct TableEntry {
                                         showFiling: filing, graphAccount: account?.provider == .graph, due: due,
                                         queuedReply: queuedReply),
                          title: labels.title, status: labels.status, help: labels.help,
-                         selected: selected, marked: marked, open: open, mark: mark,
+                         selected: selected, marked: marked, open: activate, mark: mark,
                          run: { $0.run(row, in: model) },
                          offersMoveToInbox: filingCommand == .moveToInbox, filingEnabled: filingEnabled)
     }
 
+    // Row controls need not take first responder. Let the search field's
+    // normal blur handler finish the session in this table's window.
+    private func finishSearchEditing() {
+        guard model.editingSearch, let window = source?.window,
+              let editor = window.firstResponder as? NSTextView,
+              let field = editor.delegate as AnyObject? as? DesktopSearchInput.Field,
+              field.currentEditor() === editor else { return }
+        window.makeFirstResponder(nil)
+    }
+
     func mark() {
+        finishSearchEditing()
         model.toggleMark(row.id)
     }
 
-    private func open() {
+    private func activate() {
         if model.selecting || NSEvent.modifierFlags.contains(.command) { mark(); return }
         if NSEvent.modifierFlags.contains(.shift), model.selection != nil {
+            finishSearchEditing()
             model.markRange(through: row.id)
             return
         }
+        open()
+    }
+
+    private func open() {
+        finishSearchEditing()
         model.open(row.id)
         model.readSelection()
     }
@@ -1044,7 +1062,7 @@ private struct TableEntry {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.addItem(InboxAction(marked ? "Deselect" : "Select", run: mark))
-        menu.addItem(InboxAction("Open") { model.open(row.id); model.readSelection() })
+        menu.addItem(InboxAction("Open", run: open))
         menu.addItem(.separator())
         for action in SwipeCommand.allCases {
             if action == .archive && !row.isInInbox || action == .moveToInbox && row.isInInbox { continue }

@@ -211,7 +211,9 @@ class ScreenTest {
         quote.performClick()
         shown("Follow up with $recipient")
         rule.onNode(hasText("Upcoming · ", substring = true) and hasText("if no reply", substring = true)).assertIsDisplayed()
-        rule.onNode(hasText("Done") and hasClickAction()).assertIsDisplayed()
+        rule.onNode(hasText("Done") and hasClickAction()).assertDoesNotExist()
+        val actions = rule.onNode(hasScrollToIndexAction()).fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertTrue(actions.any { it.label == "Done" })
         stopReminder(recipient).assertIsDisplayed().performClick()
         rule.onNodeWithText("Follow up with $recipient").assertDoesNotExist()
         assertTrue(mutations().isEmpty())

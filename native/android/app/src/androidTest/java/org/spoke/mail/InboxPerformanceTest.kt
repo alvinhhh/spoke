@@ -376,8 +376,9 @@ class InboxPerformanceTest {
         }
         fun button(name: String) = screen.wait("the button $name") { screen.button(name) }.let { screen.rest(); screen.wait("the button $name") { screen.button(name) } }
 
-        val archive = button("Archive")
-        val archived = Shot("archive", "archive", row.threadId, { pause(load) }, { screen.tap(archive) { screen.button("Archive") } },
+        screen.rest()
+        val reader = screen.wait("the reader Done action") { screen.doneReader(row.key) }
+        val archived = Shot("archive", "archive", row.threadId, { pause(load) }, { screen.swipeDone(reader, row.key) },
             { mail.opened == null && mail.page?.rows?.none { it.key == row.key } == true },
             // Its neighbors have closed the gap. The place to look at is where it was.
             { screen.rows(after)?.let { if (after[index - 1].key in it && after[index].key in it) place else null } },

@@ -1376,9 +1376,23 @@ internal class MoreState {
     val filing get() = snoozing || labeling || moving
 }
 
-internal fun moveItems(vm: Mailbox, target: Target) = listOf(Folder.inbox, Folder.archive, Folder.spam)
-    .filter { it != vm.folder && (it != Folder.archive || vm.canDone(target)) }
-    .map { folder -> Item("Move to ${folder.title}") { vm.act(target, Mutation.move(folder.name)) } }
+internal fun moveItems(vm: Mailbox, target: Target): List<Item> {
+    // Search spans folders. Keep a destination when some selected threads still need the move.
+    val searching = vm.terms.isNotEmpty()
+    val rows = if (searching) vm.rows(target) else emptyList()
+    val thread = if (searching && rows.isEmpty() && target is Target.One && vm.opened == target.key)
+        vm.messages else emptyList()
+    return listOf(Folder.inbox, Folder.archive, Folder.spam).filter { folder ->
+        when {
+            !searching && folder == vm.folder -> false
+            folder == Folder.archive -> vm.canDone(target)
+            !searching -> true
+            folder == Folder.inbox -> rows.any { !it.isInInbox } ||
+                (thread.isNotEmpty() && thread.none { it.folder == "inbox" })
+            else -> rows.any { it.folder != folder.name } || (thread.isNotEmpty() && thread.last().folder != folder.name)
+        }
+    }.map { folder -> Item("Move to ${folder.title}") { vm.act(target, Mutation.move(folder.name)) } }
+}
 
 /** Gmail identifies labels by codes that the engine cannot look up, so names only work elsewhere. */
 internal fun labelItem(vm: Mailbox, accounts: List<String>, more: MoreState) =

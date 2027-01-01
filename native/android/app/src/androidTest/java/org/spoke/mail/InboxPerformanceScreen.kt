@@ -8,6 +8,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.format.DateFormat
 import android.view.FrameMetrics
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.PixelCopy
@@ -277,7 +278,7 @@ internal class PerformanceScreen {
 
     /** Where each conversation is. Null unless the rows on screen are a part of [expected], in order and without a gap. */
     fun rows(expected: List<Row>): Map<ThreadKey, Rect>? {
-        val shown = nodes().filter { SemanticsActions.CustomActions in it.config }
+        val shown = nodes().filter { SemanticsActions.CustomActions in it.config && SemanticsActions.ScrollToIndex !in it.config }
             .mapNotNull { node -> node.place()?.let { it to node.texts() } }.sortedBy { it.first.top }.toList()
         val mailbox = mail
         val terms = mailbox.terms
@@ -295,6 +296,13 @@ internal class PerformanceScreen {
         if (texts.none { SemanticsProperties.Heading in it.config && subject in it.texts() && it.place() != null }) return null
         val text = splitQuote(latest.body).first
         return texts.firstOrNull { SemanticsActions.OnClick !in it.config && text in it.texts() }?.place()
+    }
+    fun doneReader(key: ThreadKey): Rect? {
+        if (mail.opened != key || mail.settings.left != Swipe.Archive) return null
+        return nodes().singleOrNull { node ->
+            SemanticsActions.ScrollToIndex in node.config &&
+                node.config.getOrNull(SemanticsActions.CustomActions)?.any { it.label == "Done" } == true
+        }?.place()
     }
     fun button(name: String): Rect? = nodes().firstOrNull { node ->
         val config = node.config
@@ -347,22 +355,37 @@ internal class PerformanceScreen {
         }
     }
 
-    /** Recheck once after the random pause, before DOWN. Never tap a stale coordinate or retry an input. */
-    fun tap(place: Rect, resolve: () -> Rect?): Long? {
+    fun tap(place: Rect, resolve: () -> Rect?) = touch(place, swipe = false, resolve = resolve)
+    fun swipeDone(place: Rect, key: ThreadKey) = touch(place, swipe = true) { doneReader(key) }
+
+    /** Recheck once after the random pause, before DOWN. Never use a stale coordinate or retry an input. */
+    private fun touch(place: Rect, swipe: Boolean, resolve: () -> Rect?): Long? {
         val window = onMain {
             val current = if (mail.selected == null) resolve() else null
             checkNotNull(watch).tap = TapTrace(Rect(place), current, mail)
             if (current == null) return@onMain null
             // Archive checks this same strip after the conversation closes.
             place.set(current)
-            IntArray(2).also(decor::getLocationOnScreen)
+            IntArray(2).also(decor::getLocationOnScreen) to (decor.layoutDirection == View.LAYOUT_DIRECTION_RTL)
         } ?: return null
         val began = SystemClock.uptimeMillis()
-        fun finger(action: Int) = MotionEvent.obtain(began, SystemClock.uptimeMillis(), action,
-            window[0] + place.exactCenterX(), window[1] + place.exactCenterY(), 0)
+        val originX = window.first[0] + place.exactCenterX()
+        val originY = window.first[1] + place.exactCenterY()
+        val distance = if (window.second) place.width() * 0.4f else -place.width() * 0.4f
+        fun finger(action: Int, progress: Float = 0f): MotionEvent {
+            if (!swipe) return MotionEvent.obtain(began, SystemClock.uptimeMillis(), action, originX, originY, 0)
+            val pointer = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
+            val point = MotionEvent.PointerCoords().apply { x = originX + progress * distance; y = originY; pressure = 1f; size = 1f }
+            return MotionEvent.obtain(began, SystemClock.uptimeMillis(), action, 1, arrayOf(pointer), arrayOf(point),
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+        }
         instrumentation.sendPointerSync(finger(MotionEvent.ACTION_DOWN))
-        Thread.sleep(60)
-        val lift = finger(MotionEvent.ACTION_UP)
+        if (swipe) for (step in 1..10) {
+            Thread.sleep(16)
+            instrumentation.sendPointerSync(finger(MotionEvent.ACTION_MOVE, step / 10f))
+        } else Thread.sleep(60)
+        // Keep the latency origin at release for both the reader swipe and taps.
+        val lift = finger(MotionEvent.ACTION_UP, 1f)
         val from = System.nanoTime()
         instrumentation.sendPointerSync(lift)
         return from

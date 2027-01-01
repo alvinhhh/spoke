@@ -141,6 +141,35 @@ final class PaletteDestinationTests: XCTestCase {
         XCTAssertNil(restore.resolve(in: mail))
     }
 
+    func testPaletteDraftUndoStaysWithTheVisibleNotice() {
+        let mail = Workspace()
+        mail.accounts = [MailAccount(id: "work", provider: .imap, email: "work@example.test",
+                                     name: "Work", aliases: [], signature: "", sample: true)]
+        mail.recordCleanup(.init(receipt: "one", changed: 1), account: "work")
+        let inbox = PaletteEntry(.undo, in: mail)
+        mail.sheet = .drafts
+        mail.showingCommands = true
+        let draft = PaletteEntry(.undo, in: mail)
+        XCTAssertNil(inbox.resolve(in: mail))
+        mail.showingCommands = false
+        XCTAssertEqual(mail.sheet, .drafts)
+        XCTAssertEqual(draft.resolve(in: mail), .undo)
+
+        mail.showingCommands = true
+        mail.announce("Moved to Done", receipt: "one")
+        XCTAssertNil(draft.resolve(in: mail))
+        let current = PaletteEntry(.undo, in: mail)
+        mail.recordCleanup(.init(receipt: "two", changed: 1), account: "work")
+        XCTAssertEqual(matches("Undo", in: mail), [.undo])
+        XCTAssertNil(PaletteSelection.selected(current).active(in: [PaletteEntry(.undo, in: mail)]))
+        XCTAssertNil(current.resolve(in: mail))
+        let replacement = PaletteEntry(.undo, in: mail)
+        mail.notice = nil
+        XCTAssertTrue(mail.canUndo)
+        XCTAssertNil(replacement.resolve(in: mail))
+        XCTAssertTrue(matches("Undo", in: mail).isEmpty)
+    }
+
     func testPaletteRefreshCannotSubstituteAnotherReturnTarget() {
         let mail = Workspace()
         let filing = PaletteEntry(.archive, in: mail)

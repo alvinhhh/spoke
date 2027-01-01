@@ -10,7 +10,10 @@ import androidx.work.await
 import java.io.File
 import java.util.Base64
 import java.util.UUID
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -229,6 +232,57 @@ class RecoverySmokeTest {
             manager.cancelUniqueWork(name).await()
         }
         assertTrue(pending().isEmpty())
+    }
+
+    @Test fun twoRecipientDraftKeepsItsFooterOffAcrossRestartWithoutSending() = runBlocking {
+        val recipients = listOf("maya@paper.example", "jo@paper.example")
+        val sent = engine.list(view = Folder.sent).rows.map { it.key }
+        val defaults = engine.tracking.defaults(engine.accounts().single { it.id == "work" }).settings
+        assertTrue(defaults.spokeFooter)
+        assertFalse(defaults.pixel)
+        assertFalse(defaults.receipt)
+        val withoutFooter = defaults.copy(spokeFooter = false)
+
+        suspend fun edit(draft: Draft, fresh: Boolean, change: (Editor) -> Unit) = coroutineScope {
+            // Keep the window reads and the saves that outlive it inside this test's store lifetime.
+            val host = object : Host by (app as Spoke) { override val scope = this@coroutineScope }
+            val account = engine.accounts().single { it.id == draft.accountId }
+            val editor = Editor(host, engine, this, account, draft, newMessage = fresh) { fail("Unexpected editor notice") }
+            coroutineContext.job.children.toList().joinAll()
+            change(editor)
+            var closed = false
+            editor.close { closed = true }
+            coroutineContext.job.children.toList().joinAll()
+            assertTrue("Save and close failed", closed)
+            editor.draft
+        }
+
+        val saved = edit(engine.compose("work", Mode.new), fresh = true) { editor ->
+            editor.edit { copy(to = recipients.joinToString(", "), subject = "Paper proofs", body = "Are these final?") }
+            assertEquals(defaults, editor.tracking.shown)
+            editor.tracking.includeFooter(false)
+            // Close immediately, without waiting for a separate delivery settings write.
+        }
+        suspend fun assertUnsent() {
+            assertEquals(listOf("work" to saved.id), engine.draftRows().map { it.accountId to it.id })
+            assertTrue(engine.outbox().isEmpty())
+            assertTrue(engine.deliverySchedule().isEmpty())
+            assertEquals(sent, engine.list(view = Folder.sent).rows.map { it.key })
+        }
+        assertUnsent()
+        reopen()
+        val restored = engine.openDraft("work", saved.id)
+        assertEquals(saved, restored)
+        assertNull(restored.sendAt)
+        edit(restored, fresh = false) { editor ->
+            assertEquals(withoutFooter, editor.tracking.shown)
+            val review = requireNotNull(editor.separateSend)
+            assertEquals(recipients, review.recipients)
+            assertEquals(withoutFooter, review.delivery)
+            assertNull(editor.pendingSendReview)
+        }
+        assertEquals(defaults, engine.tracking.defaults(engine.accounts().single { it.id == "work" }).settings)
+        assertUnsent()
     }
 
     @Test fun sameRecipientKeepsSeparateSendersAndRecoverableDrafts() = runBlocking {

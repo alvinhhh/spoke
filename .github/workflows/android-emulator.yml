@@ -95,6 +95,7 @@ jobs:
               "manualSetupSurvivesRecreationAndResetsForAnotherAddress",
               "replyAndForwardUseTheMessageOnScreen",
               "draftAndScheduledSendSurviveAKilledProcessWithoutDuplicates",
+              "twoRecipientDraftKeepsItsFooterOffAcrossRestartWithoutSending",
               "deliveryDeadlinesSurviveReopenAndCancelIndependently",
               "restoredDeadlineEnqueuesOneNetworkWake",
               "appPasswordsAreEncryptedAndLeaveWithTheirMailbox",

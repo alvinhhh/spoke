@@ -2994,18 +2994,27 @@ final class InboxWindowTests: XCTestCase {
 
     private enum SplitSearch { case empty, delayed, matches }
 
+    // Wait for two matching layouts before changing the page or scrolling.
+    // A lazy stack can initially report an estimated size and origin.
+    private func settledList(in host: NSView, waitingFor state: @autoclosure () -> String,
+                             line: UInt = #line, _ visible: (NSScrollView) -> Bool) async throws {
+        var previous: CGRect?
+        try await ready(waitingFor: state(), {
+            host.layoutSubtreeIfNeeded()
+            guard let scroll = self.splitScroll(host), let document = scroll.documentView, visible(scroll) else {
+                previous = nil
+                return false
+            }
+            let layout = CGRect(origin: scroll.documentVisibleRect.origin, size: document.bounds.size)
+            defer { previous = layout }
+            return previous == layout
+        }, line: line)
+    }
+
     private func checkChangesAboveArrival(_ mail: Workspace, rows: [MailRow], in host: NSView,
                                           scroll: NSScrollView, personalY: () -> CGFloat?) async throws {
-        // A lazy stack can report a provisional origin before measuring
-        // the rows. Require the same position on consecutive layout passes.
         func settled(_ state: String, line: UInt = #line, _ visible: () -> Bool) async throws {
-            var previous: CGFloat?
-            try await ready(waitingFor: state, {
-                host.layoutSubtreeIfNeeded()
-                let current = scroll.documentVisibleRect.minY
-                defer { previous = current }
-                return previous == current && visible()
-            }, line: line)
+            try await settledList(in: host, waitingFor: state, line: line) { $0 === scroll && visible() }
         }
 
         var newest = rows[0]
@@ -3088,9 +3097,8 @@ final class InboxWindowTests: XCTestCase {
         let window = splitInbox(mail, marker: (rows[34].id, marker)) { controls = $0 }
         defer { window.close() }
         let host = try XCTUnwrap(window.contentView)
-        try await ready(waitingFor: "the split list to show an older conversation") {
-            host.layoutSubtreeIfNeeded()
-            return (self.splitScroll(host)?.documentVisibleRect.minY ?? 0) > host.bounds.height * 3
+        try await settledList(in: host, waitingFor: "the split list to show an older conversation") { list in
+            list.documentVisibleRect.minY > host.bounds.height * 3
         }
         var scroll = try XCTUnwrap(splitScroll(host))
         let previous = scroll.documentVisibleRect.minY
@@ -3111,9 +3119,12 @@ final class InboxWindowTests: XCTestCase {
             return personal.convert(personal.bounds, to: clip).minY - clip.bounds.minY
         }
         func personalVisible() -> Bool { personalY().map { abs($0) <= 1 } ?? false }
-        try await ready(waitingFor: "a jump to Personal at the top of the list (row y \(String(describing: personalY())), list y \(scroll.documentVisibleRect.minY))") {
-            host.layoutSubtreeIfNeeded()
-            return scroll.documentVisibleRect.minY < previous / 2 && scroll.documentVisibleRect.minY > 500 &&
+        func jumpState() -> String {
+            let work = mail.inboxPlace?.arrivals.contains(rows[0].id) == true
+            return "row y \(String(describing: personalY())), list y \(scroll.documentVisibleRect.minY) from \(previous), Work pending \(work), button \(controls["inbox.newMail"] != nil)"
+        }
+        try await settledList(in: host, waitingFor: "Personal at the top of the list (\(jumpState()))") { list in
+            list === scroll && list.documentVisibleRect.minY < previous / 2 && list.documentVisibleRect.minY > 500 &&
                 personalVisible() && (controls["inbox.newMail"] != nil) == anotherAtTop
         }
         XCTAssertEqual(mail.selection, selection)
@@ -3128,18 +3139,19 @@ final class InboxWindowTests: XCTestCase {
                 // A pasted query can replace the page without removing the scroll view.
                 mail.search("Print")
                 mail.rows = Array(rows.dropFirst(12))
+                var afterPageDown: CGFloat?
                 func matchState() -> String {
-                    "y \(scroll.documentVisibleRect.minY), mounted \(scroll.window === window), new mail \(controls["inbox.newMail"] != nil)"
+                    let height = scroll.documentView?.bounds.height ?? 0
+                    return "y \(scroll.documentVisibleRect.minY), after page down \(String(describing: afterPageDown)), height \(height), mounted \(scroll.window === window), new mail \(controls["inbox.newMail"] != nil)"
                 }
-                try await ready(waitingFor: "the first search match (\(matchState()))") {
-                    host.layoutSubtreeIfNeeded()
-                    return scroll.window === window && scroll.documentVisibleRect.minY <= 1 &&
-                        controls["inbox.newMail"] == nil
+                try await settledList(in: host, waitingFor: "the first search match (\(matchState()))") { list in
+                    list === scroll && list.window === window && list.documentVisibleRect.minY <= 1 &&
+                        (list.documentView?.bounds.height ?? 0) > 2 * list.bounds.height && controls["inbox.newMail"] == nil
                 }
                 scroll.pageDown(nil)
-                try await ready(waitingFor: "a later page of search matches (\(matchState()))") {
-                    host.layoutSubtreeIfNeeded()
-                    return scroll.documentVisibleRect.minY > scroll.bounds.height * 0.8
+                afterPageDown = scroll.documentVisibleRect.minY
+                try await settledList(in: host, waitingFor: "a later page of search matches (\(matchState()))") { list in
+                    list === scroll && list.documentVisibleRect.minY > list.bounds.height * 0.8
                 }
                 mail.closeSearch()
                 mail.rows = rows
@@ -3295,6 +3307,35 @@ final class InboxWindowTests: XCTestCase {
         else { XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 500) }
         XCTAssertEqual(mail.selection, rows[90].id)
         XCTAssertTrue(mail.rows[index].unread)
+    }
+
+    func testSplitSearchKeepsLaterMatchesInViewWhenTheFirstOneChanges() async throws {
+        let mail = Workspace()
+        let rows = splitRows()
+        mail.rows = rows
+        mail.loading = false
+        let window = splitInbox(mail)
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        try await settledList(in: host, waitingFor: "the top of the Inbox") { list in
+            list.documentVisibleRect.minY <= 1 && (list.documentView?.bounds.height ?? 0) > 5000
+        }
+        let scroll = try XCTUnwrap(splitScroll(host))
+        mail.search("Print")
+        mail.rows = Array(rows.dropFirst(12))
+        try await settledList(in: host, waitingFor: "the top of the results") { list in
+            list === scroll && list.documentVisibleRect.minY <= 1 && (list.documentView?.bounds.height ?? 0) > 5000
+        }
+        scroll.pageDown(nil)
+        try await settledList(in: host, waitingFor: "the next page") { list in
+            list === scroll && list.documentVisibleRect.minY > list.bounds.height * 0.8
+        }
+        mail.rows.removeFirst()
+        try await settledList(in: host, waitingFor: "the list without the first result") { list in
+            list === scroll && (list.documentView?.bounds.height ?? 0) > 5000
+        }
+        XCTAssertGreaterThan(scroll.documentVisibleRect.minY, scroll.bounds.height / 2)
+        XCTAssertNil(mail.selection)
     }
 
     func testSplitListStartsAtTheFirstSearchResultBeforeSelection() async throws {

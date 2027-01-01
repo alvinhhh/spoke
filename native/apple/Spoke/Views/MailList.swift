@@ -245,10 +245,12 @@ struct MailList: View {
         }
         #elseif os(macOS)
         // Keep these observers alive when a search has no matching rows.
-        .onChange(of: model.rows.first?.id) { _, first in
-            // Let new mail enter at the top without pulling someone back
-            // to the first page when they have scrolled into older mail.
-            if splitEdge.reportedTop { splitPosition = first.map(InboxEntry.ID.heading) }
+        .onChange(of: model.rows.first?.id) { previous, first in
+            // The Inbox position says nothing about which search result is visible.
+            // A new query has its own scroll action, but its first page may arrive later.
+            if showingResults ? previous == nil : splitEdge.reportedTop {
+                splitPosition = first.map(InboxEntry.ID.heading)
+            }
         }
         .onChange(of: model.selection, initial: true) {
             splitEdge.restoring = nil
@@ -294,17 +296,26 @@ struct MailList: View {
         // AppKit's row delegate while it is still measuring the first page.
         // A Load more button can outlive the rows from the previous search.
         let hasInboxRows = model.showingInbox && !model.rows.isEmpty
+        let more = model.more
+        let searching = showingResults
         let viewport = ScrollView {
             LazyVStack(spacing: 0, content: rows)
                 .scrollTargetLayout()
                 .coordinateSpace(name: SplitRowOffset.space)
-                .onGeometryChange(for: SplitEdge.Position.self) { proxy in
+                .onGeometryChange(for: SplitEdge.Position?.self) { proxy in
+                    // Scrolling through matches must not change where the Inbox will resume.
+                    guard !searching else { return nil }
                     let frame = proxy.frame(in: .scrollView)
                     let top = frame.minY >= -1
                     if hasInboxRows, let bounds = proxy.bounds(of: .scrollView), frame.height > 0,
-                       frame.maxY <= bounds.height + 1 { return top ? .fits : .bottom }
+                       frame.maxY <= bounds.height + 1 {
+                        // A short first page can fill the window within the same frame.
+                        // Wait for the rest of the list before treating it as fully visible.
+                        if !top { return .bottom }
+                        if !more { return .fits }
+                    }
                     return top ? .top : .scrolled
-                } action: { splitEdge.observe($0) }
+                } action: { if let edge = $0 { splitEdge.observe(edge) } }
                 .frame(maxWidth: .infinity)
         }
         if #available(macOS 15.0, *) {
@@ -704,6 +715,8 @@ struct MailList: View {
         // Keep those measurements distinct even in the same layout pass.
         let position: SplitEdge.Position
     }
+
+    private var showingResults: Bool { model.filteringSearch || !model.query.isEmpty }
 
     private var splitInbox: SplitInbox {
         SplitInbox(accountId: model.accountId, rows: model.showingInbox ? model.rows : [], position: splitEdge.position)

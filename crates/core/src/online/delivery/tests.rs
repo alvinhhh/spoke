@@ -197,8 +197,18 @@ struct Server {
     failure: Option<(&'static str, u16)>,
     /// The item disappeared between the version check and DELETE.
     gone_on_delete: bool,
+    /// The recent list has caught up but the search index has not.
+    draft_index_lags: bool,
+    /// A second client sends a known draft after the last Sent check.
+    send_on_draft_refresh: bool,
+    /// The send lands just after the original Sent check and before the next draft read.
+    send_on_draft_lookup: bool,
+    /// A listed draft's first metadata read fails.
+    metadata_error: Option<u16>,
+    /// The draft is listed, then removed as its contents are fetched.
+    gone_on_compare: bool,
     /// The server returns an error without deleting anything.
-    reject_delete: bool,
+    reject_delete: Option<u16>,
     /// Writes get through, but nobody hears about it.
     mute: bool,
     /// Raised by the next request for a single draft.
@@ -226,8 +236,57 @@ impl Server {
             });
         }
         self.calls.push(format!("{} {path}", request.method()));
-        if self.reject_delete && request.method() == Method::DELETE {
-            return reply(503, "");
+        if self.send_on_draft_lookup
+            && request.method() == Method::GET
+            && matches!(
+                parts.as_slice(),
+                ["drafts", ..] | ["mailFolders", "drafts", "messages"]
+            )
+        {
+            self.send_on_draft_lookup = false;
+            self.change(Change::Sent);
+        }
+        if self.send_on_draft_refresh
+            && matches!(parts.as_slice(), ["messages", _])
+            && request.method() == Method::GET
+            && request
+                .url()
+                .query_pairs()
+                .any(|(k, v)| k == "$select" && v == "id,isDraft,changeKey,parentFolderId")
+        {
+            self.send_on_draft_refresh = false;
+            self.change(Change::Renamed);
+        }
+        if matches!(parts.as_slice(), ["drafts", _])
+            && request.method() == Method::GET
+            && request
+                .url()
+                .query_pairs()
+                .any(|(k, v)| k == "format" && v == "metadata")
+            && let Some(code) = self.metadata_error.take()
+        {
+            if code == 404 {
+                self.change(Change::Deleted);
+            }
+            return reply(code, "");
+        }
+        if self.gone_on_compare
+            && request.method() == Method::GET
+            && (matches!(parts.as_slice(), ["messages", _, "$value"])
+                || (matches!(parts.as_slice(), ["drafts", _])
+                    && request
+                        .url()
+                        .query_pairs()
+                        .any(|(k, v)| k == "format" && v == "raw")))
+        {
+            self.gone_on_compare = false;
+            self.change(Change::Deleted);
+            return reply(404, "");
+        }
+        if let Some(status) = self.reject_delete
+            && request.method() == Method::DELETE
+        {
+            return reply(status, "");
         }
         if self.gone_on_delete && request.method() == Method::DELETE {
             self.change(Change::Deleted);
@@ -279,6 +338,9 @@ impl Server {
                 let id = wanted
                     .as_ref()
                     .map(|(_, q)| q.strip_prefix("rfc822msgid:").unwrap());
+                if self.draft_index_lags && wanted.is_some() {
+                    return ok(json!({"drafts":[]}));
+                }
                 let drafts = self.items.iter().filter(|i| i.folder == "drafts");
                 let matches = drafts.filter(|i| id.is_none_or(|id| id == i.internet_id()));
                 let ids = matches.map(|i| json!({"id":format!("r{}", i.key)}));

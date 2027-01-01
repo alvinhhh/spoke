@@ -305,6 +305,17 @@ pub(super) fn lose(db: &Connection, id: &str, now: i64) -> Result<()> {
         params![id, MISSING],
     )?;
     db.execute("UPDATE drafts SET synced=-1 WHERE id=?1", [id])?;
+    // Unlike an ordinary delivery the group claim only checks the original
+    // draft. Interrupt it now so a restart cannot treat this loss as reviewed.
+    if db.execute(
+        "UPDATE attempts SET claim=NULL,started=NULL WHERE draft=?1 AND sent_at IS NULL
+         AND internet_id=(SELECT o.internet_id FROM outbox o JOIN separate_sends s ON s.draft=o.id
+             WHERE o.id=?1 AND o.state='sending')",
+        [id],
+    )? == 1
+    {
+        db.execute("UPDATE outbox SET state='uncertain' WHERE id=?1", [id])?;
+    }
     hold(db, id, true)
 }
 /// The copy holds another client's work. The user has to choose between the versions.
@@ -586,6 +597,7 @@ impl Mailbox {
             delivery: Delivery {
                 separate: false,
                 separate_sources_checked: false,
+                group_review: separate::Review::None,
                 draft,
                 internet_id,
                 sender,

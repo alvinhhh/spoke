@@ -464,6 +464,7 @@ impl<T: Transport> Client<T> {
     pub(super) fn gmail_find(&self, id: &str) -> Result<Vec<RemoteDraft>> {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
+        let mut unidentified = false;
         // The search index lags behind writes, so recent drafts are also compared.
         for query in [Some(format!("rfc822msgid:<{id}>")), None] {
             let mut req = self
@@ -479,13 +480,21 @@ impl<T: Transport> Client<T> {
                     continue;
                 }
                 let draft = match self.gmail_summary("drafts", key, "metadata") {
-                    Err(Error::NotFound) => continue,
+                    // A recent draft can disappear before we know its Message-ID.
+                    // Keep looking for our draft, but don't infer it was absent.
+                    Err(Error::NotFound) if query.is_none() => {
+                        unidentified = true;
+                        continue;
+                    }
                     other => other?,
                 };
                 if identified(&draft["message"], id)? {
                     found.push(gmail_draft(&draft)?);
                 }
             }
+        }
+        if unidentified && found.is_empty() {
+            return Err(Error::NotFound);
         }
         Ok(found)
     }

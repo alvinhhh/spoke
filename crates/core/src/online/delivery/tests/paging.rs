@@ -134,7 +134,12 @@ fn lost_send(skew: i64, anchored: bool) {
     let retry = f.mailbox(|m| m.claim(later)).unwrap().unwrap();
     assert_eq!(retry.internet_id, job.internet_id);
     f.server().failure = Some(("messages", 503));
-    let lookup = preflight(&f.client(), &retry, &Cancel::default());
+    let lookup = preflight(
+        &f.client(),
+        &retry,
+        &Cancel::default(),
+        &mut ReviewedMatches::new(),
+    );
     assert!(matches!(lookup, Err(e) if temporary(e)));
     f.mailbox(|m| m.settle(&retry, SendOutcome::Retry { at: later + 20 }))
         .unwrap();
@@ -199,9 +204,13 @@ fn long_gmail_lookups_survive_restarts_without_approving_a_partial_result() {
         for i in 0..3 {
             let time = now() - 100 + i * 20;
             let job = f.mailbox(|m| m.claim(time)).unwrap().unwrap();
-            let Decision::Continue(candidate, checked) =
-                preflight(&f.client(), &job, &Cancel::default()).unwrap()
-            else {
+            let Decision::Continue(candidate, checked) = preflight(
+                &f.client(),
+                &job,
+                &Cancel::default(),
+                &mut ReviewedMatches::new(),
+            )
+            .unwrap() else {
                 panic!("partial evidence must not release a send")
             };
             assert_eq!(checked.len(), (i + 1) as usize * 32);

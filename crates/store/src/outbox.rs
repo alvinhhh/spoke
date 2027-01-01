@@ -102,6 +102,7 @@ pub struct MissingCopy {
 pub struct Delivery {
     separate: bool,
     separate_sources_checked: bool,
+    group_review: separate::Review,
     pub draft: Draft,
     pub internet_id: String,
     pub sender: String,
@@ -136,6 +137,14 @@ impl Delivery {
 
     fn owner(&self) -> String {
         separate::owner(&self.generation, self.separate)
+    }
+
+    /// Keep an acknowledged absence across Sent search pages and offline retries.
+    /// A new disappearance interrupts a group claim inside drafts::lose.
+    fn watching_copy(&self) -> bool {
+        self.copy
+            .as_ref()
+            .is_some_and(|copy| !copy.reviewed_missing)
     }
 
     fn hold_before_send(&self, tx: &Connection) -> Result<bool> {
@@ -1055,6 +1064,7 @@ impl Mailbox {
         Ok(Some(Delivery {
             separate,
             separate_sources_checked: false,
+            group_review: separate::Review::None,
             draft,
             internet_id,
             sender,
@@ -1394,7 +1404,7 @@ impl Mailbox {
                 tx.execute("UPDATE outbox SET state='uncertain' WHERE id=?1", [draft])?;
             }
             // Something may have been found out about the copy while the request was open.
-            _ => drafts::hold(&tx, draft, job.copy.is_some())?,
+            _ => drafts::hold(&tx, draft, job.watching_copy())?,
         }
         if job.prior_refused
             && job.draft.thread_id.is_some()

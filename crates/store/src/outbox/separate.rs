@@ -181,11 +181,29 @@ pub(super) fn state(db: &Connection, id: &str, ticket: &str) -> Result<String> {
     )?)
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Review {
+    None,
+    Checking,
+    Confirmed,
+}
+
 impl Delivery {
     /// Only after Sent lookup and verifying any live source drafts. This
     /// applies to this claim alone and is forgotten on every new pickup.
     pub fn checked_separate_sources(&mut self) {
         self.separate_sources_checked = true;
+    }
+
+    /// The provider lookup must have completed without finding the draft.
+    /// Never use this to infer success from a failed comparison or DELETE.
+    pub fn accept_group_absence(&mut self) -> bool {
+        if self.group_review == Review::Checking && self.separate_sources_checked {
+            self.group_review = Review::Confirmed;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -264,6 +282,31 @@ impl Mailbox {
         Ok(false)
     }
 
+    /// Spend the review before asking the provider about the original draft.
+    /// Only this pickup can rely on it. A timeout, a crash during a paged
+    /// search or a device going to sleep must not give it to the next pickup.
+    pub fn begin_group_lookup(&mut self, job: &mut Delivery, now: i64) -> Result<bool> {
+        if !self.may_separate(job, now)? {
+            return Ok(false);
+        }
+        if let Some(copy) = &mut job.copy
+            && copy.reviewed_missing
+        {
+            // Keep the last verified revision. Without one, compare the
+            // provider copy again even when the first upload's reply was lost.
+            if self.db.execute(
+                "UPDATE draft_copies SET rejected=NULL WHERE draft=?1 AND busy=0",
+                [&job.draft.id],
+            )? != 1
+            {
+                return Err(Error::Conflict);
+            }
+            copy.reviewed_missing = false;
+            job.group_review = Review::Checking;
+        }
+        Ok(true)
+    }
+
     /// Persist a confirmed provider deletion before creating the copies. A
     /// slow response may outlive the lease. A later pickup can still use
     /// that confirmation as long as nobody has replaced the claim or copy.
@@ -301,10 +344,7 @@ impl Mailbox {
 
     /// Never enqueue even the first copy until the group draft is gone.
     pub fn expand_separate(&mut self, job: &Delivery, now: i64) -> Result<bool> {
-        if job
-            .copy
-            .as_ref()
-            .is_some_and(|copy| !copy.reviewed_missing || !job.separate_sources_checked)
+        if (job.copy.is_some() && job.group_review != Review::Confirmed)
             || !self.may_separate(job, now)?
         {
             return Ok(false);

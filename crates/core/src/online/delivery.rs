@@ -68,8 +68,8 @@ fn compare_error(e: Remote) -> Remote {
 
 /// Looks at the copy of a draft without changing it, and returns its current
 /// reference if it still is an unsent draft that holds only our own work.
-/// `NotFound` means that it was sent, deleted, or never arrived. `Conflict`
-/// means that another client changed it, or that we cannot tell.
+/// `None` means it was already absent at lookup. If it disappears during
+/// comparison, return `NotFound` even if an earlier loss was reviewed.
 fn inspect<T: Transport>(
     client: &Client<T>,
     remote: Option<&str>,
@@ -77,16 +77,16 @@ fn inspect<T: Transport>(
     sender: &str,
     parent: Option<&Message>,
     ours: impl Fn(&Draft) -> bool,
-) -> spoke_sync::Result<RemoteDraft> {
+) -> spoke_sync::Result<Option<RemoteDraft>> {
     let known = remote
         .map(serde_json::from_str::<RemoteDraft>)
         .transpose()
         .map_err(|_| Remote::Conflict)?;
     let found = match &known {
-        Some(reference) => client.refresh_draft(reference)?,
+        Some(reference) => client.refresh_before_send(reference)?,
         None => client.find_draft(internet_id)?,
     };
-    let latest = found.ok_or(Remote::NotFound)?;
+    let Some(latest) = found else { return Ok(None) };
     // Providers also give an untouched draft a new revision.
     if known.as_ref() != Some(&latest) {
         let copy = client
@@ -96,7 +96,7 @@ fn inspect<T: Transport>(
             return Err(Remote::Conflict);
         }
     }
-    Ok(latest)
+    Ok(Some(latest))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -109,10 +109,16 @@ enum Decision<'a> {
     ReviewCopy(&'a str),
 }
 
+// Within one pickup the missing-copy list is fixed. Keep only the provider
+// items whose uncertainty was already present before the draft lookup.
+// A provider error without an item identifier is tracked separately.
+type ReviewedMatches = std::collections::HashSet<(usize, Option<String>)>;
+
 fn preflight<'a, T: Transport>(
     client: &Client<T>,
     job: &'a Delivery,
     cancel: &Cancel,
+    reviewed: &mut ReviewedMatches,
 ) -> spoke_sync::Result<Decision<'a>> {
     let search = |id: &str| SentSearch {
         progress: job.checked_for(id),
@@ -137,10 +143,23 @@ fn preflight<'a, T: Transport>(
             SentLookup::Continue(checked) => return Ok(Decision::Continue(id, checked)),
         }
     }
+    check_missing_copies(client, job, cancel, reviewed)
+}
+
+fn check_missing_copies<'a, T: Transport>(
+    client: &Client<T>,
+    job: &'a Delivery,
+    cancel: &Cancel,
+    reviewed: &mut ReviewedMatches,
+) -> spoke_sync::Result<Decision<'a>> {
+    let search = |id: &str| SentSearch {
+        progress: job.checked_for(id),
+        gmail_history: job.history_before(id),
+    };
     // Sent search can be ahead of the feed that normally reconciles a
     // lost provider draft. A copy may have been edited before it was sent,
     // so a matching identifier alone cannot settle this version.
-    for reference in &job.missing_copies {
+    for (index, reference) in job.missing_copies.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Ok(Decision::Stop(SendOutcome::Retry { at: now() }));
         }
@@ -154,8 +173,20 @@ fn preflight<'a, T: Transport>(
             client.sent_draft_copy(id, &reference.sender, reference.item.as_deref(), search(id));
         match lookup {
             Ok(SentLookup::Missing(_)) => {}
-            Ok(SentLookup::Inconclusive(_)) | Err(Remote::Ambiguous) if reference.reviewed => {
-                continue;
+            Ok(SentLookup::Inconclusive(progress)) if reference.reviewed => {
+                if progress.unresolved.is_empty() {
+                    reviewed.insert((index, None));
+                } else {
+                    reviewed.extend(
+                        progress
+                            .unresolved
+                            .into_iter()
+                            .map(|uid| (index, Some(uid))),
+                    );
+                }
+            }
+            Err(Remote::Ambiguous) if reference.reviewed => {
+                reviewed.insert((index, None));
             }
             Ok(SentLookup::Inconclusive(_)) | Err(Remote::Ambiguous) => {
                 return Ok(Decision::ReviewCopy(id));
@@ -178,30 +209,29 @@ enum GroupDraft {
 /// Retire the provider's multi-recipient draft before any private copy can be sent.
 fn remove_group_draft<T: Transport>(
     client: &Client<T>,
-    job: &Delivery,
+    job: &mut Delivery,
     cancel: &Cancel,
 ) -> spoke_sync::Result<GroupDraft> {
     if cancel.load(Ordering::Acquire) {
         return Err(Remote::WindowClosed);
     }
-    client.check_sender(&job.sender)?;
     let Some(copy) = &job.copy else {
         return Ok(GroupDraft::Absent);
     };
-    let latest = match inspect(
+    let latest = inspect(
         client,
         copy.remote.as_deref(),
         &copy.internet_id,
         &job.sender,
         None,
         |d| copy.wrote_draft(d),
-    ) {
-        // A reviewed disappearance only covers a draft that
-        // is still missing. A new edit belongs to its author.
-        Err(Remote::NotFound) if copy.reviewed_missing => {
-            return Ok(GroupDraft::Absent);
-        }
-        result => result?,
+    )?;
+    let Some(latest) = latest else {
+        return if job.accept_group_absence() {
+            Ok(GroupDraft::Absent)
+        } else {
+            Err(Remote::NotFound)
+        };
     };
     client.verify_before_send(&latest)?;
     if cancel.load(Ordering::Acquire) {
@@ -234,7 +264,7 @@ fn final_check<T: Transport>(
             parent,
             |d| copy.wrote_draft(d),
         )
-        .and_then(|latest| client.verify_before_send(&latest))
+        .and_then(|found| client.verify_before_send(&found.ok_or(Remote::NotFound)?))
         {
             Ok(()) => {}
             // A second client may have sent the copy with a new Message-ID.
@@ -483,15 +513,71 @@ impl Engine {
         // provider refusal permits retry. A lost response stays ambiguous.
         let mut earlier = None;
         let mut provider_id = None;
-        let decision = preflight(client, &job, cancel).and_then(|decision| {
-            if job.is_separate()
-                && matches!(decision, Decision::Send)
-                && let Some(outcome) = self.check_sources(id, client, &job, cancel)?
-            {
-                return Ok(Decision::Stop(outcome));
+        let mut reviewed = ReviewedMatches::new();
+        let decision = preflight(client, &job, cancel, &mut reviewed).and_then(|decision| {
+            if job.is_separate() && matches!(decision, Decision::Send) {
+                if let Some(outcome) = self.check_sources(id, client, &job, cancel)? {
+                    return Ok(Decision::Stop(outcome));
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(Decision::Stop(SendOutcome::Retry { at: now() }));
+                }
+                client.check_sender(&job.sender)?;
             }
             Ok(decision)
         });
+        let decision = match decision {
+            Ok(Decision::Send) if job.is_separate() => {
+                job.checked_separate_sources();
+                if !self
+                    .lock()?
+                    .store
+                    .mailbox_mut(id)?
+                    .begin_group_lookup(&mut job, now())?
+                {
+                    return Ok(());
+                }
+                match remove_group_draft(client, &mut job, cancel) {
+                    Ok(GroupDraft::Removed) => {
+                        if !self
+                            .lock()?
+                            .store
+                            .mailbox_mut(id)?
+                            .confirm_separate_removal(&mut job)?
+                        {
+                            return Ok(());
+                        }
+                        Ok(Decision::Send)
+                    }
+                    // Another client could have sent the draft between the Sent
+                    // check and this lookup. Before accepting a reviewed absence,
+                    // check Sent again using the references captured at pickup.
+                    Ok(GroupDraft::Absent) if job.copy.is_some() => {
+                        let mut latest = ReviewedMatches::new();
+                        match check_missing_copies(client, &job, cancel, &mut latest) {
+                            Ok(Decision::Send) if !latest.is_subset(&reviewed) => {
+                                Ok(Decision::Stop(SendOutcome::Missing))
+                            }
+                            other => other,
+                        }
+                    }
+                    Ok(GroupDraft::Absent) => Ok(Decision::Send),
+                    // An unacknowledged DELETE is not evidence of absence.
+                    // Keep the reference. The next pickup compares the draft
+                    // again and holds for review if it has actually disappeared.
+                    Err(Remote::Ambiguous) => Ok(Decision::Stop(SendOutcome::Retry {
+                        at: retry_at(Remote::Ambiguous),
+                    })),
+                    Err(Remote::NotFound) => Ok(Decision::Stop(SendOutcome::Missing)),
+                    Err(Remote::Conflict) => Ok(Decision::Stop(SendOutcome::Conflict)),
+                    Err(Remote::WindowClosed) => {
+                        Ok(Decision::Stop(SendOutcome::Retry { at: now() }))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            other => other,
+        };
         let result = match decision {
             Ok(Decision::Stop(outcome)) => Ok(outcome),
             Ok(Decision::Found(id, uid)) if id == job.internet_id => {
@@ -536,40 +622,11 @@ impl Engine {
                 return Ok(());
             }
             Ok(Decision::Send) if job.is_separate() => {
-                job.checked_separate_sources();
-                if !self
-                    .lock()?
-                    .store
-                    .mailbox_mut(id)?
-                    .may_separate(&job, now())?
-                {
-                    return Ok(());
+                let mut state = self.lock()?;
+                if state.store.mailbox_mut(id)?.expand_separate(&job, now())? {
+                    state.draft_changed(&job.draft);
                 }
-                match remove_group_draft(client, &job, cancel) {
-                    Ok(outcome) => {
-                        let mut state = self.lock()?;
-                        let m = state.store.mailbox_mut(id)?;
-                        if matches!(outcome, GroupDraft::Removed)
-                            && !m.confirm_separate_removal(&mut job)?
-                        {
-                            return Ok(());
-                        }
-                        if m.expand_separate(&job, now())? {
-                            state.draft_changed(&job.draft);
-                        }
-                        return Ok(());
-                    }
-                    // An unacknowledged DELETE is not evidence of absence.
-                    // Keep the reference. The next pickup compares the draft
-                    // again and holds for review if it has actually disappeared.
-                    Err(Remote::Ambiguous) => Ok(SendOutcome::Retry {
-                        at: retry_at(Remote::Ambiguous),
-                    }),
-                    Err(Remote::NotFound) => Ok(SendOutcome::Missing),
-                    Err(Remote::Conflict) => Ok(SendOutcome::Conflict),
-                    Err(Remote::WindowClosed) => Ok(SendOutcome::Retry { at: now() }),
-                    Err(error) => Err(error),
-                }
+                return Ok(());
             }
             Ok(Decision::Send) => client
                 .submit_from_checked(
@@ -936,7 +993,8 @@ impl Engine {
                 &item.sender,
                 parent.as_ref(),
                 |d| job.wrote_draft(d),
-            )?;
+            )?
+            .ok_or(Remote::NotFound)?;
             return encode(&latest);
         }
         let mut old = job

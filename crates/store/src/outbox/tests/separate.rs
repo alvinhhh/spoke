@@ -261,6 +261,83 @@ fn an_active_or_unconfirmed_upload_never_allows_the_group_to_be_split() -> Resul
 }
 
 #[test]
+fn losing_the_provider_draft_mid_check_cannot_be_approved_by_a_restart() -> Result<()> {
+    let mut m = mailbox();
+    let d = message(&m);
+    let upload = m.claim_draft(104)?.unwrap();
+    m.settle_draft(&upload, DraftOutcome::Unknown, 105)?;
+    m.queue_separately(&d, 106, QueueOptions::default(), 2, &Settings::default())?;
+    let first = m.claim(116)?.unwrap();
+    assert!(first.copy.is_some());
+    drafts::lose(&m.db, &d.id, 117)?;
+    reopen(&m);
+    assert!(m.claim(118)?.is_none());
+    assert_eq!(m.uncertain_sends()?.len(), 1);
+    assert!(!m.expand_separate(&first, 119)?);
+    Ok(())
+}
+
+#[test]
+fn sleep_during_the_provider_lookup_does_not_restore_an_old_review() -> Result<()> {
+    let mut m = mailbox();
+    let d = message(&m);
+    let upload = m.claim_draft(104)?.unwrap();
+    m.settle_draft(&upload, DraftOutcome::Unknown, 105)?;
+    m.queue_separately(&d, 106, QueueOptions::default(), 2, &Settings::default())?;
+    let first = m.claim(116)?.unwrap();
+    m.settle(&first, SendOutcome::Missing)?;
+    m.abandon(&d.id, &first.internet_id, true)?;
+    let reviewed = QueueOptions {
+        acknowledge_missing: true,
+        expected_revision: Some(d.revision),
+        ..QueueOptions::default()
+    };
+    m.queue_separately(&d, 120, reviewed, 2, &Settings::default())?;
+    let mut due = m.claim(130)?.unwrap();
+    due.checked_separate_sources();
+    assert!(m.begin_group_lookup(&mut due, 130)?);
+    let wake = 131 + LEASE;
+    assert!(due.accept_group_absence());
+    assert!(!m.expand_separate(&due, wake)?);
+    let next = m.claim(wake + 1)?.unwrap();
+    assert!(!next.copy.as_ref().unwrap().reviewed_missing);
+    assert!(!m.expand_separate(&next, wake + 1)?);
+    assert_eq!(m.outbox()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_late_sighting_cannot_invalidate_a_newer_claim_or_review() -> Result<()> {
+    let mut m = mailbox();
+    let d = message(&m);
+    let upload = m.claim_draft(104)?.unwrap();
+    m.settle_draft(&upload, DraftOutcome::Unknown, 105)?;
+    m.queue_separately(&d, 106, QueueOptions::default(), 2, &Settings::default())?;
+    let first = m.claim(116)?.unwrap();
+    m.settle(&first, SendOutcome::Missing)?;
+    m.abandon(&d.id, &first.internet_id, true)?;
+    let reviewed = QueueOptions {
+        acknowledge_missing: true,
+        expected_revision: Some(d.revision),
+        ..QueueOptions::default()
+    };
+    m.queue_separately(&d, 120, reviewed, 2, &Settings::default())?;
+    let mut stale = m.claim(130)?.unwrap();
+    stale.checked_separate_sources();
+    let later = 131 + LEASE;
+    let mut current = m.claim(later)?.unwrap();
+    current.checked_separate_sources();
+    assert!(!m.begin_group_lookup(&mut stale, later)?);
+    assert!(m.may_separate(&current, later)?);
+    assert!(m.begin_group_lookup(&mut current, later)?);
+    assert!(!m.expand_separate(&current, later)?);
+    assert!(m.confirm_separate_removal(&mut current)?);
+    assert!(m.expand_separate(&current, later)?);
+    assert_eq!(m.outbox()?.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn a_late_provider_draft_is_still_cleaned_up_after_review_and_expansion() -> Result<()> {
     let mut m = mailbox();
     let d = message(&m);
@@ -285,6 +362,11 @@ fn a_late_provider_draft_is_still_cleaned_up_after_review_and_expansion() -> Res
             .is_some_and(|copy| copy.reviewed_missing)
     );
     group.checked_separate_sources();
+    assert!(!group.accept_group_absence());
+    assert!(m.begin_group_lookup(&mut group, 131)?);
+    assert!(!m.expand_separate(&group, 131)?);
+    assert!(group.accept_group_absence());
+    assert!(!group.accept_group_absence());
     assert!(m.expand_separate(&group, 131)?);
     assert!(m.draft(&d.id)?.is_none());
     assert_eq!(m.outbox()?.len(), 2);

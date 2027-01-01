@@ -632,11 +632,20 @@ impl<T: Transport> Client<T> {
         self.draft_by_id(&reference.id)
     }
 
+    /// Like refresh_draft, but a known draft that has become a sent message
+    /// must interrupt delivery, even after a previously reviewed deletion.
+    pub fn refresh_before_send(&self, reference: &RemoteDraft) -> Result<Option<RemoteDraft>> {
+        if self.account.provider == Provider::Graph {
+            return self.graph_refresh(&reference.id, true);
+        }
+        self.refresh_draft(reference)
+    }
+
     pub fn draft_by_id(&self, id: &str) -> Result<Option<RemoteDraft>> {
         match self.account.provider {
             Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
             Provider::Gmail => self.gmail_refresh(id),
-            Provider::Graph => self.graph_refresh(id),
+            Provider::Graph => self.graph_refresh(id, false),
         }
     }
 

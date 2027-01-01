@@ -80,7 +80,7 @@ impl Delivery {
             "UPDATE outbox SET state='queued' WHERE id=?1",
             [&self.draft.id],
         )?;
-        drafts::hold(tx, &self.draft.id, self.copy.is_some())
+        drafts::hold(tx, &self.draft.id, self.watching_copy())
     }
 
     pub fn checked_for(&self, id: &str) -> Option<&SentProgress> {

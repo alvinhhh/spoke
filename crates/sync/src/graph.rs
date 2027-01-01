@@ -1526,13 +1526,21 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    pub(super) fn graph_refresh(&self, id: &str) -> Result<Option<RemoteDraft>> {
+    pub(super) fn graph_refresh(&self, id: &str, before_send: bool) -> Result<Option<RemoteDraft>> {
         let item = match self.graph_meta(id, DRAFT) {
             Err(Error::NotFound) => return Ok(None),
             other => other?,
         };
-        // A sent message keeps the ID of its draft.
-        if item["isDraft"] == false || self.discarded(&item)? {
+        // A sent message keeps the ID of its draft. Even if the user reviewed
+        // an earlier disappearance, this is new evidence of a possible send.
+        if item["isDraft"] == false {
+            return if before_send {
+                Err(Error::NotFound)
+            } else {
+                Ok(None)
+            };
+        }
+        if self.discarded(&item)? {
             return Ok(None);
         }
         graph_draft(&item).map(Some)

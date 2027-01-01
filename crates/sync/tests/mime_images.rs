@@ -256,6 +256,11 @@ fn responsive_receipts_keep_cdn_options_and_pick_a_legible_image() {
             "/small",
         ),
         ("width='800'", "/thumb 32w, /large 640w", "/large"),
+        (
+            "width='600'",
+            "/cdn-cgi/image/width=600,format=auto/https://shop.example.org/hat.jpg 600w",
+            "/cdn-cgi/image/width=600,format=auto/https://shop.example.org/hat.jpg",
+        ),
         ("", "/thumb 32w, /full 640w", "/full"),
         (
             "",
@@ -285,7 +290,64 @@ fn responsive_receipts_keep_cdn_options_and_pick_a_legible_image() {
 }
 
 #[test]
-fn srcset_never_overrides_src_or_supplies_hidden_or_source_images() {
+fn responsive_mail_upgrades_only_an_explicit_lower_resolution_on_the_same_site() {
+    let msg = parse(&html(concat!(
+        "<p>Receipt</p>",
+        "<img width=600 src='//cdn.example.org/hat-s.jpg' ",
+        "srcset='//cdn.example.org/hat-s.jpg 32w, //cdn.example.org/hat.jpg 640w'>",
+        "<img width=600 src='//cdn.example.org/pants.jpg' ",
+        "srcset='//cdn.example.org/pants.jpg 16w, //third.example.org/pants.jpg 600w'>",
+        "<img width=600 src='//cdn.example.org/cap.jpg' ",
+        "srcset='//cdn.example.org/cap-s.jpg 150w, //cdn.example.org/cap-xl.jpg 600w'>",
+        "<img width=180 src='//cdn.example.org/tee.jpg' ",
+        "srcset='//cdn.example.org/tee.jpg 800w, //cdn.example.org/tee-s.jpg 200w'>",
+        "<img width=600 src='//cdn.example.org/bag.jpg' ",
+        "srcset='//cdn.example.org/bag.jpg 32w, //cdn.example.org/open.gif 640w'>",
+    )));
+    assert_eq!((msg.remote_images, msg.suspected_trackers), (5, 1));
+    let shown: Vec<_> = msg
+        .body_images
+        .iter()
+        .map(|item| item.source.clone())
+        .collect();
+    assert_eq!(
+        shown,
+        ["hat", "pants", "cap", "tee"]
+            .map(|name| ImageSource::Remote(format!("https://cdn.example.org/{name}.jpg")))
+    );
+    assert!(!msg.reader_html.unwrap().contains("example.org"));
+}
+
+#[test]
+fn a_blocked_product_photo_keeps_its_caption_without_loading_the_picture() {
+    let msg = parse(&html(concat!(
+        "<p>Your order</p>",
+        "<div><img width=600 src='//img.example.org/track-jacket.jpg' alt='Track &amp; field jacket'></div>",
+        "<div><img style='width: 180px' src='//img.example.org/pixel-case.png' alt='Phone case'></div>",
+        "<img hidden width=600 src='//img.example.org/open' alt='Hidden'>",
+        "<img width=600 height=1 src='//img.example.org/open' alt='Pixel'>",
+        "<img src='//img.example.org/open' alt='Unspecified'>",
+        "<img width=600 src='//img.example.org/open' alt='https://website.example.org'>",
+    )));
+    assert!(msg.body_images.is_empty());
+    assert_eq!((msg.remote_images, msg.suspected_trackers), (6, 6));
+    let rich = msg.reader_html.unwrap();
+    assert!(
+        rich.contains("Track &amp; field jacket") && rich.contains("Phone case"),
+        "{rich}"
+    );
+    for hidden in ["Hidden", "Pixel", "Unspecified", "example.org", "<img"] {
+        assert!(!rich.contains(hidden), "{rich}");
+    }
+    let single = parse(&html(
+        "<img width=240 src='//img.example.org/track-jacket.jpg' alt='Track jacket'>",
+    ));
+    assert_eq!(single.body, "Track jacket");
+    assert!(single.body_images.is_empty());
+}
+
+#[test]
+fn srcset_does_not_replace_inline_or_ineligible_sources_or_reveal_hidden_images() {
     let page = html(concat!(
         "Receipt<img src='' srcset='//cdn.example.org/a'>",
         "<img src='http://cdn.example.org/plain' srcset='//cdn.example.org/b'>",

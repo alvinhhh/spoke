@@ -74,10 +74,13 @@ impl Images {
     }
 
     pub(super) fn source(&self, tag: &Tag, style: &str) -> Option<ImageSource> {
-        let Some(src) = tag.get("src") else {
+        let variant = |original: Option<&Url>| {
             let set = tag.get("srcset")?;
             let width = super::fragment::image_dimension(tag, style, "width");
-            return responsive(&set, width).map(ImageSource::Remote);
+            responsive(&set, width, original)
+        };
+        let Some(src) = tag.get("src") else {
+            return Some(ImageSource::Remote(variant(None)?.into()));
         };
         let src = src.trim_ascii();
         if !bounded(src) {
@@ -102,7 +105,9 @@ impl Images {
                 .starts_with(scope)
                 .then_some(ImageSource::Attachment(*index));
         }
-        remote(src).map(ImageSource::Remote)
+        let original = remote(src)?;
+        let url = variant(Some(&original)).unwrap_or(original);
+        Some(ImageSource::Remote(url.into()))
     }
 }
 
@@ -136,22 +141,26 @@ fn candidates(set: &str) -> impl Iterator<Item = (&str, &str)> {
 
 // Pick the smallest image that fills the declared width, or the largest
 // available if none do. With no layout yet, aim for a narrow reading column.
-fn responsive(set: &str, display_width: Option<u16>) -> Option<String> {
+fn responsive(set: &str, display_width: Option<u16>, original: Option<&Url>) -> Option<Url> {
     if set.len() > MAX_LINK {
         return None;
     }
     let mut widths = None;
     let mut sizes = Vec::new();
-    let mut best: Option<(f64, String)> = None;
+    let mut original_size = None;
+    let mut best: Option<(f64, Url)> = None;
     for (src, descriptor) in candidates(set) {
         // CDN sizing options can contain commas, but two URLs without
         // a clear separator must never be interpreted as one request.
         if sizes.len() == MAX_CANDIDATES
             || !bounded(src)
-            || src
-                .split(',')
-                .skip(1)
-                .any(|part| part.is_empty() || part.starts_with("//") || part.contains("://"))
+            || src.split(',').skip(1).any(|part| {
+                part.is_empty()
+                    || part.starts_with("//")
+                    || part
+                        .split_once("://")
+                        .is_some_and(|(prefix, _)| !prefix.contains('/'))
+            })
         {
             return None;
         }
@@ -178,6 +187,9 @@ fn responsive(set: &str, display_width: Option<u16>) -> Option<String> {
             return None;
         }
         sizes.push(size);
+        if original == Some(&url) {
+            original_size = Some(size);
+        }
         let target = if width {
             f64::from(display_width.unwrap_or(480))
         } else {
@@ -193,7 +205,15 @@ fn responsive(set: &str, display_width: Option<u16>) -> Option<String> {
             best = Some((size, url));
         }
     }
-    best.map(|(_, url)| url)
+    let (size, url) = best?;
+    // Only upgrade a thumbnail the sender explicitly lists among the
+    // variants. A higher resolution must not change who gets the request.
+    if let Some(original) = original
+        && (size <= original_size? || url.origin() != original.origin())
+    {
+        return None;
+    }
+    Some(url)
 }
 
 pub(super) fn alt(tag: &Tag) -> String {
@@ -207,11 +227,11 @@ pub(super) fn alt(tag: &Tag) -> String {
 
 /// Do not resolve names here. The loader must still validate the resolved
 /// address and the actual image data at the time of an authorized request.
-fn remote(src: &str) -> Option<String> {
+fn remote(src: &str) -> Option<Url> {
     let rest = src.strip_prefix("//").or_else(|| {
         let (scheme, rest) = src.split_once("://")?;
         scheme.eq_ignore_ascii_case("https").then_some(rest)
     })?;
     let url = reader_image::target(&format!("https://{rest}")).ok()?;
-    (url.as_str().len() <= MAX_URL).then(|| url.into())
+    (url.as_str().len() <= MAX_URL).then_some(url)
 }

@@ -472,12 +472,24 @@ impl Page {
                         );
                     }
                     self.body.image(self.image_offset(), alt, source, slot);
-                } else if name == "img" && !omit && !suspicious && !self.suppress_images {
-                    // Keep visible image links usable even when the graphic
-                    // itself is not a supported HTTPS or inline image.
+                } else if name == "img" && !omit && !self.suppress_images {
+                    // A product name can look like a tracker. Keep the caption
+                    // of a visibly sized photo without retaining its URL.
                     let alt = images::alt(tag);
-                    if !alt.is_empty() && !fragment::url_label(&alt) {
+                    if !alt.is_empty()
+                        && !fragment::url_label(&alt)
+                        && (!suspicious
+                            || ["width", "height"]
+                                .into_iter()
+                                .filter_map(|key| fragment::image_dimension(tag, &style, key))
+                                .min()
+                                .is_some_and(|size| size >= 24))
+                    {
                         self.visible_text(&alt);
+                        if render && suspicious && self.link.is_none() {
+                            fallback.space(Gap::Line);
+                            fallback.text(&alt);
+                        }
                     }
                 }
                 if render {

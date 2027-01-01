@@ -852,6 +852,15 @@ internal static class LibraryTests
              "A shared name cannot replace another mailbox's query");
         That(home.Current(accounts, null) && !home.Current([.. accounts], null) && !home.Current(accounts, "work"),
             "A selection captured before reconnecting or switching cannot change another mailbox");
+        // The mailbox list can narrow while the engine still has two
+        // different copies, for example while returning from Settings.
+        var remaining = accounts.Where(a => a.Id == "work").ToArray();
+        That((await mail.SavedSearches([], null)).Length == 0, "Without a mailbox there are no saved searches");
+        await Fails("wrongAccount", () => mail.SavedSearches(remaining, "personal"));
+        var single = (await mail.SavedSearches(remaining, null)).Single();
+        That(single.Title == "Unread" && single.Query == "is:unread" && single.Current(remaining, null) &&
+            single.AccountId == null && single.AccountIds.SequenceEqual(["work"]),
+            "One visible mailbox reads only its own saved searches");
         await Fails("conflict", () => mail.EditSavedSearch(["personal", "work"], "Unread", "is:unread", remove: false));
         await mail.EditSavedSearch(home.AccountIds, home.Name, home.Query, remove: true);
         That((await mail.Searches("personal")).Count == 0 && (await mail.Searches("work"))["Unread"] == "is:unread",
@@ -860,6 +869,9 @@ internal static class LibraryTests
         var all = (await mail.SavedSearches(accounts, null)).Single();
         That(all.AccountId == null && all.Title == "Unread · All accounts" && all.AccountIds.Length == 2,
              "Full coverage gives one combined choice");
+        var narrowed = (await mail.SavedSearches(remaining, null)).Single();
+        That(narrowed.AccountIds.SequenceEqual(["work"]) && narrowed.Current(remaining, null) &&
+            !narrowed.Current(accounts, null), "A single mailbox cannot remove a combined saved search");
         var onlyWork = (await mail.SavedSearches(accounts, "work")).Single();
         That(onlyWork.AccountId == "work" && onlyWork.AccountIds.SequenceEqual(["work"]),
              "An account menu never widens a saved search");

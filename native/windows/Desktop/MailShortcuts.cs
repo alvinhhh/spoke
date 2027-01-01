@@ -192,12 +192,12 @@ internal sealed record LoadedSelection(int Loaded, ThreadKey[] Keys)
         loaded == Loaded && rows.Take(Keys.Length).SequenceEqual(Keys);
 }
 
-// Keep just the identity, sort order and screen position of a single conversation.
+// Keep the conversation's place and which arrivals the reader had seen.
 // A mailbox switch can keep a matching result, but never a row from another account.
-internal sealed record SearchPosition(ThreadKey Key, long At, bool Related, double? Top)
+internal sealed record SearchPosition(ThreadKey Key, long At, bool Related, double? Top, InboxArrivals.Position? Inbox)
 {
-    internal static SearchPosition? Capture(Row row, string? account, double? top) =>
-        account == null || row.AccountId == account ? new(row.Key, row.At, row.Related, top) : null;
+    internal static SearchPosition? Capture(Row row, string? account, double? top, InboxArrivals.Position? inbox = null) =>
+        account == null || row.AccountId == account ? new(row.Key, row.At, row.Related, top, inbox) : null;
 
     internal ThreadKey[]? Restore(IEnumerable<ThreadKey?> visible, bool current) =>
         current && visible.Contains(Key) ? [Key] : null;

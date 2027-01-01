@@ -282,6 +282,15 @@ internal sealed partial class Workspace
         WatchShortcuts();
     }
 
+    private void UpdateArrivals(long? newest, InboxArrivals.Position? returning = null)
+    {
+        bool announce = !arrivals.Pending;
+        arrivals.Update(AccountId, newest, listScroller is not { VerticalOffset: >= 1 }, returning);
+        newMail.Visibility = Shown(arrivals.Pending);
+        if (announce && arrivals.Pending && listPane.Visibility == Visibility.Visible)
+            FrameworkElementAutomationPeer.FromElement(newMail)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+    }
+
     private void DismissArrivals()
     {
         arrivals.Acknowledge();
@@ -382,7 +391,7 @@ internal sealed partial class Workspace
     // Done and Undo put a neighbor in the same place. A scroll that WinUI
     // queued around the edit can arrive after the first frame and move it away.
     // Any key, press, touch or new selection ends this at once.
-    private void HoldRow(Entry row, double top, bool restoreFocus = false)
+    private void HoldRow(Entry row, double? top, bool restoreFocus = false, InboxArrivals.Position? inbox = null)
     {
         endPositioning?.Invoke();
         var key = row.Key;
@@ -409,8 +418,20 @@ internal sealed partial class Workspace
             }
             if (list.ContainerFromItem(current) is not ListViewItem item || item.ActualHeight <= 0 || list.ActualHeight <= 0)
                 return null;
-            double target = Listing.VisibleTop(top, item.ActualHeight, list.ActualHeight);
-            return Listing.Offset(viewer.VerticalOffset, viewer.ScrollableHeight, found, target);
+            // A selection clipped before Search has no measured offset.
+            // Keep it at the first fully visible position WinUI gives it.
+            double target = Listing.VisibleTop(top ?? found, item.ActualHeight, list.ActualHeight);
+            top ??= target;
+            double? correction = Listing.Offset(viewer.VerticalOffset, viewer.ScrollableHeight, found, target);
+            // The replacement list starts at zero. Compare arrivals after
+            // the original row settles and only if newer mail is above it.
+            if (correction == null && inbox is { } saved && viewer.VerticalOffset >= 1 && ShowingInboxCoverage &&
+                Rows.FirstOrDefault(e => !e.OutsidePage) is { Source: Row head } && head.Key != row.Thread)
+            {
+                inbox = null;
+                UpdateArrivals(head.At, saved);
+            }
+            return correction;
         }
         // The first frame lays out the edit, so there is nothing to measure yet.
         HoldPosition(() => before == (windowInput, results.Position(listInput)) && panes == beside && Selected?.Key == key &&
@@ -697,14 +718,7 @@ internal sealed partial class Workspace
             // A refresh can replace a draft without a SelectionChanged event.
             if (current.Kind == Kind.Drafts && readingCc is { } cc && draftReads.Active(cc.Request) &&
                 !entries.Any(e => e.Source is DraftRow row && row == cc.Draft)) draftReads.Cancel();
-            if (!append)
-            {
-                bool announce = !arrivals.Pending;
-                arrivals.Update(AccountId, newestInbox, listScroller is not { VerticalOffset: >= 1 });
-                newMail.Visibility = Shown(arrivals.Pending);
-                if (announce && arrivals.Pending && listPane.Visibility == Visibility.Visible)
-                    FrameworkElementAutomationPeer.FromElement(newMail)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-            }
+            if (!append) UpdateArrivals(newestInbox);
             bool inboxRefresh = !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0;
 #if SPOKE_BENCHMARK
             benchmark.MergingPage();
@@ -734,12 +748,13 @@ internal sealed partial class Workspace
                 StartResults();
             if (restore != null && Selected is Entry restored)
             {
-                if (position?.Top is double topY && restored.Thread == position.Key)
+                if (position != null && restored.Thread == position.Key &&
+                    (position.Top != null || position.Inbox != null))
                 {
                     // ScrollIntoView alone can clip the selected result once
                     // WinUI measures the new groups beside the reading pane.
-                    if (panes) list.ScrollIntoView(restored);
-                    HoldRow(restored, topY, restoreFocus: requested && !panes);
+                    if (panes || position.Top == null) list.ScrollIntoView(restored);
+                    HoldRow(restored, position.Top, restoreFocus: requested && !panes, inbox: position.Inbox);
                 }
                 else list.ScrollIntoView(restored);
             }

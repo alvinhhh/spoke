@@ -624,7 +624,12 @@ public sealed partial class Mail : IAsyncDisposable
         Call<Unit>(new { op = "classify", key.AccountId, key.ThreadId, category }, lane: edits);
     public async Task<SavedSearch[]> SavedSearches(Account[] accounts, string? accountId)
     {
-        var rows = await Call<SavedSearchRow[]>(new { op = "savedSearches", accountId });
+        if (accountId != null && !accounts.Any(a => a.Id == accountId)) throw new MailException("wrongAccount");
+        if (accounts.Length == 0) return [];
+        // The switcher hides the account ID when one mailbox remains. Scope
+        // the read to that mailbox even during an account list refresh.
+        var scope = accounts.Length == 1 ? accounts[0].Id : accountId;
+        var rows = await Call<SavedSearchRow[]>(new { op = "savedSearches", accountId = scope });
         return rows.Select(row => new SavedSearch(accounts, accountId, row)).ToArray();
     }
 

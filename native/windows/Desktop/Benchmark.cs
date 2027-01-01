@@ -449,16 +449,36 @@ internal sealed partial class Workspace
             app.Choose(original);
             app.FocusList(original);
             bool AtOriginal() => app.Selected?.Key == original.Key && app.FocusedRow?.Key == original.Key;
-            await Settle(AtOriginal, "selecting an older conversation");
-            await Do(() => app.Find(BenchmarkFixture.Common.Query));
-            Expect(BenchmarkFixture.Common);
-            await Do(async () =>
+            await Settle(() => AtOriginal() && app.RowTop(original, visible: true) != null,
+                "selecting an older conversation");
+            async Task ReturnToInbox()
             {
-                var returning = app.CloseSearch();
-                // A resize requests another page while the first one is still loading.
-                await Task.WhenAll(returning, app.Load(reread: true));
-            });
-            await Settle(AtOriginal, "returning from search");
+                // Simulate mail that arrives between leaving the Inbox and returning to it.
+                var head = (Row)app.Rows.First().Source;
+                app.arrivals.Reset();
+                app.arrivals.Update(app.AccountId, head.At - 1, atTop: true);
+                await Do(() => app.Find(BenchmarkFixture.Common.Query));
+                Expect(BenchmarkFixture.Common);
+                await Do(async () =>
+                {
+                    var returning = app.CloseSearch();
+                    // A resize requests another page while the first one is still loading.
+                    await Task.WhenAll(returning, app.Load(reread: true));
+                });
+                await Settle(() => AtOriginal() && app.newMail.Visibility == Visibility.Visible &&
+                    app.Selected is Entry selected && app.RowTop(selected, visible: true) != null,
+                    "returning to an older conversation with new mail above it");
+                await Do(app.ShowArrivals);
+                await Settle(() => app.listScroller is { VerticalOffset: < 1 } && app.newMail.Visibility == Visibility.Collapsed &&
+                    app.Selected?.Key == original.Key,
+                    "showing new mail after search");
+            }
+            await ReturnToInbox();
+            // After jumping to the top, the selection remains on a later page.
+            // The next search cannot use a screen coordinate to restore it.
+            if (app.SelectedPosition(app.AccountId) is not { Top: null, Inbox: not null })
+                throw new BenchmarkStop("The offscreen selection lost its Inbox position.");
+            await ReturnToInbox();
 
             // Changing mailbox can retain a matching conversation, never one from the other account.
             await Do(() => app.Find(BenchmarkFixture.Common.Query));

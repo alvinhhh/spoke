@@ -122,7 +122,8 @@ internal sealed partial class Workspace
         if (!results.Matches(mail, accounts, AccountId, Query)) return null;
         if (list.SelectedItems.Count == 0) return returningFromSearch?.Pending(navigationInput, listInput, account);
         if (list.SelectedItems.Count != 1 || Selected is not Entry { Source: Row row } selected) return null;
-        return SearchPosition.Capture(row, account, RowTop(selected, visible: true));
+        return SearchPosition.Capture(row, account, RowTop(selected, visible: true),
+            ShowingInboxCoverage ? arrivals.Capture() : null);
     }
 
     private void Searching(bool on)

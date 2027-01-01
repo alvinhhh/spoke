@@ -8,8 +8,17 @@ public sealed class InboxArrivals
 
     public bool Pending => pendingAfter != null;
 
-    public void Update(string? accountId, long? newestAt, bool atTop)
+    public readonly record struct Position(string? AccountId, long Newest, long? PendingAfter);
+    public Position? Capture() => newest is long at ? new(accountId, at, pendingAfter) : null;
+
+    public void Update(string? accountId, long? newestAt, bool atTop, Position? returning = null)
     {
+        if (returning is Position saved && saved.AccountId == accountId)
+        {
+            this.accountId = accountId;
+            newest = saved.Newest;
+            pendingAfter = saved.PendingAfter;
+        }
         if (this.accountId != accountId || newest is not long previous || newestAt is not long current)
         {
             this.accountId = accountId;

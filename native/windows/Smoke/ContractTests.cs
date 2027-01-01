@@ -193,6 +193,25 @@ internal static class ContractTests
         arrivals.Reset();
         That(!arrivals.Pending, "Reset clears pending mail immediately");
         Page(Home.Id, 130, false, "Reset forgets the previous page");
+
+        var origin = arrivals.Capture();
+        arrivals.Reset();
+        arrivals.Update(Home.Id, 140, atTop: false, returning: origin);
+        That(arrivals.Pending, "A later message remains reachable after closing search");
+        var pending = arrivals.Capture();
+        arrivals.Reset();
+        arrivals.Update(Home.Id, 140, atTop: false, returning: pending);
+        That(arrivals.Pending, "A second search keeps the pending shortcut");
+        arrivals.Reset();
+        arrivals.Update(Home.Id, 140, atTop: true, returning: pending);
+        That(!arrivals.Pending, "Mail already in view needs no shortcut");
+        arrivals.Reset();
+        arrivals.Update(Work.Id, 150, atTop: false, returning: pending);
+        That(!arrivals.Pending, "A search cannot transfer arrivals to another account");
+        arrivals.Reset();
+        arrivals.Update(Home.Id, 130, atTop: false, returning: pending);
+        That(!arrivals.Pending, "Removing the new thread during search clears the shortcut");
+        Page(Home.Id, 140, false, "Undo after returning from search is not another arrival");
         return Task.CompletedTask;
     }
 

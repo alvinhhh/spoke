@@ -181,6 +181,8 @@ struct MailList: View {
     @State private var searchOpen = false
     @State private var now = Date()
     #if os(iOS)
+    @State private var placement: InboxPlacement?
+    @State private var inboxScroll = InboxScroll()
     var showsReadingPane = false
     #elseif os(macOS)
     @State private var splitPosition: InboxEntry.ID?
@@ -199,7 +201,13 @@ struct MailList: View {
             if model.rows.isEmpty && !model.fetching {
                 EmptyMailbox()
             } else {
-                conversations
+                #if os(iOS)
+                GeometryReader { viewport in
+                    conversations(in: viewport.frame(in: .global))
+                }
+                #else
+                conversations()
+                #endif
             }
             if model.selecting || !model.marked.isEmpty { SelectionTools() }
         }
@@ -264,7 +272,7 @@ struct MailList: View {
         #endif
     }
 
-    private var conversations: some View {
+    private func conversations(in listBounds: CGRect = .null) -> some View {
         ScrollViewReader { scroll in
             inboxViewport {
                 let page = model.rows
@@ -279,11 +287,17 @@ struct MailList: View {
                         ForEach(group.rows.indices.map { InboxEntry(id: .conversation(page[$0].id), index: $0) }) { entry in
                             let row = page[entry.index]
                             entryView(entry, row: row, query: pageQuery, accountLabels: labels)
-                                .onGeometryChange(for: Bool.self) { proxy in
-                                    let rect = proxy.frame(in: .named("mailList"))
-                                    return (rect.minY <= 0 && rect.maxY > 0) || (entry.index == 0 && rect.minY >= 0)
-                                } action: { atTop in
-                                    if atTop { model.firstVisible = row.id }
+                                .onGeometryChange(for: CGFloat?.self) { proxy in
+                                    InboxPlacement.offset(row: proxy.frame(in: .global), list: listBounds,
+                                                          first: entry.index == 0)
+                                } action: { offset in
+                                    if let offset { model.trackVisibleRow(row.id, offset: offset) }
+                                }
+                                .background {
+                                    if entry.index == 0 || placement?.key == row.id {
+                                        InboxRowGuide(key: row.id, scroll: inboxScroll, pending: $placement)
+                                            .allowsHitTesting(false)
+                                    }
                                 }
                                 .listRowInsets(EdgeInsets())
                                 .listRowBackground(Color.clear)
@@ -351,13 +365,39 @@ struct MailList: View {
             .onChange(of: model.query) { if let key = model.rows.first?.id { scroll.scrollTo(InboxEntry.ID.conversation(key), anchor: .top) } }
             #if os(iOS)
             .contentMargins(.bottom, MobileInboxMetrics.composeClearance, for: .scrollContent)
-            .coordinateSpace(name: "mailList")
-            .onChange(of: model.restoreScroll, initial: true) {
-                if let key = model.restoreScroll {
-                    scroll.scrollTo(InboxEntry.ID.conversation(key), anchor: .top)
-                    model.restoreScroll = nil
+            .overlay(alignment: .bottom) {
+                if model.newMailAbove && !searchOpen && !model.selecting && model.marked.isEmpty {
+                    Button(action: model.showNewMail) {
+                        ViewThatFits(in: .horizontal) {
+                            Label("New mail", systemImage: "arrow.up").fixedSize()
+                            Image(systemName: "arrow.up")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14).frame(minWidth: 44, minHeight: 44)
+                        .foregroundStyle(MailColor.accentInk)
+                        .background(MailColor.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("New mail")
+                    .accessibilityHint("Scroll to the top of the Inbox")
+                    .accessibilityIdentifier("inbox.newMail")
+                    .padding(.horizontal, MobileInboxMetrics.composeClearance)
+                    .padding(.bottom, MobileInboxMetrics.margin + 6)
                 }
             }
+            .onChange(of: model.restoreScroll, initial: true) {
+                if let key = model.restoreScroll {
+                    model.restoreScroll = nil
+                    // An explicit jump to new mail wins. A refresh must not interrupt a swipe.
+                    guard key == model.rows.first?.id || !inboxScroll.moving else {
+                        placement = nil
+                        return
+                    }
+                    placement = model.restoreOffset < 0 ? InboxPlacement(key: key, offset: model.restoreOffset) : nil
+                    scroll.scrollTo(InboxEntry.ID.conversation(key), anchor: .top)
+                }
+            }
+            .onDisappear { placement = nil }
             .refreshable {
                 model.refresh()
                 await model.waitForRefresh(cancelOnExit: false)
@@ -555,7 +595,58 @@ struct MailList: View {
     }
 }
 
-#if os(macOS)
+#if os(iOS)
+struct InboxPlacement: Equatable {
+    let key: MailKey
+    let offset: CGFloat
+
+    // List can host its cells outside its named coordinate space. Use the
+    // same screen coordinates for both frames. Points survive keyboard resizes.
+    static func offset(row: CGRect, list: CGRect, first: Bool) -> CGFloat? {
+        guard !list.isEmpty, row.minY < list.maxY, row.maxY > list.minY,
+              first || row.minY <= list.minY else { return nil }
+        return min(0, row.minY - list.minY)
+    }
+}
+
+@MainActor
+private final class InboxScroll {
+    weak var view: UIScrollView?
+    var moving: Bool {
+        guard let view else { return false }
+        return view.isTracking || view.isDragging || view.isDecelerating
+    }
+}
+
+// The first cell identifies the list without taking over its delegate.
+// scrollTo snaps to a whole row, so restore any clipped part after layout.
+private struct InboxRowGuide: UIViewRepresentable {
+    let key: MailKey
+    let scroll: InboxScroll
+    @Binding var pending: InboxPlacement?
+
+    func makeUIView(context: Context) -> UIView { UIView() }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        let target = pending
+        DispatchQueue.main.async { [weak view] in
+            let restoring = target?.key == key && pending == target
+            if restoring { pending = nil }
+            guard let view, view.window != nil else { return }
+            var parent = view.superview
+            while let current = parent, !(current is UIScrollView) { parent = current.superview }
+            guard let list = parent as? UIScrollView else { return }
+            scroll.view = list
+            guard restoring, let target, !scroll.moving else { return }
+            let y = view.convert(.zero, to: list).y - max(1 - view.bounds.height, target.offset)
+            let end = list.contentSize.height + list.adjustedContentInset.bottom - list.bounds.height
+            let clamped = max(-list.adjustedContentInset.top, min(end, y))
+            list.setContentOffset(CGPoint(x: list.contentOffset.x, y: clamped), animated: false)
+        }
+    }
+}
+#endif
+
 struct InboxArrivals {
     private var accountId: String?
     private var newest: Int64?
@@ -582,6 +673,7 @@ struct InboxArrivals {
     }
 }
 
+#if os(macOS)
 struct NewMailButton: View {
     let reveal: () -> Void
 

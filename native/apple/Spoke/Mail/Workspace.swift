@@ -200,7 +200,14 @@ final class Workspace {
     #if SPOKE_BENCHMARK
     var benchmarkVictim: MailKey?
     #endif
-    var rows: [MailRow] = [] { didSet { updateSelectedRow() } }
+    var rows: [MailRow] = [] {
+        didSet {
+            updateSelectedRow()
+            #if os(iOS)
+            updateInboxPosition(previous: oldValue.first)
+            #endif
+        }
+    }
     var query = "" {
         didSet { if query != oldValue { resetOnlineSearch() } }
     }
@@ -1027,7 +1034,47 @@ final class Workspace {
     #if os(iOS)
     @ObservationIgnored private var previousReading: MailRow?
     @ObservationIgnored var firstVisible: MailKey?
+    @ObservationIgnored private(set) var visibleOffset: CGFloat = 0
+    @ObservationIgnored private var previousOffset: CGFloat = 0
+    @ObservationIgnored private(set) var restoreOffset: CGFloat = 0
     var restoreScroll: MailKey?
+    private var arrivals = InboxArrivals()
+
+    private var showingInbox: Bool { folder == .inbox && query.isEmpty && !filteringSearch }
+    var newMailAbove: Bool { showingInbox && arrivals.pending && !rows.isEmpty }
+
+    func trackVisibleRow(_ key: MailKey, offset: CGFloat) {
+        guard restoreScroll == nil else { return }
+        firstVisible = key
+        visibleOffset = offset
+        if key == rows.first?.id, newMailAbove {
+            arrivals.update(accountId: accountId, newestAt: rows.first?.at, atTop: true)
+        }
+    }
+
+    func showNewMail() {
+        guard newMailAbove else { return }
+        restoreOffset = 0
+        restoreScroll = rows.first?.id
+    }
+
+    private func updateInboxPosition(previous: MailRow?) {
+        guard showingInbox else { return }
+        // Search clears its results before the original Inbox finishes loading.
+        let returning = previousPageSize > 0
+        if returning && rows.isEmpty { return }
+        let visible = returning ? previousSearchFocus?.id : firstVisible
+        let head = rows.first
+        // A reply can promote the row we were reading. Only the previous
+        // list tells us whether we were already at the top before a refresh.
+        let atTop = visible == nil || visible == (returning ? head?.id : previous?.id)
+        arrivals.update(accountId: accountId, newestAt: head?.at, atTop: atTop)
+        guard !returning, arrivals.pending, let visible, let previous, let head,
+              head.at > previous.at, head.id != previous.id, head.id != visible,
+              rows.contains(where: { $0.id == visible }) else { return }
+        restoreOffset = visibleOffset
+        restoreScroll = visible
+    }
     #endif
     @ObservationIgnored private(set) lazy var access: AccountAccess = {
         guard isDemo else { return AccountAccess() }
@@ -1646,7 +1693,10 @@ final class Workspace {
         previousPageSize = rows.count
         #if os(iOS)
         previousReading = showsSplitReader ? selectedRow : nil
-        previousSearchFocus = firstVisible.flatMap { key in rows.first { $0.id == key } }
+        // Returning to the top should show the latest mail, even if the old first row moved.
+        previousOffset = visibleOffset
+        previousSearchFocus = folder == .inbox && firstVisible == rows.first?.id ? nil
+            : firstVisible.flatMap { key in rows.first { $0.id == key } }
         #else
         previousSearchFocus = selectedRow
         #endif
@@ -1809,6 +1859,7 @@ final class Workspace {
                     #if os(iOS)
                     if selectionVersion == focusVersion, let key = previousSearchFocus?.id,
                        key != rows.first?.id, rows.contains(where: { $0.id == key }) {
+                        restoreOffset = previousOffset
                         restoreScroll = key
                     }
                     if showsSplitReader, selectionVersion == focusVersion, selection == nil,

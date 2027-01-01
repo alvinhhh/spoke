@@ -1786,6 +1786,178 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testOnlyTheLeadingRowTracksItsOffsetFromTheInbox() {
+        let inbox = CGRect(x: 0, y: 197, width: 390, height: 613)
+        let clipped = CGRect(x: 0, y: 150, width: 390, height: 105)
+        XCTAssertEqual(InboxPlacement.offset(row: clipped, list: inbox, first: false), -47)
+        // The keyboard changes the available height before the first keystroke.
+        var smaller = inbox
+        smaller.size.height = 310
+        XCTAssertEqual(InboxPlacement.offset(row: clipped, list: smaller, first: false), -47)
+        let next = clipped.offsetBy(dx: 0, dy: clipped.height)
+        XCTAssertNil(InboxPlacement.offset(row: next, list: inbox, first: false))
+        XCTAssertEqual(InboxPlacement.offset(row: next, list: inbox, first: true), 0)
+        XCTAssertNil(InboxPlacement.offset(row: clipped.offsetBy(dx: 0, dy: -58), list: inbox, first: true))
+        XCTAssertNil(InboxPlacement.offset(row: clipped, list: .null, first: true))
+    }
+
+    func testReturningFromSearchKeepsTheClippedRowAndRevealsUnreadMailOnDemand() async throws {
+        try await withInbox { mail, _ in
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            let current = mail.rows
+            let newest = try XCTUnwrap(current.first)
+            mail.loading = false
+            mail.rows = []
+            mail.rows = Array(current.dropFirst())
+            let host = UIHostingController(rootView: MailList().environment(mail).defaultAppStorage(mail.preferences))
+            window.rootViewController = host
+            window.isHidden = false
+            defer { window.isHidden = true; window.rootViewController = nil }
+
+            @MainActor func inbox(in view: UIView) -> UIScrollView? {
+                if let list = view as? UIScrollView, list.contentSize.height > list.bounds.height + 400 { return list }
+                for child in view.subviews {
+                    if let list = inbox(in: child) { return list }
+                }
+                return nil
+            }
+
+            try await until { inbox(in: host.view) != nil }
+            try await until { mail.firstVisible == mail.rows.first?.id }
+            let list = try XCTUnwrap(inbox(in: host.view))
+            list.setContentOffset(CGPoint(x: 0, y: 355), animated: false)
+            try await until { mail.firstVisible != mail.rows.first?.id && mail.visibleOffset < -1 }
+            let key = try XCTUnwrap(mail.firstVisible)
+            let offset = mail.visibleOffset
+            mail.search("renewal")
+            try await settle(mail)
+            try await until { mail.firstVisible == self.renewal }
+            mail.closeSearch()
+            try await settle(mail)
+            try await until { mail.firstVisible == key && abs(mail.visibleOffset - offset) < 1 }
+            XCTAssertTrue(mail.newMailAbove)
+            mail.showNewMail()
+            try await until { mail.firstVisible == newest.id && !mail.newMailAbove }
+            XCTAssertEqual(mail.rows.first, newest)
+            XCTAssertTrue(newest.unread)
+            XCTAssertNil(mail.selection)
+
+            list.setContentOffset(CGPoint(x: 0, y: 355), animated: false)
+            try await until { mail.firstVisible != newest.id && mail.visibleOffset < -1 }
+            let reading = try XCTUnwrap(mail.firstVisible)
+            let clipped = mail.visibleOffset
+            var second = newest
+            second.threadId = "next"
+            second.at += 60
+            mail.rows.insert(second, at: 0)
+            try await until {
+                mail.restoreScroll == nil && mail.firstVisible == reading &&
+                    abs(mail.visibleOffset - clipped) < 1 && list.contentOffset.y > 355
+            }
+            XCTAssertTrue(mail.newMailAbove)
+            XCTAssertNil(mail.selection)
+        }
+    }
+
+    func testReplyInTheLeadingClippedThreadDoesNotAcknowledgeNewMail() async throws {
+        try await withInbox { mail, _ in
+            let inbox = mail.rows
+            var updated = try XCTUnwrap(inbox.last)
+            mail.trackVisibleRow(updated.id, offset: -40)
+            updated.at = try XCTUnwrap(inbox.first?.at) + 60
+            updated.count += 1
+            mail.rows = [updated] + inbox.dropLast()
+            XCTAssertTrue(mail.newMailAbove)
+            XCTAssertNotEqual(mail.restoreScroll, updated.id)
+            XCTAssertNil(mail.selection)
+        }
+    }
+
+    func testNewMailAboveASavedSearchReturnPreservesTheReadingPosition() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            let engine = try XCTUnwrap(mail.engine)
+            try await engine.perform(.init(op: "saveSearch", accountId: "personal", query: "renewal", name: "Bills"))
+            try await mail.loadSideLists()
+            let search = try XCTUnwrap(mail.savedSearches.first { $0.name == "Bills" })
+            let full = mail.rows
+            let arrival = try XCTUnwrap(full.first)
+            let anchor = try XCTUnwrap(full.last).id
+            mail.rows = []
+            mail.rows = Array(full.dropFirst())
+            mail.trackVisibleRow(anchor, offset: -34)
+            mail.openSavedSearch(search)
+            try await settle(mail)
+            XCTAssertFalse(mail.newMailAbove)
+            XCTAssertEqual(mail.accountId, "personal")
+            mail.closeSearch()
+            try await settle(mail)
+            XCTAssertNil(mail.accountId)
+            XCTAssertEqual(mail.restoreScroll, anchor)
+            XCTAssertEqual(mail.restoreOffset, -34, accuracy: 0.001)
+            XCTAssertTrue(mail.newMailAbove)
+            mail.restoreScroll = nil
+            mail.trackVisibleRow(anchor, offset: -34)
+            mail.showNewMail()
+            XCTAssertEqual(mail.restoreScroll, arrival.id)
+            XCTAssertEqual(mail.restoreOffset, 0)
+            mail.restoreScroll = nil
+            mail.trackVisibleRow(arrival.id, offset: 0)
+            XCTAssertFalse(mail.newMailAbove)
+            XCTAssertEqual(mail.rows.first, arrival)
+            XCTAssertTrue(arrival.unread)
+            XCTAssertNil(mail.selection)
+        }
+    }
+
+    func testInboxRetainsTheVisibleRowUntilNewMailIsRevealed() async throws {
+        try await withInbox { mail, _ in
+            let anchor = try XCTUnwrap(mail.rows.last).id
+            mail.trackVisibleRow(anchor, offset: -45)
+            var incoming = try XCTUnwrap(mail.rows.first)
+            mail.rows.removeFirst()
+            mail.rows.insert(incoming, at: 0)
+            XCTAssertFalse(mail.newMailAbove, "Undo must not count as an arrival")
+            XCTAssertNil(mail.restoreScroll)
+            incoming.threadId = "arrival"
+            incoming.at += 1
+            mail.rows.insert(incoming, at: 0)
+            XCTAssertTrue(mail.newMailAbove)
+            XCTAssertEqual(mail.restoreScroll, anchor)
+            XCTAssertEqual(mail.restoreOffset, -45, accuracy: 0.001)
+            mail.restoreScroll = nil
+            mail.navigate(.inbox, account: "personal")
+            try await settle(mail)
+            XCTAssertFalse(mail.newMailAbove)
+            XCTAssertNil(mail.restoreScroll)
+            XCTAssertNil(mail.selection)
+        }
+    }
+
+    func testClosingSearchAtTopShowsTheNewInboxHead() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            let full = mail.rows
+            let arrival = try XCTUnwrap(full.first)
+            // The Inbox on screen predates the newest message in storage.
+            mail.rows = []
+            mail.rows = Array(full.dropFirst())
+            mail.firstVisible = try XCTUnwrap(mail.rows.first).id
+            mail.search("Maya")
+            try await settle(mail)
+            mail.chooseSearchAccount("personal")
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "personal")
+            mail.closeSearch()
+            try await settle(mail)
+            XCTAssertNil(mail.accountId)
+            XCTAssertEqual(mail.rows.first, arrival)
+            XCTAssertNil(mail.restoreScroll, "The previous first conversation must not hide new mail.")
+            XCTAssertNil(mail.selection)
+        }
+    }
+
     func testSavedSearchFromAllAccountsKeepsTheOriginalInboxAndScrollPosition() async throws {
         try await withInbox { mail, _ in
             mail.loading = false

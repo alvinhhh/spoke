@@ -141,16 +141,17 @@ internal sealed partial class Workspace
         return null;
     }
 
-    private async Task SaveSignature(string id, string signature)
+    private async Task SaveSignature(Account account, string signature)
     {
-        var scope = SearchMailbox;
-        await mail.SetSignature(id, signature);
-        var updated = await scope.Store.Accounts();
-        if (scope != SearchMailbox || closing) return;
+        var owner = mail;
+        if (closing || !accounts.Any(a => Mailboxes.SameMailbox(a, account))) return;
+        var saved = await owner.SetSignature(account.Id, signature);
+        if (owner != mail || closing) return;
+        // Only Reload may change which mailboxes the open search covers.
+        if (Mailboxes.WithSignature(accounts, account, saved) is not { } updated) return;
         accounts = updated;
-        // Settings actions must use choices from the new account snapshot.
         await LoadSearches();
-        if (!MailShown && !closing && scope.Store == mail) await ShowSettings();
+        if (!MailShown && !closing && owner == mail) await ShowSettings();
     }
 
     private async Task CloseSettings()
@@ -364,7 +365,7 @@ internal sealed partial class Workspace
                     var box = Input("Text", lines: true);
                     box.Text = account.Signature;
                     if (!await Ask("Signature for " + account.Email, box, "Save")) return;
-                    await SaveSignature(account.Id, box.Text.ReplaceLineEndings("\n").Trim());
+                    await SaveSignature(account, box.Text.ReplaceLineEndings("\n").Trim());
                 })),
             Setting("Snippets", "Texts you insert often. Only this mailbox uses them.",
                 Action("Edit", "Edit snippets for " + account.Email, () => ShowSnippets(account))),

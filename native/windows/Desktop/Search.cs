@@ -169,14 +169,15 @@ internal sealed partial class Workspace
 
     // Opening a bookmark from All accounts narrows the results. Keep the
     // other bookmarks available, including copies that share the same name.
-    private bool FromAllAccounts => savedOrigin is { } origin && origin.Store == mail && origin.Id == AccountId;
+    private bool FromAllAccounts => savedOrigin is { } origin && origin.Store == mail && origin.Id == chosen;
     private string? SavedSearchAccount => FromAllAccounts ? null : AccountId;
 
     private SearchPosition? RestoreSearchMailbox()
     {
         if (!FromAllAccounts || savedOrigin is not { } origin)
             return results.InMailbox(mail, accounts, AccountId) ? beforeSearch : null;
-        if (AccountId != null) SelectMailbox(null);
+        // A single remaining account hides the selection until a second one is added.
+        if (chosen != null) SelectMailbox(null);
         // A refreshed account list can invalidate the row without changing
         // the folder the user should return to.
         return origin.Accounts == accounts ? origin.Position : null;
@@ -284,10 +285,13 @@ internal sealed partial class Workspace
         await EditSearch(Scope.Select(account => account.Id).ToArray(), name, query, remove: false);
     }
 
-    private Task RemoveSavedSearch(SavedSearch row) =>
-        row.Current(accounts, SavedSearchAccount) && saved.Contains(row) && !closing
-            ? EditSearch(row.AccountIds, row.Name, row.Query, remove: true)
-            : Task.CompletedTask;
+    private Task RemoveSavedSearch(SavedSearch row)
+    {
+        if (closing || !row.Current(accounts, SavedSearchAccount)) return Task.CompletedTask;
+        if (saved.Contains(row)) return EditSearch(row.AccountIds, row.Name, row.Query, remove: true);
+        Notify("Saved searches changed. Check the list and try again.");
+        return Task.CompletedTask;
+    }
 
     private async Task EditSearch(string[] owners, string name, string query, bool remove)
     {

@@ -848,12 +848,8 @@ internal sealed partial class Workspace : Window
         work = new();
     }
 
-    // After a mailbox was added or removed. What is open in another one stays open.
-    private async Task Reload()
+    private void ReplaceAccounts(Account[] updated)
     {
-        var owner = mail;
-        var updated = await owner.Accounts();
-        if (owner != mail || closed) return;
         if (searching && !SearchSession.SameMailboxes(accounts, updated, AccountId))
         {
             // Removing the searched account can otherwise run its query in
@@ -862,6 +858,15 @@ internal sealed partial class Workspace : Window
             Searching(false);
         }
         accounts = updated;
+    }
+
+    // After a mailbox was added or removed. What is open in another one stays open.
+    private async Task Reload()
+    {
+        var owner = mail;
+        var updated = await Mailboxes.ReadCurrent(() => owner == mail && !closed ? accounts : null, owner.Accounts);
+        if (updated == null || owner != mail || closed) return;
+        ReplaceAccounts(updated);
         ResetInboxCounts();
         RefreshContextSidebar(false);
         ResetOpenActivity();

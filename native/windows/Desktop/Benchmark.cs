@@ -344,7 +344,7 @@ internal sealed partial class Workspace
             await Do(() => app.OpenSavedSearch(app.saved.Single(row => row.Name == name && row.AccountId == "work")));
             await Do(app.ShowSettings);
             var signature = app.accounts.Single(a => a.Id == "work").Signature;
-            await Do(() => app.SaveSignature("work", signature + " Updated"));
+            await Do(() => app.SaveSignature(app.accounts.Single(a => a.Id == "work"), signature + " Updated"));
             if (!app.saved.Any(row => row.Name == name && row.Current(app.accounts, app.SavedSearchAccount)))
                 throw new BenchmarkStop("Editing a signature left Settings with an outdated search.");
             await Do(app.CloseSettings);
@@ -353,8 +353,9 @@ internal sealed partial class Workspace
                 throw new BenchmarkStop("Closing a saved search did not restore All accounts.");
             await Do(() => app.OpenSavedSearch(work));
             if (app.searching) throw new BenchmarkStop("An old suggestion could reopen a closed search.");
+            await CheckTemporaryMailbox(name);
             await Do(app.ShowSettings);
-            await Do(() => app.SaveSignature("work", signature));
+            await Do(() => app.SaveSignature(app.accounts.Single(a => a.Id == "work"), signature));
             var personal = app.saved.Single(item => item.Name == name && item.AccountId == "personal");
             await Do(() => app.RemoveSavedSearch(personal));
             await Do(app.CloseSettings);
@@ -364,6 +365,52 @@ internal sealed partial class Workspace
             await Do(app.LoadSearches);
             await Top();
             Expect(BenchmarkFixture.Inbox);
+        }
+
+        private async Task CheckTemporaryMailbox(string name)
+        {
+            async Task OpenWork()
+            {
+                await Do(app.LoadSearches);
+                await Do(() => app.OpenSavedSearch(app.saved.Single(row => row.Name == name && row.AccountId == "work")));
+                if (!app.searching || !app.FromAllAccounts || app.AccountId != "work")
+                    throw new BenchmarkStop("The saved search failed to select Work.");
+            }
+
+            await OpenWork();
+            await Do(() => app.OpenSendingOutbox(app.mail, "work"));
+            if (app.searching || app.AccountId != null || app.place.Kind != Kind.Outbox)
+                throw new BenchmarkStop("Open Outbox kept the temporary search account.");
+            await Do(() => app.Go(Inbox));
+
+            await OpenWork();
+            await Do(() => app.PickMailbox("work"));
+            await Do(() => app.Go(Inbox));
+            if (app.AccountId != "work")
+                throw new BenchmarkStop("Picking Work while searching did not keep Work selected.");
+            await Do(() => app.PickMailbox(null));
+            await Do(() => app.ShowMailbox("removed"));
+            if (app.AccountId != null) throw new BenchmarkStop("The switcher selected a removed mailbox.");
+
+            // Simulate the snapshots returned by Reload without deleting fixture mail.
+            var both = app.accounts;
+            try
+            {
+                await OpenWork();
+                app.ReplaceAccounts([both.Single(a => a.Id == "work")]);
+                if (!app.searching) throw new BenchmarkStop("Losing Personal closed a Work-only search.");
+                await Do(app.CloseSearch);
+                app.ReplaceAccounts(both);
+                if (app.AccountId != null)
+                    throw new BenchmarkStop("Adding a mailbox brought back a temporary choice.");
+
+                await OpenWork();
+                app.ReplaceAccounts([both.Single(a => a.Id == "personal")]);
+                if (app.searching || app.Query.Length != 0 || app.chosen != null)
+                    throw new BenchmarkStop("Removing Work left its search on Personal.");
+            }
+            finally { app.ReplaceAccounts(both); }
+            await Do(() => app.Go(Inbox));
         }
 
         // Replay the late movement of a grouped list after its first frame,

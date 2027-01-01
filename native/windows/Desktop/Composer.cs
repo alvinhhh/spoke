@@ -1381,6 +1381,7 @@ internal sealed partial class Workspace
     {
         if (closing || mail != store || !await Leave()) return;
         if (closing || mail != store || !accounts.Any(a => a.Id == account)) return;
+        if (searching) RestoreSearchMailbox();
         if (chosen != null && chosen != account)
         {
             chosen = account;

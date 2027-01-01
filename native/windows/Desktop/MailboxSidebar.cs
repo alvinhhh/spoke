@@ -257,7 +257,7 @@ internal sealed partial class Workspace
             choices.Items.Add(MailboxRadio(account, "sidebarMailbox", AccountId == id, () =>
             {
                 CloseSidebarOverlays();
-                return AccountId == id ? Task.CompletedTask : ShowMailbox(id);
+                return PickMailbox(id);
             }));
         }
     }

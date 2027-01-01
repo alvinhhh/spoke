@@ -284,7 +284,7 @@ class WindowsSetupTests(unittest.TestCase):
             "AddressReview(account, change)",
             "mail.DismissLostEdits(account.Id)",
             "outboxEdits.Retry(store, account.Id)",
-            "await SaveSignature(account.Id, box.Text",
+            "await SaveSignature(account, box.Text",
             "ShowSnippets(account)",
             "await TrackingSetting(account)",
             "await AlertSetting(alerts, account)",
@@ -303,10 +303,12 @@ class WindowsSetupTests(unittest.TestCase):
 
     def test_signature_changes_reload_the_saved_search_buttons_for_the_same_account(self):
         save = between(self.settings, "private async Task SaveSignature(", "private async Task CloseSettings(")
+        self.assertNotIn(".Accounts()", save)
         steps = [
-            "await mail.SetSignature(id, signature)",
-            "await scope.Store.Accounts()",
-            "if (scope != SearchMailbox || closing) return",
+            "Mailboxes.SameMailbox(a, account)",
+            "await owner.SetSignature(account.Id, signature)",
+            "if (owner != mail || closing) return",
+            "Mailboxes.WithSignature(accounts, account, saved)",
             "accounts = updated",
             "await LoadSearches()",
             "await ShowSettings()",

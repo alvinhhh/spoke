@@ -16,6 +16,7 @@ internal static class ContractTests
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
         ("store keys are wiped after open", StoreKey), ("SQLCipher page lock allowance", PageLocks),
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes),
+        ("saving signatures during mailbox changes", SignatureDuringReload),
         ("inbox arrivals", Arrivals),
         ("shorter local search", ShorterLocalSearch), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
@@ -68,6 +69,35 @@ internal static class ContractTests
         new("w", id, "t", id, "", [], "kim@client.example", "Kim", ["sam@work.example"], [], "", "Quote", body, Start, false, false,
             "inbox", [], [], "r1");
     private static T Field<T>(JsonElement request, string name) => Wire.Read<T>(request.GetProperty(name));
+
+    private static async Task SignatureDuringReload()
+    {
+        var signed = Work with { Signature = "Thanks" };
+        Account[] accounts = [Work, Home];
+        var old = new TaskCompletionSource<Account[]>();
+        var reads = 0;
+        var loading = Mailboxes.ReadCurrent(() => accounts,
+            () => ++reads == 1 ? old.Task : Task.FromResult<Account[]>([signed]));
+        accounts = Mailboxes.WithSignature(accounts, Work, signed)!;
+        old.SetResult([Work]);
+        That(await loading is [{ Signature: "Thanks" }] && reads == 2,
+            "A delayed removal snapshot did not replace a newer signature");
+
+        var latest = Work with { Name = "Studio" };
+        var onlyWork = Mailboxes.WithSignature([latest], Work, signed);
+        That(onlyWork is [{ Name: "Studio", Signature: "Thanks" }],
+            "A signature saved after removal updates only the surviving mailbox");
+        That(Mailboxes.WithSignature([Home], Work, signed) == null &&
+            Mailboxes.WithSignature([Work with { Email = Home.Email }], Work, signed) == null,
+            "A delayed save does not recreate or modify a replacement mailbox");
+
+        var stale = new TaskCompletionSource<Account[]>();
+        Account[]? visible = [Home];
+        var switched = Mailboxes.ReadCurrent(() => visible, () => stale.Task);
+        visible = null;
+        stale.SetResult([Home]);
+        That(await switched == null, "Closing the store discarded its last account read");
+    }
 
     private static Task ProviderAccessPages()
     {

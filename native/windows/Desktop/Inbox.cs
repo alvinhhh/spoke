@@ -762,9 +762,15 @@ internal sealed partial class Workspace
     private Task Go(View view, Func<bool>? current = null) => Go(Places.First(p => p.View == view && p.Kind == Kind.Mail), current);
     private Task Go(Kind kind) => Go(Places.First(p => p.Kind == kind));
 
+    // Picking the account shown by a saved search makes that choice permanent.
+    private Task PickMailbox(string? id) =>
+        AccountId == id && !FromAllAccounts ? Task.CompletedTask : ShowMailbox(id);
+
     private async Task ShowMailbox(string? id)
     {
-        if (!await Leave()) return;
+        var scope = SearchMailbox;
+        bool Current() => !closing && scope == SearchMailbox && (id == null || accounts.Any(a => a.Id == id));
+        if (!Current() || !await Leave(Current) || !Current()) return;
         var position = searching && Query.Length != 0 ? SelectedPosition(id) : null;
         savedOrigin = null;
         SelectMailbox(id);

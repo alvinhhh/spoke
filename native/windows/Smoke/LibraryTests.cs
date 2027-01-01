@@ -1052,7 +1052,7 @@ internal static class LibraryTests
         await using var store = await Store.Sample();
         var mail = store.Mail;
         That(await mail.Status("work") is { Failed: 0, Pending: 0, RetryAfter: null }, "Clean state");
-        That((await mail.SetSignature("work", "Regards,\nAlex")).Signature == "Regards,\nAlex" &&
+        That(await mail.SetSignature("work", "Regards,\nAlex") is { Id: "work", Signature: "Regards,\nAlex" } &&
             (await mail.Compose("work")).Body.Contains("Regards,\nAlex") && !(await mail.Compose("personal")).Body.Contains("Regards,\nAlex"),
             "A signature belongs to one mailbox");
         await mail.Retry("work");

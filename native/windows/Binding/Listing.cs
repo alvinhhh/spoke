@@ -151,6 +151,31 @@ public sealed record DraftLine(string Heading, string Time, string Edited, strin
 
 public static class Mailboxes
 {
+    // An account can disappear while its settings dialog is open.
+    public static bool SameMailbox(Account a, Account b) =>
+        a.Id == b.Id && a.Email == b.Email && a.Provider == b.Provider && a.Sample == b.Sample;
+
+    public static Account[]? WithSignature(Account[] accounts, Account original, Account saved)
+    {
+        if (!SameMailbox(original, saved)) throw new MailException("wrongAccount");
+        var index = Array.FindIndex(accounts, a => SameMailbox(a, original));
+        if (index < 0) return null;
+        var next = (Account[])accounts.Clone();
+        next[index] = next[index] with { Signature = saved.Signature };
+        return next;
+    }
+
+    // A signature save or a second connection change can supersede a pending read.
+    public static async Task<Account[]?> ReadCurrent(Func<Account[]?> current, Func<Task<Account[]>> read)
+    {
+        while (current() is { } before)
+        {
+            var updated = await read();
+            if (before == current()) return updated;
+        }
+        return null;
+    }
+
     public static string? PickerProvider(Account account)
     {
         if (account.Sample) return null;

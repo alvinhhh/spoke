@@ -15,7 +15,8 @@ internal sealed partial class Workspace
     private ProviderSearch? providerSearch;
     private Button findMore = null!;
     private bool providerBusy;
-    private Dictionary<string, string> saved = [];
+    private SavedSearch[] saved = [];
+    private (Mail Store, Account[] Accounts, string? Id, SearchPosition? Position)? savedOrigin;
     private bool searching, settingQuery;
     private SearchPosition? beforeSearch;
     private SearchReturn? returningFromSearch;
@@ -79,11 +80,10 @@ internal sealed partial class Workspace
         search.QuerySubmitted += async (_, e) =>
         {
             if (!searching || composing) return;
-            if (e.ChosenSuggestion is string name)
-            {
-                if (saved.TryGetValue(name, out var query)) await Run(() => Find(query));
-            }
-            else await Run(() => SearchProvider(moreOnly: false));
+            if (e.ChosenSuggestion is TextBlock { Tag: SavedSearch choice })
+                await Run(() => OpenSavedSearch(choice));
+            else if (e.ChosenSuggestion == null)
+                await Run(() => SearchProvider(moreOnly: false));
         };
         var filter = IconButton("\uE71C", "Search filters");
         filter.Flyout = searches;
@@ -128,7 +128,7 @@ internal sealed partial class Workspace
     private void Searching(bool on)
     {
         results.CancelFocus();
-        if (!on) beforeSearch = null;
+        if (!on) { beforeSearch = null; savedOrigin = null; }
         else if (!searching && place.Kind == Kind.Mail) beforeSearch = SelectedPosition(AccountId);
         if (on && !searching && search.Text.Length > 0) search.Text = "";
         searching = on;
@@ -170,14 +170,43 @@ internal sealed partial class Workspace
     private async Task CloseSearch()
     {
         var previous = results.InMailbox(mail, accounts, AccountId) ? beforeSearch : null;
+        if (savedOrigin is { } origin && origin.Store == mail && origin.Id == AccountId)
+        {
+            SelectMailbox(null);
+            // An account refresh can invalidate the old row, but the user
+            // still entered this search from All accounts.
+            previous = origin.Accounts == accounts ? origin.Position : null;
+        }
         Searching(false);
         await Load(reset: true, focus: true, position: previous);
+    }
+
+    private async Task OpenSavedSearch(SavedSearch choice)
+    {
+        bool Current() => !closing && choice.Current(accounts, AccountId) && saved.Contains(choice);
+        if (!Current()) return;
+        var narrow = choice.AccountId != AccountId;
+        if (narrow && (!await Leave(Current) || !Current())) return;
+        if (!await ShowSearch() || !Current()) return;
+        // A copy selected from All accounts temporarily narrows both the
+        // local list and any subsequent request to search the provider.
+        if (narrow)
+        {
+            savedOrigin = (mail, accounts, choice.AccountId, beforeSearch);
+            SelectMailbox(choice.AccountId);
+        }
+        await ApplyQuery(choice.Query, edit: false, reset: narrow);
     }
 
     private async Task Find(string query, bool edit = false, Func<bool>? current = null)
     {
         var scope = SearchMailbox;
         if (!await ShowSearch() || scope != SearchMailbox || current?.Invoke() == false) return;
+        await ApplyQuery(query, edit);
+    }
+
+    private async Task ApplyQuery(string query, bool edit, bool reset = false)
+    {
         online.Cancel();
         search.ItemsSource = null;
         composing = false;
@@ -189,7 +218,7 @@ internal sealed partial class Workspace
             results.CancelFocus();
             Enter(search);
         }
-        await Load(focus: !edit);
+        await Load(focus: !edit, reset: reset);
     }
 
     private void SuggestSearches()
@@ -197,7 +226,9 @@ internal sealed partial class Workspace
         var query = Query;
         // Attaching a new empty array still makes the suggestion popup lay
         // itself out while the local results are appearing.
-        string[] matches = query == "" ? [] : saved.Keys.Where(n => n.Contains(query, StringComparison.CurrentCultureIgnoreCase)).ToArray();
+        TextBlock[] matches = query == "" ? [] : saved
+            .Where(item => item.Name.Contains(query, StringComparison.CurrentCultureIgnoreCase))
+            .Select(item => new TextBlock { Text = item.Title, Tag = item }).ToArray();
         if (matches.Length != 0) search.ItemsSource = matches;
         else if (search.ItemsSource != null) search.ItemsSource = null;
     }
@@ -208,33 +239,27 @@ internal sealed partial class Workspace
         var source = results.Saved.Start();
         var scope = SearchMailbox;
         bool Current() => results.Saved.Active(source) && scope == SearchMailbox && !closing;
-        var all = new Dictionary<string, string>();
         try
         {
-            foreach (var account in Scope.ToArray())
-            {
-                var found = await mail.Searches(account.Id);
-                if (!Current()) return;
-                foreach (var (name, query) in found) all[name] = query;
-            }
-            SetSearches(all);
+            var rows = await mail.SavedSearches(accounts, AccountId);
+            if (Current()) SetSearches(rows);
         }
         catch (Exception) when (!Current()) { }
         finally { results.Saved.Finish(source); }
     }
 
-    private void SetSearches(Dictionary<string, string> all)
+    private void SetSearches(SavedSearch[] rows)
     {
-        saved = all;
-        if (saved.Count == 0) search.ItemsSource = null;
+        saved = rows.OrderBy(s => s.Title).ToArray();
+        if (saved.Length == 0) search.ItemsSource = null;
         else if (searching && HasFocus(search)) SuggestSearches();
         searches.Items.Clear();
         searches.Items.Add(relatedSearch);
         searches.Items.Add(Choice("Set filters…", ChooseFilters));
         searches.Items.Add(Choice("Save this search…", SaveSearch));
-        if (saved.Count == 0) return;
+        if (saved.Length == 0) return;
         searches.Items.Add(new MenuFlyoutSeparator());
-        foreach (var (name, query) in saved.OrderBy(s => s.Key)) searches.Items.Add(Choice(name, () => Find(query)));
+        foreach (var row in saved) searches.Items.Add(Choice(row.Title, () => OpenSavedSearch(row)));
     }
 
     private async Task SaveSearch()
@@ -244,14 +269,39 @@ internal sealed partial class Workspace
         var scope = SearchMailbox;
         var box = Input("Name");
         if (!await Ask("Save this search", Column(12, Theme.Text(query, Theme.Secondary), box), "Save") || box.Text.Trim() is not { Length: > 0 } name) return;
-        if (scope != SearchMailbox) return;
-        foreach (var account in Scope.ToArray())
+        if (scope != SearchMailbox || closing) return;
+        await EditSearch(Scope.Select(account => account.Id).ToArray(), name, query, remove: false);
+    }
+
+    private Task RemoveSavedSearch(SavedSearch row) =>
+        row.Current(accounts, AccountId) && !closing
+            ? EditSearch(row.AccountIds, row.Name, row.Query, remove: true)
+            : Task.CompletedTask;
+
+    private async Task EditSearch(string[] owners, string name, string query, bool remove)
+    {
+        var scope = SearchMailbox;
+        bool Current() => scope == SearchMailbox && !closing;
+        try
         {
-            await mail.SaveSearch(account.Id, name, query);
-            if (scope != SearchMailbox) return;
+            await mail.EditSavedSearch(owners, name, query, remove);
+            if (!remove && Current()) Notify("Search saved.");
         }
-        await LoadSearches();
-        if (scope == SearchMailbox) Notify("Search saved.");
+        catch (MailException e) when (e.Code == "conflict")
+        {
+            if (Current()) Notify(remove ? "That search changed. Check it before removing it."
+                : "A different search already uses that name. Choose another name.");
+        }
+        finally
+        {
+            // After a storage error, a copy may have changed in just one mailbox.
+            if (Current())
+            {
+                SetSearches([]);
+                await LoadSearches();
+                if (remove && Current() && !MailShown) await ShowSettings();
+            }
+        }
     }
 
     // A second dialog opened by the palette can leave focus on the closed

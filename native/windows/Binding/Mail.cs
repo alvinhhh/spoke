@@ -622,6 +622,15 @@ public sealed partial class Mail : IAsyncDisposable
     public Task Dismiss(string accountId, string draftId) => Call<Unit>(new { op = "dismiss", accountId, draftId }, lane: edits);
     public Task Classify(ThreadKey key, string? category) =>
         Call<Unit>(new { op = "classify", key.AccountId, key.ThreadId, category }, lane: edits);
+    public async Task<SavedSearch[]> SavedSearches(Account[] accounts, string? accountId)
+    {
+        var rows = await Call<SavedSearchRow[]>(new { op = "savedSearches", accountId });
+        return rows.Select(row => new SavedSearch(accounts, accountId, row)).ToArray();
+    }
+
+    public Task EditSavedSearch(string[] accountIds, string name, string query, bool remove) =>
+        Call<Unit>(new { op = "editSavedSearch", accountIds, name, query, remove }, lane: edits);
+
     public Task<Dictionary<string, string>> Searches(string accountId) =>
         Call<Dictionary<string, string>>(new { op = "searches", accountId });
     // A null query removes the saved search.

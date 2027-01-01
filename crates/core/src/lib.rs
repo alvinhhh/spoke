@@ -19,6 +19,7 @@ mod pairing;
 mod reader_images;
 mod request;
 mod sample;
+mod saved_searches;
 mod snippets;
 
 use online::SyncMode;
@@ -1398,6 +1399,17 @@ impl Engine {
                     saved.remove(&name);
                 }
                 m.set("searches", &saved)?;
+            }
+            SavedSearches { account_id } => {
+                return value(&state.saved_searches(account_id.as_deref(), &cancel)?);
+            }
+            EditSavedSearch {
+                account_ids,
+                name,
+                query,
+                remove,
+            } => {
+                state.edit_saved_search(&account_ids, &name, &query, remove)?;
             }
             Searches { account_id } => {
                 return value(

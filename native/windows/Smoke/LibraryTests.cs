@@ -840,6 +840,39 @@ internal static class LibraryTests
         await store.Mail.SaveSearch("work", "Files", null);
         That((await store.Mail.Searches("work")).Keys.Single() == "Unread", "Remove a saved search");
 
+        // The same label may mean different things in two mailboxes.
+        mail = store.Mail;
+        var accounts = await mail.Accounts();
+        await mail.SaveSearch("personal", "Unread", "is:starred");
+        var picks = await mail.SavedSearches(accounts, null);
+        var home = picks.Single(item => item.AccountId == "personal");
+        var work = picks.Single(item => item.AccountId == "work");
+        That(home.Title == "Unread · Personal" && home.Query == "is:starred" &&
+             work.Title == "Unread · Work" && work.Query == "is:unread",
+             "A shared name cannot replace another mailbox's query");
+        That(home.Current(accounts, null) && !home.Current([.. accounts], null) && !home.Current(accounts, "work"),
+            "A selection captured before reconnecting or switching cannot change another mailbox");
+        await Fails("conflict", () => mail.EditSavedSearch(["personal", "work"], "Unread", "is:unread", remove: false));
+        await mail.EditSavedSearch(home.AccountIds, home.Name, home.Query, remove: true);
+        That((await mail.Searches("personal")).Count == 0 && (await mail.Searches("work"))["Unread"] == "is:unread",
+             "Remove only the selected copy");
+        await mail.EditSavedSearch(["personal", "work"], "Unread", "is:unread", remove: false);
+        var all = (await mail.SavedSearches(accounts, null)).Single();
+        That(all.AccountId == null && all.Title == "Unread · All accounts" && all.AccountIds.Length == 2,
+             "Full coverage gives one combined choice");
+        var onlyWork = (await mail.SavedSearches(accounts, "work")).Single();
+        That(onlyWork.AccountId == "work" && onlyWork.AccountIds.SequenceEqual(["work"]),
+             "An account menu never widens a saved search");
+        var three = accounts.Append(accounts[0] with { Id = "extra", Email = "spare@example.test" }).ToArray();
+        var invalid = false;
+        try { _ = await mail.SavedSearches(three, null); }
+        catch (MailException e) when (e.Code == "wrongAccount") { invalid = true; }
+        That(invalid, "A stale snapshot containing only two copies cannot silently include a third mailbox");
+        await mail.SaveSearch("personal", "Unread", "has:attachment");
+        await Fails("conflict", () => mail.EditSavedSearch(all.AccountIds, all.Name, all.Query, remove: true));
+        That((await mail.Searches("work"))["Unread"] == "is:unread" &&
+             (await mail.Searches("personal"))["Unread"] == "has:attachment", "A stale Remove must preserve both copies");
+
         await Fails("suggestionsOff", () => store.Mail.DescribeSearch("work", "unread mail"));
         await store.Mail.SetLocalAI("work", true);
         That((await store.Mail.DescribeSearch("work", "unread mail with attachments")) is { Unread: true, HasAttachment: true },

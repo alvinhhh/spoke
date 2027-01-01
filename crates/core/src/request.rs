@@ -443,6 +443,15 @@ pub enum Request {
     Searches {
         account_id: String,
     },
+    SavedSearches {
+        account_id: Option<String>,
+    },
+    EditSavedSearch {
+        account_ids: Vec<String>,
+        name: String,
+        query: String,
+        remove: bool,
+    },
     SearchFilters {
         account_id: String,
         text: String,

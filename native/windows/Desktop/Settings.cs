@@ -74,15 +74,12 @@ internal sealed partial class Workspace
             }),
             Toggle("Compact list", look.Compact, on => Restyle(look with { Compact = on })),
             Toggle("Keyboard shortcuts below the list", look.ShowShortcuts, on => Restyle(look with { ShowShortcuts = on }))));
-        if (saved.Count > 0)
+        if (saved.Length > 0)
         {
             var section = Column(12, Theme.Text("Saved searches", Theme.Strong));
-            foreach (var (label, query) in saved.OrderBy(s => s.Key)) section.Children.Add(Setting(label, query, Action("Remove", "Remove search " + label, async () =>
-            {
-                foreach (var account in Scope.ToArray()) await mail.SaveSearch(account.Id, label, null);
-                await LoadSearches();
-                await ShowSettings();
-            })));
+            foreach (var row in saved)
+                section.Children.Add(Setting(row.Title, row.Query,
+                    Action("Remove", "Remove search " + row.Title, () => RemoveSavedSearch(row))));
             page.Children.Add(section);
         }
         page.Children.Add(Column(4, Theme.Text("About", Theme.Strong),
@@ -142,6 +139,18 @@ internal sealed partial class Workspace
             if (FindSetting(child, mailbox, name) is Control inside) return inside;
         }
         return null;
+    }
+
+    private async Task SaveSignature(string id, string signature)
+    {
+        var scope = SearchMailbox;
+        await mail.SetSignature(id, signature);
+        var updated = await scope.Store.Accounts();
+        if (scope != SearchMailbox || closing) return;
+        accounts = updated;
+        // Settings actions must use choices from the new account snapshot.
+        await LoadSearches();
+        if (!MailShown && !closing && scope.Store == mail) await ShowSettings();
     }
 
     private async Task CloseSettings()
@@ -355,9 +364,7 @@ internal sealed partial class Workspace
                     var box = Input("Text", lines: true);
                     box.Text = account.Signature;
                     if (!await Ask("Signature for " + account.Email, box, "Save")) return;
-                    await mail.SetSignature(account.Id, box.Text.ReplaceLineEndings("\n").Trim());
-                    accounts = await mail.Accounts();
-                    await ShowSettings();
+                    await SaveSignature(account.Id, box.Text.ReplaceLineEndings("\n").Trim());
                 })),
             Setting("Snippets", "Texts you insert often. Only this mailbox uses them.",
                 Action("Edit", "Edit snippets for " + account.Email, () => ShowSnippets(account))),

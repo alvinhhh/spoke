@@ -1288,6 +1288,9 @@ internal static class ContractTests
         That(Listing.VisibleTop(450, 60, 500) == 440, "A clipped row moves up just enough to fit");
         That(Listing.VisibleTop(450, 60, 42) == 0 && Listing.VisibleTop(-12, 60, 500) == 0,
             "The top stays visible even when the entire row cannot fit");
+        That(!Listing.NearViewport(-16806.9, 590) && !Listing.NearViewport(15000, 590) &&
+            !Listing.NearViewport(0, 0) && Listing.NearViewport(-16, 590) && Listing.NearViewport(601, 590),
+            "Only measure a grouped row after the list has brought its container close to the viewport");
         That(Listing.Offset(326, 2000, 12, 218) == 120, "A row that went up by 206 comes back down");
         That(Listing.Offset(0, 2000, 218, 12) == 206, "A row that went down comes back up");
         That(Listing.Offset(120, 2000, 218, 218) == null && Listing.Offset(120, 2000, 218.3, 218) == null,

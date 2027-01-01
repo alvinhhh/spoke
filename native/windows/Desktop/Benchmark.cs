@@ -266,6 +266,7 @@ internal sealed partial class Workspace
                 if (run.Smoke && run.Scenario == "idle")
                 {
                     await CheckSearchPosition();
+                    await CheckSavedSearches();
                     await CheckMenuSelection();
                     CheckQuickActions();
                     await CheckReaderCommands();
@@ -307,6 +308,52 @@ internal sealed partial class Workspace
                 Environment.ExitCode = 1;
             }
             finally { await app.Shut(); }
+        }
+
+        private async Task CheckSavedSearches()
+        {
+            const string name = "Travel plans";
+            await app.mail.SaveSearch("work", name, BenchmarkFixture.Common.Query);
+            await app.mail.SaveSearch("personal", name, "is:unread");
+            await Do(app.LoadSearches);
+            await Do(app.OpenSearch);
+            app.search.Text = "Travel";
+            await Settle();
+            app.SuggestSearches();
+            if (app.search.ItemsSource is not System.Collections.IEnumerable items)
+                throw new BenchmarkStop("Saved searches were missing from suggestions.");
+            var choices = items.OfType<TextBlock>().Select(item => item.Tag).OfType<SavedSearch>()
+                .Where(row => row.Name == name).ToArray();
+            if (choices.Length != 2 || choices.Select(row => row.Title).Distinct().Count() != 2)
+                throw new BenchmarkStop("Same-name suggestions hid their mailbox.");
+            var work = choices.Single(row => row.AccountId == "work");
+            await Do(() => app.OpenSavedSearch(work));
+            if (app.AccountId != "work" || app.Query != BenchmarkFixture.Common.Query ||
+                !app.Rows.Any() || app.Rows.Any(row => row.Key.Account != "work") ||
+                app.Scope.Any(owner => owner.Id != "work") || app.providerSearch != null)
+                throw new BenchmarkStop("The saved search included another mailbox or started an online search.");
+            await Do(app.ShowSettings);
+            var signature = app.accounts.Single(a => a.Id == "work").Signature;
+            await Do(() => app.SaveSignature("work", signature + " Updated"));
+            if (!app.saved.Any(row => row.Name == name && row.Current(app.accounts, app.AccountId)))
+                throw new BenchmarkStop("Editing a signature left Settings with an outdated search.");
+            await Do(app.CloseSettings);
+            await Do(app.CloseSearch);
+            if (app.AccountId != null || app.searching)
+                throw new BenchmarkStop("Closing a saved search did not restore All accounts.");
+            await Do(() => app.OpenSavedSearch(work));
+            if (app.searching) throw new BenchmarkStop("An old suggestion could reopen a closed search.");
+            await Do(app.ShowSettings);
+            await Do(() => app.SaveSignature("work", signature));
+            var personal = app.saved.Single(item => item.Name == name && item.AccountId == "personal");
+            await Do(() => app.RemoveSavedSearch(personal));
+            await Do(app.CloseSettings);
+            if (app.saved.Single(item => item.Name == name).AccountId != "work")
+                throw new BenchmarkStop("Removing a saved search also changed another mailbox.");
+            await app.mail.SaveSearch("work", name, null);
+            await Do(app.LoadSearches);
+            await Top();
+            Expect(BenchmarkFixture.Inbox);
         }
 
         // Replay the late movement of a grouped list after its first frame,
@@ -1039,6 +1086,16 @@ internal sealed partial class Workspace
             bool first = rows.Length > 0 && app.FocusedRow?.Key == rows[0].Key;
             string status = $"Rows={rows.Length}, engine idle={app.mail?.Idle}, syncing={filling}, list focused={app.HasFocus(app.list)}, first focused={first}, " +
                 $"offset={offset:F1}, height={app.list.ActualHeight:F1}.";
+            if (app.Selected is Entry selected)
+            {
+                status += $" Selected index={Array.FindIndex(rows, row => row.Key == selected.Key)}, reader matches={app.shown?.Key == selected.Key}.";
+                if (app.list.ContainerFromItem(selected) is ListViewItem container)
+                {
+                    var bounds = Bounds(container);
+                    status += $" Selected top={bounds.Top:F1}, bottom={bounds.Bottom:F1}.";
+                }
+                else status += " Selection has no container.";
+            }
             var (index, problem) = Placement(rows, 0, 4);
             if (problem != null) status += $" Row {index} failed on {problem}.";
             if (problem == "visibility" && app.list.ContainerFromItem(rows[index]) is ListViewItem item)

@@ -386,6 +386,7 @@ internal sealed partial class Workspace
     {
         endPositioning?.Invoke();
         var key = row.Key;
+        bool beside = panes;
         var before = (windowInput, results.Position(listInput));
         double? Correction(ScrollViewer viewer)
         {
@@ -396,11 +397,14 @@ internal sealed partial class Workspace
             // focus back on the successor while the restored row stays selected.
             if (restoreFocus && FocusedRow is Entry focused && focused.Key != key)
                 FocusList(current, tryRealized: true);
-            if (RowTop(current) is not double found)
+            // Group virtualization can leave a loaded container parked far
+            // outside the viewport. Its coordinates aren't a scroll offset.
+            if (RowTop(current) is not double found || !Listing.NearViewport(found, list.ActualHeight))
             {
                 list.ScrollIntoView(current);
                 list.UpdateLayout();
-                if (RowTop(current) is not double realized) return null;
+                if (RowTop(current) is not double realized || !Listing.NearViewport(realized, list.ActualHeight))
+                    return null;
                 found = realized;
             }
             if (list.ContainerFromItem(current) is not ListViewItem item || item.ActualHeight <= 0 || list.ActualHeight <= 0)
@@ -409,7 +413,7 @@ internal sealed partial class Workspace
             return Listing.Offset(viewer.VerticalOffset, viewer.ScrollableHeight, found, target);
         }
         // The first frame lays out the edit, so there is nothing to measure yet.
-        HoldPosition(() => before == (windowInput, results.Position(listInput)) && !panes && Selected?.Key == key &&
+        HoldPosition(() => before == (windowInput, results.Position(listInput)) && panes == beside && Selected?.Key == key &&
             (restoreFocus ? list.SelectedItems.Count == 1 : FocusedRow is not Entry focus || focus.Key == key),
             Correction, now: false);
     }
@@ -730,8 +734,13 @@ internal sealed partial class Workspace
                 StartResults();
             if (restore != null && Selected is Entry restored)
             {
-                if (!panes && position?.Top is double topY && restored.Thread == position.Key)
-                    HoldRow(restored, topY, restoreFocus: requested);
+                if (position?.Top is double topY && restored.Thread == position.Key)
+                {
+                    // ScrollIntoView alone can clip the selected result once
+                    // WinUI measures the new groups beside the reading pane.
+                    if (panes) list.ScrollIntoView(restored);
+                    HoldRow(restored, topY, restoreFocus: requested && !panes);
+                }
                 else list.ScrollIntoView(restored);
             }
             // An open message stays open when its row leaves the list. A delivery state moves on by itself.

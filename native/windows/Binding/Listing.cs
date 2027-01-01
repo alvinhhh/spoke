@@ -250,6 +250,11 @@ public static class Listing
         page.Add(row);
     }
 
+    // Farther away than an adjacent screen, a grouped row can be an
+    // offscreen placeholder. Ask the list to realize it before measuring.
+    public static bool NearViewport(double top, double height) =>
+        height > 0 && top >= -height && top <= height * 2;
+
     // Keep the same reading position unless a shorter viewport would clip the row.
     public static double VisibleTop(double top, double rowHeight, double viewport) =>
         Math.Clamp(top, 0, Math.Max(0, viewport - rowHeight));

@@ -26,19 +26,24 @@ public sealed class SearchSession
         var account = accounts.Length == 1 ? accounts[0] : accounts.FirstOrDefault(a => a.Id == accountId);
         if (account == null) return "Search mail";
 
+        return $"Search {DisplayAddress(accounts, account)}";
+    }
+
+    internal static string DisplayAddress(Account[] accounts, Account account)
+    {
         var address = account.Email;
         var same = accounts.Where(a => a.Email.Equals(address, StringComparison.OrdinalIgnoreCase)).ToArray();
-        if (same.Length == 1) return $"Search {address}";
+        if (same.Length == 1) return address;
 
         // A display name can itself be the address, or be shared by both accounts.
         var names = same.Select(a => a.Name.Trim()).ToArray();
         if (names.All(name => name.Length > 0 && !name.Equals(address, StringComparison.OrdinalIgnoreCase)) &&
             names.Distinct(StringComparer.OrdinalIgnoreCase).Count() == same.Length)
-            return $"Search {address} ({account.Name.Trim()})";
+            return $"{address} ({account.Name.Trim()})";
         if (Mailboxes.PickerProvider(account) is string provider &&
             same.Count(a => Mailboxes.PickerProvider(a) == provider) == 1)
-            return $"Search {address} ({provider})";
-        return $"Search {address} ({Array.IndexOf(same, account) + 1})";
+            return $"{address} ({provider})";
+        return $"{address} ({Array.IndexOf(same, account) + 1})";
     }
 
     public QuerySlot Pages { get; } = new();

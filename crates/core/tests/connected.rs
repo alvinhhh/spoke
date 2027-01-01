@@ -193,6 +193,7 @@ fn a_sample_id_reaches_nothing() {
         json!({"op":"checkReplies","accountId":"work","token":"synthetic"}),
         json!({"op":"remoteSearch","accountId":"work","token":"synthetic","query":"quote"}),
         json!({"op":"syncStandard","accountId":"work","appPassword":"synthetic"}),
+        json!({"op":"editSavedSearch","accountIds":[REAL,"work"],"name":"Orders","query":"quote","remove":false}),
     ];
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     requests.push(json!({"op":"handoff","action":"consent","accountId":"work","enabled":true}));
@@ -200,6 +201,7 @@ fn a_sample_id_reaches_nothing() {
         ("list", json!({})),
         ("inboxCounts", json!({})),
         ("folderBadges", json!({})),
+        ("savedSearches", json!({})),
         ("thread", json!({"threadId":"quote"})),
         ("contactContext", json!({"threadId":"quote"})),
         (

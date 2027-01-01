@@ -40,6 +40,8 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | thread | accountId, threadId | Message[] oldest first. Each message carries a `contentVersion` for summary checks. The latest non-draft carries `composeVersion` and sets `canReplyAll` if Reply all adds recipients. Files have empty data and matching `attachmentInfo` entries. |
 | inboxCounts | accountId (optional) | Unread conversation totals for the inbox and four groups, plus coverage |
 | folderBadges | accountId (optional) | Draft and Outbox counts (`drafts`, `outbox`) and `blocked` if a send failed or is unconfirmed. No message content. |
+| savedSearches | accountId (optional) | [{name,query,accountIds}]. Combine identical entries only when every selected mailbox has a copy. |
+| editSavedSearch | accountIds, name, query, remove | null. Save or remove only the named copies. A different query under the same name returns conflict. |
 | contactContext | accountId, threadId | [Contact and thread follow-ups](#contact-and-thread-follow-ups) or null |
 | contactMessages | accountId, sourceThreadId, threadId, email | Visible messages in a related conversation, oldest first |
 | attachment | accountId, messageId, index, fileVersion | The selected version of one file with base64 data |
@@ -203,6 +205,8 @@ A Gmail or Microsoft provider profile can return `addressChanged` for the origin
 Queued messages stop for review. Uncertain attempts remain on hold until reconciled. The old address is excluded from reply-all recipients on older correspondence. It gives no current send-as rights. For a self-copy from a previous identity with no matching Sent evidence, the composer leaves recipients empty for manual addressing. A new owner of that address receives a separate encrypted mailbox.
 
 `mailboxOverview` reads the first draft page, delivery warnings and queue together. An `accountId` restricts the entire response to that mailbox. Saved searches are empty in the unified view. Use `draftAccountId` to narrow just the drafts while reading a unified queue. The two IDs must agree when both are present. The page has the same limits and preview rules as `draftRows`. Use `draftRows` to continue paging.
+
+`savedSearches` returns one choice per mailbox when copies match only part of the selection. Use each choice’s `accountIds` for opening, searching online and removing it. Discard the choices on an account change. `editSavedSearch` checks every copy before writing. Saving an identical copy leaves it alone. Removal requires the same name and query in each target. Reload after a storage error because mailboxes commit separately.
 
 In Outbox, show `toPreview` under the subject when present. It contains only the To field, truncated after 500 characters with an ellipsis. Older engines can omit this field. Keep it out of notifications and logs. Use the account, draft ID and ticket to change a pending send. The full saved envelope determines delivery.
 

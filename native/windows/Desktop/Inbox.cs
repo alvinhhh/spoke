@@ -764,13 +764,19 @@ internal sealed partial class Workspace
     {
         if (!await Leave()) return;
         var position = searching && Query.Length != 0 ? SelectedPosition(id) : null;
+        savedOrigin = null;
+        SelectMailbox(id);
+        if (searching) Enter(search);
+        await Load(reset: true, focus: !searching, position: position);
+    }
+
+    private void SelectMailbox(string? id)
+    {
         chosen = id;
         if (searching) UpdateSearchScope();
         RefreshOpenActivityScope();
         ForgetOtherAccountUndo(chosen);
         ShowDetail(false);
-        if (searching) Enter(search);
-        await Load(reset: true, focus: !searching, position: position);
     }
 
     private Task<bool> CountOutbox() => CountOutbox(completingEdit: false);

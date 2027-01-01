@@ -127,7 +127,7 @@ internal sealed partial class Workspace
         Entry? first = top == null && inbox != null && listScroller is { VerticalOffset: >= 1 }
             ? FirstVisibleInboxRow() : null;
         return SearchPosition.Capture(row, account, top, inbox, first?.Source as Row,
-            first == null ? null : RowTop(first), HasFocus(newMail));
+            first == null ? null : RowTop(first), HasFocus(newMail), atStart: listScroller is { VerticalOffset: < 1 });
     }
 
     private void Searching(bool on)

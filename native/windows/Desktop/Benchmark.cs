@@ -529,6 +529,11 @@ internal sealed partial class Workspace
             await Settle(() => app.FocusedRow?.Key == entries[0].Key && app.listScroller is { VerticalOffset: < 1 } &&
                 app.newMail.Visibility == Visibility.Collapsed && app.Selected?.Key == original.Key,
                 "showing the newest message on the second jump");
+            await Do(() => app.Find("spokeabsentmail"));
+            await Do(app.CloseSearch);
+            await Settle(() => app.FocusedRow?.Key == entries[0].Key && app.listScroller is { VerticalOffset: < 1 } &&
+                app.newMail.Visibility == Visibility.Collapsed && app.Selected?.Key == original.Key,
+                "returning to the newest message after the last jump");
 
             // Changing mailbox can retain a matching conversation, never one from the other account.
             await Do(() => app.Find(BenchmarkFixture.Common.Query));

@@ -198,16 +198,35 @@ internal sealed record SearchPosition(ThreadKey Key, long At, bool Related, doub
 {
     internal sealed record Anchor(ThreadKey Key, long At, bool Related, double Top, bool NewMailFocused);
     internal Anchor? Viewport { get; private init; }
+    internal bool AtStart { get; private init; }
 
     internal static SearchPosition? Capture(Row row, string? account, double? top, InboxArrivals.Position? inbox = null,
-        Row? first = null, double? firstTop = null, bool newMailFocused = false)
+        Row? first = null, double? firstTop = null, bool newMailFocused = false, bool atStart = false)
     {
         if (account != null && row.AccountId != account) return null;
         var position = new SearchPosition(row.Key, row.At, row.Related, top, inbox);
         // New mail and ordinary scrolling can leave the selection offscreen.
-        if (top != null || inbox == null || inbox.AccountId != account || first == null || first.Key == row.Key ||
-            firstTop == null || (account != null && first.AccountId != account)) return position;
+        if (top != null || inbox == null || inbox.AccountId != account) return position;
+        if (atStart) return position with { AtStart = true };
+        if (first == null || first.Key == row.Key || firstTop == null ||
+            (account != null && first.AccountId != account)) return position;
         return position with { Viewport = new(first.Key, first.At, first.Related, firstTop.Value, newMailFocused) };
+    }
+
+    internal ThreadKey? VisibleAnchor(IEnumerable<Row> rows)
+    {
+        if (AtStart) return rows.FirstOrDefault()?.Key;
+        if (Viewport is not { } first) return null;
+        // Another device may have filed the visible conversation, or a
+        // reply may have moved it. Stay near the same time in the Inbox.
+        ThreadKey? older = null, last = null;
+        foreach (var row in rows)
+        {
+            if (row.Key == first.Key && row.At == first.At) return row.Key;
+            if (row.At < first.At) older ??= row.Key;
+            last = row.Key;
+        }
+        return older ?? last;
     }
 
     internal ThreadKey[]? Restore(IEnumerable<ThreadKey?> visible, bool current) =>

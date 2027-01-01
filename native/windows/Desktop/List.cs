@@ -807,24 +807,27 @@ internal sealed partial class Workspace
             if (!waiting && results.WaitingForRows && !searching) menu.Focus(FocusState.Programmatic);
             // Restore the viewport separately from the selected conversation. A
             // reply can move the old anchor to the top while Search is open.
-            var anchor = restore != null && position?.Viewport is { } first && ShowingInboxCoverage &&
-                Selected?.Thread == position.Key
-                ? Rows.FirstOrDefault(e => !e.OutsidePage && e.Thread == first.Key && e.Source is Row row && row.At == first.At)
-                : null;
+            var anchor = restore != null && position != null && ShowingInboxCoverage &&
+                Selected?.Thread == position.Key &&
+                position.VisibleAnchor(Rows.Where(e => !e.OutsidePage).Select(e => e.Source).OfType<Row>()) is { } key
+                ? Rows.FirstOrDefault(e => !e.OutsidePage && e.Thread == key) : null;
             if ((append || requested) && visible)
                 FocusList(append ? Rows.ElementAtOrDefault(known) : anchor);
             if (results.TakeInitialPosition(days.Count != 0) && !append && restore == null)
                 StartResults();
             if (restore != null && Selected is Entry restored)
             {
-                if (position != null && restored.Thread == position.Key &&
+                if (anchor != null && position?.AtStart == true)
+                    StartResults();
+                else if (position != null && restored.Thread == position.Key &&
                     (position.Top != null || position.Inbox != null))
                 {
                     // ScrollIntoView alone can clip the selected result once
                     // WinUI measures the new groups beside the reading pane.
                     var targetRow = anchor ?? restored;
                     if (panes || position.Top == null) list.ScrollIntoView(targetRow);
-                    HoldRow(targetRow, anchor == null ? position.Top : position.Viewport?.Top,
+                    var top = anchor == null ? position.Top : anchor.Thread == position.Viewport?.Key ? position.Viewport?.Top : 0;
+                    HoldRow(targetRow, top,
                         restoreFocus: requested && !panes, inbox: position.Inbox, selection: restored,
                         focusNewMail: requested && anchor != null && position.Viewport?.NewMailFocused == true);
                 }

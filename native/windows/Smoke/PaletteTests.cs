@@ -154,6 +154,18 @@ internal static class PaletteTests
         That(scrolled.Viewport?.Key == other.Key && scrolled.Viewport.Top == 8 &&
             scrolled.Restore([other.Key, original.Key], true) is [var active] && active == original.Key,
             "return to the visible message without selecting or opening it");
+        var newest = SearchPosition.Capture(original, null, null, history, atStart: true)!;
+        That(newest.AtStart && newest.Viewport == null &&
+            newest.Restore([other.Key, original.Key], true) is [var kept] && kept == original.Key &&
+            !SearchPosition.Capture(original, "work", null, history, atStart: true)!.AtStart &&
+            !SearchPosition.Capture(original, null, null, atStart: true)!.AtStart,
+            "a jump to the top follows new mail while the old selection stays offscreen in the same Inbox");
+        var neighbor = Item(3, 92);
+        That(newest.VisibleAnchor([neighbor, other, original]) == neighbor.Key &&
+            scrolled.VisibleAnchor([original, other, neighbor]) == other.Key &&
+            scrolled.VisibleAnchor([other with { At = 120 }, original, neighbor]) == neighbor.Key &&
+            scrolled.VisibleAnchor([original, neighbor]) == neighbor.Key && scrolled.VisibleAnchor([]) == null,
+            "keep the nearest older message after archiving or a new reply during search");
         var afterJump = new SelectionWindow(scrolled);
         That(afterJump.NeedsMore([original]) && !afterJump.NeedsMore([other]),
             "keep both the offscreen selection and the visible row when a search closes");

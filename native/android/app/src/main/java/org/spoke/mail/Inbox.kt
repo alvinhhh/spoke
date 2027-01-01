@@ -65,8 +65,15 @@ internal fun Clock.inboxSections(rows: List<Row>, now: Long) = rows.groupBy { ro
     if (row.related) "Related · $date" else date
 }
 
-internal class MailPosition(val key: Any?, val index: Int, val offset: Int,
-                            val listing: Any? = null, val seenThrough: Long? = null)
+internal data class MailPosition(
+    val key: Any?, val index: Int, val offset: Int, val listing: Any? = null,
+    val seenThrough: Map<String, Long> = emptyMap(), val pending: Map<ThreadKey, Long> = emptyMap(),
+)
+
+internal class MailItems(sections: Map<String, List<Row>>, inbox: Boolean) {
+    val keys = sections.flatMap { (title, group) -> listOf(sectionKey(title)) + group.map { it.itemKey } }
+    val inboxGroups = sections.values.takeIf { inbox }
+}
 
 /** Keep the reader's place across arrivals, opening a thread and Undo. */
 internal class HeldPlace(private val list: LazyListState) {
@@ -85,7 +92,10 @@ internal class HeldPlace(private val list: LazyListState) {
     }
     private var listing: Any? = null
     private var items = emptyList<Any>()
-    private var seenThrough: Long? = null
+    private var seenThrough = emptyMap<String, Long>()
+    private class Arrival(val key: ThreadKey, val at: Long, val index: Int)
+    private val pending = mutableListOf<Arrival>()
+    private var lead = 0
     private var newMailIndex by mutableStateOf<Int?>(null)
     val jumpToNewMail: (() -> Unit)? get() = newMailIndex?.let { index -> { list.requestScrollToItem(index) } }
     /** Oldest first. Each one settled where the next one was removed. */
@@ -94,7 +104,61 @@ internal class HeldPlace(private val list: LazyListState) {
     private fun spot() = list.layoutInfo.visibleItemsInfo.find { it.index == list.firstVisibleItemIndex }
         ?.let { Spot(it.key, list.firstVisibleItemScrollOffset) }
 
-    fun position() = MailPosition(spot()?.key, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset, listing, seenThrough)
+    private fun pendingTimes() = pending.associate { it.key to it.at }
+
+    fun position() = MailPosition(spot()?.key, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset,
+        listing, seenThrough, pendingTimes())
+
+    // The list keeps its first visible key when rows are inserted just above it.
+    private fun firstAfterChange(next: List<Any>): Int {
+        val first = list.firstVisibleItemIndex
+        if (first == 0) return 0
+        val key = spot()?.key ?: return first
+        val index = next.indexOf(key)
+        return if (index < 0) first else lead + index
+    }
+
+    private fun arrivals(page: MailItems, sameList: Boolean, origin: MailPosition?, target: Int?) {
+        val groups = page.inboxGroups
+        if (groups == null) {
+            seenThrough = emptyMap()
+            pending.clear()
+            return
+        }
+        val seen = origin?.seenThrough ?: if (sameList) seenThrough else emptyMap()
+        val waiting = origin?.pending ?: if (sameList) pendingTimes() else emptyMap()
+        val first = (target ?: firstAfterChange(page.keys)) - lead
+        val latest = seen.values.maxOrNull()
+        val updated = seen.toMutableMap()
+        pending.clear()
+        var index = 0
+        for (group in groups) {
+            index++ // Section heading
+            for (row in group) {
+                val id = row.accountId
+                // Keep each maximum across removal and Undo, even while an arrival is pending.
+                if (row.at > (updated[id] ?: Long.MIN_VALUE)) updated[id] = row.at
+                if (index < first && row.folder == "inbox") {
+                    // A first observation on a history page is quiet. A new overall head still counts.
+                    val previous = seen[id] ?: latest.takeIf { index == 1 }
+                    val arrived = previous != null && row.at > previous
+                    // A pending conversation may advance without overtaking the newest one.
+                    val since = if (waiting.isEmpty()) null else waiting[row.key]
+                    if (arrived || (since != null && row.at >= since))
+                        pending += Arrival(row.key, row.at, index)
+                }
+                index++
+            }
+        }
+        seenThrough = updated
+    }
+
+    /** Pending rows are in display order. Scrolling only consumes the ones just reached. */
+    fun scrolled(first: Int) {
+        if (pending.isEmpty()) return
+        while (pending.isNotEmpty() && pending.last().index + lead >= first) pending.removeAt(pending.lastIndex)
+        if (pending.isEmpty()) newMailIndex = null
+    }
 
     private fun restore(position: MailPosition, items: List<Any>, lead: Int): Int {
         // New mail and sync notices can move the original row while searching.
@@ -104,25 +168,21 @@ internal class HeldPlace(private val list: LazyListState) {
         return target
     }
 
-    /** Call before the list lays out [next], which follows [lead] other items. Returns whether it went back to a row. */
-    fun update(listing: Any, next: List<Any>, lead: Int, inboxHead: Row?, pastHeading: Boolean,
-               returning: MailPosition? = null): Boolean {
+    /** Call before the list lays out [page], which follows [lead] other items. Returns whether it went back to a row. */
+    fun update(listing: Any, page: MailItems, lead: Int, returning: MailPosition? = null): Boolean {
         val before = items
+        val next = page.keys
         val sameList = this.listing == listing
         this.listing = listing
+        this.lead = lead
         items = next
         // Search results have their own scroll position. Compare arrivals with the Inbox we left.
         val target = returning?.let { restore(it, next, lead) }
-        val belowTop = target?.let { it > lead } ?: pastHeading
-        val seen = if (returning?.listing == listing) returning.seenThrough else seenThrough.takeIf { sameList }
-        // A history page or Undo can change the first key without bringing newer mail.
-        if (belowTop && seen != null && inboxHead?.folder == "inbox" && inboxHead.at > seen) {
-            seenThrough = seen
-            newMailIndex = lead // Jump past any sync notices to the first section.
-        } else {
-            newMailIndex = null
-            seenThrough = inboxHead?.at?.let { maxOf(it, seen ?: it) }
+        if (!sameList || before !== next || returning != null) {
+            arrivals(page, sameList, returning?.takeIf { it.listing == listing }, target)
         }
+        // Keep the heading for the top row. Another account's arrival can be several screens down.
+        newMailIndex = pending.firstOrNull()?.index?.let { if (it == 1) lead else lead + it }
         if (!sameList || next.isEmpty()) {
             gaps.clear()
             return target != null
@@ -230,23 +290,20 @@ internal class HeldPlace(private val list: LazyListState) {
     val rows = page?.rows.orEmpty()
     val now = vm.minute
     val sections = remember(rows, clock, now) { clock.inboxSections(rows, now) }
-    val items = remember(sections) { sections.flatMap { (title, group) -> listOf(sectionKey(title)) + group.map { it.itemKey } } }
+    val inbox = vm.folder == Folder.inbox && !vm.searching
+    val items = remember(sections, inbox) { MailItems(sections, inbox) }
     val notes = vm.notes(recovery)
     val lead = (if (notes.isNotEmpty()) 1 else 0) + if (vm.terms.isNotEmpty()) 1 else 0
     val listing = vm.listing
     // One pass over the queue serves every row. A row redraws only when its own answer changes.
     val queuedReplies by remember(vm) { derivedStateOf { vm.shownOutbox.queuedReplyKeys() } }
-    // Someone at the top sees new mail arrive. Someone further down keeps their place.
-    val head = rows.firstOrNull()
-    val inboxHead = head.takeIf { vm.folder == Folder.inbox && !vm.searching }
-    // Even the old first row can anchor the list with a new arrival hidden above it.
-    val pastHeading = remember(list, lead) { derivedStateOf { list.firstVisibleItemIndex > lead } }.value
-    val first = head?.key
+    LaunchedEffect(list, held) { snapshotFlow { list.firstVisibleItemIndex }.collect(held::scrolled) }
+    val first = rows.firstOrNull()?.key
     val previous = remember { arrayOf(first) }
     SideEffect {
         // Loading placeholders cannot scroll to a row on a later page.
         val returning = if (page != null) vm.takeReturnPosition() else null
-        val restored = held.update(listing, items, lead, inboxHead, pastHeading, returning)
+        val restored = held.update(listing, items, lead, returning)
         if (!restored && previous[0] != first && !list.canScrollBackward) list.requestScrollToItem(0)
         previous[0] = first
     }

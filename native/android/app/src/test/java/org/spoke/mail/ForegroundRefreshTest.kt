@@ -528,17 +528,22 @@ class ForegroundRefreshTest {
         for (origin in listOf(null, "work", "personal")) checkSavedSearchReturn(origin, back = true)
     }
 
+    @Test fun savedSearchBackFindsMailBelowTheOtherAccountsUnchangedFirstRow() = runTest {
+        checkSavedSearchReturn(null, back = true, arrival = NOW - 30, openHit = false)
+        checkSavedSearchReturn(null, back = true, arrival = NOW - 30)
+    }
+
     @Test fun savedSearchInboxCommandShowsArrivalsFromTheTop() = runTest {
         for (origin in listOf(null, "work", "personal")) checkSavedSearchReturn(origin, back = false)
     }
 
     @Test fun savedSearchReturnStaysQuietWithoutArrivalsOrAtTheTop() = runTest {
-        checkSavedSearchReturn("work", back = true, arrival = false)
+        checkSavedSearchReturn("work", back = true, arrival = null)
         checkSavedSearchReturn(null, back = true, scrolled = false)
     }
 
-    private suspend fun TestScope.checkSavedSearchReturn(origin: String?, back: Boolean,
-                                                         arrival: Boolean = true, scrolled: Boolean = true) {
+    private suspend fun TestScope.checkSavedSearchReturn(origin: String?, back: Boolean, arrival: Long? = NOW,
+                                                         scrolled: Boolean = true, openHit: Boolean = true) {
         val host = testHost()
         val fake = host.withOutlookSecond()
         val receiver = origin ?: "work"
@@ -546,6 +551,8 @@ class ForegroundRefreshTest {
         val mail = fake.messages.first().copy(accountId = receiver, folder = "inbox", unread = true)
         fake.messages.clear()
         repeat(20) { i -> fake.messages += mail.copy(id = "m$i", threadId = "t$i", at = NOW - 60 - i) }
+        if (origin == null) fake.messages += mail.copy(accountId = bookmark, id = "first", threadId = "first",
+            subject = "Receipt", body = "Print order", at = NOW - 10)
         fake.messages += mail.copy(accountId = bookmark, id = "plan", threadId = "plan", subject = "Plan", folder = "archive")
         host.engine.saveSearch(bookmark, "Plan", "plan")
         val vm = Mailbox(host, host.engine, host.scope, host.settings.copy(markReadOnOpen = false), fake.accounts.toList()) {}
@@ -554,39 +561,40 @@ class ForegroundRefreshTest {
         advanceTimeBy(500); runCurrent()
         val list = if (scrolled) LazyListState(7, 19) else LazyListState()
         val held = HeldPlace(list)
-        // Keep one notice ahead of the section. The jump should land on the section, not the notice.
-        fun display() {
+        // A notice precedes the first section. Neither should be counted as a message.
+        fun display(): MailItems {
             val rows = vm.page!!.rows
-            val keys = listOf("Today") + rows.map { it.key }
-            held.update(vm.listing, keys, 1, rows.firstOrNull()?.takeUnless { vm.searching },
-                list.firstVisibleItemIndex > 1, vm.takeReturnPosition())
+            val items = MailItems(mapOf("Today" to rows), inbox = !vm.searching)
+            held.update(vm.listing, items, 1, vm.takeReturnPosition())
+            return items
         }
-        display()
+        val original = display()
+        val originalFirst = vm.page!!.rows.first()
         val anchor = vm.page!!.rows[5].key
         vm.openSearch()
         vm.rememberSearchPosition {
             // No layout in this host test, so supply the visible row's key.
             val p = held.position()
-            MailPosition(anchor.takeIf { scrolled }, p.index, p.offset, p.listing, p.seenThrough)
+            p.copy(key = original.keys.getOrNull(p.index - 1))
         }
         vm.run(vm.searches.single()); runCurrent()
         list.requestScrollToItem(0); display()
         val hit = vm.page!!.rows.single()
-        vm.open(hit); runCurrent()
+        if (openHit) { vm.open(hit); runCurrent() }
         var checked = false
         fake.sync = { id ->
-            val deliver = id == receiver && !checked && arrival
+            val incoming = arrival?.takeIf { id == receiver && !checked }
             if (id == receiver) checked = true
-            if (deliver) fake.deliver(mail.copy(id = "new", threadId = "arrival", at = host.now()))
-            SyncResult(false, if (deliver) 1 else 0)
+            if (incoming != null) fake.deliver(mail.copy(id = "new", threadId = "arrival", at = incoming))
+            SyncResult(false, if (incoming != null) 1 else 0)
         }
         advanceTimeBy(if (receiver == "work") 16_000 else 61_000); runCurrent()
         assertTrue(checked)
-        assertEquals(hit.key, vm.opened)
+        assertEquals(hit.key.takeIf { openHit }, vm.opened)
         assertEquals(bookmark, vm.filter)
         assertEquals(listOf(hit.key), vm.page!!.rows.map { it.key })
         if (back) {
-            vm.back(); runCurrent()
+            if (openHit) { vm.back(); runCurrent() }
             assertTrue(vm.searching)
             assertEquals(bookmark, vm.filter)
             vm.back()
@@ -597,19 +605,22 @@ class ForegroundRefreshTest {
         assertNull(vm.opened)
         assertTrue(fake.operations("remoteSearch").isEmpty())
         val rows = vm.page!!.rows
-        if (arrival) {
-            assertEquals(ThreadKey(receiver, "arrival"), rows.first().key)
-            assertTrue(rows.first().unread)
+        val behind = arrival != null && arrival < originalFirst.at
+        if (arrival != null) {
+            if (behind) assertEquals(originalFirst, rows.first())
+            val arrived = rows[if (behind) 1 else 0]
+            assertEquals(ThreadKey(receiver, "arrival"), arrived.key)
+            assertTrue(arrived.unread)
         }
         if (back && scrolled) {
             assertEquals(anchor, rows[list.firstVisibleItemIndex - 2].key)
             assertEquals(19, list.firstVisibleItemScrollOffset)
         } else assertEquals(0, list.firstVisibleItemIndex)
         display()
-        if (arrival && back && scrolled) {
+        if (arrival != null && back && scrolled) {
             assertNotNull(held.jumpToNewMail)
             held.jumpToNewMail!!.invoke()
-            assertEquals(1, list.firstVisibleItemIndex)
+            assertEquals(if (behind) 3 else 1, list.firstVisibleItemIndex)
             assertEquals(0, list.firstVisibleItemScrollOffset)
             display()
         }
@@ -622,20 +633,20 @@ class ForegroundRefreshTest {
         val held = HeldPlace(LazyListState(2, 10))
         fun display(returning: MailPosition? = null) {
             val rows = vm.page!!.rows
-            held.update(vm.listing, rows.map { it.key }, 0, rows.first(), true, returning)
+            held.update(vm.listing, MailItems(mapOf("Today" to rows), true), 0, returning)
         }
         display()
         val original = vm.page!!.rows.first()
         vm.act(Target.One(original.key), Mutation.archive); runCurrent()
         display()
         val position = held.position()
-        held.update("search", emptyList(), 1, null, false)
+        held.update("search", MailItems(emptyMap(), false), 1)
         display(position)
         vm.notice!!.perform(); runCurrent()
         display()
         assertEquals(original.key, vm.page!!.rows.first().key)
         assertNull(held.jumpToNewMail)
-        held.update("other inbox", listOf(original.key), 0, original.copy(at = NOW + 1), true, position)
+        held.update("other inbox", MailItems(mapOf("Today" to listOf(original.copy(at = NOW + 1))), true), 0, position)
         assertNull(held.jumpToNewMail)
     }
 
@@ -1490,6 +1501,45 @@ class ForegroundRefreshScreenTest {
             assertTrue(importing)
         }
         assertFalse(importing)
+    }
+
+    @Test fun newMailInTheSecondAccountJumpsToItsRowWhileTheFirstAccountStaysOnTop() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.fake.install()
+        val news = fake.longInbox().copy(accountId = "personal")
+        fake.messages.replaceAll { it.copy(at = NOW - (NOW - it.at) * 5) }
+        fake.messages += news.copy(id = "prior", threadId = "prior", subject = "Prior proof", at = NOW - 180)
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            val list = rule.onNode(hasScrollToIndexAction())
+            fun receive(subject: String, age: Long) {
+                activity.onActivity {
+                    fake.deliver(news.copy(id = subject, threadId = subject, subject = subject, at = NOW - age))
+                    ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.reload()
+                }
+                rule.waitForIdle()
+            }
+            fun row(subject: String) = rule.onNode(hasText(subject, substring = true) and hasClickAction())
+            list.performScrollToIndex(16)
+            val reading = row("Order 16").assertIsDisplayed().getUnclippedBoundsInRoot().top
+            receive("Below the reader", 91)
+            jump.assertDoesNotExist()
+
+            // The new row takes the old index of Order 16, whose key stays at the top of the viewport.
+            receive("New proof", 78)
+            assertEquals(reading, row("Order 16").getUnclippedBoundsInRoot().top)
+            row("New proof").assertIsNotDisplayed()
+            jump.assertIsDisplayed()
+            list.performScrollToIndex(16)
+            row("New proof").assertIsDisplayed()
+            jump.assertDoesNotExist()
+            list.performScrollToIndex(22)
+            jump.assertDoesNotExist()
+            receive("Revised proof", 48)
+            jump.assertIsDisplayed().performClick()
+            row("Revised proof").assertIsDisplayed()
+            jump.assertDoesNotExist()
+        }
     }
 
     @Test fun newMailOnResumeClearsOnScrollAndDoesNotFollowFolderChanges() {

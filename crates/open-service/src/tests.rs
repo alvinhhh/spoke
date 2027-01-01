@@ -51,14 +51,14 @@ fn auth(token: &str) -> String {
 async fn event_response(
     store: Shared,
     token: &str,
-    accept: Option<&str>,
+    headers: &[(&str, &str)],
 ) -> (StatusCode, String, Bytes) {
     let mut request = Request::builder()
         .uri("/v1/events")
         .header("x-forwarded-proto", "https")
         .header(header::AUTHORIZATION, format!("Bearer {token}"));
-    if let Some(accept) = accept {
-        request = request.header(header::ACCEPT, accept);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
     }
     let response = handle(store, request.body(()).unwrap()).await;
     let status = response.status();
@@ -71,7 +71,7 @@ async fn event_response(
 }
 
 #[test]
-fn last_load_requires_explicit_accept_and_preserves_legacy_bytes() {
+fn each_response_shape_is_explicit_and_older_bytes_are_unchanged() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -90,42 +90,68 @@ fn last_load_requires_explicit_accept_and_preserves_legacy_bytes() {
                 let last = loaded.then_some(time + 5);
                 if loaded {
                     let mut db = store.lock().await;
-                    db.apply(Action::Load, id, time + 2).unwrap();
-                    db.apply(Action::Load, id, time + 5).unwrap();
+                    db.apply(Action::Load("phone"), id, time + 2).unwrap();
+                    db.apply(Action::Load("proxy"), id, time + 5).unwrap();
                 }
+                let source = loaded.then_some("proxy");
                 let legacy =
                     serde_json::json!({"firstLoadAt": first, "expiresAt": expires}).to_string();
-                for accept in [
-                    None,
-                    Some("application/json"),
-                    Some("*/*"),
-                    Some("application/vnd.spoke.opens+json;q=0"),
-                ] {
-                    let (status, mime, body) = event_response(store.clone(), &token, accept).await;
-                    assert_eq!(status, StatusCode::OK);
-                    assert_eq!(mime, "application/json");
-                    assert_eq!(body.as_ref(), legacy.as_bytes());
+                let v1 = serde_json::json!({
+                    "firstLoadAt": first,
+                    "lastLoadAt": last,
+                    "expiresAt": expires,
+                })
+                .to_string();
+                let v2 = serde_json::json!({
+                    "firstLoadAt": first,
+                    "lastLoadAt": last,
+                    "lastLoadSource": source,
+                    "expiresAt": expires,
+                })
+                .to_string();
+                const JSON: &str = "application/json";
+                const V1: &str = OPENS_MEDIA_TYPE;
+                const V2: &str = OPENS_V2_MEDIA_TYPE;
+                const TWO: (&str, &str) = ("spoke-opens-version", "2");
+                let (v1_q0, v2_q0) = (format!("{V1};q=0"), format!("{V2};q=0"));
+                let both = format!("{V1}, {V2}");
+                let upper = V2.to_ascii_uppercase();
+                type ResponseCase<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str);
+                let cases: &[ResponseCase<'_>] = &[
+                    (&[], JSON, &legacy),
+                    (&[("accept", JSON)], JSON, &legacy),
+                    (&[("accept", "*/*")], JSON, &legacy),
+                    (&[("accept", &v1_q0)], JSON, &legacy),
+                    (&[("accept", &v2_q0)], JSON, &legacy),
+                    (&[("accept", &both)], JSON, &legacy),
+                    (&[("accept", V1), ("accept", V2)], JSON, &legacy),
+                    // The version header alone changes nothing.
+                    (&[TWO], JSON, &legacy),
+                    (&[("accept", JSON), TWO], JSON, &legacy),
+                    (&[("accept", V1)], V1, &v1),
+                    (&[("accept", V1), ("spoke-opens-version", "1")], V1, &v1),
+                    (&[("accept", V1), ("spoke-opens-version", "2, 2")], V1, &v1),
+                    (&[("accept", V1), TWO, TWO], V1, &v1),
+                    (&[("accept", V1), TWO], V1, &v2),
+                    (&[("accept", V2)], V2, &v2),
+                    (&[("accept", &upper)], V2, &v2),
+                    (&[("accept", V2), TWO], V2, &v2),
+                ];
+                for (headers, mime, body) in cases {
+                    let reply = event_response(store.clone(), &token, headers).await;
+                    assert_eq!(reply.0, StatusCode::OK, "{headers:?}");
+                    assert_eq!(reply.1, *mime, "{headers:?}");
+                    assert_eq!(reply.2, body.as_bytes(), "{headers:?}");
                 }
-                let (status, mime, body) =
-                    event_response(store.clone(), &token, Some(OPENS_MEDIA_TYPE)).await;
-                assert_eq!(status, StatusCode::OK);
-                assert_eq!(mime, OPENS_MEDIA_TYPE);
-                assert_eq!(
-                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-                    serde_json::json!({
-                        "firstLoadAt": first,
-                        "lastLoadAt": last,
-                        "expiresAt": expires,
-                    })
-                );
             }
             store
                 .lock()
                 .await
                 .apply(Action::Revoke, id, time + 6)
                 .unwrap();
-            for accept in [None, Some(OPENS_MEDIA_TYPE)] {
-                let (status, _, body) = event_response(store.clone(), &token, accept).await;
+            for accept in ["*/*", OPENS_MEDIA_TYPE, OPENS_V2_MEDIA_TYPE] {
+                let (status, _, body) =
+                    event_response(store.clone(), &token, &[("accept", accept)]).await;
                 assert_eq!(status, StatusCode::NOT_FOUND);
                 assert!(body.is_empty());
             }
@@ -235,4 +261,88 @@ fn require_proxy_and_one_canonical_capability() {
         send(addr, &format!("{route}?token={token}"), PROXY, 404);
         send(addr, "GET /v1/events", &auth(&token), 404);
     });
+}
+
+#[test]
+fn only_a_valid_image_get_records_a_source_and_nothing_else_about_it() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let db = Store::init(rusqlite::Connection::open(file.path()).unwrap()).unwrap();
+    let store = Arc::new(Mutex::new(db));
+    const PHONE: &str = "Mozilla/5.0 (Linux; Android 15; FictionalModel) Mobile";
+    const PROXIED: &str = "Mozilla/5.0 (iPhone; FictionalModel) GoogleImageProxy";
+    // One event per case: loads in the same second keep the first source.
+    let cases: &[(&str, &str, &[&str], Option<&str>)] = &[
+        ("GET", "", &[PHONE], Some("phone")),
+        ("GET", "", &[PROXIED], Some("proxy")),
+        ("GET", "", &["Googlebot/2.1 (iPhone)"], Some("scanner")),
+        ("GET", "", &[], Some("unknown")),
+        ("GET", "", &[PHONE, PHONE], Some("unknown")),
+        ("GET", "", &["Android Mobile \u{e9}"], Some("unknown")),
+        ("HEAD", "", &[PHONE], None),
+        ("GET", "?a=1", &[PHONE], None),
+        ("POST", "", &[PHONE], None),
+    ];
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for (i, (method, query, agents, source)) in cases.iter().enumerate() {
+                let raw = [i as u8; 32];
+                let token = URL_SAFE_NO_PAD.encode(raw);
+                let digest: Id = Sha256::digest(raw).into();
+                let id = URL_SAFE_NO_PAD.encode(digest);
+                store
+                    .lock()
+                    .await
+                    .apply(Action::Register, digest, now().unwrap())
+                    .unwrap();
+                let mut request = Request::builder()
+                    .method(*method)
+                    .uri(format!("/v1/p/{id}.gif{query}"))
+                    .header("x-forwarded-proto", "https")
+                    .header("x-forwarded-for", "192.0.2.7")
+                    .header("cookie", "fictional=cookie")
+                    .header("referer", "https://mail.example.com/fictional");
+                for agent in *agents {
+                    request = request.header("user-agent", agent.as_bytes());
+                }
+                let reply = handle(store.clone(), request.body(()).unwrap()).await;
+                if *method != "POST" {
+                    assert_eq!(reply.status(), StatusCode::OK);
+                    assert_eq!(reply.headers()[header::CONTENT_TYPE], "image/gif");
+                    let body = reply.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(body, GIF);
+                }
+
+                // The sender's own User-Agent never counts.
+                let headers = [
+                    ("accept", OPENS_V2_MEDIA_TYPE),
+                    ("user-agent", "Mozilla/5.0 (Macintosh)"),
+                ];
+                let (status, _, body) = event_response(store.clone(), &token, &headers).await;
+                assert_eq!(status, StatusCode::OK);
+                let event = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                assert_eq!(event["lastLoadSource"], serde_json::json!(source), "{i}");
+                assert_eq!(event["lastLoadAt"].is_null(), source.is_none(), "{i}");
+                assert_eq!(event.as_object().unwrap().len(), 4);
+            }
+        });
+    drop(store);
+    let stored = std::fs::read(file.path()).unwrap();
+    for private in [
+        "Mozilla",
+        "FictionalModel",
+        "Googlebot",
+        "192.0.2.7",
+        "cookie",
+        "example.com",
+    ] {
+        assert!(
+            !stored
+                .windows(private.len())
+                .any(|part| part == private.as_bytes()),
+            "{private}"
+        );
+    }
 }

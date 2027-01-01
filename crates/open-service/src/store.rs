@@ -11,7 +11,8 @@ pub enum Action {
     Register,
     Status,
     Revoke,
-    Load,
+    /// Carries a category from `source::classify`, never request data.
+    Load(&'static str),
 }
 
 #[derive(Debug, PartialEq)]
@@ -21,6 +22,7 @@ pub enum Outcome {
     Event {
         first: Option<i64>,
         last: Option<i64>,
+        source: Option<String>,
         expires: i64,
     },
     Limited,
@@ -56,6 +58,11 @@ pub struct Store {
     db: Connection,
     requests: Budget,
     creates: Budget,
+}
+
+fn has_column(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = ?1")?
+        .exists([name])
 }
 
 impl Store {
@@ -111,14 +118,24 @@ impl Store {
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS expiry ON events(expires);",
         )?;
-        let has_last_load = tx
-            .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'last_load'")?
-            .exists([])?;
-        if !has_last_load {
+        if !has_column(&tx, "last_load")? {
             tx.execute_batch(
                 "ALTER TABLE events ADD COLUMN last_load INTEGER;
                  UPDATE events SET last_load = first_load;",
             )?;
+        }
+        // New databases also get this column here. Loads recorded before the
+        // upgrade keep a NULL source.
+        if !has_column(&tx, "last_source")? {
+            tx.execute_batch(
+                "ALTER TABLE events ADD COLUMN last_source TEXT CHECK (last_source IN
+                     ('unknown', 'phone', 'tablet', 'computer', 'proxy', 'scanner', 'agent'));",
+            )?;
+        }
+        // A previous version of the server can still update last_load after
+        // a rollback. Never attribute that request to the preceding client.
+        if !has_column(&tx, "source_at")? {
+            tx.execute_batch("ALTER TABLE events ADD COLUMN source_at INTEGER;")?;
         }
         tx.commit()?;
         Ok(Self {
@@ -167,14 +184,16 @@ impl Store {
                 return Ok(self
                     .db
                     .query_row(
-                        "SELECT first_load, COALESCE(last_load, first_load), expires
+                        "SELECT first_load, COALESCE(last_load, first_load),
+                                CASE WHEN source_at = last_load THEN last_source END, expires
                          FROM events WHERE id = ?1 AND expires > ?2",
                         params![id, now],
                         |r| {
                             Ok(Outcome::Event {
                                 first: r.get(0)?,
                                 last: r.get(1)?,
-                                expires: r.get(2)?,
+                                source: r.get(2)?,
+                                expires: r.get(3)?,
                             })
                         },
                     )
@@ -184,12 +203,15 @@ impl Store {
             Action::Revoke => {
                 self.db.execute("DELETE FROM events WHERE id = ?1", [id])?;
             }
-            Action::Load => {
+            Action::Load(source) => {
+                // The time and source change together. The first load in a
+                // second wins, and a late one cannot replace a newer one.
                 self.db.execute(
                     "UPDATE events SET first_load = COALESCE(first_load, ?2),
-                         last_load = MAX(COALESCE(last_load, first_load, ?2), ?2)
-                     WHERE id = ?1 AND expires > ?2",
-                    params![id, now],
+                         last_load = ?2, last_source = ?3, source_at = ?2
+                     WHERE id = ?1 AND expires > ?2
+                         AND COALESCE(last_load, first_load, ?2 - 1) < ?2",
+                    params![id, now, source],
                 )?;
             }
         }
@@ -213,10 +235,11 @@ mod tests {
             Event {
                 first: None,
                 last: None,
+                source: None,
                 expires
             }
         );
-        store.apply(Load, id, expires).unwrap();
+        store.apply(Load("phone"), id, expires).unwrap();
         assert_eq!(store.apply(Status, id, expires).unwrap(), Missing);
         let loaded: bool = store
             .db
@@ -262,13 +285,14 @@ mod tests {
         assert_eq!(store.apply(Register, [60; 32], 100).unwrap(), Limited);
         assert_eq!(store.apply(Register, [0; 32], 101).unwrap(), Done);
         store.requests.count = 256;
-        assert_eq!(store.apply(Load, [0; 32], 102).unwrap(), Limited);
+        assert_eq!(store.apply(Load("phone"), [0; 32], 102).unwrap(), Limited);
         store.requests = Budget::new();
         assert_eq!(
             store.apply(Status, [0; 32], 103).unwrap(),
             Event {
                 first: None,
                 last: None,
+                source: None,
                 expires: 100 + TTL
             }
         );
@@ -279,21 +303,27 @@ mod tests {
         let mut store = Store::init(Connection::open_in_memory().unwrap()).unwrap();
         let id = [9; 32];
         store.apply(Register, id, 100).unwrap();
-        for time in [105, 110, 107, 110] {
-            store.apply(Load, id, time).unwrap();
+        for (time, source) in [
+            (105, "phone"),
+            (110, "proxy"),
+            (107, "tablet"),
+            (110, "computer"),
+        ] {
+            store.apply(Load(source), id, time).unwrap();
         }
         store.apply(Register, id, 111).unwrap();
         let loaded = Event {
             first: Some(105),
             last: Some(110),
+            source: Some("proxy".into()),
             expires: 100 + TTL,
         };
         assert_eq!(store.apply(Status, id, 111).unwrap(), loaded);
         store.requests.count = 256;
-        assert_eq!(store.apply(Load, id, 112).unwrap(), Limited);
+        assert_eq!(store.apply(Load("phone"), id, 112).unwrap(), Limited);
         store.requests = Budget::new();
         assert_eq!(store.apply(Status, id, 113).unwrap(), loaded);
-        store.apply(Load, id, 100 + TTL).unwrap();
+        store.apply(Load("phone"), id, 100 + TTL).unwrap();
         assert_eq!(store.apply(Status, id, 100 + TTL).unwrap(), Missing);
         assert_eq!(
             store
@@ -310,11 +340,12 @@ mod tests {
             Event {
                 first: None,
                 last: None,
+                source: None,
                 expires: 100 + 2 * TTL,
             }
         );
         store.apply(Revoke, id, 101 + TTL).unwrap();
-        store.apply(Load, id, 102 + TTL).unwrap();
+        store.apply(Load("phone"), id, 102 + TTL).unwrap();
         assert_eq!(store.apply(Status, id, 102 + TTL).unwrap(), Missing);
         store.apply(Register, id, 103 + TTL).unwrap();
         assert_eq!(
@@ -322,6 +353,7 @@ mod tests {
             Event {
                 first: None,
                 last: None,
+                source: None,
                 expires: 103 + 2 * TTL,
             }
         );
@@ -336,7 +368,7 @@ mod tests {
         let mut store = Store::init(Connection::open(file.path()).unwrap()).unwrap();
         let id = [6; 32];
         store.apply(Register, id, 100).unwrap();
-        store.apply(Load, id, 101).unwrap();
+        store.apply(Load("phone"), id, 101).unwrap();
         let mut connections = (0..8)
             .map(|_| Store::init(Connection::open(file.path()).unwrap()).unwrap())
             .collect::<Vec<_>>();
@@ -347,7 +379,11 @@ mod tests {
                     let barrier = &barrier;
                     scope.spawn(move || {
                         barrier.wait();
-                        let action = if revoke && i == 0 { Revoke } else { Load };
+                        let action = match i {
+                            0 if revoke => Revoke,
+                            7 => Load("tablet"),
+                            _ => Load("phone"),
+                        };
                         assert_eq!(db.apply(action, id, 102 + i as i64).unwrap(), Done);
                     });
                 }
@@ -360,6 +396,7 @@ mod tests {
                     Event {
                         first: Some(101),
                         last: Some(109),
+                        source: Some("tablet".into()),
                         expires: 100 + TTL,
                     }
                 }
@@ -409,6 +446,7 @@ mod tests {
                 Event {
                     first: Some(12),
                     last: Some(12),
+                    source: None,
                     expires: 10 + TTL,
                 }
             );
@@ -417,10 +455,11 @@ mod tests {
                 Event {
                     first: None,
                     last: None,
+                    source: None,
                     expires: 10 + TTL,
                 }
             );
-            store.apply(Load, expired, 20).unwrap();
+            store.apply(Load("phone"), expired, 20).unwrap();
             assert_eq!(store.apply(Status, expired, 20).unwrap(), Missing);
             assert_eq!(
                 store
@@ -437,7 +476,7 @@ mod tests {
                     .unwrap(),
                 (2, 2, 10)
             );
-            store.apply(Load, loaded, 25).unwrap();
+            store.apply(Load("phone"), loaded, 25).unwrap();
         }
         let mut store = Store::open(dir.path()).unwrap();
         assert_eq!(
@@ -445,15 +484,108 @@ mod tests {
             Event {
                 first: Some(12),
                 last: Some(25),
+                source: Some("phone".into()),
                 expires: 10 + TTL,
             }
         );
         assert_eq!(store.cleanup(30).unwrap(), 1);
     }
 
+    #[test]
+    fn upgrade_from_load_times_keeps_rows_and_leaves_old_sources_null() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let loaded = [4; 32];
+        let unloaded = [5; 32];
+        {
+            let db = Connection::open(file.path()).unwrap();
+            db.execute_batch(
+                "CREATE TABLE events (
+                     id BLOB PRIMARY KEY CHECK(length(id) = 32),
+                     first_load INTEGER,
+                     expires INTEGER NOT NULL,
+                     last_load INTEGER
+                 ) WITHOUT ROWID;
+                 CREATE INDEX expiry ON events(expires);",
+            )
+            .unwrap();
+            for (id, first, last) in [(loaded, Some(12), Some(15)), (unloaded, None, None)] {
+                db.execute(
+                    "INSERT INTO events(id, first_load, expires, last_load)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, first, 10 + TTL, last],
+                )
+                .unwrap();
+            }
+        }
+        let event = |first, last, source: Option<&str>| Event {
+            first,
+            last,
+            source: source.map(Into::into),
+            expires: 10 + TTL,
+        };
+        {
+            let mut store = Store::init(Connection::open(file.path()).unwrap()).unwrap();
+            let old = event(Some(12), Some(15), None);
+            assert_eq!(store.apply(Status, loaded, 20).unwrap(), old);
+            assert_eq!(
+                store.apply(Status, unloaded, 20).unwrap(),
+                event(None, None, None)
+            );
+            // Neither a late load nor one in the same second labels the old one.
+            for time in [14, 15] {
+                store.apply(Load("phone"), loaded, time).unwrap();
+                assert_eq!(store.apply(Status, loaded, 20).unwrap(), old);
+            }
+            store.apply(Load("scanner"), loaded, 21).unwrap();
+            store.apply(Load("agent"), unloaded, 22).unwrap();
+        }
+        let mut store = Store::init(Connection::open(file.path()).unwrap()).unwrap();
+        assert_eq!(
+            store.apply(Status, loaded, 30).unwrap(),
+            event(Some(12), Some(21), Some("scanner"))
+        );
+        assert_eq!(
+            store.apply(Status, unloaded, 30).unwrap(),
+            event(Some(22), Some(22), Some("agent"))
+        );
+        store
+            .db
+            .execute("UPDATE events SET last_load = 23 WHERE id = ?1", [unloaded])
+            .unwrap();
+        assert_eq!(
+            store.apply(Status, unloaded, 30).unwrap(),
+            event(Some(22), Some(23), None)
+        );
+        store.apply(Load("computer"), unloaded, 24).unwrap();
+        assert_eq!(
+            store.apply(Status, unloaded, 30).unwrap(),
+            event(Some(22), Some(24), Some("computer"))
+        );
+    }
+
+    #[test]
+    fn storage_accepts_every_category_and_nothing_else() {
+        let mut store = Store::init(Connection::open_in_memory().unwrap()).unwrap();
+        let id = [2; 32];
+        store.apply(Register, id, 100).unwrap();
+        for (time, source) in (101..).zip(crate::source::ALL) {
+            store.apply(Load(source), id, time).unwrap();
+            assert_eq!(
+                store.apply(Status, id, time).unwrap(),
+                Event {
+                    first: Some(101),
+                    last: Some(time),
+                    source: Some(source.into()),
+                    expires: 100 + TTL,
+                }
+            );
+        }
+        assert!(store.apply(Load("Mozilla/5.0"), id, 200).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
-    fn private_restart_keeps_only_digest_and_times() {
+    fn private_restart_keeps_only_digest_times_and_source() {
         use std::fs::{self, Permissions};
         use std::os::unix::fs::PermissionsExt;
 
@@ -465,7 +597,7 @@ mod tests {
         {
             let mut store = Store::open(dir.path()).unwrap();
             store.apply(Register, id, 10).unwrap();
-            store.apply(Load, id, 12).unwrap();
+            store.apply(Load("phone"), id, 12).unwrap();
         }
         let file = dir.path().join("events.sqlite3");
         assert_eq!(
@@ -474,20 +606,28 @@ mod tests {
         );
         {
             let mut store = Store::open(dir.path()).unwrap();
-            store.apply(Load, id, 15).unwrap();
+            store.apply(Load("phone"), id, 15).unwrap();
             store.apply(Register, id, 16).unwrap();
             assert_eq!(
                 store.apply(Status, id, 17).unwrap(),
                 Event {
                     first: Some(12),
                     last: Some(15),
+                    source: Some("phone".into()),
                     expires: 10 + TTL
                 }
             );
             let mut stmt = store.db.prepare("SELECT * FROM events").unwrap();
             assert_eq!(
                 stmt.column_names(),
-                ["id", "first_load", "expires", "last_load"]
+                [
+                    "id",
+                    "first_load",
+                    "expires",
+                    "last_load",
+                    "last_source",
+                    "source_at"
+                ]
             );
             assert_eq!(stmt.query_row([], |r| r.get::<_, Id>(0)).unwrap(), id);
         }

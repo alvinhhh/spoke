@@ -1,6 +1,6 @@
 # Privacy and data flows
 
-Development builds, 29 December 2026. This guide covers the source in [alvinhhh/spoke](https://github.com/alvinhhh/spoke). A fork or a service you choose can handle data differently. For the status of each app, see [verification](verification.md). A distributor must identify its operator, publish contact details, and review its final build and disclosures before launch.
+Development builds, 1 January 2027. This guide covers the source in [alvinhhh/spoke](https://github.com/alvinhhh/spoke). A fork or a service you choose can handle data differently. For the status of each app, see [verification](verification.md). A distributor must identify its operator, publish contact details, and review its final build and disclosures before launch.
 
 ## Reading and sending mail
 
@@ -57,7 +57,11 @@ Spoke filters hidden pixels and known tracker addresses, but an ordinary image c
 
 The reader lists supported HTTPS addresses written in the message text. It ignores hidden HTML destinations and makes no request for a preview. Review the complete address before choosing Open. Opening it hands the address to the operating system. The destination can identify a visit by the address itself, even when images are blocked. Copying an address puts it on the system clipboard, which may keep a history or share its contents with other apps or devices.
 
-Outgoing image tracking is off by default. Spoke ships without a service address. Adding or replacing a service leaves tracking off until you enable it for a mailbox or a message. A tracked message includes a unique image URL. Its service and network intermediaries can observe requests from a recipient, proxy or scanner, including IP address and time. Spoke’s [reference service](open-service.md) keeps the first and most recent load times for up to 14 days from registration. The Opens list joins these times with the subject and recipient information in the local encrypted mailbox. A load does not establish that a person read the message. No recipient address or message text is passed to the service by the app.
+Outgoing image tracking is off by default. You can choose [Spoke’s image service](open-service.md) or another host. Enabling it for a mailbox or message adds a unique image URL. The host can see the IP address, time and software making each request. The app keeps subjects and recipient addresses on the device when matching these requests to mail. It sends the service no mailbox address or message content.
+
+Spoke’s service runs on Cloudflare. It stores a random image ID, expiry, first and latest load times, and a broad hint about the last request, such as a phone, computer, proxy or scanner. It does not store IP addresses or raw user agents. Links expire up to 365 days after registration. You can revoke them sooner. Cloudflare may keep recovery copies for seven more days. The standalone Unix service uses 14 days. Other hosts set their own retention policies.
+
+An image load cannot tell you who read a message. Scanners, forwarding and mail privacy features can generate or hide requests.
 
 Requesting a [standard receipt](tracking.md) is a separate choice. It adds a header with the return address. The recipient can decline it. Disabling or disconnecting image tracking does not delete earlier images. Revoke them from history before removing the mailbox. An unconfirmed deletion can be retried.
 

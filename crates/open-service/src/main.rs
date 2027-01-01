@@ -1,4 +1,5 @@
 //! Optional HTTP/1.1 upstream for a same-host HTTPS reverse proxy.
+mod source;
 mod store;
 
 use std::convert::Infallible;
@@ -23,6 +24,7 @@ use tokio::{
 type Shared = Arc<Mutex<Store>>;
 type Reply = Response<Full<Bytes>>;
 const OPENS_MEDIA_TYPE: &str = "application/vnd.spoke.opens+json";
+const OPENS_V2_MEDIA_TYPE: &str = "application/vnd.spoke.opens.v2+json";
 const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
 
 fn now() -> Option<i64> {
@@ -104,7 +106,9 @@ async fn handle<B>(store: Shared, request: Request<B>) -> Reply {
             && clean
             && let Some(id) = decode(pixel)
         {
-            let _ = apply(store, Action::Load, id).await;
+            // A missing, repeated or non-ASCII value is unknown.
+            let agent = single(&request, "user-agent").unwrap_or_default();
+            let _ = apply(store, Action::Load(source::classify(agent)), id).await;
         } else if request.method() != Method::GET && request.method() != Method::HEAD {
             return empty(StatusCode::METHOD_NOT_ALLOWED);
         }
@@ -123,8 +127,14 @@ async fn handle<B>(store: Shared, request: Request<B>) -> Reply {
     let Some(id) = authorized_id(&request) else {
         return empty(StatusCode::UNAUTHORIZED);
     };
-    let include_last = single(&request, "accept")
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case(OPENS_MEDIA_TYPE));
+    let accept = single(&request, "accept").unwrap_or_default().trim();
+    let mime = [OPENS_MEDIA_TYPE, OPENS_V2_MEDIA_TYPE]
+        .into_iter()
+        .find(|mime| accept.eq_ignore_ascii_case(mime))
+        .unwrap_or("application/json");
+    let include_last = mime != "application/json";
+    let include_source = mime == OPENS_V2_MEDIA_TYPE
+        || (include_last && single(&request, "spoke-opens-version") == Some("2"));
     drop(request);
     match apply(store, action, id).await {
         Some(Outcome::Done) => empty(StatusCode::NO_CONTENT),
@@ -132,18 +142,20 @@ async fn handle<B>(store: Shared, request: Request<B>) -> Reply {
         Some(Outcome::Event {
             first,
             last,
+            source,
             expires,
         }) => {
-            let (mime, data) = if include_last {
-                (
-                    OPENS_MEDIA_TYPE,
-                    serde_json::json!({"firstLoadAt": first, "lastLoadAt": last, "expiresAt": expires}),
-                )
+            let data = if include_source {
+                serde_json::json!({
+                    "firstLoadAt": first,
+                    "lastLoadAt": last,
+                    "lastLoadSource": source,
+                    "expiresAt": expires,
+                })
+            } else if include_last {
+                serde_json::json!({"firstLoadAt": first, "lastLoadAt": last, "expiresAt": expires})
             } else {
-                (
-                    "application/json",
-                    serde_json::json!({"firstLoadAt": first, "expiresAt": expires}),
-                )
+                serde_json::json!({"firstLoadAt": first, "expiresAt": expires})
             };
             reply(StatusCode::OK, mime, data.to_string())
         }

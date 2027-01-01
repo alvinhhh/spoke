@@ -1,0 +1,31 @@
+{
+  // Copy to wrangler.jsonc, then set your own hostname and database ID.
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "spoke-opens",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-01-01",
+
+  // Serve only the dedicated HTTPS hostname.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "opens.example.com", "custom_domain": true }],
+
+  // Keep request data out of logs. Do not add tail consumers or Logpush.
+  "observability": {
+    "enabled": false,
+    "logs": { "enabled": false, "invocation_logs": false }
+  },
+  "logpush": false,
+  "send_metrics": false,
+
+  // Delete expired events. Expiry itself is enforced on every query.
+  "triggers": { "crons": ["*/5 * * * *"] },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "spoke-opens",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}

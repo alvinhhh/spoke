@@ -65,6 +65,9 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val organization = FakeOrganization(this)
 
     private val searches = mutableMapOf<String, MutableMap<String, String>>()
+    /** One edit call can commit several mailbox databases. */
+    val savedSearchWrites = mutableListOf<String>()
+    var failAfterFirstSearchWrite = false
     val snoozed = mutableMapOf<ThreadKey, Long>()
     private val groups = mutableMapOf<ThreadKey, String>()
     private val receipts = mutableMapOf<String, Pair<List<ThreadKey>, () -> Unit>>()
@@ -132,6 +135,48 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     private fun JsonObject.draft() = codec.decodeFromJsonElement<Draft>(getValue("draft"))
     private fun account(id: String) = accounts.find { it.id == id } ?: throw MailError("unavailable")
     private inline fun <reified T> json(value: T) = codec.encodeToJsonElement(value)
+
+    private fun savedSearches(): JsonArray {
+        val groups = sortedMapOf<Pair<String, String>, MutableList<String>>(compareBy({ it.first }, { it.second }))
+        for (owner in accounts.sortedBy { it.id }) {
+            for ((name, query) in searches[owner.id].orEmpty()) {
+                groups.getOrPut(name to query) { mutableListOf() }.add(owner.id)
+            }
+        }
+        return buildJsonArray {
+            for ((key, ids) in groups) {
+                val choices = if (ids.size == accounts.size) listOf(ids) else ids.map { listOf(it) }
+                for (choice in choices) add(buildJsonObject {
+                    put("name", key.first); put("query", key.second); put("accountIds", json(choice))
+                })
+            }
+        }
+    }
+
+    private fun editSavedSearch(request: JsonObject): JsonElement {
+        val ids = codec.decodeFromJsonElement<List<String>>(request.getValue("accountIds"))
+        val name = request.text("name")
+        val query = request.text("query")
+        val remove = request.getValue("remove").jsonPrimitive.boolean
+        if (name.isBlank() || name.toByteArray().size > 120 || query.isBlank() ||
+            ids.isEmpty() || ids.size != ids.toSet().size) throw MailError("invalid")
+        val changes = ids.filter { id ->
+            if (accounts.none { it.id == id }) throw MailError("wrongAccount")
+            val stored = searches[id]?.get(name)
+            if (stored != query && (remove || stored != null)) throw MailError("conflict")
+            remove || stored == null
+        }
+        for (id in changes) {
+            val saved = searches.getOrPut(id) { mutableMapOf() }
+            if (remove) saved.remove(name) else saved[name] = query
+            savedSearchWrites += id
+            if (failAfterFirstSearchWrite) {
+                failAfterFirstSearchWrite = false
+                throw MailError("storage")
+            }
+        }
+        return JsonNull
+    }
 
     private fun answer(op: String, request: JsonObject): JsonElement = when (op) {
         "accounts" -> json(accounts)
@@ -433,6 +478,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (category == null) groups -= request.thread() else groups[request.thread()] = category
             changed(listOf(request.thread())); JsonNull
         }
+        "savedSearches" -> savedSearches()
+        "editSavedSearch" -> editSavedSearch(request)
         "saveSearch" -> {
             val saved = searches.getOrPut(request.text("accountId")) { mutableMapOf() }
             val query = request.maybe("query")

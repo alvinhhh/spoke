@@ -1189,17 +1189,9 @@ internal class Mailbox(
         }
     }
     private suspend fun SavedList.readSearches() {
-        val groups = owners.keys.flatMap { id ->
-            if (!current()) return
-            engine.searches(id).map { Triple(it.key, it.value, id) }
-        }.groupBy({ it.first to it.second }, { it.third })
-        if (!current()) return
-        // Only a complete set can use the unified filter. Every other choice names one mailbox.
-        rows = groups.flatMap { (search, ids) ->
-            val scope = ids.toSet()
-            if (scope == owners.keys) listOf(SavedSearch(search.first, search.second, scope))
-            else ids.map { SavedSearch(search.first, search.second, setOf(it)) }
-        }.sortedBy { it.name.lowercase() }
+        if (!current() || owners.isEmpty()) return
+        val choices = engine.savedSearches(owners.keys)
+        if (current()) rows = choices
     }
     fun saveSearch(name: String) {
         val search = SavedSearch(name.trim(), terms, filter?.let(::setOf) ?: saved.owners.keys)
@@ -1207,25 +1199,16 @@ internal class Mailbox(
             if (writeSearch(search, conflict = searchNameTaken)) notice = Notice("Search saved")
         }
     }
-    // Names are the storage keys. Check all targets under the lock before changing any of them.
+    // The engine checks every named copy under the store lock before writing.
     private suspend fun SavedList.writeSearch(search: SavedSearch, delete: Boolean = false,
                                                conflict: String = "This saved search has changed."): Boolean {
-        val pending = mutableListOf<String>()
-        val expected = if (delete) search.query else null
-        for (id in search.accounts) {
-            if (!current() || id !in owners) return false
-            val stored = engine.searches(id)[search.name]
-            if (!current()) return false
-            if (!delete && stored == search.query) continue
-            if (stored != expected) {
-                notice = Notice(conflict)
-                return false
-            }
-            pending += id
-        }
-        for (id in pending) {
-            if (!current()) return false
-            engine.saveSearch(id, search.name, if (delete) null else search.query)
+        if (!current() || search.accounts.isEmpty() || !owners.keys.containsAll(search.accounts)) return false
+        try {
+            engine.editSavedSearch(search, delete) { current() }
+        } catch (e: MailError) {
+            if (e.code != "conflict") throw e
+            if (current()) notice = Notice(conflict)
+            return false
         }
         return current()
     }

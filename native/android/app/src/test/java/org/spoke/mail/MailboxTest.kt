@@ -922,12 +922,67 @@ class MailboxTest {
         original.search("estimate", 0)
         original.saveSearch("Quotes"); runCurrent()
         assertEquals(setOf("work", "personal"), original.searches.single().accounts)
+        fake.savedSearchWrites.clear()
         fake.accounts += Account("third", Provider.gmail, "alex@studio.example", "Studio", emptyList(), "", false)
         fake.messages.clear()
         fake.messages += fake.accounts.mapIndexed { index, owner ->
             mail(index, NOW - index).copy(accountId = owner.id, subject = "Estimate for ${owner.name}")
         }
         return open(host, sample = false).also { it.openSearch() }
+    }
+
+    @Test fun savedSearchBatchUsesOneReadAndOneEditRegardlessOfMailboxCount() = runTest {
+        val host = testHost()
+        val fake = host.fake.install()
+        fake.accounts += Account("third", Provider.gmail, "alex@studio.example", "Studio", emptyList(), "", true)
+        fun requests() = fake.calls.map { it.getValue("op").jsonPrimitive.content }
+            .filter { it in setOf("searches", "saveSearch", "savedSearches", "editSavedSearch") }
+        val vm = open(host)
+        assertEquals(listOf("savedSearches"), requests())
+        vm.search("quote", 0); runCurrent()
+        for (step in listOf("save", "delete", "undo")) {
+            fake.calls.clear()
+            when (step) {
+                "save" -> vm.saveSearch("Quotes")
+                "delete" -> vm.deleteSearch(vm.searches.single())
+                "undo" -> vm.notice!!.perform()
+            }
+            runCurrent()
+            assertEquals(step, listOf("editSavedSearch", "savedSearches"), requests())
+            val edit = fake.operations("editSavedSearch").single()
+            assertEquals(step == "delete", edit.getValue("remove").jsonPrimitive.boolean)
+            assertEquals(fake.accounts.map { it.id }.toSet(), edit.getValue("accountIds").jsonArray.map { it.jsonPrimitive.content }.toSet())
+            assertEquals(step == "delete", vm.searches.isEmpty())
+        }
+    }
+
+    @Test fun savedSearchMalformedBatchCannotPublishAnyChoiceOrExpandTheCurrentSearch() = runTest {
+        val host = testHost()
+        val vm = addAccountAfterSaving(host)
+        val old = vm.searches.first()
+        vm.narrow("third", forSearch = true)
+        vm.search("ceramics", 0); runCurrent()
+        host.fake.answers["savedSearches"] = Json.parseToJsonElement("""[
+            {"name":"Plans","query":"ceramics","accountIds":["third"]},
+            {"name":"Quotes","query":"estimate","accountIds":["work","personal"]}
+        ]""")
+        vm.saveSearch("Plans"); runCurrent()
+        assertTrue(vm.searches.isEmpty())
+        assertEquals("Retry", vm.notice?.action)
+        host.fake.calls.clear()
+        vm.run(old); vm.deleteSearch(old); runCurrent()
+        assertEquals("third" to "ceramics", vm.filter to vm.query)
+        assertTrue(host.fake.operations("editSavedSearch").isEmpty())
+        assertTrue(host.fake.operations("remoteSearch").isEmpty())
+        assertTrue(host.fake.operations("list").isEmpty())
+        host.fake.answers.remove("savedSearches")
+        host.fake.calls.clear()
+        vm.notice!!.perform(); runCurrent()
+        assertEquals(1, host.fake.operations("savedSearches").size)
+        assertTrue(host.fake.operations("editSavedSearch").isEmpty())
+        assertEquals(3, vm.searches.size)
+        vm.searchProvider(); runCurrent()
+        assertEquals("third", host.fake.operations("remoteSearch").single().getValue("accountId").jsonPrimitive.content)
     }
 
     @Test fun savedSearchNeverIncludesANewMailboxLocallyOrOnline() = runTest {
@@ -957,11 +1012,10 @@ class MailboxTest {
         val vm = addAccountAfterSaving(host)
         host.fake.calls.clear()
         vm.deleteSearch(vm.searches.single { "work" in it.accounts }); runCurrent()
-        fun writes() = host.fake.operations("saveSearch").map { it.getValue("accountId").jsonPrimitive.content }
-        assertEquals(listOf("work"), writes())
+        assertEquals(listOf("work"), host.fake.savedSearchWrites)
         assertEquals(setOf("personal"), vm.searches.single().accounts)
         vm.notice!!.perform(); runCurrent()
-        assertEquals(listOf("work", "work"), writes())
+        assertEquals(listOf("work", "work"), host.fake.savedSearchWrites)
         assertEquals(setOf("work", "personal"), vm.searches.flatMap { it.accounts }.toSet())
         assertTrue(host.engine.searches("third").isEmpty())
     }
@@ -976,28 +1030,32 @@ class MailboxTest {
         vm.deleteSearch(first)
         runCurrent()
         assertTrue(vm.searches.isEmpty())
-        val writes = host.fake.operations("saveSearch").map { it.getValue("accountId").jsonPrimitive.content }
-        assertEquals(listOf(first.accounts.single(), second.accounts.single()), writes)
+        assertEquals(2, host.fake.operations("editSavedSearch").size)
+        assertEquals(listOf(first.accounts.single(), second.accounts.single()), host.fake.savedSearchWrites)
     }
 
-    @Test fun savedSearchChecksTheMailboxAgainWhenADeleteOrUndoReadFinishes() = runTest {
-        for (undo in listOf(false, true)) {
+    @Test fun savedSearchRechecksTheMailboxBeforeAQueuedEditReachesTheBridge() = runTest {
+        for (action in listOf("save", "delete", "undo")) {
             val io = GatedDispatcher()
             val host = TestHost(backgroundScope, io) { 0 }
             val owners = host.fake.install().accounts
             val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), owners) {}
             vm.narrow("work"); vm.search("quote", 0); vm.saveSearch("Quotes"); runCurrent()
             val row = vm.searches.single()
-            if (undo) { vm.deleteSearch(row); runCurrent() }
+            if (action == "undo") { vm.deleteSearch(row); runCurrent() }
             host.fake.calls.clear()
             io.holding = true
-            if (undo) vm.notice!!.perform() else vm.deleteSearch(row)
+            when (action) {
+                "save" -> vm.saveSearch("More quotes")
+                "delete" -> vm.deleteSearch(row)
+                "undo" -> vm.notice!!.perform()
+            }
             runCurrent()
             val index = owners.indexOfFirst { it.id == "work" }
             owners[index] = owners[index].copy()
             io.resume(); runCurrent()
-            assertEquals(1, host.fake.operations("searches").size)
-            assertTrue(host.fake.operations("saveSearch").isEmpty())
+            assertTrue(action, host.fake.operations("editSavedSearch").isEmpty())
+            assertTrue(action, host.fake.operations("savedSearches").isEmpty())
         }
     }
 
@@ -1015,7 +1073,7 @@ class MailboxTest {
         host.fake.calls.clear()
         vm.run(old); vm.deleteSearch(old); runCurrent()
         assertEquals("third", vm.filter)
-        assertTrue(host.fake.operations("saveSearch").isEmpty())
+        assertTrue(host.fake.operations("editSavedSearch").isEmpty())
         vm.run(all); runCurrent()
         assertNull(vm.filter)
         assertEquals(all.accounts, vm.keys().map { it.accountId }.toSet())
@@ -1032,7 +1090,8 @@ class MailboxTest {
         host.engine.saveSearch("work", "Quotes", "quote")
         host.fake.calls.clear()
         vm.search("ceramics", 0); vm.saveSearch(" Quotes "); runCurrent()
-        assertTrue(host.fake.operations("saveSearch").isEmpty())
+        assertEquals(1, host.fake.operations("editSavedSearch").size)
+        assertTrue(host.fake.savedSearchWrites.isEmpty())
         assertEquals("Name in use. Choose another name.", vm.notice?.text)
         assertEquals("quote", host.engine.searches("work")["Quotes"])
         assertEquals("estimate", host.engine.searches("personal")["Quotes"])
@@ -1053,7 +1112,8 @@ class MailboxTest {
         vm.narrow(null, forSearch = true)
         vm.search("ceramics", 0); vm.saveSearch("Orders"); runCurrent()
         assertEquals("Name in use. Choose another name.", vm.notice?.text)
-        assertEquals(listOf("personal"), host.fake.operations("saveSearch").map { it.getValue("accountId").jsonPrimitive.content })
+        assertEquals(2, host.fake.operations("editSavedSearch").size)
+        assertEquals(listOf("personal"), host.fake.savedSearchWrites)
         assertEquals("estimate", host.engine.searches("personal")["Orders"])
     }
 
@@ -1061,15 +1121,42 @@ class MailboxTest {
         val host = testHost()
         val vm = open(host)
         vm.search("quote", 0)
-        host.fake.loseReply += "saveSearch"
+        host.fake.failAfterFirstSearchWrite = true
         vm.saveSearch("Quotes"); runCurrent()
         assertEquals(MailError("storage").description, vm.notice?.text)
         assertEquals(setOf(vm.accounts.first().id), vm.searches.single().accounts)
         assertFalse(vm.searchSavedHere)
         assertNull(vm.savedSearchNameProblem("Quotes"))
         vm.saveSearch("Quotes"); runCurrent()
-        assertEquals(vm.accounts.map { it.id }, host.fake.operations("saveSearch").map { it.getValue("accountId").jsonPrimitive.content })
+        assertEquals(vm.accounts.map { it.id }, host.fake.savedSearchWrites)
         assertTrue(vm.searchSavedHere)
+    }
+
+    @Test fun savedSearchLostEditReplyReadsTheCommittedCopiesWithoutRepeatingTheEdit() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.search("quote", 0); runCurrent()
+        host.fake.calls.clear()
+        host.fake.loseReply += "editSavedSearch"
+        vm.saveSearch("Quotes"); runCurrent()
+        assertEquals(MailError("storage").description, vm.notice?.text)
+        assertEquals(1, host.fake.operations("editSavedSearch").size)
+        assertEquals(1, host.fake.operations("savedSearches").size)
+        assertEquals(vm.accounts.map { it.id }.toSet(), vm.searches.single().accounts)
+        assertTrue(vm.searchSavedHere)
+    }
+
+    @Test fun savedSearchMissingLastCopyBlocksTheEntireDeleteAndRefreshesTheList() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.search("quote", 0); vm.saveSearch("Quotes"); runCurrent()
+        val all = vm.searches.single()
+        host.engine.saveSearch(all.accounts.last(), all.name, null)
+        host.fake.savedSearchWrites.clear()
+        vm.deleteSearch(all); runCurrent()
+        assertTrue(host.fake.savedSearchWrites.isEmpty())
+        assertEquals("This saved search has changed.", vm.notice?.text)
+        assertEquals(setOf(all.accounts.first()), vm.searches.single().accounts)
     }
 
     @Test fun savedSearchPartialDeleteReplacesTheAllRowAndKeepsTheError() = runTest {
@@ -1077,43 +1164,40 @@ class MailboxTest {
         val vm = open(host)
         vm.search("quote", 0); vm.saveSearch("Quotes"); runCurrent()
         val all = vm.searches.single()
-        host.fake.loseReply += "saveSearch"
+        host.fake.failAfterFirstSearchWrite = true
         vm.deleteSearch(all); runCurrent()
         assertEquals(MailError("storage").description, vm.notice?.text)
         val remaining = vm.searches.single()
-        assertEquals(setOf(vm.accounts.last().id), remaining.accounts)
+        assertEquals(all.accounts.drop(1).toSet(), remaining.accounts)
         host.fake.calls.clear()
         vm.deleteSearch(all); runCurrent()
-        assertTrue(host.fake.operations("saveSearch").isEmpty())
+        assertTrue(host.fake.operations("editSavedSearch").isEmpty())
         vm.deleteSearch(remaining); runCurrent()
         assertTrue(vm.searches.isEmpty())
     }
 
     @Test fun savedSearchFailedReloadHidesStaleRowsAndRetryOnlyReads() = runTest {
-        val io = GatedDispatcher()
-        val host = TestHost(backgroundScope, io) { 0 }
+        val host = testHost()
         val vm = open(host)
         vm.search("quote", 0); vm.saveSearch("Quotes"); runCurrent()
         val all = vm.searches.single()
         host.fake.calls.clear()
-        host.fake.loseReply += "saveSearch"
-        io.holding = true
+        host.fake.failAfterFirstSearchWrite = true
+        host.fake.failures["savedSearches"] = "unavailable"
         vm.deleteSearch(all); runCurrent()
-        // Let both ownership checks finish, then lose the first write reply and fail the refresh.
-        repeat(all.accounts.size) { io.step(); runCurrent() }
-        host.fake.failures["searches"] = "unavailable"
-        io.resume(); runCurrent()
-        assertEquals(1, host.fake.operations("saveSearch").size)
+        assertEquals(1, host.fake.operations("editSavedSearch").size)
+        assertEquals(1, host.fake.operations("savedSearches").size)
         assertTrue(vm.searches.isEmpty())
         assertEquals(MailError("storage").description, vm.notice?.text)
         assertEquals("Retry", vm.notice?.action)
         host.fake.failures.clear()
-        host.engine.saveSearch("work", "Quotes", "revised")
+        host.engine.saveSearch(all.accounts.first(), "Quotes", "revised")
         host.fake.calls.clear()
         vm.notice!!.perform(); runCurrent()
-        assertTrue(host.fake.operations("saveSearch").isEmpty())
-        assertEquals("revised", vm.searches.single { "work" in it.accounts }.query)
-        assertEquals("quote", vm.searches.single { "personal" in it.accounts }.query)
+        assertTrue(host.fake.operations("editSavedSearch").isEmpty())
+        assertEquals(1, host.fake.operations("savedSearches").size)
+        assertEquals("revised", vm.searches.single { all.accounts.first() in it.accounts }.query)
+        assertEquals("quote", vm.searches.single { all.accounts.last() in it.accounts }.query)
     }
 
     @Test fun savedSearchDeleteCannotEraseAChangedDefinitionWithTheSameName() = runTest {
@@ -1123,7 +1207,9 @@ class MailboxTest {
         host.engine.saveSearch("work", old.name, "revised")
         host.fake.calls.clear()
         vm.deleteSearch(old); runCurrent()
-        assertTrue(host.fake.operations("saveSearch").isEmpty())
+        assertEquals(1, host.fake.operations("editSavedSearch").size)
+        assertTrue(host.fake.savedSearchWrites.isEmpty())
+        assertEquals("This saved search has changed.", vm.notice?.text)
         assertEquals("revised", vm.searches.single { "work" in it.accounts }.query)
         assertEquals("estimate", vm.searches.single { "personal" in it.accounts }.query)
     }
@@ -1146,7 +1232,7 @@ class MailboxTest {
             host.fake.calls.clear()
             vm.run(stale); vm.deleteSearch(stale); runCurrent()
             assertEquals(change, "personal" to "ceramics", vm.filter to vm.query)
-            assertTrue(change, host.fake.operations("saveSearch").isEmpty())
+            assertTrue(change, host.fake.operations("editSavedSearch").isEmpty())
             assertTrue(change, host.fake.operations("remoteSearch").isEmpty())
         }
     }
@@ -1165,8 +1251,10 @@ class MailboxTest {
                 owners[index] = owners[index].copy()
             } else host.engine.saveSearch("work", "Quotes", "revised")
             host.fake.calls.clear()
+            host.fake.savedSearchWrites.clear()
             undo.perform(); runCurrent()
-            assertTrue(host.fake.operations("saveSearch").isEmpty())
+            assertEquals(if (replace) 0 else 1, host.fake.operations("editSavedSearch").size)
+            assertTrue(host.fake.savedSearchWrites.isEmpty())
             assertEquals(if (replace) null else "revised", host.engine.searches("work")["Quotes"])
         }
     }

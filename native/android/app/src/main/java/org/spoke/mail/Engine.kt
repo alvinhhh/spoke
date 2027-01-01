@@ -36,6 +36,9 @@ private fun copyExcerpt(text: String) = draftExcerpt(text, if (text.endsWith('â€
     val accountId: String, val draftId: String, val revision: Long, val ccPreview: String,
 )
 
+// Keep the wire list intact until duplicate owners have been checked.
+@Serializable private class SavedSearchRow(val name: String, val query: String, val accountIds: List<String>)
+
 /** Older engines return only the draft. Keep the fallback bounded even for a long message. */
 internal fun ReplyStart.savedPreview(): String? {
     val text = replyContext?.preview ?: draft.body
@@ -674,8 +677,27 @@ internal class Engine internal constructor(
     suspend fun classify(key: ThreadKey, group: Group?) = request<Unit>("classify", edits) {
         thread(key); if (group != null) put("category", group.name)
     }
+    suspend fun savedSearches(owners: Set<String>): List<SavedSearch> {
+        val seen = mutableSetOf<Pair<String, String>>()
+        return request<List<SavedSearchRow>>("savedSearches").map { row ->
+            if (row.name.isBlank() || row.query.isBlank()) throw MailError("internal")
+            val ids = row.accountIds.toSet()
+            // A non-singleton opens All accounts, so a partial or stale set must never reach the UI.
+            if (ids.isEmpty() || ids.size != row.accountIds.size || ids.size > 1 && ids != owners ||
+                ids.any { it.isBlank() || it !in owners || !seen.add(it to row.name) }) throw MailError("wrongAccount")
+            SavedSearch(row.name, row.query, ids)
+        }
+    }
+    suspend fun editSavedSearch(search: SavedSearch, remove: Boolean, eligible: (() -> Boolean)? = null) =
+        request<Unit>("editSavedSearch", edits, eligible) {
+            put("accountIds", codec.encodeToJsonElement(search.accounts))
+            put("name", search.name); put("query", search.query); put("remove", remove)
+        }
+
+    /** Seed and inspect individual copies in storage and recovery tests. */
+    @androidx.annotation.VisibleForTesting(otherwise = androidx.annotation.VisibleForTesting.NONE)
     suspend fun searches(id: String) = request<Map<String, String>>("searches") { account(id) }
-    /** A null [query] deletes the search. */
+    @androidx.annotation.VisibleForTesting(otherwise = androidx.annotation.VisibleForTesting.NONE)
     suspend fun saveSearch(id: String, name: String, query: String?) = request<Unit>("saveSearch", edits) {
         account(id); put("name", name); if (query != null) put("query", query)
     }

@@ -32,6 +32,51 @@ class EngineTest {
     }
     private fun ok(data: String) = """{"ok":true,"data":$data}"""
 
+    @Test fun savedSearchWirePreservesOwnersAndSendsTheExpectedQueryOnRemoval() = runBlocking {
+        val calls = mutableListOf<JsonObject>()
+        val engine = Engine(Fake { request ->
+            calls += request
+            if (request.getValue("op").jsonPrimitive.content == "savedSearches")
+                ok("""[{"name":"Quotes","query":"estimate","accountIds":["a:b","c:🌻"]},
+                    {"name":"Studio","query":"ceramics","accountIds":["c:🌻"]}]""")
+            else ok("null")
+        }, 1)
+        val owners = setOf("c:🌻", "a:b")
+        val saved = engine.savedSearches(owners)
+        assertEquals(listOf(SavedSearch("Quotes", "estimate", owners), SavedSearch("Studio", "ceramics", setOf("c:🌻"))), saved)
+        engine.editSavedSearch(saved.first(), remove = false)
+        engine.editSavedSearch(saved.last(), remove = true)
+        assertEquals(Json.parseToJsonElement("""[
+            {"op":"savedSearches"},
+            {"op":"editSavedSearch","accountIds":["a:b","c:🌻"],"name":"Quotes","query":"estimate","remove":false},
+            {"op":"editSavedSearch","accountIds":["c:🌻"],"name":"Studio","query":"ceramics","remove":true}
+        ]"""), JsonArray(calls))
+        engine.close()
+    }
+
+    @Test fun savedSearchWireRejectsMalformedOrAmbiguousOwnersBeforePublishingTheBatch() = runBlocking {
+        val owners = setOf("home", "studio", "work")
+        fun row(ids: String, text: String = "quote") = """{"name":"Quotes","query":"$text","accountIds":$ids}"""
+        val work = row("""["work"]""")
+        val home = row("""["home"]""")
+        val all = row("""["work","home","studio"]""")
+        var response = "[$work,$home]"
+        val engine = Engine(Fake { ok(response) }, 1)
+        assertEquals(listOf(setOf("work"), setOf("home")), engine.savedSearches(owners).map { it.accounts })
+        for (bad in listOf(
+            row("[]"), row("""[""]"""), row("""["gone"]"""), row("""["work","work"]"""),
+            row("""["work","home"]"""), row("""["work","home","gone"]"""),
+            row("""["home","work","studio","work"]"""), "$work,$work", "$all,$home",
+            "$work," + row("""["work"]""", "changed"), row("null"), row("[null]"), row(""""work""""),
+            row("""["home"]""", " "), row("[1]"), row("""[{"id":"work"}]"""),
+            """{"name":"Quotes","query":"quote"}""",
+        )) {
+            response = "[$bad]"
+            assertTrue(bad, runCatching { engine.savedSearches(owners) }.exceptionOrNull() is MailError)
+        }
+        engine.close()
+    }
+
     @Test fun searchEvidenceIsOptionalAndSeparateFromTheNewestMail() = runBlocking {
         val row = """{"accountId":"work","threadId":"quote","sender":"Robin","subject":"Revised quote",
             "preview":"Now 650","at":1790100000,"unread":false,"starred":false,"count":2,

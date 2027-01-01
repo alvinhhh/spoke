@@ -444,6 +444,7 @@ public sealed class MailException(string code) : Exception(code switch
     "imageService" => "The image service gave no usable answer. The result shown is from before.",
     "imageKept" => "The image service didn’t confirm the deletion. The image can stay active until you try again or it expires.",
     "imageGone" => "This image expired or was already deleted.",
+    "imageChanged" => "This tracking link changed or ended. Choose a message from the list again.",
     "imageSample" => "Sample mail never contacts an image service.",
     "unavailable" => "This operation is unavailable. Check the connection or account settings.",
     _ => "Couldn’t complete the mail operation."

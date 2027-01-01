@@ -57,14 +57,18 @@ class WindowsSampleTrackingTests(unittest.TestCase):
     def test_unknown_recipients_and_both_load_times(self):
         self.assertIn('RecipientCount == 0 ? "Sent message"', self.rows)
         self.assertIn("row.RecipientCount < 0", self.rows)
-        self.assertIn('RecipientCount == 1 && !string.IsNullOrWhiteSpace(Recipient)', self.rows)
+        self.assertIn('RecipientCount == 1 && ImageEvent.PlainAddress(Recipient) is string address', self.rows)
+        self.assertIn('? "To " + address', self.rows)
+        self.assertNotIn('"To " + Recipient', self.rows)
         self.assertIn('content.Children.Add(ActivityText("First image load " + When(row.FirstLoadAt)))', self.activity)
-        self.assertIn('content.Children.Add(ActivityText("Latest image load " + When(row.LastLoadAt)))', self.activity)
+        self.assertIn('"Latest image load " + time(LastLoadAt)', self.rows)
+        self.assertIn('LatestClient is string client', self.rows)
+        self.assertIn('content.Children.Add(ActivityText(row.LatestLoad(When)))', self.activity)
         self.assertIn('details.Children.Add(ActivityText("First image load " + When(row.FirstLoadAt)))', self.activity)
-        self.assertIn('details.Children.Add(ActivityText("Latest image load " + When(row.LastLoadAt)))', self.activity)
+        self.assertIn('details.Children.Add(ActivityText(row.LatestLoad(When)))', self.activity)
         name = self.activity.split("Name(button,", 1)[1].split("ToolTipService", 1)[0]
         self.assertIn('First image load " + When(row.FirstLoadAt)', name)
-        self.assertIn('Latest image load " + When(row.LastLoadAt)', name)
+        self.assertIn("row.LatestLoad(When)", name)
         self.assertIn("Sample activity", name)
         self.assertIn("don’t prove a message was read", self.activity)
 

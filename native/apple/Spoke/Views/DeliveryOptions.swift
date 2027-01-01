@@ -280,61 +280,61 @@ struct DeliveryOptionsSheet: View {
     }
 }
 
-private struct ImageHistory: View {
+struct ImageHistory: View {
     let engine: MailEngine
     let account: MailAccount
     @Environment(\.dismiss) private var dismiss
-    @State private var items: [DeliveryTracking.Event]?
-    @State private var nextOffset: Int?
-    @State private var loadingPage = false
-    @State private var problem: String?
-    @State private var pending: String?
-    @State private var stopping: DeliveryTracking.Event?
+    @State private var history = DeliveryTracking.History()
 
     var body: some View {
         SheetFrame("Image history", done: { dismiss() }) {
             Form {
                 Section {
-                    if let problem {
+                    if let problem = history.problem {
                         Text(problem).foregroundStyle(.secondary)
-                        if items == nil { Button("Try again") { Task { await load() } } }
+                        if history.items == nil { Button("Try again") { Task { await history.load(read: read) } } }
                     }
-                    if let items {
+                    if let items = history.items {
                         if items.isEmpty { Text("No unexpired tracked images.").foregroundStyle(.secondary) }
                         ForEach(items) { item in event(item) }
-                        if let nextOffset {
-                            Button(loadingPage ? "Loading…" : "Load more") { Task { await load(nextOffset) } }
-                                .disabled(loadingPage || pending != nil)
+                        if let nextOffset = history.nextOffset {
+                            Button(history.loadingPage ? "Loading…" : "Load more") { Task { await history.load(nextOffset, read: read) } }
+                                .disabled(history.loadingPage || history.pending != nil)
                         }
-                    } else if problem == nil { ProgressView("Loading history") }
+                    } else if history.problem == nil { ProgressView("Loading history") }
                 } header: { Text(verbatim: account.email).mailAddressLayout() }
                 footer: { Text("Checks run when requested. A load doesn’t confirm who read a message.") }
             }.formStyle(.grouped)
         }
-        .task { await load() }
-        .mailPrompt("Stop tracking this image?", isPresented: Binding(
-            get: { stopping != nil }, set: { if !$0 { stopping = nil } }
-        ), titleVisibility: .visible, presenting: stopping) { item in
+        .task { await history.load(read: read) }
+        .onReceive(NotificationCenter.default.publisher(for: OpenActivity.changed)) { note in
+            if history.accepts(note, for: account.id) {
+                Task { await history.load(read: read) }
+            }
+        }
+        .mailPrompt(history.stopping?.stopTitle ?? "Stop tracking this image?", isPresented: Binding(
+            get: { history.stopping != nil }, set: { if !$0 { history.stopping = nil } }
+        ), titleVisibility: .visible, presenting: history.stopping) { item in
             MailPromptAction("Cancel", role: .cancel) {}
-            MailPromptAction("Stop tracking", role: .destructive) { update(item, revoke: true) }
+            MailPromptAction(item.stopAction, role: .destructive) { update(item, revoke: true) }
+                .accessibilityLabel(Text(verbatim: item.actionLabel(item.stopAction)))
         } message: { item in
-            Text("This asks \(item.origin) to delete the recorded load and ignore future requests."
-                + (item.origin == DeliveryTracking.spokeOrigin ? " Cloudflare recovery copies can last up to 7 more days." : ""))
+            Text(verbatim: item.stopExplanation)
         }
     }
 
     private func event(_ item: DeliveryTracking.Event) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: item.subject.isEmpty ? "(No subject)" : item.subject).fontWeight(.medium)
-            if let recipient = item.recipient, !recipient.isEmpty {
-                Text(verbatim: "To: " + recipient).font(.callout).textSelection(.enabled)
+            if let audience = item.audience {
+                Text(verbatim: audience).font(.callout).textSelection(.enabled)
             }
             Text(verbatim: item.origin).font(.callout).foregroundStyle(.secondary)
-            Text(Date(timeIntervalSince1970: TimeInterval(item.createdAt)), format: .dateTime.year().month().day().hour().minute())
+            Text("Added \(Date(timeIntervalSince1970: TimeInterval(item.createdAt)), format: .dateTime.year().month().day().hour().minute())")
                 .font(.caption).foregroundStyle(.secondary)
             Text(item.label)
             if let first = item.firstLoadAt {
-                Text(Date(timeIntervalSince1970: TimeInterval(first)), format: .dateTime.year().month().day().hour().minute())
+                Text("First load \(Date(timeIntervalSince1970: TimeInterval(first)), format: .dateTime.year().month().day().hour().minute())")
             }
             if item.state != .revoked {
                 Text("Expires \(Date(timeIntervalSince1970: TimeInterval(item.expiresAt)), format: .dateTime.year().month().day())")
@@ -342,50 +342,28 @@ private struct ImageHistory: View {
                 HStack {
                     if item.state == .active || item.state == .missing {
                         Button("Check now") { update(item, revoke: false) }
+                            .accessibilityLabel(Text(verbatim: item.actionLabel("Check now")))
                     }
-                    if pending == item.id { ProgressView().controlSize(.small) }
+                    if history.pending == item.id { ProgressView().controlSize(.small) }
                     Spacer()
-                    Button(item.state == .removing ? "Retry deletion" : "Stop tracking", role: .destructive) { stopping = item }
-                }.buttonStyle(.borderless).disabled(pending != nil || loadingPage)
+                    Button(item.stopAction, role: .destructive) { history.stopping = item }
+                        .accessibilityLabel(Text(verbatim: item.actionLabel(item.stopAction)))
+                }.buttonStyle(.borderless).disabled(history.pending != nil || history.loadingPage)
             }
         }
     }
 
-    private func load(_ offset: Int = 0) async {
-        guard !loadingPage else { return }
-        loadingPage = true
-        defer { loadingPage = false }
-        do {
-            let page = try await DeliveryTracking.events(engine, account: account, offset: offset)
-            try Task.checkCancellation()
-            var result = offset == 0 ? [] : items ?? []
-            var seen = Set(result.map(\.id))
-            result.append(contentsOf: page.filter { seen.insert($0.id).inserted })
-            items = result
-            nextOffset = page.count == 100 ? offset + page.count : nil
-            problem = nil
-        } catch { problem = "Couldn’t load image history." }
+    private func read(_ offset: Int) async throws -> [DeliveryTracking.Event] {
+        try await DeliveryTracking.events(engine, account: account, offset: offset)
     }
 
     private func update(_ item: DeliveryTracking.Event, revoke: Bool) {
-        guard pending == nil else { return }
-        pending = item.id
-        problem = nil
         Task {
-            defer { pending = nil }
-            do {
-                let result = try await DeliveryTracking.update(item, engine: engine, account: account, revoke: revoke)
-                NotificationCenter.default.post(name: OpenActivity.changed, object: account.id)
-                if let index = items?.firstIndex(where: { $0.id == result.id }) { items?[index] = result }
-            } catch {
-                if revoke, let index = items?.firstIndex(where: { $0.id == item.id }) {
-                    let offset = index / 100 * 100
-                    if let page = try? await DeliveryTracking.events(engine, account: account, offset: offset),
-                       let current = page.first(where: { $0.id == item.id }) { items?[index] = current }
-                }
-                problem = revoke ? "Deletion is unconfirmed. The image may stay active until expiry."
-                                 : "Couldn’t check the service. Showing the previous result."
-            }
+            await history.update(item, revoke: revoke, read: read, request: {
+                try await DeliveryTracking.update(item, engine: engine, account: account, revoke: revoke)
+            }, notify: {
+                NotificationCenter.default.post(history.change(for: account.id))
+            })
         }
     }
 }

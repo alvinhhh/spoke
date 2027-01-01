@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.dp
 
 @Composable private fun RecentOpenRow(vm: Mailbox, state: RecentOpens, row: OpenActivityRow, clock: Clock, all: Boolean, opened: (() -> Unit)?) {
     var details by remember { mutableStateOf(false) }
+    val addressLines = if (details) Int.MAX_VALUE else 2
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val last = clock.sent(row.lastLoadAt, vm.minute)
@@ -81,10 +82,10 @@ import androidx.compose.ui.unit.dp
         .semantics { stateDescription = if (details) "Expanded" else "Collapsed" }
         .heightIn(min = 48.dp).padding(horizontal = Edge, vertical = 12.dp), Arrangement.spacedBy(4.dp)) {
         if (all) Text("From ${vm.account(row.accountId)?.email.orEmpty()}", color = quiet, style = type.labelSmall,
-            maxLines = 2, overflow = TextOverflow.Ellipsis)
+            maxLines = addressLines, overflow = TextOverflow.Ellipsis)
         HStack(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(row.recipientLabel, Modifier.weight(1f), style = type.bodyMedium, fontWeight = FontWeight.Medium,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                maxLines = addressLines, overflow = TextOverflow.Ellipsis)
             if (row.sample) Text("Sample", Modifier.padding(start = 8.dp), color = MaterialTheme.colorScheme.primary,
                 style = type.labelSmall)
         }

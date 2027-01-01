@@ -1374,6 +1374,46 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testSeparateScheduleKeepsTheFooterChoiceAndNeverTurnsIntoAGroupOnUndo() async throws {
+        try await withInbox { mail, _ in
+            let engine = try XCTUnwrap(mail.engine)
+            let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+            let initial = try await DeliveryTracking.status(engine, account: work)
+            XCTAssertFalse(initial.pixel)
+            XCTAssertTrue(initial.spokeFooter)
+            let choice = try await DeliveryTracking.save(engine, account: work, draft: nil,
+                                                         origin: nil, pixel: true, receipt: false,
+                                                         spokeFooter: false, confirmed: true)
+            var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: work.id, mode: .new), lane: .write)
+            draft.to = "maya@paper.example, bo@paper.example"
+            draft.subject = "Printer quotes"
+            draft.body = "Could you confirm the estimate?"
+            draft.sendAt = Int64(Date().timeIntervalSince1970) + 3600
+            draft.revision += 1
+            let editor = EditorSession(engine: engine, draft: draft, account: work, sender: work.email,
+                                       existing: false, isNew: true)
+            let separate = try XCTUnwrap(SeparateSend(draft, delivery: choice))
+            let lines = separate.reviewLines(from: work.email)
+            XCTAssertEqual(lines.first, "From: " + work.email)
+            XCTAssertTrue(lines.contains { $0.contains("Each message gets its own image") })
+            XCTAssertTrue(lines.contains("“Sent with Spoke” footer: off."))
+            try await editor.queue(draft, intent: .sendSeparately, separate: separate)
+            XCTAssertEqual(editor.queuedItem?.separateCount, 2)
+            try await editor.cancel()
+            XCTAssertTrue(editor.wasSeparate)
+            let saved = try await DeliveryTracking.status(engine, account: work, draft: draft.id)
+            XCTAssertEqual(saved, choice)
+            do {
+                try await editor.queue(editor.draft)
+                XCTFail("Undo must not silently expose one recipient to another")
+            } catch let failure as MailFailure {
+                XCTAssertEqual(failure.code, "groupConfirmationRequired")
+            }
+            let remaining: [MailQueue] = try await engine.call(.init(op: "outbox"))
+            XCTAssertTrue(remaining.isEmpty)
+        }
+    }
+
     func testUndoScheduledSendRecoversExactlyOneEditableDraft() async throws {
         try await withInbox { mail, _ in
             let engine = try XCTUnwrap(mail.engine)

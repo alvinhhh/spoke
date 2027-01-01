@@ -629,6 +629,32 @@ fn the_client_label_follows_only_the_latest_load_even_after_reopening() {
 }
 
 #[test]
+fn group_image_history_shows_a_count_before_any_load_without_disclosing_addresses() {
+    let (dir, app, mut d) = prepare(false);
+    d.cc = "visible@example.test".into();
+    d.bcc = "private@example.test".into();
+    configure(&app);
+    let key = activate(&app, &d);
+    let event = &history(&app)[0];
+    assert!(event["firstLoadAt"].is_null());
+    let checked = update(&app, event, false, Ok(None)).unwrap();
+    let stopped = update(&app, event, true, Ok(None)).unwrap();
+    let rows = [event.clone(), checked, stopped.clone()];
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_eq!(history(&app)[0], stopped);
+    for row in rows {
+        assert_eq!(row["recipientCount"], 3);
+        assert!(row.get("recipient").is_none());
+        assert_eq!(row["subject"], d.subject);
+        for private in [&d.to, &d.cc, &d.bcc, &key] {
+            assert!(!row.to_string().contains(private.as_str()));
+        }
+    }
+    assert_eq!(stopped["state"], "revoked");
+}
+
+#[test]
 fn activity_is_local_sorted_by_last_load_and_isolated_across_mailboxes() {
     let (dir, app, d) = prepare(false);
     assert_eq!(activity(&app, None, true)["enabled"], false);
@@ -1017,6 +1043,10 @@ fn a_missing_status_is_not_a_delete_receipt() {
     let removed = update(&app, &missing, true, Ok(None)).unwrap();
     assert_eq!(removed["state"], "revoked");
     assert!(removed["firstLoadAt"].is_null());
+    assert_eq!(removed["recipientCount"], 1);
+    assert_eq!(removed["recipient"], d.to);
+    assert_eq!(history(&app)[0], removed);
+    assert_eq!(activity(&app, None, false)["rows"], json!([]));
     assert!(update(&app, &missing, true, Ok(None)).is_err());
     assert!(update(&app, &missing, false, Ok(None)).is_err());
 }

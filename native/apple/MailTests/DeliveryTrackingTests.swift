@@ -9,6 +9,119 @@ final class DeliveryTrackingTests: XCTestCase {
               aliases: [], signature: "", sample: sample)
     }
 
+    func testRevokingOneOfTwoCopiesNamesOnlyItsOwnAddress() throws {
+        let raw = """
+        {"eventId":"i1","subject":"Plans","origin":"https://spoke-open.alvinhua.ng",
+         "createdAt":12,"expiresAt":321,"firstLoadAt":15,"state":"active","recipient":"maya@example.net"}
+        """
+        var item = try JSONDecoder().decode(DeliveryTracking.Event.self, from: Data(raw.utf8))
+        XCTAssertEqual(item.copyAddress, "maya@example.net")
+        XCTAssertEqual(item.stopAction, "Stop tracking")
+        XCTAssertEqual(item.actionLabel("Check now"), "Check now for the copy to maya@example.net")
+        XCTAssertTrue(item.stopExplanation.hasPrefix("To: maya@example.net\n"))
+        XCTAssertTrue(item.stopExplanation.contains("Plans\nAdded "))
+        XCTAssertTrue(item.stopExplanation.contains("7 more days"))
+        item.recipient = "lee@example.net"
+        XCTAssertTrue(item.actionLabel(item.stopAction).contains("lee@example.net"))
+        XCTAssertFalse(item.stopExplanation.contains("maya@example.net"))
+        for value: String? in [nil, "", "b@example.com, lee@example.com", "Kim <other@example.com>",
+                              "To: lee@example.com", "lee@example.com\nKit", "lee@\u{202E}test.org"] {
+            item.recipient = value
+            XCTAssertNil(item.copyAddress)
+            XCTAssertEqual(item.actionLabel(item.stopAction), "Stop tracking")
+            XCTAssertFalse(item.stopExplanation.contains("To:"))
+        }
+    }
+
+    func testSharedImageNamesTheGroupWithoutDisplayingAnAddress() throws {
+        let raw = """
+        {"eventId":"i1","subject":"Plans","origin":"https://spoke-open.alvinhua.ng",
+         "createdAt":12,"expiresAt":321,"state":"active","recipientCount":3}
+        """
+        let group = try JSONDecoder().decode(DeliveryTracking.Event.self, from: Data(raw.utf8))
+        XCTAssertEqual(group.audience, "Shared by 3 recipients")
+        XCTAssertEqual(group.stopTitle, "Stop tracking for everyone?")
+        XCTAssertEqual(group.actionLabel(group.stopAction), "Stop tracking for all 3 recipients")
+        XCTAssertTrue(group.stopExplanation.hasPrefix("Shared by 3 recipients\n"))
+        var changed = group
+        changed.recipientCount = 2
+        XCTAssertFalse(group.sameLink(as: changed))
+        changed.recipient = "hidden@example.net"
+        XCTAssertNil(changed.copyAddress)
+        XCTAssertFalse(changed.stopExplanation.contains("hidden@example.net"))
+        changed.recipientCount = 1
+        XCTAssertEqual(changed.audience, "To: hidden@example.net")
+        changed.recipientCount = -1
+        XCTAssertNil(changed.audience)
+    }
+
+    private func image(_ id: String, state: DeliveryTracking.Event.State = .active) -> DeliveryTracking.Event {
+        .init(eventId: id, subject: "Plans", origin: DeliveryTracking.spokeOrigin,
+              recipient: "\(id)@example.test", recipientCount: 1,
+              createdAt: 12, expiresAt: 321, firstLoadAt: nil, state: state)
+    }
+
+    func testReopenedHistoryPicksUpDeletionWhileLoadingTheSecondPage() async {
+        let first = DeliveryTracking.History(), reopened = DeliveryTracking.History()
+        let change = first.change(for: "work")
+        XCTAssertFalse(first.accepts(change, for: "work"))
+        XCTAssertFalse(reopened.accepts(change, for: "personal"))
+        XCTAssertTrue(reopened.accepts(change, for: "work"))
+        let page = (0..<100).map { image("mail\($0)") }
+        let copy = image("may"), stopped = image("may", state: .revoked)
+        await reopened.load { _ in page }
+        XCTAssertEqual(reopened.nextOffset, 100)
+        var offsets = [Int]()
+        await reopened.load(100) { offset in
+            offsets.append(offset)
+            if offsets.count == 1 {
+                await reopened.load { _ in XCTFail("Two simultaneous reads"); return [] }
+                return [copy]
+            }
+            return offset == 0 ? page : [stopped]
+        }
+        XCTAssertEqual(offsets, [100, 0, 100])
+        XCTAssertEqual(reopened.items?.count, 101)
+        XCTAssertEqual(reopened.items?.last?.state, .revoked)
+        XCTAssertNil(reopened.nextOffset)
+        XCTAssertNil(reopened.problem)
+    }
+
+    func testDeletingInAnotherWindowOnlyDismissesTheMatchingConfirmation() async {
+        let history = DeliveryTracking.History()
+        let may = image("may"), lee = image("lee")
+        await history.load { _ in [may, lee] }
+        history.stopping = may
+        await history.load { _ in [may, image("lee", state: .revoked)] }
+        XCTAssertEqual(history.stopping?.id, may.id)
+        await history.load { _ in [image("may", state: .revoked), image("lee", state: .revoked)] }
+        XCTAssertNil(history.stopping)
+        await history.update(may, revoke: true, read: { _ in [] }, request: {
+            XCTFail("An old confirmation must not act on the stopped copy")
+            return may
+        }, notify: { XCTFail("No pending operation") })
+    }
+
+    func testIncomingChangeDuringFailedRemovalKeepsTheErrorAndRefreshesBothCopies() async {
+        let history = DeliveryTracking.History()
+        let may = image("may"), lee = image("lee")
+        await history.load { _ in [may, lee] }
+        var reads = 0, notifications = 0
+        await history.update(may, revoke: true, read: { _ in
+            reads += 1
+            return [image("may", state: .removing), image("lee", state: .revoked)]
+        }, request: {
+            await history.load { _ in XCTFail("Wait until this request finishes"); return [] }
+            throw MailFailure(code: "offline")
+        }, notify: { notifications += 1 })
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(notifications, 1)
+        XCTAssertNil(history.pending)
+        XCTAssertEqual(history.items?.map(\.state), [.removing, .revoked])
+        XCTAssertEqual(history.items?.first?.stopAction, "Retry deletion")
+        XCTAssertTrue(history.problem?.contains("unconfirmed") == true)
+    }
+
     func testSettingAnImageServiceNeverTurnsOnTracking() {
         let initial = DeliveryTracking.Selection(accountId: "work", sample: false, origin: nil,
                                                 pixel: false, receipt: true)

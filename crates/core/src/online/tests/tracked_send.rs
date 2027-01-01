@@ -179,7 +179,9 @@ fn registration_outage_still_submits_the_receipt_request_once() {
 
 #[test]
 fn separate_messages_register_independent_images_and_no_group_image() {
-    use std::collections::BTreeSet;
+    use spoke_store::tracking::Update;
+    use spoke_sync::opens::{Capability, Opens};
+    use std::collections::{BTreeMap, BTreeSet};
     let mut f = Fixture::gmail();
     let id = f.account.id.clone();
     let cancel = Arc::default();
@@ -213,6 +215,7 @@ fn separate_messages_register_independent_images_and_no_group_image() {
     f.wire.done();
     f.restart();
     let mut urls = BTreeSet::new();
+    let mut by_recipient = BTreeMap::new();
     let mut messages = BTreeSet::new();
     let mut recipients = BTreeSet::new();
     for i in 0..2 {
@@ -256,6 +259,7 @@ fn separate_messages_register_independent_images_and_no_group_image() {
         assert_eq!(mail.body.trim(), d.body);
         let rendered = std::str::from_utf8(raw).unwrap().replace("=\r\n", "");
         assert!(rendered.contains(&url));
+        by_recipient.insert(mail.to[0].clone(), url.clone());
         assert!(urls.insert(url));
         assert!(!rendered.contains("Sent with Spoke"));
         assert_eq!(rendered.matches("@example.org").count(), 2);
@@ -265,6 +269,7 @@ fn separate_messages_register_independent_images_and_no_group_image() {
     let m = state.store.mailbox(&id).unwrap();
     let events = m.image_events(now(), 0).unwrap();
     assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| event.recipient_count == 1));
     assert_eq!(
         events
             .iter()
@@ -273,4 +278,58 @@ fn separate_messages_register_independent_images_and_no_group_image() {
         recipients
     );
     assert_eq!(m.send_state(&d.id, &group.ticket).unwrap(), "submitted");
+    drop(state);
+
+    // Match the links in the actual messages, independent of the order in
+    // which the two events appear after a restart.
+    f.restart();
+    let state = f.engine.lock().unwrap();
+    let m = state.store.mailbox(&id).unwrap();
+    let service = Opens::new(ORIGIN).unwrap();
+    let at = now();
+    for event in m.image_events(at, 0).unwrap() {
+        let mut grant = m.image_grant(&event.event_id, ORIGIN, at).unwrap();
+        let address = event.recipient.as_deref().unwrap();
+        let url = service.image_url(&Capability::parse(&grant.secret).unwrap());
+        assert!(url == by_recipient[address]);
+        if address == "one@example.org" {
+            grant.event = m.image_update(&grant, at, Update::Removing).unwrap();
+            m.image_update(&grant, at, Update::Removed).unwrap();
+        }
+    }
+    drop(state);
+
+    f.restart();
+    let state = f.engine.lock().unwrap();
+    let m = state.store.mailbox(&id).unwrap();
+    let after = m.image_events(at, 0).unwrap();
+    assert_eq!(after.len(), 2);
+    for event in after {
+        let grant = m.image_grant(&event.event_id, ORIGIN, at);
+        if event.recipient.as_deref() == Some("one@example.org") {
+            assert_eq!(event.state, "revoked");
+            assert!(grant.is_err());
+        } else {
+            assert_eq!(event.recipient.as_deref(), Some("two@example.org"));
+            assert_eq!(event.state, "active");
+            let grant = grant.unwrap();
+            let url = service.image_url(&Capability::parse(&grant.secret).unwrap());
+            assert!(url == by_recipient["two@example.org"]);
+            m.image_update(
+                &grant,
+                at,
+                Update::Loaded {
+                    first: Some(at),
+                    last: Some(at),
+                    source: Some(spoke_model::LoadSource::Phone),
+                    expires: event.expires_at,
+                },
+            )
+            .unwrap();
+        }
+    }
+    let feed = m.image_activity(ORIGIN, at).unwrap();
+    assert_eq!(feed.len(), 1);
+    assert_eq!(feed[0].recipient.as_deref(), Some("two@example.org"));
+    assert_eq!(feed[0].recipient_count, 1);
 }

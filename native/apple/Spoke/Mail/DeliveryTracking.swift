@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// Only settings and local event IDs cross the native boundary. Mail never
 /// supplies a destination and the image service never receives a draft.
@@ -148,14 +149,66 @@ enum DeliveryTracking {
         }
     }
 
+    /// The engine supplies only a single, plain To address here, never a
+    /// display name or a list. Ignore malformed optional data in older rows.
+    static func copyAddress(_ value: String?) -> String? {
+        guard let value, value.utf8.count <= 320,
+              !value.unicodeScalars.contains(where: {
+                  $0.properties.generalCategory == .control || $0.properties.generalCategory == .format
+              }) else { return nil }
+        let address = Recipient(value)
+        return address.isValid && address.address == value ? value : nil
+    }
+
     struct Event: Decodable, Identifiable, Sendable {
         enum State: String, Decodable, Sendable { case active, unavailable, revoked, reserved, missing, removing }
         let eventId, subject, origin: String
         var recipient: String?
+        var recipientCount: Int?
         let createdAt, expiresAt: Int64
         let firstLoadAt: Int64?
         let state: State
         var id: String { eventId }
+        var copyAddress: String? {
+            // Older events may have an address but no count.
+            guard (0...1).contains(recipientCount ?? 0) else { return nil }
+            return DeliveryTracking.copyAddress(recipient)
+        }
+
+        var audience: String? {
+            if let recipientCount, recipientCount > 1 { return "Shared by \(recipientCount) recipients" }
+            return copyAddress.map { "To: " + $0 }
+        }
+
+        func sameLink(as other: Event) -> Bool {
+            id == other.id && origin == other.origin && recipient == other.recipient
+                && recipientCount == other.recipientCount
+        }
+
+        var stopAction: String { state == .removing ? "Retry deletion" : "Stop tracking" }
+
+        var stopTitle: String {
+            if state == .removing { return "Retry deleting this image’s history?" }
+            return (recipientCount ?? 0) > 1 ? "Stop tracking for everyone?" : "Stop tracking this image?"
+        }
+
+        func actionLabel(_ action: String) -> String {
+            if let recipientCount, recipientCount > 1 { return "\(action) for all \(recipientCount) recipients" }
+            guard let copyAddress else { return action }
+            return "\(action) for the copy to \(copyAddress)"
+        }
+
+        var stopExplanation: String {
+            let copy = audience.map { $0 + "\n" } ?? ""
+            let title = subject.isEmpty ? "(No subject)" : subject
+            let added = Date(unixSeconds: createdAt).formatted(.dateTime.year().month().day().hour().minute())
+            let recovery = origin == DeliveryTracking.spokeOrigin
+                ? " Cloudflare can keep recovery copies for up to 7 more days." : ""
+            return copy + "\(title)\nAdded \(added)\n\n"
+                + "Ask \(origin) to delete the load history and ignore future requests for this image."
+                + recovery
+        }
+
         var label: String {
             switch state {
             case .reserved: "Image created. Inclusion in sent mail unconfirmed."
@@ -165,6 +218,88 @@ enum DeliveryTracking {
             case .revoked: "Tracking stopped"
             case .active: firstLoadAt == nil ? "No image load recorded" : "Images loaded"
             }
+        }
+    }
+
+    /// Image history is local. Another window or an earlier visit can finish
+    /// a check or deletion after this list was read.
+    @MainActor @Observable final class History {
+        private(set) var items: [Event]?
+        private(set) var nextOffset: Int?
+        private(set) var loadingPage = false
+        private(set) var pending: String?
+        private(set) var problem: String?
+        var stopping: Event?
+        private let visit = UUID()
+        @ObservationIgnored private var needsReload = false
+
+        func change(for account: String) -> Notification {
+            Notification(name: OpenActivity.changed, object: account, userInfo: ["history": visit])
+        }
+
+        func accepts(_ note: Notification, for account: String) -> Bool {
+            guard note.object as? String == account, let source = note.userInfo?["history"] as? UUID
+            else { return false }
+            return source != visit
+        }
+
+        func load(_ offset: Int = 0, read: (Int) async throws -> [Event]) async {
+            guard !loadingPage, pending == nil else {
+                if offset == 0 { needsReload = true }
+                return
+            }
+            loadingPage = true
+            defer { loadingPage = false }
+            var from = offset
+            let wanted = max(items?.count ?? 0, offset + 1)
+            repeat {
+                needsReload = false
+                do {
+                    var result = from == 0 ? [] : items ?? []
+                    var seen = Set(result.map(\.id))
+                    var next: Int? = from
+                    while let start = next, start < wanted {
+                        let page = try await read(start)
+                        try Task.checkCancellation()
+                        result.append(contentsOf: page.filter { seen.insert($0.id).inserted })
+                        next = page.count == 100 ? start + page.count : nil
+                        if needsReload { break }
+                    }
+                    if !needsReload {
+                        items = result
+                        nextOffset = next
+                        if let stopping, !canUpdate(stopping) { self.stopping = nil }
+                        if problem == Self.readError { problem = nil }
+                    }
+                } catch is CancellationError { return }
+                catch { problem = Self.readError }
+                from = 0
+            } while needsReload
+        }
+
+        private static let readError = "Couldn’t load image history."
+
+        private func canUpdate(_ event: Event) -> Bool {
+            guard let current = items?.first(where: { $0.id == event.id }) else { return false }
+            return current.sameLink(as: event) && current.state == event.state && current.state != .revoked
+        }
+
+        func update(_ item: Event, revoke: Bool, read: (Int) async throws -> [Event],
+                    request: () async throws -> Event, notify: () -> Void) async {
+            guard pending == nil, !loadingPage, canUpdate(item) else { return }
+            pending = item.id
+            problem = nil
+            do {
+                let result = try await request()
+                if let index = items?.firstIndex(where: { $0.id == result.id }) { items?[index] = result }
+            } catch {
+                needsReload = true
+                problem = revoke ? "Deletion is unconfirmed. The image may stay active until expiry."
+                                 : "Couldn’t check the service. Showing the previous result."
+            }
+            pending = nil
+            notify()
+            if needsReload { await load(read: read) }
         }
     }
 
@@ -252,7 +387,7 @@ enum DeliveryTracking {
         let query = Request(action: revoke ? .revoke : .refresh, accountId: account.id,
                             origin: event.origin, eventId: event.eventId)
         let updated: Event = try await engine.extensionCall(query, lane: .sync)
-        guard updated.id == event.id, updated.origin == event.origin else { throw MailFailure(code: "conflict") }
+        guard updated.sameLink(as: event) else { throw MailFailure(code: "conflict") }
         return updated
     }
 }

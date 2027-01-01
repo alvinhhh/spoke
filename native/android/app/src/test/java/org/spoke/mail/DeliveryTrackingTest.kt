@@ -2,6 +2,7 @@ package org.spoke.mail
 
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -31,6 +32,25 @@ class DeliveryTrackingTest {
         fun order() = fake.calls.map { ((it["action"] as? JsonPrimitive) ?: it.getValue("op")).jsonPrimitive.content }
     }
     private fun TestScope.setup(sample: Boolean = true) = Setup(testHost(), sample)
+    /** Hold an engine call while the window still accepts taps. */
+    private class DelayedIo : CoroutineDispatcher() {
+        private val pending = ArrayDeque<Runnable>()
+        var holding = false
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (holding) pending.addLast(block) else block.run()
+        }
+        fun step() = pending.removeFirst().run()
+        fun resume() {
+            holding = false
+            while (pending.isNotEmpty()) step()
+        }
+    }
+    /** Run the preflight read, leaving the requested write in flight. */
+    private fun TestScope.holdWrite(io: DelayedIo, change: () -> Unit) {
+        io.holding = true
+        change(); runCurrent()
+        io.step(); runCurrent()
+    }
     /** A new draft that is ready to be sent. */
     private suspend fun TestScope.compose(on: Setup): Editor {
         val editor = on.edit(on.host.engine.compose("work", Mode.new))
@@ -79,6 +99,8 @@ class DeliveryTrackingTest {
         assertNull(code(event("e")) { it.client.check(it.account, image) })
         assertEquals("internal", code(event("other")) { it.client.check(it.account, image) })
         assertEquals("internal", code(event("e", OTHER)) { it.client.stop(it.account, image) })
+        assertEquals("internal", code(event("e")) { it.client.stop(it.account, image.copy(recipient = "may@paper.example")) })
+        assertEquals("internal", code(event("e")) { it.client.check(it.account, image.copy(recipientCount = 3)) })
     }
 
     @Test fun changesOfServiceWaitForASyncButDraftsDoNot() = runBlocking {
@@ -229,6 +251,122 @@ class DeliveryTrackingTest {
             assertNull(page.saving)
         }
         assertTrue(it.tracking.defaults.isEmpty())
+    }
+
+    @Test fun quickOptOutWinsWhileTheFirstSaveIsInFlight() = runTest {
+        val io = DelayedIo()
+        val it = Setup(TestHost(backgroundScope, io) { 0 }, sample = false)
+        it.tracking.connect("work", pixel = false)
+        val page = it.window(); runCurrent()
+        holdWrite(io) { page.trackImages(true) }
+        advanceTimeBy(100); runCurrent()
+        assertFalse(page.slow)
+        assertEquals(true, page.saving?.pixel)
+        page.trackImages(false)
+        io.resume(); runCurrent()
+        assertEquals(false, it.tracking.defaults["work"]?.pixel)
+        assertEquals(false, page.settings?.pixel)
+        assertNull(page.saving)
+        assertNull(page.unsaved)
+        assertEquals(listOf(true, false), it.calls("configure").map { call -> call.getValue("pixel").jsonPrimitive.boolean })
+    }
+
+    @Test fun aDraftOpenedDuringAnOptOutNeverInheritsTheIntermediateOptIn() = runTest {
+        val io = DelayedIo()
+        val it = Setup(TestHost(backgroundScope, io) { 0 }, sample = false)
+        it.tracking.connect("work", pixel = false)
+        val page = it.window(); runCurrent()
+        val draft = it.host.engine.compose("work", Mode.new)
+        holdWrite(io) { page.trackImages(true) }
+        page.trackImages(false)
+        page.requestReceipts(true)
+        page.includeFooter(false)
+        val editor = it.edit(draft); runCurrent()
+        val second = it.window(); runCurrent()
+        io.step(); runCurrent() // Only the intermediate opt-in has reached storage.
+        assertEquals(true, it.tracking.defaults["work"]?.pixel)
+        assertNull(editor.tracking.shown)
+        assertNull(second.shown)
+        io.resume(); runCurrent()
+        assertEquals(TrackingSettings("work", false, SERVICE, pixel = false, receipt = true, spokeFooter = false), editor.tracking.shown)
+        assertEquals(page.settings, editor.tracking.shown)
+        assertEquals(page.settings, second.shown)
+        assertEquals(2, it.calls("configure").size)
+    }
+
+    @Test fun aSlowSwitchSaveDoesNotBlockOtherMailboxesOrAllowAServiceChange() = runTest {
+        val io = DelayedIo()
+        val it = Setup(TestHost(backgroundScope, io) { 0 }, sample = false)
+        it.tracking.connect("work")
+        val page = it.window(); runCurrent()
+        holdWrite(io) { page.requestReceipts(true) }
+        advanceTimeBy(500); runCurrent()
+        assertTrue(page.slow && page.canToggle)
+        assertFalse(page.canEditService)
+        page.connect(OTHER, pixel = true) { fail("A pending choice changed service") }
+        page.trackImages(false)
+        assertEquals(false, page.shown?.pixel)
+        io.holding = false // Let a different mailbox read while the first write is still waiting.
+        val other = it.fake.accounts.first { owner -> owner.id != "work" }
+        val draft = async { it.client.choice(other, "other-draft") }
+        runCurrent()
+        assertTrue(draft.isCompleted)
+        assertEquals(other.id, draft.await().accountId)
+        assertEquals(true, it.tracking.defaults["work"]?.pixel)
+        io.resume(); runCurrent()
+        assertEquals(FakeTracking.Saved(SERVICE, pixel = false, receipt = true), it.tracking.defaults["work"])
+        assertTrue(page.canEditService)
+        assertFalse(page.slow)
+    }
+
+    @Test fun failedOptOutWaitsForReadbackAndNeverReplaysThePendingChoice() = runTest {
+        val io = DelayedIo()
+        val it = Setup(TestHost(backgroundScope, io) { 0 }, sample = false)
+        it.tracking.connect("work", pixel = false)
+        val page = it.window(); runCurrent()
+        holdWrite(io) { page.trackImages(true) }
+        page.trackImages(false)
+        var writes = 0
+        it.tracking.before = { action ->
+            if (action == "configure" && ++writes == 2) {
+                it.tracking.failures["status"] = "storage"
+                throw MailError("storage")
+            }
+        }
+        io.resume(); runCurrent()
+        assertEquals("storage", page.unsaved)
+        assertEquals("storage", page.unread)
+        assertNull(page.saving)
+        assertNull(page.shown)
+        assertFalse(page.canToggle || page.canEditService || page.slow)
+        page.requestReceipts(true); runCurrent()
+        it.tracking.failures.clear()
+        page.load(); runCurrent()
+        assertEquals(2, writes)
+        assertTrue(page.canToggle && page.canEditService)
+        assertEquals(true, page.shown?.pixel)
+        assertEquals(false, page.shown?.receipt)
+        page.trackImages(false); runCurrent()
+        assertNull(page.unsaved)
+        assertEquals(FakeTracking.Saved(SERVICE), it.tracking.defaults["work"])
+    }
+
+    @Test fun aQueuedSwitchCannotRestoreAServiceChangedBetweenWrites() = runTest {
+        val io = DelayedIo()
+        val it = Setup(TestHost(backgroundScope, io) { 0 }, sample = false)
+        it.tracking.connect("work", pixel = false)
+        val page = it.window(); runCurrent()
+        holdWrite(io) { page.requestReceipts(true) }
+        page.trackImages(true)
+        io.step(); runCurrent()
+        it.tracking.connect("work", OTHER, pixel = false)
+        io.resume(); runCurrent()
+        assertEquals("conflict", page.unsaved)
+        assertNull(page.saving)
+        assertEquals(OTHER, page.shown?.origin)
+        assertEquals(false, page.shown?.pixel)
+        assertEquals(1, it.calls("configure").size)
+        assertEquals(FakeTracking.Saved(OTHER), it.tracking.defaults["work"])
     }
 
     @Test fun outdatedWindowCannotBringBackAServiceThatWasRemoved() = runTest {
@@ -473,6 +611,61 @@ class DeliveryTrackingTest {
         }
     }
 
+    @Test fun immediateSendAfterOptingOutCannotQueueAnEarlierChoice() = runTest {
+        val io = DelayedIo()
+        val it = Setup(TestHost(backgroundScope, io) { 0 }, sample = false)
+        it.tracking.connect("work")
+        val editor = compose(it)
+        var writes = 0
+        it.tracking.before = { action -> if (action == "choose" && ++writes > 1) throw MailError("storage") }
+        io.holding = true
+        editor.tracking.includeFooter(false); runCurrent()
+        editor.tracking.trackImages(false)
+        editor.send { fail("Queued stale delivery options") }; runCurrent()
+        io.resume(); runCurrent()
+        assertTrue(it.fake.operations("queue").isEmpty())
+        assertTrue(it.notices.single().text.startsWith("Not sent. Delivery options not saved."))
+        assertEquals(false, editor.tracking.shown?.pixel)
+        assertEquals(false, editor.tracking.shown?.spokeFooter)
+        it.tracking.before = {}
+        editor.send {}; runCurrent()
+        assertEquals(FakeTracking.Saved(SERVICE, pixel = false, spokeFooter = false), it.captured(editor))
+        assertEquals(1, it.fake.operations("queue").size)
+    }
+
+    @Test fun closingWaitsForAReturnToOffAndReportsAFailedFinalWrite() = runTest {
+        val io = DelayedIo()
+        val it = Setup(TestHost(backgroundScope, io) { 0 }, sample = false)
+        it.tracking.connect("work", pixel = false)
+        val engine = it.host.engine
+        val draft = engine.save(engine.compose("work", Mode.new).copy(subject = "Proofs", revision = 1))
+        val editor = it.edit(draft); runCurrent()
+        var writes = 0
+        it.tracking.before = { action -> if (action == "choose" && ++writes > 1) throw MailError("storage") }
+        io.holding = true
+        editor.tracking.trackImages(true); runCurrent()
+        editor.tracking.trackImages(false); runCurrent()
+        var closed = false
+        editor.close { closed = true }; runCurrent()
+        assertFalse("The initial off value is no longer proof that the draft is saved", closed)
+        io.step(); runCurrent()
+        assertEquals(SERVICE, it.tracking.choices.getValue("work" to draft.id).imageOrigin)
+        assertFalse(closed)
+        io.resume(); runCurrent()
+        assertFalse(closed)
+        assertTrue(editor.unsaved)
+        assertEquals("storage", editor.tracking.problem)
+        assertEquals(false, editor.tracking.shown?.pixel)
+        assertTrue(it.fake.operations("queue").isEmpty())
+        it.tracking.before = {}
+        editor.unsaved = false // Keep editing, then try again.
+        editor.close { closed = true }; runCurrent()
+        assertTrue(closed)
+        val reopened = it.edit(engine.openDraft("work", draft.id)); runCurrent()
+        assertEquals(false, reopened.tracking.shown?.pixel)
+        assertEquals("Proofs", reopened.draft.subject)
+    }
+
     @Test fun closingAsksFirstWhenAChoiceIsNotStored() = runTest {
         val it = setup()
         val editor = compose(it)
@@ -553,6 +746,30 @@ class DeliveryTrackingTest {
             assertEquals(setOf("op", "accountId", "action", "eventId", "origin"), request.keys)
             assertFalse(request.toString().contains("@"))
         }
+    }
+
+    @Test fun replacingACopyClearsItsRetryAndRejectsActionsFromTheOldRow() = runTest {
+        val it = setup(sample = false)
+        val first = it.tracking.image("a", "Proofs").copy(recipient = "may@paper.example")
+        val replacement = first.copy(recipient = "lee@paper.example")
+        it.tracking.images["work"] = listOf(first)
+        val page = it.window(); runCurrent()
+        page.check(first); runCurrent()
+        it.tracking.service = { throw MailError("offline") }
+        page.stop(first); runCurrent()
+        val pending = page.images!!.single()
+        assertEquals(ImageState.removing, pending.state)
+        assertTrue(page.failures.getValue("a").stop)
+        it.tracking.images["work"] = listOf(replacement)
+        page.load(); runCurrent()
+        it.tracking.service = { image -> image }
+        page.stop(pending); runCurrent()
+        page.check(first); runCurrent()
+        assertEquals(listOf(replacement), page.images)
+        assertEquals(1, it.calls("revoke").size)
+        assertEquals(1, it.calls("refresh").size)
+        assertTrue(page.failures.isEmpty())
+        assertTrue(page.checked.isEmpty())
     }
 
     @Test fun failedCheckKeepsTheLastResultUntilOneIsAnswered() = runTest {

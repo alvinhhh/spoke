@@ -1,13 +1,21 @@
 package org.spoke.mail
 
+import androidx.activity.compose.setContent
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.*
 import org.junit.After
 import org.junit.Assert.*
@@ -111,6 +119,98 @@ class DeliveryTrackingScreenTest {
         button("Recent opens").assertDoesNotExist()
         gone("Image service"); gone("Service address"); gone("Disconnect")
         assertTrue(asked("refresh").isEmpty() && asked("revoke").isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun TestScope.delayedSettings(pixel: Boolean, close: () -> Unit): TestHost {
+        val local = testHost()
+        local.fake.install(sample = false)
+        local.fake.tracking.connect("work", pixel = pixel)
+        val vm = Mailbox(local, local.engine, backgroundScope, Settings(sample = false), local.fake.accounts.toList()) {}
+        val owner = vm.account("work")!!
+        val messages = SnackbarHostState()
+        start(sample = false)
+        activity.onActivity { it.setContent { SpokeTheme { TrackingPage(vm, owner, messages, close = close) } } }
+        rule.waitForIdle(); runCurrent()
+        return local
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun pendingSwitchesAcceptTapsButAServiceChangeLocksTheChoicesUntilItFinishes() = runTest {
+        val local = delayedSettings(pixel = false) {}
+        val oldService = button("Image service").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        val images = switch("Track image loads")
+        images.assertIsOff().performClick().assertIsOn().assertIsEnabled()
+        button("Image service").assertDoesNotExist()
+        activity.onActivity { oldService() }
+        address.assertDoesNotExist()
+        images.performClick().assertIsOff()
+        switch("Request read receipts").assertIsEnabled().performClick().assertIsOn()
+        switch("“Sent with Spoke” footer").assertIsEnabled().performClick().assertIsOff()
+        runCurrent()
+        assertEquals(FakeTracking.Saved("https://images.example.org", receipt = true, spokeFooter = false), local.fake.tracking.defaults["work"])
+        val saved = local.fake.operations("tracking").single { it["action"] == JsonPrimitive("configure") }
+        assertEquals(JsonPrimitive(false), saved["pixel"])
+        button("Image service").performClick()
+        address.performTextReplacement("https://other.example.org")
+        button("Save").performScrollTo().performClick()
+        choice.assertIsNotEnabled()
+        button("Cancel").performScrollTo().performClick()
+        images.assertIsNotEnabled()
+        switch("Request read receipts").assertIsNotEnabled()
+        switch("“Sent with Spoke” footer").assertIsNotEnabled()
+        runCurrent()
+        images.assertIsEnabled().assertIsOff()
+        button("Image service").assert(hasText("other.example.org"))
+        assertEquals(FakeTracking.Saved("https://other.example.org", receipt = true, spokeFooter = false), local.fake.tracking.defaults["work"])
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun leavingDuringAFooterOptOutWaitsAndShowsFailureBeforeClosing() = runTest {
+        var exits = 0
+        val local = delayedSettings(pixel = false) { exits++ }
+        val footer = switch("“Sent with Spoke” footer")
+        local.fake.tracking.failures["configure"] = "storage"
+        footer.assertIsOn().performClick().assertIsOff()
+        touch("Back")
+        assertEquals(0, exits)
+        shown("Saving…")
+        runCurrent()
+        shown("Not saved.")
+        footer.assertIsOn()
+        assertEquals(0, exits)
+        local.fake.tracking.failures.clear()
+        footer.performClick().assertIsOff()
+        back()
+        assertEquals(0, exits)
+        runCurrent(); rule.waitForIdle()
+        assertEquals(1, exits)
+        assertEquals(false, local.fake.tracking.defaults["work"]?.spokeFooter)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun dismissingTheSheetCannotHideAFailedImageOptOut() = runTest {
+        var exits = 0
+        val local = delayedSettings(pixel = true) { exits++ }
+        local.fake.tracking.failures["configure"] = "storage"
+        tap("Image service")
+        choice.assertIsOn().performClick()
+        button("Save").performScrollTo().performClick()
+        button("Cancel").performScrollTo().performClick()
+        back()
+        assertEquals(0, exits)
+        runCurrent()
+        shown("Not saved.")
+        switch("Track image loads").assertIsOn()
+        assertEquals(0, exits)
+        tap("Image service")
+        choice.performClick()
+        button("Save").performScrollTo().performClick()
+        runCurrent()
+        button("Cancel").performScrollTo().performClick()
+        shown("Not saved.")
+        switch("Track image loads").assertIsOn()
+        assertEquals(true, local.fake.tracking.defaults["work"]?.pixel)
     }
 
     @Test fun newServiceTracksNothingUntilThatIsChosen() {
@@ -344,11 +444,11 @@ class DeliveryTrackingScreenTest {
         shown("Proofs"); shown("No image load recorded")
         assertTrue(asked("refresh").isEmpty())
         tap("Check now")
-        reach("Try again")
+        reach("Retry check")
         shown("This result may be out of date. The image service did not answer.")
         shown("No image load recorded")
         tracking.service = { it.copy(firstLoadAt = NOW - 60) }
-        tap("Try again")
+        tap("Retry check")
         shown("Images loaded. First request"); gone("out of date"); gone("No image load recorded")
         assertEquals(2, asked("refresh").size)
 
@@ -359,10 +459,43 @@ class DeliveryTrackingScreenTest {
         shown("Tracking stopped"); gone("Images loaded"); gone("Check now")
     }
 
+    @Test fun anUnopenedGroupShowsItsAudienceAndWarnsThatStoppingAffectsEveryone() {
+        tracking.connect("work")
+        val decoder = Json { ignoreUnknownKeys = true }
+        val shared = decoder.decodeFromString<TrackedImage>(
+            """{"eventId":"a","subject":"Proofs","origin":"https://images.example.org","createdAt":${NOW - 60},
+                "expiresAt":${NOW + 3600},"state":"active","recipientCount":3,"recipient":"private@paper.example"}""")
+        tracking.images["work"] = listOf(shared)
+        tracking.service = { it.copy(firstLoadAt = NOW - 5) }
+        start(sample = false); open()
+        gone("Spoke loads no remote images")
+        val group = "Shared by 3 recipients"
+        reach(group)
+        shown("No image load recorded")
+        gone("private@paper.example")
+        button("Check now").assert(hasStateDescription(group)).performClick()
+        shown("Images loaded. First request")
+        gone("private@paper.example")
+        assertEquals(setOf("op", "accountId", "action", "eventId", "origin"), asked("refresh").single().keys)
+        button("Stop tracking").assert(hasStateDescription(group)).performClick()
+        val dialog = hasAnyAncestor(isDialog())
+        rule.onNode(dialog and hasText("Stop tracking for everyone?")).assertIsDisplayed()
+        rule.onNode(dialog and hasText(group)).assertIsDisplayed()
+        gone("private@paper.example")
+        assertTrue(asked("revoke").isEmpty())
+        rule.onNode(dialog and hasText("Stop tracking") and hasClickAction()).assert(hasStateDescription(group)).performClick()
+        shown("Tracking stopped")
+        shown(group)
+        gone("private@paper.example")
+        val request = asked("revoke").single()
+        assertEquals(setOf("op", "accountId", "action", "eventId", "origin"), request.keys)
+        assertEquals(JsonPrimitive("a"), request["eventId"])
+    }
+
     @Test fun identicalSubjectsShowWhichCopyWillBeCheckedOrStopped() {
         tracking.connect("work")
         tracking.images["work"] = listOf(
-            tracking.image("a", "Proofs").copy(recipient = "jo@paper.example"),
+            tracking.image("a", "Proofs").copy(recipient = "jo@paper.example", recipientCount = 1),
             tracking.image("b", "Proofs").copy(recipient = "maya@paper.example"),
             tracking.image("c", "Group message"),
         )
@@ -378,13 +511,142 @@ class DeliveryTrackingScreenTest {
         rule.onNode(hasText(second) and hasText("Images loaded", substring = true)).assertIsDisplayed()
         reach(first)
         action("Stop tracking", first).performScrollTo().performClick()
-        rule.onNodeWithText("$first\n\nThe service", substring = true).assertIsDisplayed()
+        rule.onNode(hasAnyAncestor(isDialog()) and hasText(first)).assertIsDisplayed()
+        rule.onNode(hasAnyAncestor(isDialog()) and hasText("The service is asked", substring = true)).assertIsDisplayed()
         assertTrue(asked("revoke").isEmpty())
         confirm("Stop tracking")
         assertEquals(JsonPrimitive("a"), asked("revoke").single()["eventId"])
         rule.onNode(hasText(first) and hasText("Tracking stopped")).assertIsDisplayed()
         reach("Group message")
-        rule.onNode(hasText("Group message") and !hasText("Copy for", substring = true)).assertIsDisplayed()
+        rule.onNode(hasText("Group message") and !hasText("Copy for", substring = true) and
+            !hasText("Shared by", substring = true)).assertIsDisplayed()
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-night-mdpi")
+    @Test fun stopConfirmationIdentifiesTheChosenCopyOnTheFinalActionAtDoubleTextSize() {
+        RuntimeEnvironment.setFontScale(2f)
+        tracking.connect("work")
+        val may = "may@paper.example"
+        val lee = "lee@paper.example"
+        tracking.images["work"] = listOf(
+            tracking.image("a", "Proofs").copy(recipient = may),
+            tracking.image("b", "Proofs").copy(recipient = lee),
+        )
+        start(sample = false); open()
+        val dialog = hasAnyAncestor(isDialog())
+        for (address in listOf(may, lee)) {
+            val copy = "Copy for $address"
+            reach(copy)
+            rule.onNode(hasStateDescription(copy) and hasText("Stop tracking")).performScrollTo().performClick()
+            val stop = rule.onNode(dialog and hasClickAction() and hasText("Stop tracking"))
+            stop.assertIsDisplayed().assertIsEnabled().assert(hasStateDescription(copy))
+            rule.onAllNodes(dialog and hasStateDescription(copy)).assertCountEquals(1)
+            rule.onNode(dialog and hasText(copy)).assertIsDisplayed()
+                .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.HideFromAccessibility))
+            rule.onNode(dialog and hasText("This cannot be undone.", substring = true)).performScrollTo().assertIsDisplayed()
+            assertTrue(asked("revoke").isEmpty())
+            if (address == may) tap("Cancel") else stop.performClick()
+        }
+        val request = asked("revoke").single()
+        assertEquals(JsonPrimitive("b"), request["eventId"])
+        assertFalse(request.toString().contains("@"))
+    }
+
+    @Test fun replacingTheTargetClosesTheOpenConfirmationWithoutRevoking() {
+        tracking.connect("work")
+        val image = tracking.image("a", "Proofs").copy(recipient = "may@paper.example")
+        tracking.images["work"] = listOf(image)
+        start(sample = false); open()
+        reach("Stop tracking")
+        tap("Stop tracking")
+        rule.onNode(hasAnyAncestor(isDialog()) and hasStateDescription("Copy for may@paper.example")).assertIsDisplayed()
+        activity.onActivity {
+            val vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+            tracking.images["work"] = listOf(image.copy(recipient = "lee@paper.example"))
+            vm.tracking.of(vm.account("work")!!).load()
+        }
+        rule.onNode(isDialog()).assertDoesNotExist()
+        button("Stop tracking").assert(hasStateDescription("Copy for lee@paper.example"))
+        assertTrue(asked("revoke").isEmpty())
+    }
+
+    @Test fun stopTrackingNeverInfersACopyFromTheSubjectOrAnUnsafeRecipient() {
+        tracking.connect("work")
+        start(sample = false); settings()
+        val dialog = hasAnyAncestor(isDialog())
+        val noRecipient = SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription)
+        val addresses = listOf(null, "", "may@paper.example, lee@paper.example", "May <may@paper.example>",
+            "may@paper.example\nBcc: lee@paper.example", "may@paper.example\u202E", "may@" + "a".repeat(400))
+        for ((index, address) in addresses.withIndex()) {
+            tracking.images["work"] = listOf(tracking.image("group-$index", "Proofs for lee@paper.example").copy(recipient = address))
+            line("Image loads").performClick()
+            reach("Stop tracking")
+            gone("Copy for")
+            button("Stop tracking").assert(noRecipient).performClick()
+            rule.onNode(dialog and hasText("Stop tracking") and hasClickAction()).assert(noRecipient)
+            rule.onNode(dialog and hasText("@", substring = true)).assertDoesNotExist()
+            tap("Cancel")
+            back()
+        }
+        assertTrue(asked("revoke").isEmpty())
+    }
+
+    @Test fun retriesSayWhichActionAndCopyTheyAffectEvenAfterReordering() {
+        tracking.connect("work")
+        val may = tracking.image("a", "Proofs").copy(recipient = "may@paper.example")
+        val lee = tracking.image("b", "Proofs").copy(recipient = "lee@paper.example")
+        tracking.images["work"] = listOf(may, lee)
+        tracking.service = { throw MailError("offline") }
+        start(sample = false); open()
+        fun action(name: String, image: TrackedImage) {
+            val copy = "Copy for ${image.recipient}"
+            reach(copy)
+            rule.onNode(hasText(name) and hasStateDescription(copy) and hasClickAction()).performScrollTo().assertIsEnabled().performClick()
+        }
+        action("Check now", may)
+        action("Stop tracking", lee)
+        tracking.images["work"] = listOf(lee, may)
+        confirm("Stop tracking")
+        reach("Deletion not confirmed")
+        tracking.service = { it.copy(firstLoadAt = NOW - 60) }
+        action("Retry check", may)
+        assertEquals(listOf("a", "a"), asked("refresh").map { it.getValue("eventId").jsonPrimitive.content })
+        assertEquals(1, asked("revoke").size)
+        action("Retry deletion", lee)
+        assertEquals(listOf("b", "b"), asked("revoke").map { it.getValue("eventId").jsonPrimitive.content })
+        assertEquals(2, asked("refresh").size)
+        reach("Tracking stopped")
+        rule.onNode(hasText("Tracking stopped") and hasText("Copy for lee@paper.example")).assertIsDisplayed()
+        reach("Copy for may@paper.example")
+        rule.onNode(hasText("Images loaded", substring = true) and hasText("Copy for may@paper.example")).assertIsDisplayed()
+    }
+
+    @Test fun aCapturedDeleteRetryCannotFollowAReplacedCopy() {
+        tracking.connect("work")
+        val image = tracking.image("a", "Proofs", ImageState.removing).copy(recipient = "may@paper.example")
+        tracking.images["work"] = listOf(image)
+        start(sample = false); open()
+        reach("Retry deletion")
+        var current = button("Retry deletion").assert(hasStateDescription("Copy for may@paper.example"))
+        for ((replacement, label) in listOf(
+            image.copy(recipient = "lee@paper.example") to "Copy for lee@paper.example",
+            image.copy(recipient = null, recipientCount = 2) to "Shared by 2 recipients",
+            image.copy(recipient = null, recipientCount = 3) to "Shared by 3 recipients",
+        )) {
+            val stale = current.fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            activity.onActivity {
+                val vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                tracking.images["work"] = listOf(replacement)
+                vm.tracking.of(vm.account("work")!!).load()
+            }
+            current = button("Retry deletion").assert(hasStateDescription(label))
+            activity.onActivity { stale() }
+            rule.waitForIdle()
+            assertTrue(asked("revoke").isEmpty())
+        }
+        current.performClick()
+        shown("Tracking stopped")
+        assertEquals(1, asked("revoke").size)
     }
 
     @Test fun unconfirmedStopSaysSoAndIsRepeatedWithoutAskingAgain() {
@@ -392,10 +654,10 @@ class DeliveryTrackingScreenTest {
         tracking.service = { throw MailError("offline") }
         start(sample = false); open()
         reach("Stop tracking"); tap("Stop tracking"); confirm("Stop tracking")
-        reach("Try again")
+        reach("Retry deletion")
         shown("Deletion not confirmed"); shown("The image service did not answer."); gone("Check now")
         tracking.service = { it }
-        tap("Try again")
+        tap("Retry deletion")
         shown("Tracking stopped")
         assertEquals(2, asked("revoke").size)
     }

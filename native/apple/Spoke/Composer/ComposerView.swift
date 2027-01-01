@@ -523,7 +523,9 @@ private struct ComposerContent: View {
             if let approved { sendConfirmed(approved) }
         }) {
             if let confirmation = audienceConfirmation {
-                AudienceSheet(confirmation: confirmation, sender: senderDescription, canSeparate: canSeparate) {
+                AudienceSheet(confirmation: confirmation,
+                              sender: senderDescription,
+                              canSeparate: canSeparate) {
                     approvedAudience = confirmation
                 }
             }
@@ -1961,9 +1963,6 @@ private struct ComposerContent: View {
     }
 
     @ViewBuilder private var moreItems: some View {
-        #if os(iOS)
-        sendSeparatelyItem
-        #endif
         Button(draft.remindAt == nil ? "Remind me" : "Change reminder", systemImage: "bell") { sheet = .remind }
         if let review = host.reviewConversation {
             Button("Review conversation", systemImage: "bubble.left.and.text.bubble.right", action: review)
@@ -2052,6 +2051,7 @@ private struct ComposerContent: View {
                                 send: { send(.button) }) {
             Button(draft.sendAt == nil ? "Send later" : "Change time", systemImage: "clock") { sheet = .sendLater }
             sendAndDoneItem
+            sendSeparatelyItem
         }
     }
     #endif
@@ -2264,7 +2264,7 @@ private struct ComposerContent: View {
         host.actions.queueSendAndDone != nil && ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: host.isForward)
     }
 
-    /// Cc and Bcc don't hide the choice. Choosing it then says what to change.
+    /// Cc, Bcc and addresses that need fixing don't hide the choice. Choosing it then says what to change.
     private var offersSeparateSend: Bool {
         host.actions.reviewSeparately != nil && host.actions.queueSeparately != nil
             && !host.isForward && SeparateSend.isOffered(for: draft)
@@ -2301,6 +2301,13 @@ private struct ComposerContent: View {
                 announceProblem("Write a reply or attach a file.")
                 return
             }
+            if intent == .sendSeparately, separate == nil {
+                // Comes first, so nobody corrects a Cc address only to learn that it can't stay there.
+                let reason = SeparateSend.problem(in: draft)
+                if let reason, reason == problem { announceProblem(reason) }
+                problem = reason
+                if reason != nil { return }
+            }
             let issues = draft.issues(identities: host.identities, attachmentLimit: host.attachmentLimit, undoSendSeconds: host.undoSendSeconds)
             showsIssues = !issues.isEmpty
             if let first = issues.first {
@@ -2331,10 +2338,6 @@ private struct ComposerContent: View {
     /// Shows who gets a message and the delivery options as they are now. Nothing is queued yet.
     private func reviewSeparateSend() {
         guard !isReviewingSeparate, let review = host.actions.reviewSeparately else { return }
-        if let reason = SeparateSend.problem(in: draft) {
-            problem = reason
-            return
-        }
         // Confirm the bare addresses that will be sent, not the names typed with them.
         guard let reviewed = editor.apply({ _ in }) else { return }
         problem = nil

@@ -60,8 +60,9 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
 @Composable internal fun TrackingLine(vm: Mailbox, account: Account, open: () -> Unit) {
     val state = vm.tracking.of(account)
     LaunchedEffect(state) { state.load() }
-    val settings = state.settings
+    val settings = state.shown
     Line(vm.labels.getValue(account.id), detail = when {
+        state.saving != null -> "Saving…"
         settings == null -> state.unread?.let { MailError(it).description }
         settings.pixel && settings.receipt -> "Image loads and read receipts"
         settings.pixel -> "Image loads"
@@ -79,19 +80,38 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
     val list = rememberLazyListState()
     var connecting by rememberSaveable { mutableStateOf(false) }
     var showingOpens by remember(account.id) { mutableStateOf(false) }
+    var leaving by remember(state) { mutableStateOf(false) }
+    val saving = state.saving != null
+    val leave: () -> Unit = {
+        if (!leaving) {
+            if (state.saving == null) close() else leaving = true
+        }
+    }
+    // Back should not hide a failed opt-out. A successful save completes the requested navigation.
+    if (leaving) LaunchedEffect(saving) {
+        if (!saving) {
+            leaving = false
+            if (state.unsaved == null) { close(); return@LaunchedEffect }
+        }
+        list.scrollToItem(0)
+    }
     LaunchedEffect(state) { state.load() }
     LaunchedEffect(opens, vm.accounts) { opens.select(account.id, vm.accounts, force = true) }
-    BackHandler(onBack = close)
+    BackHandler(onBack = leave)
     Scaffold(modifier, topBar = {
         Bar(list.canScrollBackward) {
             TopAppBar(title = { Text("Delivery options", Modifier.semantics { heading() }) }, navigationIcon = {
-                Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = close)
+                Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = leave)
             })
         }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()), list, PaddingValues(bottom = padding.calculateBottomPadding() + 24.dp)) {
-            item("defaults") { TrackingDefaults(state, account, sheet = connecting) { state.forgetProblem(); connecting = true } }
-            if (opens.enabled) item("opens") { Line("Recent opens", onClick = { showingOpens = true }) }
+            item("defaults") {
+                TrackingDefaults(state, account, sheet = connecting, leaving = leaving) {
+                    if (state.canEditService) { state.forgetProblem(); connecting = true }
+                }
+            }
+            if (opens.enabled) item("opens") { Line("Recent opens", onClick = if (saving) null else ({ showingOpens = true })) }
             if (!account.sample) {
                 item("about") {
                     Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 24.dp), Arrangement.spacedBy(4.dp)) {
@@ -103,7 +123,12 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
                 }
                 val images = state.images
                 if (images?.isEmpty() == true) item("empty") { Empty("No tracked messages") }
-                items(images.orEmpty(), { it.eventId }) { ImageRow(state, it, clock, vm.minute) }
+                items(images.orEmpty(), { it.eventId }) { image ->
+                    // A previously focused action must never be rebound to another copy or to a deletion retry.
+                    key(state, image.eventId, image.origin, image.recipient, image.recipientCount, image.state) {
+                        ImageRow(state, image, clock, vm.minute)
+                    }
+                }
                 // One problem at a time. If the settings could not be read either, the top of the page says so.
                 val problem = state.unlisted.takeIf { state.unread == null }
                 if (problem != null) item("problem") {
@@ -116,35 +141,38 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
             }
         }
     }
-    if (connecting && !account.sample) ServiceSheet(state) { state.forgetProblem(); connecting = false }
+    if (connecting && !account.sample) ServiceSheet(state) {
+        // Address validation belongs to this sheet. A failed write still matters after dismissal.
+        if (state.unsaved == "invalid") state.forgetProblem()
+        connecting = false
+    }
     if (showingOpens) RecentOpensSheet(vm, opens) { showingOpens = false }
 }
 
-@Composable private fun TrackingDefaults(state: MailboxTracking, account: Account, sheet: Boolean, service: () -> Unit) {
+@Composable private fun TrackingDefaults(state: MailboxTracking, account: Account, sheet: Boolean, leaving: Boolean, service: () -> Unit) {
     val edge = Modifier.padding(horizontal = Edge)
     Column(Modifier.fillMaxWidth()) {
         // The address stays complete here, because these settings belong to this mailbox only.
         Heading("New messages from ${account.email}", edge.padding(top = 8.dp, bottom = 4.dp))
         state.unread?.let { Problem(MailError(it).description, edge, "Try again", perform = state::load) }
-        val shown = state.saving ?: state.settings
+        val shown = state.shown
         if (shown != null) {
             val origin = shown.origin
             if (account.sample) {
-                TrackingSwitch("Show sample opens", shown.pixel, !state.slow,
+                TrackingSwitch("Show sample opens", shown.pixel, state.canToggle,
                     "Simulated image loads; no service is contacted", change = state::showSampleOpens)
             } else {
-                Line("Image service", detail = origin?.let(::serviceName) ?: "Not set up", onClick = service)
-                if (origin != null) TrackingSwitch("Track image loads", shown.pixel, !state.slow, "Adds an invisible image to each message", change = state::trackImages)
+                Line("Image service", detail = origin?.let(::serviceName) ?: "Not set up", onClick = if (state.canEditService) service else null)
+                if (origin != null) TrackingSwitch("Track image loads", shown.pixel, state.canToggle, "Adds an invisible image to each message", change = state::trackImages)
             }
-            TrackingSwitch("Request read receipts", shown.receipt, !state.slow, "Recipients or their mail apps can decline", change = state::requestReceipts)
-            TrackingSwitch(FOOTER, shown.spokeFooter, !state.slow, "Links to the Spoke website", change = state::includeFooter)
+            TrackingSwitch("Request read receipts", shown.receipt, state.canToggle, "Recipients or their mail apps can decline", change = state::requestReceipts)
+            TrackingSwitch(FOOTER, shown.spokeFooter, state.canToggle, "Links to the Spoke website", change = state::includeFooter)
         }
         val live = edge.semantics { liveRegion = LiveRegionMode.Polite }
-        if (state.slow) TrackingNote("Saving…", live)
+        if (state.slow || leaving && state.saving != null) TrackingNote("Saving…", live)
         // The sheet shows it while it is open.
         if (!sheet) state.unsaved?.let { Problem("Not saved. ${settingsTrouble(it)}", live) }
-        if (!account.sample) TrackingNote("You can change this for each message while writing. In mail you receive, Spoke loads no remote images and sends no read receipts.",
-            edge.padding(top = 4.dp))
+        if (!account.sample) TrackingNote("You can change these options while writing a message.", edge.padding(top = 4.dp))
     }
 }
 
@@ -159,7 +187,7 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
     var leaving by remember { mutableStateOf(false) }
     val typed = address.text.trim().toString()
     val usingSpoke = typed == hosted
-    val ready = state.saving == null
+    val ready = state.canEditService
     val filled = typed.isNotEmpty() && typed != SCHEME
     // Off unless it was chosen for exactly this address. Only the saved service starts with what it has.
     val pixel = choice?.takeIf { it.first == typed }?.second ?: (typed == known && current.pixel)
@@ -192,6 +220,7 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
             val live = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
             if (state.slow) TrackingNote("Saving…", live)
             state.unsaved?.let { Problem(settingsTrouble(it), live) }
+            state.unread?.let { Problem(MailError(it).description, live, "Try again", perform = state::load) }
             MainButton(if (known == null) "Connect" else "Save", enabled = ready && filled) {
                 state.connect(typed, pixel, close)
             }
@@ -199,15 +228,21 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
             TextButton(onClick = close, Flush) { Text("Cancel") }
         }
     }
-    if (leaving && known != null) Confirm("Disconnect ${serviceName(known)}?",
+    if (leaving && ready && known != null) Confirm("Disconnect ${serviceName(known)}?",
         "New messages and messages waiting to be sent go out without an image. Images in mail you already sent stay active until they expire. " +
             "You can still stop them under Tracked messages.", "Disconnect", { leaving = false }) { state.disconnect(close) }
 }
 
 /** One message. What was recorded last stays in view when a request fails. */
 @Composable private fun ImageRow(state: MailboxTracking, image: TrackedImage, clock: Clock, now: Long) {
+    // Older events can name a single copy without a count. A group never identifies an individual.
+    val shared = image.recipientCount > 1
+    val copy = when {
+        shared -> "Shared by ${image.recipientCount} recipients"
+        image.recipientCount < 0 -> null
+        else -> image.recipient?.takeIf { it.length <= 320 && '<' !in it && validRecipient(it) }?.let { "Copy for $it" }
+    }
     var stopping by remember { mutableStateOf(false) }
-    val copy = image.recipient?.takeIf { it.isNotBlank() }?.let { "Copy for $it" }
     val action = if (copy == null) Modifier else Modifier.semantics { stateDescription = copy }
     val removing = image.state == ImageState.removing
     val load = image.firstLoadAt?.let { "Images loaded. First request ${clock.sent(it, now)}" }
@@ -222,7 +257,7 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
     val answered = state.checked[image.eventId]
     val failure = state.failures[image.eventId].takeIf { image.state.canStop }
     val busy = state.asking
-    val own = busy?.takeIf { it.eventId == image.eventId }
+    val own = busy?.takeIf { it.image.sameCopy(image) }
     Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 16.dp)) {
         Column(Modifier.semantics(mergeDescendants = true) {}) {
             HStack(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -244,19 +279,19 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
         } + imageTrouble(failure.code), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         if (image.state.canStop) FlowRow(Flush) {
             if (image.state.canCheck) TextButton(modifier = action, enabled = busy == null, onClick = { state.check(image) }) {
-                Text(if (own?.stop == false) "Checking…" else if (failure?.stop == false) "Try again" else "Check now")
+                Text(if (own?.stop == false) "Checking…" else if (failure?.stop == false) "Retry check" else "Check now")
             }
             // Someone has already agreed to delete it if that is only not confirmed yet.
             TextButton(modifier = action, enabled = busy == null, onClick = { if (removing) state.stop(image) else stopping = true }) {
-                Text(if (own?.stop == true) "Stopping…" else if (removing) "Try again" else "Stop tracking")
+                Text(if (own?.stop == true) "Stopping…" else if (removing) "Retry deletion" else "Stop tracking")
             }
         }
     }
-    if (stopping) Confirm("Stop tracking this message?",
-        copy?.let { "$it\n\n" }.orEmpty() + "The service is asked to delete the image. " +
+    if (stopping) Confirm(if (shared) "Stop tracking for everyone?" else "Stop tracking this message?",
+        "The service is asked to delete the image. " +
             (if (image.state.sent) "A load recorded here is deleted too. The message itself does not change."
             else "If the message has not been sent yet, it goes out without an image.") + " This cannot be undone.",
-        "Stop tracking", { stopping = false }) { state.stop(image) }
+        "Stop tracking", { stopping = false }, actionDetail = copy) { state.stop(image) }
 }
 
 /** What else is lost with a mailbox, or nothing if no image in its sent mail is active. */

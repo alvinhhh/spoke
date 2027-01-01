@@ -104,23 +104,51 @@ public sealed class TrackingSelection(TrackingSettings saved, bool offersSpoke =
 public sealed record ImageEvent(string EventId, string Subject, string Origin, long CreatedAt, long ExpiresAt, long? FirstLoadAt, string State)
 {
     public string? Recipient { get; init; }
+    public int? RecipientCount { get; init; }
     public override string ToString() => nameof(ImageEvent);
+
+    // The one person this copy went to, if the stored text is exactly one plain address. Anything else stays unnamed.
+    [JsonIgnore] public string? CopyAddress => RecipientCount is null or 0 or 1 ? PlainAddress(Recipient) : null;
+    [JsonIgnore] public string? Audience => RecipientCount > 1 ? $"Shared by {RecipientCount} recipients"
+        : CopyAddress is string to ? "To: " + to : null;
+
+    internal bool SameLink(ImageEvent other) => EventId == other.EventId && Origin == other.Origin &&
+        RecipientCount == other.RecipientCount && Recipient == other.Recipient;
+
+    // The engine stores an ASCII address without a name here. Older or damaged rows can hold anything.
+    internal static string? PlainAddress(string? text) =>
+        text != null && WritingExample.Address(text) == text && text.All(char.IsAscii) && !text.AsSpan().ContainsAny("\":()\\") &&
+        text.IndexOf('@') <= 64 && text.Split('@', '.').All(part => part.Length > 0) &&
+        Uri.CheckHostName(text[(text.IndexOf('@') + 1)..]) == UriHostNameType.Dns ? text : null;
+
+    // For a button that is clear only next to the selected row.
+    public string ActionName(string action) =>
+        RecipientCount > 1 ? $"{action.TrimEnd('…')} for all {RecipientCount} recipients" :
+        CopyAddress is string to ? $"{action.TrimEnd('…')} for the copy to {to}" : action;
+
+    // Tells copies with the same subject apart, also when one person got two of them.
+    public string Label(string subject, Func<long, string> time, string separator = " · ") =>
+        string.Join(separator, new[] { subject, Audience, Added(time) }.OfType<string>());
+
+    public string Added(Func<long, string> time) => "Added " + time(CreatedAt);
+
     // The service may still have it and record a load.
     public bool Live(long now) => State is "active" or "reserved" or "removing" && ExpiresAt > now;
     public bool Checkable(long now) => State is "active" or "missing" && ExpiresAt > now;
     // Even an image that was left out or not found may exist at the service. Only a confirmed deletion ends this.
     [JsonIgnore] public bool Revocable => State != "revoked";
+    [JsonIgnore] public string StopAction => State == "removing" ? "Retry deletion" : "Stop tracking";
 
     // A load that was recorded once stays part of the result until the service has deleted the image.
     public string Result(Func<long, string> time)
     {
-        var load = FirstLoadAt is long at ? "Images loaded " + time(at) : State == "active" ? "No image load recorded" : null;
+        var load = FirstLoadAt is long at ? "First image load " + time(at) : State == "active" ? "No image load recorded" : null;
         var state = State switch
         {
             "reserved" => "Image registered, but not confirmed as sent",
             "unavailable" => "Image left out, because the service didn’t confirm it",
             "missing" => "The service can’t find this image",
-            "removing" => "Deletion not confirmed. Try Revoke again",
+            "removing" => "Deletion not confirmed. Retry when connected",
             "revoked" => "Deleted at the service",
             _ => null
         };
@@ -229,7 +257,7 @@ public sealed partial class Mail
             {
                 throw new MailException(e.Code switch { "offline" or "invalid" => failure, "unavailable" => "imageGone", _ => e.Code });
             }
-            if (latest.EventId != seen.EventId || latest.Origin != seen.Origin) throw new MailException("internal");
+            if (!latest.SameLink(seen)) throw new MailException("internal");
             return action != "revoke" || latest.State == "revoked" ? latest : throw new MailException("imageKept");
         }
 
@@ -258,6 +286,10 @@ public sealed class ImageHistory(Mail.MailboxTracking client)
     // An unconfirmed deletion says so itself.
     public bool Old(ImageEvent item) => item.State != "removing" && old.Contains(item.EventId);
 
+    // Where to put the selection back. An image that has left the list leaves nothing selected, never another copy.
+    public int Position(string? eventId) =>
+        eventId != null ? Array.FindIndex(Items, e => e.EventId == eventId) : Items.Length > 0 ? 0 : -1;
+
     // At least as many as before. If that fails, everything stays as it is.
     public Task Load(CancellationToken ct = default) => Read(Items.Length, ct);
     public Task LoadMore(CancellationToken ct = default) => Read(Items.Length + 1, ct);
@@ -279,13 +311,17 @@ public sealed class ImageHistory(Mail.MailboxTracking client)
     public Task<ImageEvent> Check(ImageEvent seen, CancellationToken ct = default) => Update(seen, () => client.Check(seen, ct));
     public Task<ImageEvent> Revoke(ImageEvent seen, CancellationToken ct = default) => Update(seen, () => client.Revoke(seen, ct));
 
+    // A dialog can remain open while another request reloads the history.
+    public ImageEvent? Current(ImageEvent seen) => Items.FirstOrDefault(seen.SameLink);
+
     private async Task<ImageEvent> Update(ImageEvent seen, Func<Task<ImageEvent>> ask)
     {
+        if (Current(seen) is not { Revocable: true }) throw new MailException("imageChanged");
         try
         {
             var latest = await ask();
             changes++;
-            Items = [.. Items.Select(e => e.EventId == latest.EventId ? latest : e)];
+            Items = [.. Items.Select(e => e.SameLink(latest) ? latest : e)];
             old.Remove(latest.EventId);
             return latest;
         }
@@ -384,8 +420,12 @@ public sealed class DraftTracking(Mail mail, string accountId, string draftId)
                 {
                     var latest = await mail.TrackingStatus(accountId, draft);
                     if (latest.Origin == next.Origin) throw;
-                    // Nobody chose the other service for this draft, so it adds no image until somebody does.
-                    (stored, chosen, replaced) = (latest, latest with { Pixel = false, Receipt = next.Receipt, SpokeFooter = next.SpokeFooter }, true);
+                    // More clicks can arrive during either await. Keep the last choice,
+                    // but never carry consent for one image service over to another.
+                    var current = chosen ?? next;
+                    stored = latest;
+                    chosen = latest with { Pixel = false, Receipt = current.Receipt, SpokeFooter = current.SpokeFooter };
+                    replaced = true;
                     continue;
                 }
                 if (draft == id && chosen == next) chosen = null;

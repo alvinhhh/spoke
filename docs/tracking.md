@@ -10,7 +10,7 @@ Spoke adds the link at send time, below your text and above quoted mail. It leav
 
 ## Send separately
 
-Put 2 to 25 different addresses in **To** on a new message. Leave **Cc** and **Bcc** empty. Choose **Send separately** and review the addresses. Each person gets a message with just their address in **To**. For a shared conversation, use **Send**.
+Put 2 to 25 different addresses in **To** on a new message. Leave **Cc** and **Bcc** empty. Choose **Send separately** and review the delivery options and addresses. On Mac and iPhone, open the arrow beside **Send**. Each person gets a message with just their address in **To**. For a shared conversation, use **Send**.
 
 With image tracking on, each copy gets its own image link. **Opens** can show which copy loaded, even when the subjects match. A forwarded copy, mail proxy or scanner can load the same link. The address alone cannot identify the reader. A regular group message has one link for everyone.
 
@@ -34,7 +34,9 @@ Open **Opens** from the right sidebar to see recent image loads. Each entry list
 
 The latest request may look like a phone, tablet, computer, proxy, scanner or AI agent. These are estimates. Forwarding and privacy features can produce loads without a person opening the message. Image blocking or caching can hide loads. A load alone cannot identify the reader.
 
-Turning off tracking for new messages leaves earlier activity available while the service is connected. Disconnecting hides the feed. You can still use history to revoke earlier images.
+Select a message and choose **Stop tracking**. For a normal group message this stops the shared link for everyone. For separate messages it affects only the selected copy. You can do this before the first image load. On Mac and iPhone open **Image history** in delivery settings or **Recent opens**. On Android open **Delivery options → Tracked messages**. On Windows open **Tracked images** and select the copy.
+
+Turning off tracking for new messages leaves earlier links active. Disconnecting hides the feed. You can still use delivery settings to stop an earlier link. Check that the service confirms deletion. If it doesn’t, retry when you’re online.
 
 ## Sending app
 
@@ -59,7 +61,7 @@ Mailbox settings and event history use `op: "tracking"`, an `accountId` and one 
 
 Settings return `{accountId, sample, origin, pixel, receipt, spokeFooter}`. Omitting `spokeFooter` when saving preserves its current value. For connected accounts, mailbox settings can also return `hostedOrigin` as a shortcut. Selecting the shortcut fills the field. Only `origin` selects a configured service. A null origin makes image tracking unavailable. Selecting a pixel without a configured origin is invalid. Configure with `pixel: false` and a null origin to remove a service while retaining the independent receipt setting. The ordinary `queue` action captures the current selection. Await pending edits before allowing Send. If saving a draft selection fails, keep the editor open and report the problem.
 
-Events include eventId, subject, origin, createdAt, expiresAt, firstLoadAt and state. Times use Unix seconds. The first load is optional. Only a successful registration can add the image to outgoing HTML. A status check never initiates another send.
+Events include eventId, subject, origin, createdAt, expiresAt, firstLoadAt, state and recipientCount. The count covers distinct addresses across To, Cc and Bcc. Zero means unknown. Only a single To address can appear in the optional recipient field. For a shared image, show the count without any addresses. These details stay on the device. Times use Unix seconds. The first load is optional. Only a successful registration can add the image to outgoing HTML. A status check never initiates another send.
 
 | State | What the client knows |
 | --- | --- |
@@ -68,7 +70,7 @@ Events include eventId, subject, origin, createdAt, expiresAt, firstLoadAt and s
 | `active` | The image was included in a submission. Delivery might still be uncertain. |
 | `missing` | The service did not find the image on the last lookup. Keep any prior observation and allow another check or deletion. |
 | `removing` | Removal was requested locally. A network failure or restart leaves the request available for manual retry. Suppress the image on further delivery attempts. |
-| `revoked` | The service confirmed deletion. The client clears the capability and load time. |
+| `revoked` | The service confirmed deletion. The client clears the capability, load times and source. The local history keeps the subject and single To address or group size until expiry so the sender can identify the stopped link. |
 
 ### Separate delivery
 

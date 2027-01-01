@@ -249,10 +249,25 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
 }
 
 @Composable internal fun Confirm(title: String, body: String, action: String, dismiss: () -> Unit,
-                                 keep: String = "Cancel", confirm: () -> Unit) {
+                                 keep: String = "Cancel", confirm: () -> Unit) =
+    Confirm(title, body, action, dismiss, keep, actionDetail = null, confirm = confirm)
+
+@Composable internal fun Confirm(title: String, body: String, action: String, dismiss: () -> Unit,
+                                 keep: String = "Cancel", actionDetail: String?, confirm: () -> Unit) {
     AlertDialog(onDismissRequest = dismiss, title = { Text(title) },
-        text = { Text(body, Modifier.verticalScroll(rememberScrollState())) },
-        confirmButton = { TextButton(onClick = { dismiss(); confirm() }) { Text(action) } },
+        text = {
+            val scroll = Modifier.verticalScroll(rememberScrollState())
+            if (actionDetail == null) Text(body, scroll)
+            else Column(scroll, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                // Announce the target once, on the action, even when focus goes straight to it.
+                Text(actionDetail, Modifier.semantics { hideFromAccessibility() }, style = MaterialTheme.typography.titleSmall)
+                Text(body)
+            }
+        },
+        confirmButton = {
+            val target = if (actionDetail == null) Modifier else Modifier.semantics { stateDescription = actionDetail }
+            TextButton(onClick = { dismiss(); confirm() }, modifier = target) { Text(action) }
+        },
         dismissButton = { TextButton(onClick = dismiss) { Text(keep) } })
 }
 

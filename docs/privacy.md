@@ -71,7 +71,7 @@ The reader lists supported HTTPS addresses written in the message text. It ignor
 
 Outgoing image tracking is off by default. You can choose [Spoke’s image service](open-service.md) or another host. Enabling it for a mailbox or message adds a unique image URL. The host can see the IP address, time and software making each request. The app keeps subjects and recipient addresses on the device when matching these requests to mail. It sends the service no mailbox address or message content.
 
-Spoke’s service runs on Cloudflare. It stores a random image ID, expiry, first and latest load times, and a broad hint about the last request, such as a phone, computer, proxy or scanner. It does not store IP addresses or raw user agents. Links expire up to 365 days after registration. You can revoke them sooner. Cloudflare may keep recovery copies for seven more days. The standalone Unix service uses 14 days. Other hosts set their own retention policies.
+Spoke’s service runs on Cloudflare. It stores a random image ID, expiry, first and latest load times, and a broad hint about the last request, such as a phone, computer, proxy or scanner. It does not store IP addresses or raw user agents. Links expire up to 365 days after registration. You can revoke a link sooner. Once the service confirms deletion, Spoke clears its local load times and source. The subject and single To address or group size stay in local tracking history until expiry so you can tell which link you stopped. Cloudflare may keep recovery copies for seven more days. The standalone Unix service uses 14 days. Other hosts set their own retention policies.
 
 An image load cannot tell you who read a message. Scanners, forwarding and mail privacy features can generate or hide requests.
 

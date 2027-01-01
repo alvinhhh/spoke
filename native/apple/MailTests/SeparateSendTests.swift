@@ -44,14 +44,36 @@ final class SeparateSendTests: XCTestCase {
         XCTAssertNil(SeparateSend.recipients(in: message(to: Self.pair, threadId: "quote")))
     }
 
-    func testTheChoiceStaysVisibleWithCopiesAndExplainsWhatToChange() {
-        XCTAssertFalse(SeparateSend.isOffered(for: message(to: "maya@paper.example")))
-        XCTAssertFalse(SeparateSend.isOffered(for: message(to: Self.pair, threadId: "quote")))
-        for draft in [message(to: Self.pair, cc: "lee@paper.example"), message(to: people(26))] {
-            XCTAssertTrue(SeparateSend.isOffered(for: draft))
-            XCTAssertNotNil(SeparateSend.problem(in: draft))
+    func testTheChoiceIsHiddenForOneRecipientAndForReplies() {
+        let one = "maya@paper.example"
+        for draft in [message(to: ""), message(to: one), message(to: one + ", ", cc: " "), message(to: "", cc: one),
+                      message(to: "", bcc: one), message(to: Self.pair, threadId: "quote")] {
+            XCTAssertFalse(SeparateSend.isOffered(for: draft), "\(draft.to) | \(draft.cc) | \(draft.bcc)")
+        }
+    }
+
+    func testTheChoiceStaysVisibleAndExplainsWhatToChange() throws {
+        let one = "maya@paper.example"
+        let cases: [(ComposeDraft, String)] = [
+            (message(to: Self.pair, cc: "lee@paper.example"), "Move everyone to To"),
+            (message(to: one, cc: "lee@"), "Move everyone to To"),
+            (message(to: one, bcc: one), "Move everyone to To"),
+            (message(to: "", bcc: Self.pair), "Move everyone to To"),
+            (message(to: one + ", MAYA@paper.example"), "at least 2 different people"),
+            (message(to: Self.pair + ", MAYA@paper.example"), "Remove repeated addresses"),
+            (message(to: people(26)), "up to 25 people"),
+        ]
+        for (draft, advice) in cases {
+            XCTAssertTrue(SeparateSend.isOffered(for: draft), advice)
+            XCTAssertTrue(try XCTUnwrap(SeparateSend.problem(in: draft)).contains(advice), advice)
+            XCTAssertNil(SeparateSend(draft, delivery: choice()), "Nothing to confirm until it is fixed")
         }
         XCTAssertNil(SeparateSend.problem(in: message(to: Self.pair)))
+        // The usual check names an incomplete address in To.
+        let incomplete = message(to: one + ", bo@")
+        XCTAssertTrue(SeparateSend.isOffered(for: incomplete))
+        XCTAssertNil(SeparateSend(incomplete, delivery: choice()))
+        XCTAssertTrue(incomplete.issues(identities: [], attachmentLimit: 1).contains(.incompleteAddress("bo@")))
     }
 
     func testIntentNeedsADraftStartedAsNew() {
@@ -69,18 +91,20 @@ final class SeparateSendTests: XCTestCase {
 
     // MARK: What is confirmed
 
-    func testConfirmationNamesEveryoneAndMentionsTrackingOnlyWhenOn() throws {
+    func testConfirmationNamesEveryoneAndStatesTheDeliveryChoices() throws {
         let plain = message(to: Self.pair)
         let off = try XCTUnwrap(SeparateSend(plain, delivery: choice()))
         XCTAssertEqual(off.title(for: plain), "Send separately to 2 people?")
         let text = off.details(for: plain, from: "sam@work.example")
-        for part in ["From: sam@work.example", "maya@paper.example\nbo@paper.example", "only their own address"] {
+        for part in ["From: sam@work.example", "maya@paper.example\nbo@paper.example", "only their own address",
+                     "Image tracking: off."] {
             XCTAssertTrue(text.contains(part), part)
         }
-        for word in ["tracking", "receipt", "reminder", "Scheduled", "subject"] {
+        for word in ["own image", "receipt", "reminder", "Scheduled", "subject", "signature"] {
             XCTAssertFalse(text.localizedCaseInsensitiveContains(word), word)
         }
-        let image = "Image tracking requested through images.example.org", receipt = "Read receipt requested"
+        let image = "Image tracking: requested through images.example.org. Each message gets its own image."
+        let receipt = "Read receipt: requested"
         for (pixel, asks) in [(true, false), (false, true), (true, true)] {
             let on = try XCTUnwrap(SeparateSend(plain, delivery: choice(origin: DeliveryTracking.sampleOrigin,
                                                                        pixel: pixel, receipt: asks, footer: pixel)))
@@ -88,12 +112,29 @@ final class SeparateSendTests: XCTestCase {
             XCTAssertEqual(text.components(separatedBy: image).count, pixel ? 2 : 1)
             XCTAssertEqual(text.components(separatedBy: receipt).count, asks ? 2 : 1)
             XCTAssertEqual(text.components(separatedBy: "footer: \(pixel ? "on" : "off")").count, 2)
+            XCTAssertEqual(text.contains("doesn’t show who opened it"), pixel)
         }
         let later = message(to: Self.pair, sendAt: 1_900_000_000, remindAt: 1_900_100_000)
         let planned = try XCTUnwrap(SeparateSend(later, delivery: choice()))
         XCTAssertEqual(planned.title(for: later), "Schedule 2 separate messages?")
         let times = planned.details(for: later, from: "sam@work.example")
         XCTAssertTrue(times.contains("Scheduled for") && times.contains("its own reminder"))
+    }
+
+    func testDeliveryChoicesComeBeforeALongAddressList() throws {
+        let draft = message(to: people(25))
+        let separate = try XCTUnwrap(SeparateSend(draft, delivery: choice(
+            origin: DeliveryTracking.sampleOrigin, pixel: true, receipt: true)))
+        let text = separate.details(for: draft, from: "sam@work.example")
+        let lines = separate.reviewLines(from: "sam@work.example")
+        XCTAssertEqual(lines.first, "From: sam@work.example")
+        XCTAssertEqual(lines.count, 4)
+        let first = try XCTUnwrap(text.range(of: "person1@paper.example")).lowerBound
+        for part in ["Image tracking:", "Read receipt:", "footer: on"] {
+            XCTAssertLessThan(try XCTUnwrap(text.range(of: part)).lowerBound, first, part)
+            XCTAssertTrue(lines.dropFirst().contains { $0.contains(part) }, part)
+            XCTAssertFalse(separate.notes(for: draft).contains { $0.contains(part) }, part)
+        }
     }
 
     func testConfirmationBindsTheDraftThePeopleAndTheOptions() throws {
@@ -644,30 +685,66 @@ final class SeparateSendTests: XCTestCase {
         XCTAssertTrue(restored.wasSeparate)
     }
 
-    func testOptionCommandReturnOpensTheSeparateReviewWithoutSubmitting() async throws {
-        let (mail, _) = try await inbox()
-        let editor = try await compose(mail)
+    private func show(_ editor: EditorSession, in mail: Workspace) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 540),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isRestorable = false
         window.isReleasedWhenClosed = false
         window.contentViewController = NSHostingController(rootView: ComposeHost(session: editor).environment(mail))
         window.orderForLayout()
-        defer {
-            if let sheet = window.attachedSheet { window.endSheet(sheet) }
-            window.close()
-        }
         window.contentView?.layoutSubtreeIfNeeded()
-        XCTAssertEqual(ComposerCommand.sendSeparately.shortcutText, "⌥⌘↩")
-        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+        return window
+    }
+
+    private func close(_ window: NSWindow) {
+        if let sheet = window.attachedSheet { window.endSheet(sheet) }
+        window.close()
+    }
+
+    private func optionCommandReturn(in window: NSWindow) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
             modifierFlags: [.option, .command], timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
             isARepeat: false, keyCode: 36))
+    }
+
+    func testOptionCommandReturnOpensTheSeparateReviewWithoutSubmitting() async throws {
+        let (mail, _) = try await inbox()
+        let editor = try await compose(mail)
+        let window = show(editor, in: mail)
+        defer { close(window) }
+        XCTAssertEqual(ComposerCommand.sendSeparately.shortcutText, "⌥⌘↩")
+        let key = try optionCommandReturn(in: window)
         guard window.performKeyEquivalent(with: key) else { return XCTFail("No shortcut for Send separately") }
         try await ready { window.attachedSheet != nil }
         XCTAssertFalse(window.performKeyEquivalent(with: key))
         XCTAssertNil(editor.queuedItem)
         XCTAssertFalse(editor.inOutbox)
+    }
+
+    func testOptionCommandReturnNeverSendsADraftThatCannotBeSeparated() async throws {
+        let one = "maya@paper.example"
+        let cases: [(String, String, String, Bool)] = [
+            (Self.pair, "lee@", "", true), (one, "", "bo@paper.example", true), (one + ", bo@", "", "", true),
+            (people(26), "", "", true), (one, "", "", false),
+        ]
+        for (to, cc, bcc, handled) in cases {
+            let (mail, engine) = try await inbox()
+            let editor = try await compose(mail)
+            editor.draft.to = to
+            editor.draft.cc = cc
+            editor.draft.bcc = bcc
+            editor.draft.revision += 1
+            let window = show(editor, in: mail)
+            defer { close(window) }
+            XCTAssertEqual(window.performKeyEquivalent(with: try optionCommandReturn(in: window)), handled, "\(to) \(cc) \(bcc)")
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertNil(window.attachedSheet, "There is nothing to confirm")
+            XCTAssertNil(editor.queuedItem)
+            XCTAssertFalse(editor.busy || editor.inOutbox)
+            let rows: [MailQueue] = try await engine.call(.init(op: "outbox"))
+            XCTAssertFalse(rows.contains { $0.draftId == editor.id })
+        }
     }
 
     func testComposingMarksOnlyAKnownNewMessage() async throws {

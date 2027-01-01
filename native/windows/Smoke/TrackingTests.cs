@@ -20,8 +20,9 @@ internal static class TrackingTests
         ("draft close captures edits made during a tracking save", LeaveDuringChoice),
         ("slow tracking choice", Slow), ("tracking choice that cannot be saved", Refused), ("tracking settings that cannot be read", Unreadable),
         ("tracking choice under another draft ID", Moved), ("replaced image service", Replaced),
+        ("last opt-out wins when the image service changes mid-save", OptOutWhileReplacing),
         ("delivery choices on discard Undo", UndoChoices), ("lost discard Undo response", ReplayUndo),
-        ("image results", Results), ("image history in pages", Pages), ("image requests take turns with sync", Turns)
+        ("tracked copies with the same subject", Copies), ("image results", Results), ("image history in pages", Pages), ("image requests take turns with sync", Turns)
     ];
 
     private const string Service = "https://images.example.org", Other = "https://other.example.org";
@@ -638,6 +639,32 @@ internal static class TrackingTests
         }
     }
 
+    private static async Task OptOutWhileReplacing()
+    {
+        var box = new Mailbox { Defaults = On with { Pixel = false } };
+        await using var mail = box.Mail;
+        var draft = new DraftTracking(mail, "w", Letter.Id);
+        await draft.Load();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        box.Before = action =>
+        {
+            if (action != "choose") return;
+            entered.Set();
+            That(release.Wait(TimeSpan.FromSeconds(10)), "Choice released");
+        };
+        var first = draft.Choose(pixel: true, receipt: true);
+        That(await Task.Run(() => entered.Wait(TimeSpan.FromSeconds(5))), "Choice entered");
+        box.Defaults = On with { Origin = Other };
+        var last = draft.Choose(pixel: false, receipt: false, footer: false);
+        release.Set();
+        await Fails("trackingChanged", () => first);
+        await Fails("trackingChanged", () => last);
+        var off = box.Defaults with { Pixel = false, Receipt = false, SpokeFooter = false };
+        That(draft.Current == off && box.Asks(Letter.Id) == off && !draft.Unsaved,
+            "The replacement service must not restore a receipt or a footer turned off during the save");
+    }
+
     private static async Task Replaced()
     {
         foreach (var origin in new[] { Other, null })
@@ -667,13 +694,84 @@ internal static class TrackingTests
         That(!draft.Unsaved, "No image without a service");
     }
 
+    private static async Task Copies()
+    {
+        const string May = "may@client.example", Lee = "lee@client.example";
+        static string At(long at) => "at " + at;
+        var may = Sent with { EventId = "may", Recipient = May };
+        var lee = Sent with { EventId = "lee", Recipient = Lee };
+        That(may.ActionName("Check now") == "Check now for the copy to " + May && lee.ActionName(lee.StopAction + "…") == "Stop tracking for the copy to " + Lee,
+            "Each action names its copy");
+        var group = lee with { RecipientCount = 3 };
+        That(group.CopyAddress == null && group.Label("Plans", At) == "Plans · Shared by 3 recipients · Added at 1000" &&
+            group.ActionName(group.StopAction) == "Stop tracking for all 3 recipients",
+            "A shared image never names one person, even with an unexpected address in the result");
+        var retry = lee with { State = "removing" };
+        That(retry.ActionName(retry.StopAction) == "Retry deletion for the copy to " + Lee,
+            "A retry names the copy whose deletion was not confirmed");
+        That(may.Label("Aubergine", At) == $"Aubergine · To: {May} · Added at 1000" && lee.Label("Aubergine", At, "\n") == $"Aubergine\nTo: {Lee}\nAdded at 1000",
+            "Messages and the confirmation tell the copies apart");
+        That(may.Label("Aubergine", At) != (may with { CreatedAt = 1_001 }).Label("Aubergine", At), "The date separates two copies to one person");
+
+        foreach (var raw in new[]
+        {
+            null, "", " ", May + ", " + Lee, May + "; " + Lee, May + " " + Lee, $"May <{May}>", $"<{May}>", $"\"May\" {May}", "Team:" + May, May + " (May)",
+            " " + May, May + "\n", May + "\0", "may\u0007@client.example", "may\u202e@client.example", "may\u200b@client.example", "may", "@client.example", "may@",
+            "may@client@example", "may@client..example", ".may@client.example", "may@client.example.", "\"may\"@client.example", "may\\@client.example",
+            new string('m', 65) + "@client.example"
+        })
+        {
+            var unnamed = Sent with { Recipient = raw };
+            That(unnamed.CopyAddress == null && unnamed.ActionName("Stop tracking…") == "Stop tracking…" && unnamed.ActionName("Check now") == "Check now" &&
+                unnamed.Label("Aubergine", At) == "Aubergine · Added at 1000", "No identity is guessed from: " + raw);
+        }
+        That((Sent with { Recipient = "may.o'neil+mail@mail-1.client.example" }).CopyAddress == "may.o'neil+mail@mail-1.client.example", "Ordinary punctuation is fine");
+
+        ImageEvent[] stored = [may, lee];
+        object? answer = null;
+        var asked = new ConcurrentQueue<string>();
+        await using var mail = new Mail(new Script().On("tracking", r =>
+        {
+            if (Text(r, "action") == "events") return stored;
+            asked.Enqueue(r.GetRawText());
+            return answer is string code ? throw new MailException(code) : answer;
+        }));
+        var history = new ImageHistory(mail.Tracking(Work));
+        That(history.Position(null) == -1, "Nothing to select in an empty list");
+        await history.Load();
+        That(history.Items.SequenceEqual(stored) && history.Position(null) == 0 && history.Position("lee") == 1, "The list opens at the first image and returns to a chosen one");
+
+        stored = [Sent with { EventId = "newer", Recipient = May }, may, lee];
+        await history.Load();
+        That(history.Position("lee") == 2, "The choice follows its copy when the list moves");
+        await Fails("imageChanged", () => history.Revoke(group));
+        That(asked.IsEmpty && history.Current(lee) == lee && history.Current(group) == null && !history.Old(lee),
+            "A changed recipient count stops an old confirmation before any service request");
+        answer = lee with { FirstLoadAt = 2_000 };
+        var latest = await history.Check(lee);
+        That(latest.CopyAddress == Lee && history.Items[history.Position("lee")] == latest, "A check keeps the identity");
+        answer = latest with { FirstLoadAt = null, State = "revoked" };
+        await history.Revoke(latest);
+        That(history.Items[history.Position("lee")] is { State: "revoked", CopyAddress: Lee } && history.Items[history.Position("may")] == may,
+            "Only the chosen copy is deleted, and its row still says whose it was");
+        await Fails("imageChanged", () => history.Revoke(latest));
+        That(asked.Count == 2, "A stale button cannot try to stop an already deleted link");
+        // A separate visit can find an active copy which has since expired at the service.
+        await history.Load();
+        (answer, stored) = ("unavailable", [may]);
+        await Fails("imageGone", () => history.Check(latest));
+        That(history.Items.SequenceEqual([may]) && history.Position("lee") == -1, "A copy that is gone never passes the selection to another one");
+        string Request(string action) => $$"""{"op":"tracking","accountId":"w","action":"{{action}}","eventId":"lee","origin":"{{Service}}"}""";
+        That(asked.SequenceEqual([Request("refresh"), Request("revoke"), Request("refresh")]), "Requests carry the image ID and service, never an address");
+    }
+
     private static async Task Results()
     {
         string[] states = ["active", "reserved", "unavailable", "missing", "removing", "revoked", "new"];
         string Of(string state, long? load = null) => (Sent with { State = state, FirstLoadAt = load }).Result(at => "at " + at);
-        That(Of("active") == "No image load recorded" && Of("active", 2_000) == "Images loaded at 2000" && Of("new") == "No result", "What was recorded");
+        That(Of("active") == "No image load recorded" && Of("active", 2_000) == "First image load at 2000" && Of("new") == "No result", "What was recorded");
         That(states.Select(s => Of(s)).Distinct().Count() == states.Length, "One text for each state");
-        That(states.All(s => Of(s, 2_000).StartsWith("Images loaded at 2000")), "An earlier load stays in view");
+        That(states.All(s => Of(s, 2_000).StartsWith("First image load at 2000")), "An earlier load stays in view");
         That(states.SelectMany(s => new[] { Of(s), Of(s, 2_000) }).All(t => !Regex.IsMatch(t, @"\b(read|seen|opened|delivered|received)\b", RegexOptions.IgnoreCase)),
             "None claims more than a load");
         string When(Func<ImageEvent, bool> rule) => string.Join(' ', states.Where(s => rule(Sent with { State = s })));
@@ -707,6 +805,9 @@ internal static class TrackingTests
         answer = Sent with { EventId = "e2" };
         await Fails("internal", () => history.Check(Sent));
         That(history.Items.SequenceEqual(stored), "An answer about another image changes nothing");
+        answer = Sent with { RecipientCount = 3 };
+        await Fails("internal", () => history.Check(Sent));
+        That(history.Items.SequenceEqual(stored), "A response for a different audience cannot replace the chosen row");
         var loaded = Sent with { FirstLoadAt = 2_000 };
         answer = loaded;
         That(await history.Check(Sent) == loaded && history.Items.SequenceEqual([stored[0], loaded]) && !history.Old(loaded), "Another attempt updates that image");

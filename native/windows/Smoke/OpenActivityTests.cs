@@ -48,7 +48,9 @@ internal static class OpenActivityTests
             (Loaded with { RecipientCount = 3, Recipient = null }).To == "3 recipients", "Groups never expose an address");
         That((Loaded with { RecipientCount = 0, Recipient = null }).To == "Sent message" &&
             (Loaded with { RecipientCount = 0 }).To == "Sent message", "An unknown recipient count exposes no identity");
-        That((Loaded with { Recipient = " kim@client.example\r\n " }).To == "To kim@client.example", "Single-recipient labels stay on one line");
+        foreach (var raw in new[] { "", " ", " kim@client.example\r\n ", "kim@client.example, lee@client.example", "Kim <kim@client.example>",
+            "kim@client.example\0", "kim@client\u202e.example", "kim" })
+            That((Loaded with { Recipient = raw }).To == "1 recipient", "Only one plain address is named: " + raw);
         That((Loaded with { Recipient = null }).To == "1 recipient", "An unknown lone address is not invented");
         That(Loaded.ToString() == nameof(OpenActivityRow) && Page(null, Loaded).ToString() == nameof(OpenActivityPage),
             "Record diagnostics omit mail and addresses");

@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -46,8 +47,11 @@ internal enum class ImageState {
 /** The image of one message. A load does not say that someone read the message, or who loaded it. */
 @Serializable internal data class TrackedImage(
     val eventId: String, val subject: String, val origin: String, val createdAt: Long, val expiresAt: Long,
-    val firstLoadAt: Long? = null, val state: ImageState, val recipient: String? = null,
-)
+    val firstLoadAt: Long? = null, val state: ImageState, val recipient: String? = null, val recipientCount: Int = 0,
+) {
+    fun sameCopy(other: TrackedImage) = eventId == other.eventId && origin == other.origin &&
+        recipientCount == other.recipientCount && recipient == other.recipient
+}
 
 /** One class per action, with exactly the fields that the engine accepts for it. */
 @Serializable internal sealed interface TrackingCommand {
@@ -77,7 +81,9 @@ internal class DeliveryTracking(private val engine: Engine) {
         /** The engine lists this many images at a time. */
         const val PAGE = 100
     }
-    private val changing = Mutex()
+    // A new draft must not inherit an intermediate choice while this mailbox's switches are being saved.
+    private val changes = ConcurrentHashMap<String, Mutex>()
+    private fun settingsLock(account: Account) = changes.computeIfAbsent(account.id) { Mutex() }
 
     private inline fun <reified T> JsonElement.decode(): T =
         try { wire.decodeFromJsonElement<T>(this) } catch (_: IllegalArgumentException) { throw MailError("internal") }
@@ -96,21 +102,31 @@ internal class DeliveryTracking(private val engine: Engine) {
     }
 
     /** What new mail in this mailbox starts with. */
-    suspend fun defaults(account: Account) = mailbox(account, TrackingCommand.Status())
-    suspend fun choice(account: Account, draftId: String) =
+    suspend fun defaults(account: Account) = settingsLock(account).withLock { mailbox(account, TrackingCommand.Status()) }
+    suspend fun choice(account: Account, draftId: String) = settingsLock(account).withLock {
         engine.track(account.id, TrackingCommand.Status(draftId)).settingsFor(account)
+    }
+
+    suspend fun configure(account: Account, seen: TrackingSettings, wanted: TrackingSettings) = configure(account, seen) { wanted }
 
     /**
      * Call only for something a person just chose. [seen] is what they were looking at. If that is out of date nothing changes,
      * because an old window could otherwise bring back a service that was removed.
      */
-    suspend fun configure(account: Account, seen: TrackingSettings, wanted: TrackingSettings) = changing.withLock {
-        if (defaults(account).settings != seen) throw MailError("conflict")
-        mailbox(account, TrackingCommand.Configure(wanted.origin, wanted.pixel, wanted.receipt, wanted.spokeFooter, confirmed = true)).also {
+    suspend fun configure(account: Account, seen: TrackingSettings, latest: () -> TrackingSettings) = settingsLock(account).withLock {
+        var expected = seen
+        var wanted: TrackingSettings
+        var result: Defaults
+        do {
+            if (mailbox(account, TrackingCommand.Status()).settings != expected) throw MailError("conflict")
+            wanted = latest()
+            result = mailbox(account, TrackingCommand.Configure(wanted.origin, wanted.pixel, wanted.receipt, wanted.spokeFooter, confirmed = true))
             // The engine has its own way of writing an address.
-            val saved = it.settings
+            val saved = result.settings
             if (saved != wanted.copy(origin = saved.origin) || (saved.origin == null) != (wanted.origin == null)) throw MailError("internal")
-        }
+            expected = saved
+        } while (latest() != wanted)
+        result
     }
 
     /** Refused with `conflict` if the mailbox has another service by now, or the draft can no longer be edited. */
@@ -141,7 +157,7 @@ internal class DeliveryTracking(private val engine: Engine) {
         // Nothing in sample mail may lead to a request.
         if (account.sample) throw MailError("denied")
         return engine.track(account.id, command).decode<TrackedImage>().also {
-            if (it.eventId != image.eventId || it.origin != image.origin) throw MailError("internal")
+            if (!image.sameCopy(it)) throw MailError("internal")
         }
     }
 }
@@ -231,8 +247,8 @@ internal class DraftTracking(
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { problem = e.fault; false }
     }
-    /** For closing the draft. Returns whether everything chosen is stored. */
-    suspend fun settle() = shown == stored || store()
+    /** Even a return to the original choice must wait for any intervening write. */
+    suspend fun settle() = shown == null || store(onlyIfChanged = true)
 
     // Last, because this reads the state declared above.
     init { load() }
@@ -243,7 +259,7 @@ internal class MailboxTracking(
     private val host: Host, private val client: DeliveryTracking, private val scope: CoroutineScope, val account: Account,
     private val settingsChanged: () -> Unit = {},
 ) {
-    class Request(val eventId: String, val stop: Boolean)
+    class Request(val image: TrackedImage, val stop: Boolean)
     class Failure(val code: String, val stop: Boolean)
 
     /** What the engine last said. */
@@ -252,6 +268,11 @@ internal class MailboxTracking(
     val hostedOrigin get() = defaults?.hostedOrigin
     /** What is being stored, to show in place of [settings]. */
     var saving by mutableStateOf<TrackingSettings?>(null); private set
+    private var changingService by mutableStateOf(false)
+    private var recovering by mutableStateOf(false)
+    val shown get() = saving ?: settings?.takeUnless { recovering || unread != null }
+    val canToggle get() = shown != null && !changingService
+    val canEditService get() = canToggle && saving == null
     /** Set when storing takes noticeably long. The engine finishes a sync first. */
     var slow by mutableStateOf(false); private set
     var images by mutableStateOf<List<TrackedImage>?>(null); private set
@@ -279,6 +300,7 @@ internal class MailboxTracking(
             unread = attempt {
                 val previous = settings
                 defaults = client.defaults(account)
+                recovering = false
                 if (previous != null && previous != settings) settingsChanged()
             }
             unlisted = attempt { list() }
@@ -298,6 +320,13 @@ internal class MailboxTracking(
             offset += page.size
             full = page.size >= DeliveryTracking.PAGE
         } while (full && offset < reach)
+        for (old in images.orEmpty()) {
+            val current = found[old.eventId]
+            if (current == null || !old.sameCopy(current)) {
+                failures -= old.eventId
+                checked -= old.eventId
+            }
+        }
         images = found.values.toList(); more = full
     }
     private suspend fun attempt(action: suspend () -> Unit): String? =
@@ -318,18 +347,34 @@ internal class MailboxTracking(
     fun trackImages(on: Boolean) = change { copy(pixel = on) }
     fun requestReceipts(on: Boolean) = change { copy(receipt = on) }
     fun includeFooter(on: Boolean) = change { copy(spokeFooter = on) }
-    private fun change(done: () -> Unit = {}, edit: TrackingSettings.() -> TrackingSettings) {
+    private fun change(done: (() -> Unit)? = null, edit: TrackingSettings.() -> TrackingSettings) {
         val seen = settings ?: return
-        if (saving != null) return
-        val wanted = seen.edit()
-        saving = wanted; unsaved = null
-        // A choice that was made is stored even if the window closes.
-        host.scope.launch {
+        if (!canToggle || (done != null && !canEditService)) return
+        // Each switch edits the latest visible choices. Service changes need their own confirmation.
+        val pending = saving
+        saving = (pending ?: seen).edit()
+        if (pending != null) return
+        changingService = done != null
+        unsaved = null
+        // Reserve the mailbox before another window can open a draft. Finish even if this window closes.
+        host.scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val timer = launch { delay(400); slow = true }
-            try { defaults = client.configure(account, seen, wanted); settingsChanged(); done() }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { unsaved = e.code }
-            finally { timer.cancel(); slow = false; saving = null; load() }
+            try {
+                defaults = client.configure(account, seen) { checkNotNull(saving) }
+                settingsChanged()
+                done?.invoke()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                // An earlier write may already have succeeded. Read back the stored choices before allowing more edits.
+                recovering = true
+                unsaved = e.code
+            } finally {
+                timer.cancel()
+                slow = false
+                saving = null
+                changingService = false
+                load()
+            }
         }
     }
     fun forgetProblem() { unsaved = null }
@@ -337,17 +382,23 @@ internal class MailboxTracking(
     fun check(image: TrackedImage) = ask(image, stop = false)
     fun stop(image: TrackedImage) = ask(image, stop = true)
     private fun ask(image: TrackedImage, stop: Boolean) {
-        if (asking != null) return
-        asking = Request(image.eventId, stop)
+        if (asking != null || images?.contains(image) != true) return
+        val allowed = if (stop) image.state.canStop else image.state.canCheck
+        if (!allowed) return
+        asking = Request(image, stop)
         host.scope.launch {
             try {
+                if (images?.contains(image) != true) return@launch
                 val answer = if (stop) client.stop(account, image) else client.check(account, image)
-                images = images?.map { if (it.eventId == answer.eventId) answer else it }
+                val current = images ?: return@launch
+                if (current.none(image::sameCopy)) return@launch
+                images = current.map { if (image.sameCopy(it)) answer else it }
                 failures -= image.eventId; checked[image.eventId] = host.now()
                 // What is being read may be older than this answer.
                 if (reader?.isActive == true) load()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
+                if (images?.any(image::sameCopy) != true) return@launch
                 // An image that is no longer available needs no explanation next to it. Its own state is one, once it is read again.
                 if (e.code == "unavailable") failures -= image.eventId else failures[image.eventId] = Failure(e.code, stop)
                 // The engine has also noted what is still to be deleted.

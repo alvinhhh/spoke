@@ -145,6 +145,22 @@ class SeparateSendScreenTest {
     }
 
     @Config(qualifiers = "w320dp-h640dp-night-mdpi")
+    @Test fun separateReviewShowsOneImagePerCopyAndTheDisabledFooterOnce() {
+        RuntimeEnvironment.setFontScale(2f)
+        compose(tracked = true)
+        val footer = "“Sent with Spoke” footer"
+        rule.onNode(hasText(footer) and isToggleable()).performScrollTo().assertIsOn().performClick().assertIsOff()
+        separate.performClick()
+        show("Each copy has its own tracking image from images.example.org.")
+        show("Read receipts on")
+        show("$footer off")
+        rule.onAllNodes(sheet and hasText(footer, substring = true)).assertCountEquals(1)
+        rule.onAllNodes(sheet and hasText("images.example.org", substring = true)).assertCountEquals(1)
+        button("Keep editing").performScrollTo().performClick()
+        assertTrue(fake.operations("queueSeparately").isEmpty())
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-night-mdpi")
     @Test fun scheduleReviewsAllTwentyFiveCopiesBeforeCreatingOneTicket() {
         RuntimeEnvironment.setFontScale(2f)
         compose()

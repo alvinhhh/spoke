@@ -548,6 +548,29 @@ test("sources come only from explicit markers", async () => {
   }
 });
 
+test("separate copies keep independent loads and deleting one leaves the other live", async () => {
+  const first = key(1);
+  const second = key(2);
+  for (const copy of [first, second]) assert.equal((await send("PUT", copy.token)).status, 204);
+
+  // Identical request times must not coalesce updates to different copies.
+  at(START + 5);
+  await Promise.all([load(first.id, SOURCES.agent[0]), load(second.id, SOURCES.phone[0])]);
+  assert.equal((await view(first.token)).lastLoadSource, "agent");
+  assert.equal((await view(second.token)).lastLoadSource, "phone");
+
+  assert.equal((await send("DELETE", first.token)).status, 204);
+  at(START + 15);
+  await Promise.all([load(first.id, SOURCES.phone[0]), load(second.id, SOURCES.proxy[0])]);
+  assert.equal((await send("GET", first.token)).status, 404);
+  assert.deepEqual(await view(second.token), {
+    firstLoadAt: START + 5,
+    lastLoadAt: START + 15,
+    lastLoadSource: "proxy",
+    expiresAt: START + TTL,
+  });
+});
+
 test("the example configuration keeps logs and extra hostnames off", () => {
   const config = JSON.parse(read("wrangler.example.jsonc").replace(/^\s*\/\/.*$/gm, ""));
   assert.equal(config.workers_dev, false);

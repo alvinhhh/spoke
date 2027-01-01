@@ -543,7 +543,7 @@ struct AudienceSheet: View {
             if let separate = confirmation.separate {
                 Text(verbatim: separate.title(for: confirmation.draft))
                     .font(.headline).fixedSize(horizontal: false, vertical: true)
-                line("From: \(sender)")
+                ForEach(separate.reviewLines(from: sender), id: \.self) { line($0) }
                 Text("To").foregroundStyle(MailColor.secondary)
                 ForEach(separate.recipients, id: \.self) { line($0) }
                 Divider()

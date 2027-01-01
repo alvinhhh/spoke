@@ -171,7 +171,7 @@ internal sealed partial class Workspace
         else
         {
             Add("Messages in the Outbox and drafts with their own choices will send without a tracked image. Their receipt settings won’t change.");
-            Add($"Images already sent through {saved.Origin} stay active until they expire or you revoke them. Tracked images shows when each one expires.");
+            Add($"Existing links through {saved.Origin} stay active until they expire. To stop one sooner, open Tracked images.");
         }
         var note = DialogNote();
         var form = new ContentDialog
@@ -183,6 +183,8 @@ internal sealed partial class Workspace
         return await Show(form) == ContentDialogResult.Primary;
     }
 
+    private static string ImageLabel(ImageEvent item) => item.Label(Named(item.Subject), When);
+
     // Results as this device knows them. Only Check now and Revoke ask the service, once each.
     private async Task ShowImages(MailboxTool tool)
     {
@@ -193,33 +195,47 @@ internal sealed partial class Workspace
         while (tool.Current())
         {
             ImageEvent? doomed = null;
-            bool busy = false;
+            bool busy = false, filling = false;
             var rows = ToolList("Tracked images");
             var note = DialogNote();
             var window = new ContentDialog { Title = "Tracked images", CloseButtonText = "Done" };
             Button check = null!, revoke = null!, more = null!;
             ImageEvent? Chosen() => history.Items.ElementAtOrDefault(rows.SelectedIndex);
 
+            void Describe(Button button, string action, ImageEvent? item)
+            {
+                AutomationProperties.SetName(button, item?.ActionName(action) ?? action);
+                AutomationProperties.SetHelpText(button, item == null ? "" : $"{Named(item.Subject)} · {item.Added(When)}");
+            }
+
             void Select()
             {
+                if (filling) return;
                 var item = Chosen();
                 current = item?.EventId ?? current;
                 (check.IsEnabled, revoke.IsEnabled) = (item?.Checkable(Now) == true, item?.Revocable == true);
+                Describe(check, "Check now", item);
+                string action = (item?.StopAction ?? "Stop tracking") + "…";
+                revoke.Content = action;
+                Describe(revoke, action, item);
             }
 
             void Fill(bool enter = false)
             {
                 var keep = current;
-                bool inside = HasFocus(rows);
+                bool inside = HasFocus(rows), acting = HasFocus(check) || HasFocus(revoke);
+                // The buttons keep their state, and so the focus, while the rows are replaced.
+                filling = true;
                 rows.Items.Clear();
                 foreach (var (item, index) in history.Items.Select((e, i) => (e, i)))
                     rows.Items.Add(ToolRow(Named(item.Subject), string.Join(" · ", new[]
                     {
-                        string.IsNullOrWhiteSpace(item.Recipient) ? null : $"To: {item.Recipient}",
-                        When(item.CreatedAt), item.Result(When), item.Live(Now) ? "expires " + When(item.ExpiresAt) : null,
+                        item.Audience,
+                        item.Added(When), item.Result(When), item.Live(Now) ? "Expires " + When(item.ExpiresAt) : null,
                         history.Old(item) ? "last request failed, so this result is old" : null
                     }.OfType<string>()), index));
-                rows.SelectedIndex = history.Items.Length == 0 ? -1 : Math.Max(0, Array.FindIndex(history.Items, e => e.EventId == keep));
+                rows.SelectedIndex = history.Position(keep);
+                filling = false;
                 Select();
                 if ((inside || enter) && rows.SelectedItem is Control row)
                 {
@@ -227,6 +243,8 @@ internal sealed partial class Workspace
                     rows.UpdateLayout();
                     row.Focus(FocusState.Programmatic);
                 }
+                // The selected image is gone. The next one has to be chosen.
+                else if ((inside || acting) && rows.SelectedItem == null) rows.Focus(FocusState.Programmatic);
                 more.Visibility = Shown(history.More);
             }
 
@@ -235,18 +253,21 @@ internal sealed partial class Workspace
                 if (busy || seen == null) return;
                 busy = true;
                 var source = images.Start();
-                Say(note, $"Asking {seen.Origin} once…");
+                Say(note, $"{ImageLabel(seen)}: asking {seen.Origin} once…");
                 try
                 {
                     var latest = await history.Check(seen, source.Token);
                     if (!images.Active(source)) return;
                     Fill();
-                    Say(note, $"{Named(latest.Subject)}: {latest.Result(When)}.");
+                    Say(note, $"{ImageLabel(latest)}: {latest.Result(When)}.");
                 }
                 catch (MailException e) when (images.Active(source))
                 {
                     Fill();
-                    Say(note, e.Message, InfoBarSeverity.Error, e.Code == "imageGone" ? null : Action("Try again", () => Check(seen), quiet: true));
+                    Button? again = e.Code is "imageGone" or "imageChanged" || history.Current(seen)?.Checkable(Now) != true
+                        ? null : Action("Try again", () => Check(seen), quiet: true);
+                    if (again != null) Describe(again, "Try again", seen);
+                    Say(note, $"{ImageLabel(seen)}: {e.Message}", InfoBarSeverity.Error, again);
                 }
                 // The dialog closed. The list shows what was stored the next time it opens.
                 catch (Exception) when (!images.Active(source)) { }
@@ -272,7 +293,7 @@ internal sealed partial class Workspace
             }
 
             check = Action("Check now", () => Check(Chosen()));
-            revoke = Action("Revoke…", Do(() => { doomed = Chosen(); window.Hide(); }));
+            revoke = Action("Stop tracking…", Do(() => { doomed = Chosen(); window.Hide(); }));
             more = Action("Load more", More, quiet: true);
             rows.SelectionChanged += (_, _) => Select();
             var intro = Column(6, Theme.Text(tool.Email, Theme.Strong),
@@ -288,7 +309,7 @@ internal sealed partial class Workspace
             await Show(window);
             images.Cancel();
             if (doomed == null || !tool.Current()) return;
-            feedback = await RevokeImage(history, doomed) ? $"{Named(doomed.Subject)}: the service confirmed the deletion." : "";
+            feedback = await RevokeImage(history, doomed) ? $"{ImageLabel(doomed)}: the service confirmed the deletion." : "";
         }
     }
 
@@ -297,15 +318,31 @@ internal sealed partial class Workspace
         var note = DialogNote();
         var form = new ContentDialog
         {
-            Title = "Revoke this tracked image?", PrimaryButtonText = "Revoke", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
-            Content = Column(10, Theme.Text(Named(item.Subject) +
-                (string.IsNullOrWhiteSpace(item.Recipient) ? "" : $"\nTo: {item.Recipient}"), Theme.Strong),
-                Theme.Text($"Spoke asks {item.Origin} to delete its record of this image, including the time of the first load. Later loads aren’t recorded. " +
+            Title = item.State == "removing" ? "Retry deleting this image’s history?" :
+                item.RecipientCount > 1 ? "Stop tracking for everyone?" : "Stop tracking this image?",
+            PrimaryButtonText = item.StopAction, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
+            Content = Column(10, Theme.Text(item.Label(Named(item.Subject), When, "\n"), Theme.Strong),
+                Theme.Text($"Spoke will ask {item.Origin} to delete this image’s history and stop recording loads. " +
                     (item.State is "reserved" or "unavailable" ? "If the message is sent again, it goes out without an image. " : "") +
                     (item.Origin == TrackingSettings.SpokeService ? "Cloudflare recovery copies can last up to 7 more days. " : "") +
                     "This doesn’t recall the message and can’t be undone."), note)
         };
-        Accept(form, () => history.Revoke(item), problem => Say(note, Explain(problem), InfoBarSeverity.Error));
+        // The button is part of the dialog's template, which exists once it is open.
+        form.Opened += (_, _) =>
+        {
+            if (TemplatePart(form, "PrimaryButton") is { } confirm) AutomationProperties.SetName(confirm, item.ActionName(item.StopAction));
+        };
+        Accept(form, () => history.Revoke(item), problem =>
+        {
+            if (history.Current(item) is not { Revocable: true } current) form.IsPrimaryButtonEnabled = false;
+            else if (current.State == "removing")
+            {
+                form.Title = "Retry deleting this image’s history?";
+                form.PrimaryButtonText = current.StopAction;
+                if (TemplatePart(form, "PrimaryButton") is { } retry) AutomationProperties.SetName(retry, current.ActionName(current.StopAction));
+            }
+            Say(note, Explain(problem), InfoBarSeverity.Error);
+        });
         return await Show(form) == ContentDialogResult.Primary;
     }
 

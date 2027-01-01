@@ -31,8 +31,8 @@ struct OpenActivityLookup: ViewModifier {
                     return try await engine.extensionCall(request, lane: request.refresh ? .sync : .read)
                 })
             }
-            .onReceive(NotificationCenter.default.publisher(for: OpenActivity.changed)) { _ in
-                session.invalidate()
+            .onReceive(NotificationCenter.default.publisher(for: OpenActivity.changed)) { note in
+                session.activityChanged(for: note.object as? String, in: accountId)
             }
             .onChange(of: model.sheet?.isSettings == true) { _, _ in session.invalidate() }
             .onDisappear { previous = nil }
@@ -46,6 +46,7 @@ struct OpenActivityPane: View {
     var showsTitle = true
     let refresh: () -> Void
     var open: (OpenActivity.Row, OpenActivity.Scope) -> Void = { _, _ in }
+    @State private var history: MailAccount?
 
     var body: some View {
         if let scope, session.visible(in: scope) {
@@ -86,11 +87,36 @@ struct OpenActivityPane: View {
                     Text("Some activity couldn’t be refreshed.")
                         .font(.callout).foregroundStyle(MailColor.secondary)
                 }
+                historyButton(scope.historyAccounts)
                 Text(OpenActivity.caveat).font(.caption).foregroundStyle(MailColor.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("opens.activity")
+            .sheet(item: $history) { account in
+                if let engine = model.engine, scope.store == ObjectIdentifier(engine),
+                   scope.historyAccounts.contains(account) {
+                    ImageHistory(engine: engine, account: account)
+                        .onAppear { session.historyOpened() }
+                        .onDisappear { session.historyClosed() }
+                }
+            }
+            .onChange(of: scope.historyAccounts) { _, current in
+                if let history, !current.contains(history) { self.history = nil }
+            }
+            .onChange(of: scope.store) { history = nil }
+        }
+    }
+
+    @ViewBuilder private func historyButton(_ accounts: [MailAccount]) -> some View {
+        if accounts.count == 1, let account = accounts.first {
+            Button("Image history…", systemImage: "clock.arrow.circlepath") { history = account }
+        } else if !accounts.isEmpty {
+            Menu("Image history…", systemImage: "clock.arrow.circlepath") {
+                ForEach(accounts) { account in
+                    Button { history = account } label: { Text(verbatim: account.email) }
+                }
+            }
         }
     }
 
@@ -158,8 +184,15 @@ struct OpenActivityEntry: View {
                     .accessibilityIdentifier("opens.settings")
             }
         }
-        .sheet(isPresented: $presented) { OpenActivitySheet(accountId: accountId) }
-        .onChange(of: scope) { _, _ in presented = false }
+        .sheet(isPresented: $presented) {
+            OpenActivitySheet(accountId: accountId)
+                .onAppear { session.historyOpened() }
+                .onDisappear { session.historyClosed() }
+        }
+        .onChange(of: scope) { previous, current in
+            if let previous, let current, previous.sameMailbox(as: current) { return }
+            presented = false
+        }
     }
 }
 

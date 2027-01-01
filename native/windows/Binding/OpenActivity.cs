@@ -17,8 +17,7 @@ public sealed record OpenActivityRow(
     public override string ToString() => nameof(OpenActivityRow);
 
     [JsonIgnore] public string To => RecipientCount == 0 ? "Sent message"
-        : RecipientCount == 1 && !string.IsNullOrWhiteSpace(Recipient)
-        ? "To " + Recipient.ReplaceLineEndings(" ").Trim()
+        : RecipientCount == 1 && ImageEvent.PlainAddress(Recipient) is string address ? "To " + address
         : RecipientCount.ToString("N0") + (RecipientCount == 1 ? " recipient" : " recipients");
 
     // What asked for the latest image, which is not necessarily a reader. Only these words are ever shown, never the response itself.

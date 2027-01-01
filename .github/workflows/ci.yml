@@ -31,6 +31,12 @@ jobs:
           persist-credentials: false
       - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
       - run: cargo fmt --all --check
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check image tracking with local SQLite
+        run: node --experimental-sqlite --test services/opens/worker.test.mjs
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
       - uses: actions/setup-java@v5

@@ -21,24 +21,24 @@ struct SeparateSend: Equatable, Sendable {
         return people.allSatisfy(\.isValid) ? people.map(\.address) : nil
     }
 
-    /// There is nothing to separate until two people are in To.
+    /// Offered once anything more than one address is entered, in any field and even if it is
+    /// repeated or incomplete. Choosing it then says what to change.
     static func isOffered(for draft: ComposeDraft) -> Bool {
-        draft.threadId == nil && RecipientFieldState(draft.to).recipients.filter(\.isValid).count > 1
+        draft.threadId == nil && [draft.to, draft.cc, draft.bcc].map(entryCount).reduce(0, +) > 1
     }
 
     static func problem(in draft: ComposeDraft) -> String? {
         guard draft.cc.allSatisfy(\.isWhitespace), draft.bcc.allSatisfy(\.isWhitespace) else {
             return "Move everyone to To, or remove Cc and Bcc, to send separately."
         }
-        let (complete, rest) = RecipientFieldState.split(draft.to)
         let count = RecipientFieldState(draft.to).recipients.count
-        if (complete + [rest]).filter({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }).count != count {
-            return "Remove repeated addresses from To to send separately."
+        if count < limit.lowerBound {
+            return "Send separately needs at least \(limit.lowerBound) different people in To."
         }
-        guard limit.contains(count) else {
-            return "Add \(limit.lowerBound) to \(limit.upperBound) different people in To to send separately."
+        if count > limit.upperBound {
+            return "Send separately works for up to \(limit.upperBound) people. Remove some from To."
         }
-        return nil
+        return entryCount(draft.to) == count ? nil : "Remove repeated addresses from To to send separately."
     }
 
     func title(for draft: ComposeDraft) -> String {
@@ -47,10 +47,28 @@ struct SeparateSend: Equatable, Sendable {
     }
 
     func details(for draft: ComposeDraft, from sender: String) -> String {
-        (["From: \(sender)", "To:\n" + recipients.joined(separator: "\n")] + notes(for: draft)).joined(separator: "\n\n")
+        let addresses = "To:\n" + recipients.joined(separator: "\n")
+        return (reviewLines(from: sender) + [addresses] + notes(for: draft)).joined(separator: "\n\n")
     }
 
-    /// Everything to check besides the sender and the people.
+    /// Keep the delivery choices above even the longest list of recipients.
+    func reviewLines(from sender: String) -> [String] {
+        ["From: " + sender] + deliveryNotes
+    }
+
+    private var deliveryNotes: [String] {
+        var parts = ["Image tracking: off."]
+        if delivery.pixel {
+            let service = delivery.origin.map { " through " + (URL(string: $0)?.host ?? $0) } ?? ""
+            // The service can still refuse, and a mail app or scanner can load an image by itself.
+            parts = ["Image tracking: requested\(service). Each message gets its own image. A load doesn’t show who opened it."]
+        }
+        if delivery.receipt { parts.append("Read receipt: requested for every message.") }
+        parts.append("“Sent with Spoke” footer: \(delivery.spokeFooter ? "on" : "off").")
+        return parts
+    }
+
+    /// What to check after the people.
     func notes(for draft: ComposeDraft) -> [String] {
         var parts = ["Each person gets their own message and sees only their own address in To."]
         if draft.subject.allSatisfy(\.isWhitespace) { parts.append("There is no subject.") }
@@ -58,12 +76,6 @@ struct SeparateSend: Equatable, Sendable {
         if let remindAt = draft.remindAt {
             parts.append("Each message has its own reminder for \(Date(unixSeconds: remindAt).composerText) if that person doesn’t reply.")
         }
-        if delivery.pixel {
-            let service = delivery.origin.map { " through " + (URL(string: $0)?.host ?? $0) } ?? ""
-            parts.append("Image tracking requested\(service) for every message.")
-        }
-        if delivery.receipt { parts.append("Read receipt requested for every message.") }
-        parts.append("“Sent with Spoke” footer: \(delivery.spokeFooter ? "on" : "off").")
         return parts
     }
 
@@ -92,15 +104,17 @@ struct SeparateSend: Equatable, Sendable {
     }
 }
 
+/// Addresses as entered in one field, with repeats and incomplete ones.
+private func entryCount(_ field: String) -> Int {
+    let (complete, rest) = RecipientFieldState.split(field)
+    return (complete + [rest]).filter { !$0.allSatisfy(\.isWhitespace) }.count
+}
+
 /// One message to everyone, for a draft that was queued with Send separately before. The user may
 /// still expect private copies, so the addresses are confirmed first.
 enum GroupSend {
     static func needsApproval(for draft: ComposeDraft) -> Bool {
-        func entries(_ field: String) -> Int {
-            let (complete, rest) = RecipientFieldState.split(field)
-            return (complete + [rest]).filter { !$0.allSatisfy(\.isWhitespace) }.count
-        }
-        return entries(draft.to) > 1 || entries(draft.cc) > 0 || entries(draft.bcc) > 0
+        entryCount(draft.to) > 1 || entryCount(draft.cc) > 0 || entryCount(draft.bcc) > 0
     }
 
     static func title(for draft: ComposeDraft) -> String {

@@ -51,7 +51,7 @@ enum OpenActivity {
         }
         var recipients: String {
             if recipientCount == 0 { return "Sent message" }
-            if recipientCount == 1, let recipient, !recipient.isEmpty { return "To " + recipient }
+            if recipientCount == 1, let recipient = DeliveryTracking.copyAddress(recipient) { return "To " + recipient }
             return recipientCount == 1 ? "1 recipient" : "\(recipientCount) recipients"
         }
     }
@@ -82,8 +82,21 @@ enum OpenActivity {
         let accounts: [MailAccount]
         let revision: UInt64
 
+        private var selectedAccounts: [MailAccount] {
+            accounts.filter { accountId == nil || $0.id == accountId }
+        }
+
+        var historyAccounts: [MailAccount] {
+            selectedAccounts.filter { !$0.sample }
+        }
+
+        func sameMailbox(as other: Self) -> Bool {
+            store == other.store && accountId == other.accountId
+                && selectedMailbox == other.selectedMailbox && accounts == other.accounts
+        }
+
         var sampleOnly: Bool {
-            let selected = accounts.filter { accountId == nil || $0.id == accountId }
+            let selected = selectedAccounts
             return !selected.isEmpty && selected.allSatisfy(\.sample)
         }
     }
@@ -114,6 +127,25 @@ final class OpenActivitySession {
     private(set) var revision: UInt64 = 0
     private var checkedStatus = false
     private var generation: UInt64 = 0
+
+    // Replacing the activity list also removes any sheet it presents.
+    // A completion may come from another window or a previous visit.
+    @ObservationIgnored private var historyVisible = false
+    @ObservationIgnored private var refreshAfterHistory = false
+
+    func historyOpened() { historyVisible = true }
+
+    func activityChanged(for mailbox: String?, in account: String?) {
+        if let mailbox, let account, mailbox != account { return }
+        if historyVisible { refreshAfterHistory = true } else { invalidate() }
+    }
+
+    func historyClosed() {
+        historyVisible = false
+        guard refreshAfterHistory else { return }
+        refreshAfterHistory = false
+        invalidate()
+    }
 
     func visible(in scope: OpenActivity.Scope?) -> Bool {
         scope != nil && self.scope == scope && enabled

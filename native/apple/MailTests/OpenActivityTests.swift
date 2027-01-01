@@ -4,6 +4,41 @@ import XCTest
 
 @MainActor
 final class OpenActivityTests: XCTestCase {
+    func testImageHistoryWaitsForTheCurrentVisitBeforeRefreshing() {
+        let session = OpenActivitySession()
+        session.historyOpened()
+        session.historyClosed()
+        session.historyOpened()
+        // Another mailbox, a late response from the last visit and a new change.
+        session.activityChanged(for: "work", in: "personal")
+        session.activityChanged(for: "personal", in: "personal")
+        session.activityChanged(for: "work", in: nil)
+        XCTAssertEqual(session.revision, 0)
+        session.historyClosed()
+        XCTAssertEqual(session.revision, 1)
+        session.activityChanged(for: "work", in: "personal")
+        XCTAssertEqual(session.revision, 1)
+        session.activityChanged(for: "personal", in: "personal")
+        XCTAssertEqual(session.revision, 2)
+    }
+
+    func testInvalidatingTheMailboxDoesNotWaitForTheHistorySheet() {
+        let session = OpenActivitySession()
+        session.historyOpened()
+        session.invalidate()
+        XCTAssertEqual(session.revision, 1)
+        session.historyClosed()
+        XCTAssertEqual(session.revision, 1)
+    }
+
+    func testRefreshingActivityKeepsTheSameMailboxButNotAChangedAccount() {
+        let start = scope("work")
+        XCTAssertTrue(start.sameMailbox(as: scope("work", revision: 1)))
+        XCTAssertFalse(start.sameMailbox(as: scope("personal")))
+        XCTAssertFalse(start.sameMailbox(as: scope()))
+        XCTAssertFalse(start.sameMailbox(as: scope("work", sample: true)))
+    }
+
     private func account(_ id: String, sample: Bool = false) -> MailAccount {
         .init(id: id, provider: .gmail, email: id + "@example.test", name: id,
               aliases: [], signature: "", sample: sample)
@@ -23,6 +58,14 @@ final class OpenActivityTests: XCTestCase {
     private func response(_ scope: OpenActivity.Scope, enabled: Bool = true,
                           partial: Bool = false, rows: [OpenActivity.Row] = []) -> OpenActivity.Response {
         .init(accountId: scope.accountId, enabled: enabled, partial: partial, rows: rows)
+    }
+
+    func testImageHistoryOnlyOffersAccountsInTheCurrentScope() {
+        XCTAssertEqual(scope().historyAccounts.map(\.id), ["work", "personal"])
+        XCTAssertEqual(scope("personal").historyAccounts, [account("personal")])
+        XCTAssertTrue(scope("removed").historyAccounts.isEmpty)
+        XCTAssertEqual(row(recipient: "lee@example.test,kim@example.test").recipients, "1 recipient")
+        XCTAssertEqual(row(recipient: "lee@example.test", count: 2).recipients, "2 recipients")
     }
 
     func testTypedRequestHasExplicitAllScopeAndNoExtraFields() throws {
@@ -110,6 +153,8 @@ final class OpenActivityTests: XCTestCase {
             .init(store: ObjectIdentifier(self), accountId: id, selectedMailbox: id,
                   accounts: accounts, revision: 0)
         }
+        XCTAssertTrue(scope("work").historyAccounts.isEmpty)
+        XCTAssertEqual(scope(nil).historyAccounts.map(\.id), ["personal"])
         XCTAssertTrue(scope("work").sampleOnly)
         XCTAssertFalse(scope("personal").sampleOnly)
         XCTAssertFalse(scope(nil).sampleOnly)

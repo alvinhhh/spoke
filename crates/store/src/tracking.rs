@@ -75,6 +75,7 @@ pub struct Event {
     pub event_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipient: Option<String>,
+    pub recipient_count: u32,
     pub subject: String,
     pub origin: String,
     pub created_at: i64,
@@ -237,6 +238,7 @@ fn event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     Ok(Event {
         event_id: row.get(0)?,
         recipient: row.get(7)?,
+        recipient_count: row.get(8)?,
         subject: row.get(1)?,
         origin: row.get(2)?,
         created_at: row.get(3)?,
@@ -247,7 +249,8 @@ fn event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
 }
 
 const EVENTS: &str =
-    "SELECT e.event,coalesce(o.subject,''),e.origin,e.created,e.expires,e.first_load,e.state,a.recipient
+    "SELECT e.event,coalesce(a.subject,o.subject,''),e.origin,e.created,e.expires,e.first_load,e.state,
+            CASE WHEN a.recipient_count=1 THEN a.recipient END,coalesce(a.recipient_count,0)
     FROM image_events e LEFT JOIN outbox o ON o.internet_id=e.internet_id
     LEFT JOIN image_activity a ON a.event=e.event";
 
@@ -552,7 +555,13 @@ impl Mailbox {
             return Err(Error::Conflict);
         }
         if next == "revoked" {
-            tx.execute("DELETE FROM image_activity WHERE event=?1", [event_id])?;
+            // Keep the local subject and audience until expiry so the sender
+            // can still distinguish this copy from another with the same subject.
+            tx.execute("DELETE FROM image_load_source WHERE event=?1", [event_id])?;
+            tx.execute(
+                "UPDATE image_activity SET last_load=NULL,checked_at=0 WHERE event=?1",
+                [event_id],
+            )?;
         } else if let Some((last, source)) = latest {
             tx.execute(
                 "INSERT INTO image_activity(event,last_load) VALUES(?1,?2)

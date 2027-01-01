@@ -272,15 +272,29 @@ private suspend fun Host.wakeWindow(engine: Engine, wakeAt: Long): Boolean {
     return keepDeliveryWakes(engine, wakeAt) || engine.outbox().any { it.state == "sending" }
 }
 
+/** Return the mailboxes to check in parallel, followed by ordinary Inbox checks. */
+private suspend fun Host.backgroundOrder(engine: Engine, accounts: List<Account>): Pair<List<Account>, List<Account>> {
+    repeat(2) {
+        if (accounts.size < 2 || engine.windows.subscriptionCount.value > 0) return emptyList<Account>() to accounts
+        // Retry only the local read. A window can take over between attempts.
+        val schedule = try { engine.deliverySchedule() }
+        catch (_: MailError) {
+            currentCoroutineContext().ensureActive()
+            return@repeat
+        }
+        val cutoff = now()
+        val (due, ordinary) = accounts.partition { account -> schedule[account.id]?.let { it <= cutoff } == true }
+        return due.sortedBy { schedule.getValue(it.id) } to ordinary
+    }
+    // With no schedule, any mailbox could have a due send. Check each Outbox using the same bounded slots.
+    return accounts to emptyList()
+}
+
 private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?, wakeAt: Long): Boolean {
     // A previous worker may still be using the other mailbox's sign-in or download slot.
     engine.tickIfIdle()
     var again = !auth.settle(engine, onlyIfIdle = true)
     val accounts = engine.accountsForStore(false)
-    val due = if (accounts.size > 1 && engine.windows.subscriptionCount.value == 0) {
-        try { engine.deliverySchedule().filterValues { it <= now() } }
-        catch (_: MailError) { emptyMap() }
-    } else emptyMap()
     suspend fun refresh(account: Account): Boolean {
         try {
             alerts.syncPass(account.id) {
@@ -299,10 +313,10 @@ private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?, wa
         catch (e: MailError) { return e.code !in NEEDS_PERSON }
     }
 
-    val (overdue, ordinary) = accounts.partition { it.id in due }
-    val pending = ConcurrentLinkedQueue(overdue.sortedBy { due.getValue(it.id) })
-    if (overdue.size > 1) {
-        // Each free slot takes the oldest remaining mailbox without waiting for a slow peer.
+    val (priority, ordinary) = backgroundOrder(engine, accounts)
+    val pending = ConcurrentLinkedQueue(priority)
+    if (priority.size > 1) {
+        // Each free slot takes the next mailbox without waiting for a slow peer.
         val retries = coroutineScope {
             List(RefreshGate.LIMIT) {
                 async(start = CoroutineStart.UNDISPATCHED) {

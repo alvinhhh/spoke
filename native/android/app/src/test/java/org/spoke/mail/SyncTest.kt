@@ -1566,11 +1566,77 @@ class SyncTest {
         checkOverdueSendOrder(reopen = false)
     }
 
+    @Test fun aSecondScheduleReadRestoresTheEarliestOfThreeDeadlines() = runTest {
+        checkOverdueSendOrder(reopen = false, loseSchedule = true)
+    }
+
+    @Test fun anEmptyScheduleKeepsOrdinaryBackgroundChecksInOrder() = runTest {
+        val host = testHost()
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        val waiting = CompletableDeferred<Unit>()
+        host.google.beforeSilent = { waiting.await() }
+        val worker = backgroundScope.async { host.catchUp(false) }
+        runCurrent()
+        assertEquals(1, host.fake.operations("deliverySchedule").size)
+        assertEquals(1, host.fake.operations("outbox").size)
+        assertTrue(host.fake.operations("backgroundSync").isEmpty())
+        waiting.complete(Unit)
+        assertFalse(worker.await())
+        assertEquals(listOf(account.id, office.id), host.fake.operations("backgroundSync").map {
+            it.getValue("accountId").jsonPrimitive.content
+        })
+    }
+
+    @Test fun twoLostScheduleReadsDoNotStrandALateSendBehindAnotherSignIn() = runTest {
+        val host = testHost()
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        val due = Outbox(office.id, "proof", "Proof", NOW + 60, "queued", "one")
+        val later = due.copy(draftId = "later", ticket = "two", due = NOW + 3600)
+        val uncertain = due.copy(draftId = "check", ticket = "three", state = "uncertain")
+        for (item in listOf(due, later, uncertain)) host.fake.outbox[item.draftId] = item
+        val waiting = CompletableDeferred<Unit>()
+        host.google.beforeSilent = { waiting.await(); throw MailError("unauthorized") }
+        val sent = mutableListOf<String>()
+        host.fake.sync = { id ->
+            assertEquals(office.id, id)
+            host.fake.outbox.values.firstOrNull {
+                it.accountId == id && it.state == "queued" && it.due <= host.now()
+            }?.let {
+                sent += it.ticket
+                host.fake.outbox.remove(it.draftId)
+            }
+            SyncResult(false, 0)
+        }
+        // The app remains closed until a network wake fifteen minutes past the deadline.
+        advance(960)
+        host.fake.lostReplies += "deliverySchedule"
+        val wake = backgroundScope.async { host.catchUp(false, due.due) }
+        runCurrent()
+        assertTrue(wake.isActive)
+        assertEquals(listOf(due.ticket), sent)
+        assertEquals(2, host.fake.operations("deliverySchedule").size)
+        val duplicate = backgroundScope.async { host.catchUp(false, due.due) }
+        runCurrent()
+        assertEquals(4, host.fake.operations("deliverySchedule").size)
+        assertEquals(2, host.fake.operations("backgroundSync").size)
+        // The final check for future wakes is a separate read after the workers finish syncing.
+        host.fake.lostReplies -= "deliverySchedule"
+        waiting.complete(Unit)
+        assertFalse(wake.await())
+        duplicate.await()
+        assertEquals(1, host.fake.operations("sync").size)
+        assertEquals(listOf(due.ticket), sent)
+        assertEquals(listOf(later, uncertain), host.fake.outbox.values.toList())
+        assertEquals(setOf(later.due), host.scheduled.toSet())
+    }
+
     @Test fun reopeningDoesNotPutTwoLaterSendsAheadOfTheOldestDeadline() = runTest {
         checkOverdueSendOrder(reopen = true)
     }
 
-    private suspend fun TestScope.checkOverdueSendOrder(reopen: Boolean) {
+    private suspend fun TestScope.checkOverdueSendOrder(reopen: Boolean, loseSchedule: Boolean = false) {
         val host = testHost()
         host.fake.accounts += account
         val other = account.copy(id = "other", email = "other@example.org")
@@ -1591,12 +1657,14 @@ class SyncTest {
             }
             SyncResult(false, 0)
         }
+        if (loseSchedule) host.fake.loseReply += "deliverySchedule"
         val job = backgroundScope.launch {
             if (reopen) Sync(host, host.engine, { host.fake.accounts }) {}.run { other.id }
             else host.catchUp(false, later.due)
         }
         runCurrent()
         assertEquals(listOf("one"), sent)
+        if (loseSchedule) assertEquals(2, host.fake.operations("deliverySchedule").size)
         gate.complete(Unit); runCurrent()
         if (reopen) job.cancelAndJoin() else assertTrue(job.isCompleted)
         assertEquals(3, sent.size)

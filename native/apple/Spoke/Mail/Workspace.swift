@@ -3522,7 +3522,10 @@ extension Workspace {
         var initial = active.filter { !paused.contains($0.id) }
         guard !initial.isEmpty else { return }
         if !background {
-            for account in initial where account.provider == .graph {
+            // A refresh of one Gmail account can be the return from sign-in.
+            // A page started with the old credentials cannot satisfy that request.
+            for account in initial where account.provider == .graph ||
+                    (requested != nil && account.provider == .gmail) {
                 switch intent {
                 case .automatic: continue
                 case .inboxes(let ids) where !ids.contains(account.id): continue
@@ -3655,7 +3658,7 @@ extension Workspace {
                     }
                     let mode: PageMode
                     if requested {
-                        mode = .inboxFirst
+                        mode = account.provider == .graph ? .inboxFirst : .foreground
                     } else if syncRecovery.retryInbox(account) {
                         mode = background ? .backgroundInboxFirst : .inboxFirst
                     } else {

@@ -180,6 +180,7 @@ fn wal_progress(db: &Connection) -> Option<(u32, u32)> {
 fn apply_schema(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("schema.sql"))?;
     db.execute_batch(include_str!("follow_up.sql"))?;
+    tracking::install_footer(db)?;
     // A constant default leaves existing mail in place. Readers derive old
     // previews on demand until the message is next synced.
     if !db.query_row(

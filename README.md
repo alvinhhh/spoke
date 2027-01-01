@@ -106,6 +106,8 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 
 [Scheduled mail](docs/notifications.md#scheduled-mail) sends from the device where you queued it. If the device is asleep or offline at the scheduled time, delivery can be late.
 
+The **Sent with Spoke** link is on by default. Turn it off in **Delivery** on Mac or **Delivery options** on Windows and mobile. [Image tracking and read receipts](docs/tracking.md) start off.
+
 ## Images and writing tools
 
 Spoke shows embedded images offline. For [remote images](docs/privacy.md#remote-content-and-read-receipts), choose **Load images once** or save an exception in the message. Remove exceptions in the mailbox's **Images** settings.

@@ -7,6 +7,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.*
 import org.junit.After
 import org.junit.Assert.*
@@ -17,6 +18,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLooper
 
 /** Setting up an image service, writing with it and looking at the history, through the real activity. */
 @RunWith(RobolectricTestRunner::class)
@@ -59,6 +61,38 @@ class DeliveryTrackingScreenTest {
         input("Message").performTextInput("Are these final?")
     }
 
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun footerCanBeDisabledForAMailboxAndEnabledForOneDraftWithoutTracking() {
+        RuntimeEnvironment.setFontScale(2f)
+        tracking.hostedOrigins["work"] = HOSTED_SERVICE
+        start(sample = false); open("Nothing tracked")
+        rule.onNode(hasText("Delivery options") and isHeading()).assertIsDisplayed()
+        val footer = "“Sent with Spoke” footer"
+        switch(footer).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertIsOn().performClick().assertIsOff()
+        assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
+            "origin":null,"pixel":false,"receipt":false,"spokeFooter":false,"confirmed":true}"""), asked("configure").single())
+        gone("Service address"); gone("Cloudflare")
+        back(); back()
+        touch("Compose"); tap("alex@northwind.example")
+        input("Message").performScrollTo().performTextReplacement("Only this text")
+        val draftFooter = switch(footer).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertIsOff()
+        val bounds = draftFooter.getUnclippedBoundsInRoot()
+        ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+        rule.onNodeWithText("Draft saved").assertExists()
+        assertEquals(bounds, draftFooter.getBoundsInRoot())
+        draftFooter.performTouchInput { click() }.assertIsOn()
+        assertEquals(bounds, draftFooter.getBoundsInRoot())
+        input("Message").assertTextEquals("Only this text")
+        val choice = asked("choose").last()
+        assertEquals(JsonPrimitive(true), choice["spokeFooter"])
+        assertEquals(JsonNull, choice["origin"])
+        assertEquals(JsonPrimitive(false), choice["pixel"])
+        assertEquals(JsonPrimitive(false), choice["receipt"])
+        assertEquals(FakeTracking.Saved(spokeFooter = false), tracking.defaults["work"])
+        assertTrue(asked("refresh").isEmpty() && asked("revoke").isEmpty())
+        assertTrue(fake.operations("queue").isEmpty())
+    }
+
     @Test fun samplesUseOneToggleWithoutAServiceFormAndKeepReceiptsIndependent() {
         tracking.hostedOrigins["work"] = HOSTED_SERVICE
         start(); open("Nothing tracked")
@@ -68,7 +102,7 @@ class DeliveryTrackingScreenTest {
         switch("Request read receipts").performClick().assertIsOn()
         switch("Show sample opens").performClick().assertIsOn()
         assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
-            "origin":"https://images.example.org","pixel":true,"receipt":true,"confirmed":true}"""), asked("configure").last())
+            "origin":"https://images.example.org","pixel":true,"receipt":true,"spokeFooter":true,"confirmed":true}"""), asked("configure").last())
         button("Recent opens").assertExists()
         switch("Show sample opens").performClick().assertIsOff()
         assertEquals(JsonPrimitive(false), asked("configure").last()["pixel"])
@@ -85,6 +119,7 @@ class DeliveryTrackingScreenTest {
         gone("Track image loads")
         button("Image service").assert(hasText("Not set up")).performClick()
         gone("Use Spoke")
+        gone("Cloudflare")
         // Who learns what is said before anything is stored.
         shown("The service can see when an image is requested")
         // There is no address to choose it for yet.
@@ -96,7 +131,7 @@ class DeliveryTrackingScreenTest {
         assertTrue(asked("configure").isEmpty())
         button("Connect").performScrollTo().performClick()
         assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
-            "origin":"https://images.example.org","pixel":false,"receipt":false,"confirmed":true}"""), asked("configure").single())
+            "origin":"https://images.example.org","pixel":false,"receipt":false,"spokeFooter":true,"confirmed":true}"""), asked("configure").single())
         button("Image service").assert(hasText("images.example.org"))
         switch("Request read receipts").assertIsOff()
         back()
@@ -125,7 +160,8 @@ class DeliveryTrackingScreenTest {
         choice.performScrollTo().assertIsDisplayed().assertIsOff().performClick().assertIsOn()
         rule.onNodeWithText("random ID", substring = true).performScrollTo().assertIsDisplayed()
             .assert(hasText("load times", substring = true) and hasText("client type such as phone or proxy", substring = true)
-                and hasText("network address", substring = true) and hasText("365 days", substring = true))
+                and hasText("network address", substring = true) and hasText("365 days", substring = true)
+                and hasText("Cloudflare may keep recovery copies for up to 7 extra days", substring = true))
         button("Cancel").performScrollTo().performClick()
         assertTrue(asked("configure").isEmpty())
         button("Image service").assert(hasText("Not set up")).performClick()
@@ -134,7 +170,7 @@ class DeliveryTrackingScreenTest {
         assertTrue(asked("configure").isEmpty())
         button("Connect").performScrollTo().assertIsDisplayed().performClick()
         assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
-            "origin":"$HOSTED_SERVICE","pixel":true,"receipt":false,"confirmed":true}"""), asked("configure").single())
+            "origin":"$HOSTED_SERVICE","pixel":true,"receipt":false,"spokeFooter":true,"confirmed":true}"""), asked("configure").single())
         switch("Track image loads").assertIsOn()
         switch("Request read receipts").assertIsOff()
         assertTrue(asked("refresh").isEmpty() && asked("revoke").isEmpty())
@@ -172,7 +208,7 @@ class DeliveryTrackingScreenTest {
         assertTrue(asked("configure").isEmpty())
         button("Connect").performScrollTo().performClick()
         assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
-            "origin":"https://images.example.org","pixel":true,"receipt":false,"confirmed":true}"""), asked("configure").single())
+            "origin":"https://images.example.org","pixel":true,"receipt":false,"spokeFooter":true,"confirmed":true}"""), asked("configure").single())
         switch("Track image loads").assertIsOn()
         switch("Request read receipts").assertIsOff()
         back()
@@ -191,7 +227,7 @@ class DeliveryTrackingScreenTest {
         choice.assertIsOn()
         button("Save").performScrollTo().performClick()
         assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
-            "origin":"https://images.example.org","pixel":true,"receipt":true,"confirmed":true}"""), asked("configure").single())
+            "origin":"https://images.example.org","pixel":true,"receipt":true,"spokeFooter":true,"confirmed":true}"""), asked("configure").single())
         switch("Track image loads").assertIsOn()
     }
 
@@ -201,7 +237,7 @@ class DeliveryTrackingScreenTest {
         address.performTextReplacement("https://other.example.com")
         button("Save").performScrollTo().performClick()
         assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
-            "origin":"https://other.example.com","pixel":false,"receipt":true,"confirmed":true}"""), asked("configure").single())
+            "origin":"https://other.example.com","pixel":false,"receipt":true,"spokeFooter":true,"confirmed":true}"""), asked("configure").single())
         button("Image service").assert(hasText("other.example.com"))
         switch("Request read receipts").assertIsOn()
         switch("Track image loads").assertIsOff().performClick().assertIsOn()
@@ -296,7 +332,7 @@ class DeliveryTrackingScreenTest {
         rule.onNodeWithText("Try again").assertDoesNotExist()
         touch("Save and close")
         rule.onNode(hasText("Inbox") and isHeading()).assertIsDisplayed()
-        assertEquals(null to false, tracking.choices.values.single())
+        assertEquals(FakeTracking.Choice(), tracking.choices.values.single())
     }
 
     @Test fun historyChangesOnRequestOnlyAndKeepsAResultThatCouldNotBeChecked() {

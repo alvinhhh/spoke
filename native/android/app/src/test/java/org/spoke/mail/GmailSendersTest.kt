@@ -117,7 +117,7 @@ class GmailSendersTest {
         fake.drafts[original.id] = original
         fake.draftSenders[original.id] = alternate
         fake.gmailAlternates.clear()
-        fake.tracking.choices["work" to original.id] = null to true
+        fake.tracking.choices["work" to original.id] = FakeTracking.Choice(receipt = true)
         vm.edit(DraftRow(original.id, "work", NOW, "", original.to, true)); runCurrent()
         val editor = vm.editor!!
         assertEquals(alternate, editor.previousSender)

@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 private const val SCHEME = "https://"
+private const val FOOTER = "“Sent with Spoke” footer"
 /** What a person recognizes an image service by. */
 private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
 
@@ -66,7 +67,7 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
     BackHandler(onBack = close)
     Scaffold(modifier, topBar = {
         Bar(list.canScrollBackward) {
-            TopAppBar(title = { Text("Delivery tracking", Modifier.semantics { heading() }) }, navigationIcon = {
+            TopAppBar(title = { Text("Delivery options", Modifier.semantics { heading() }) }, navigationIcon = {
                 Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = close)
             })
         }
@@ -119,6 +120,7 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
                 if (origin != null) TrackingSwitch("Track image loads", shown.pixel, !state.slow, "Adds an invisible image to each message", change = state::trackImages)
             }
             TrackingSwitch("Request read receipts", shown.receipt, !state.slow, "Recipients or their mail apps can decline", change = state::requestReceipts)
+            TrackingSwitch(FOOTER, shown.spokeFooter, !state.slow, "Links to the Spoke website", change = state::includeFooter)
         }
         val live = edge.semantics { liveRegion = LiveRegionMode.Polite }
         if (state.slow) TrackingNote("Saving…", live)
@@ -163,7 +165,8 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
             TrackingSwitch("Track image loads in new messages", pixel, ready && filled, inset = 0.dp) { choice = typed to it }
             if (usingSpoke) {
                 TrackingNote("Spoke’s image service receives a random ID, load times and a client type such as phone or proxy. " +
-                    "It sees each request’s network address. New image links last up to 365 days.")
+                    "It sees each request’s network address. New image links last up to 365 days. " +
+                    "Cloudflare may keep recovery copies for up to 7 extra days.")
             } else {
                 TrackingNote("The service can see when an image is requested and from which network address, including requests from this device. " +
                     "Spoke sends it no account, message text or recipient address.")
@@ -239,10 +242,17 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
 @Composable internal fun trackedImagesNote(vm: Mailbox, account: Account): String {
     val live by produceState(false, account.id) { value = vm.tracking.of(account).anyLive() }
     return if (live) "\n\nSent messages still have active tracked images. Once the account is removed, Spoke cannot stop them. " +
-        "To stop them first, cancel and open Delivery tracking." else ""
+        "To stop them first, cancel and open Delivery options." else ""
 }
 
 // Composer
+
+/** The sending engine adds the link. The editable text stays unchanged. */
+@Composable internal fun DraftFooter(tracking: DraftTracking, enabled: Boolean) {
+    val shown = tracking.shown ?: return
+    HorizontalDivider(Modifier.padding(horizontal = Edge))
+    TrackingSwitch(FOOTER, shown.spokeFooter, enabled, change = tracking::includeFooter)
+}
 
 /** What this message asks for, like its files and times. */
 @Composable internal fun TrackingRows(tracking: DraftTracking, enabled: Boolean) {

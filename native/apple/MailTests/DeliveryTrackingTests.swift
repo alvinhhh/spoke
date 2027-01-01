@@ -22,6 +22,7 @@ final class DeliveryTrackingTests: XCTestCase {
         XCTAssertTrue(form.changed)
         XCTAssertTrue(form.confirmation(for: "work@example.test").contains("off by default"))
         form.pixel = true
+        XCTAssertTrue(form.requiresConfirmation)
         XCTAssertTrue(form.confirmation(for: "work@example.test").contains("network addresses"))
         form.address = ""
         XCTAssertFalse(form.pixel)
@@ -66,9 +67,10 @@ final class DeliveryTrackingTests: XCTestCase {
     }
 
     private func request(sample: Bool, draft: String? = nil, origin: String? = nil,
-                         pixel: Bool, receipt: Bool = false, confirmed: Bool = true) throws -> [String: Any] {
+                         pixel: Bool, receipt: Bool = false, footer: Bool = true,
+                         confirmed: Bool = true) throws -> [String: Any] {
         let request = try DeliveryTracking.selectionRequest(account: account(sample: sample), draft: draft,
-            origin: origin, pixel: pixel, receipt: receipt, confirmed: confirmed)
+            origin: origin, pixel: pixel, receipt: receipt, spokeFooter: footer, confirmed: confirmed)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any])
     }
 
@@ -124,5 +126,127 @@ final class DeliveryTrackingTests: XCTestCase {
             XCTAssertNil(value["confirmed"])
         }
         XCTAssertThrowsError(try request(sample: true, pixel: true, confirmed: false))
+    }
+
+    private func options(_ extra: String = "", sample: Bool = false) throws -> DeliveryTracking.MailboxOptions {
+        try JSONDecoder().decode(DeliveryTracking.MailboxOptions.self, from: Data("""
+        {"accountId":"work","sample":\(sample),"origin":null,"pixel":false,"receipt":false,"spokeFooter":true\(extra)}
+        """.utf8))
+    }
+
+    func testEarlierDeliverySettingsKeepTheOriginalRequests() throws {
+        let old = #"{"accountId":"work","sample":false,"pixel":false,"receipt":true}"#
+        let selection = try JSONDecoder().decode(DeliveryTracking.Selection.self, from: Data(old.utf8))
+        XCTAssertTrue(selection.spokeFooter)
+        XCTAssertTrue(selection.receipt)
+        XCTAssertFalse(selection.pixel)
+        let broken = #"{"accountId":"work","sample":false,"pixel":false}"#
+        XCTAssertThrowsError(try JSONDecoder().decode(DeliveryTracking.Selection.self, from: Data(broken.utf8)))
+    }
+
+    func testFooterChangesAloneWithoutAServiceOrTracking() throws {
+        for enabled in [false, true] {
+            var original = DeliveryTracking.Selection(accountId: "work", sample: false, origin: nil,
+                                                      pixel: false, receipt: false)
+            original.spokeFooter = !enabled
+            var form = DeliveryTracking.Preferences(original)
+            XCTAssertFalse(form.changed)
+            form.spokeFooter = enabled
+            XCTAssertTrue(form.changed)
+            XCTAssertFalse(form.requiresConfirmation)
+            XCTAssertFalse(form.pixel || form.receipt)
+            XCTAssertNil(form.site)
+            let message = form.confirmation(for: "work@example.test")
+            XCTAssertTrue(message.contains("Sent with Spoke"))
+            XCTAssertFalse(message.contains("image") || message.contains("receipt"))
+            for draft in [nil, "draft"] as [String?] {
+                let value = try request(sample: false, draft: draft, pixel: false, footer: enabled)
+                XCTAssertEqual(value["spokeFooter"] as? Bool, enabled)
+                XCTAssertEqual(value["pixel"] as? Bool, false)
+                XCTAssertEqual(value["receipt"] as? Bool, false)
+                XCTAssertTrue(value["origin"] is NSNull)
+            }
+        }
+    }
+
+    func testAReceiptOnlyWriteCanLeaveTheExistingFooterUntouched() throws {
+        let change = try DeliveryTracking.selectionRequest(account: account(sample: false),
+            draft: "draft", origin: nil, pixel: false, receipt: true, spokeFooter: nil, confirmed: false)
+        let data = try JSONEncoder().encode(change)
+        let fields = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNil(fields["spokeFooter"])
+        XCTAssertTrue(fields["origin"] is NSNull)
+        XCTAssertEqual(fields["receipt"] as? Bool, true)
+    }
+
+    func testImageAndReceiptChangesKeepTheFooterChoice() {
+        for footer in [false, true] {
+            var original = DeliveryTracking.Selection(accountId: "work", sample: false,
+                origin: "https://images.example.org", pixel: true, receipt: false)
+            original.spokeFooter = footer
+            var form = DeliveryTracking.Preferences(original)
+            form.receipt = true
+            form.pixel = false
+            form.address = ""
+            XCTAssertEqual(form.spokeFooter, footer)
+            XCTAssertFalse(form.confirmation(for: "work@example.test").contains("Sent with Spoke"))
+        }
+        XCTAssertTrue(DeliveryTracking.Preferences().spokeFooter)
+    }
+
+    func testSpokeServiceIsOfferedOnlyForItsExactAddressOutsideSamples() throws {
+        let exact = #","hostedOrigin":"https://spoke-open.alvinhua.ng""#
+        XCTAssertEqual(try options(exact).offer, DeliveryTracking.spokeOrigin)
+        XCTAssertNil(try options(exact, sample: true).offer)
+        XCTAssertNil(try options().offer)
+        for other in ["https://spoke-open.alvinhua.ng/", "http://spoke-open.alvinhua.ng", "https://images.example.org"] {
+            XCTAssertNil(try options(#","hostedOrigin":"\#(other)""#).offer, other)
+        }
+        XCTAssertNil(DeliveryTracking.Preferences(try options().selection).switchLabel)
+    }
+
+    func testServiceOfferNeverEntersARestoreSnapshotOrRequest() throws {
+        let selection = try options(#","hostedOrigin":"https://spoke-open.alvinhua.ng""#).selection
+        let snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(selection)) as? [String: Any])
+        XCTAssertNil(snapshot["hostedOrigin"])
+        XCTAssertEqual(snapshot["spokeFooter"] as? Bool, true)
+        XCTAssertEqual(try JSONDecoder().decode(DeliveryTracking.Selection.self,
+                                                from: JSONEncoder().encode(selection)), selection)
+        let value = try request(sample: false, origin: DeliveryTracking.spokeOrigin, pixel: true)
+        XCTAssertEqual(Set(value.keys), ["op", "action", "accountId", "origin", "pixel", "receipt", "spokeFooter", "confirmed"])
+    }
+
+    func testSwitchingServicesLeavesTrackingOffAndKeepsTheCustomAddress() {
+        let custom = "https://images.example.org"
+        let original = DeliveryTracking.Selection(accountId: "work", sample: false, origin: custom,
+                                                  pixel: true, receipt: true)
+        var form = DeliveryTracking.Preferences(original, offer: DeliveryTracking.spokeOrigin)
+        XCTAssertEqual(form.switchLabel, "Use Spoke’s service")
+        form.switchService()
+        XCTAssertEqual(form.site, DeliveryTracking.spokeOrigin)
+        XCTAssertFalse(form.pixel)
+        XCTAssertTrue(form.receipt && form.spokeFooter)
+        XCTAssertEqual(form.switchLabel, "Use a custom service")
+        form.pixel = true
+        form.switchService()
+        XCTAssertEqual(form.site, custom)
+        XCTAssertFalse(form.pixel)
+        form = .init(original)
+        form.switchService()
+        XCTAssertEqual(form.site, custom)
+        XCTAssertTrue(form.pixel)
+    }
+
+    func testRetentionMatchesTheChosenService() {
+        for (site, days) in [(DeliveryTracking.spokeOrigin, "365 days"), ("https://images.example.org", "14 days")] {
+            let original = DeliveryTracking.Selection(accountId: "work", sample: false, origin: nil,
+                                                      pixel: false, receipt: false)
+            var form = DeliveryTracking.Preferences(original)
+            form.address = site
+            form.pixel = true
+            let message = form.confirmation(for: "work@example.test")
+            XCTAssertTrue(message.contains("up to " + days))
+            XCTAssertEqual(message.contains("up to 7 more"), site == DeliveryTracking.spokeOrigin)
+        }
     }
 }

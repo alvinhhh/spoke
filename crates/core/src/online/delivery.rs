@@ -373,20 +373,26 @@ impl Engine {
         };
         // The HTML alternative can exceed the size limit even when the
         // original message fits. Check before the final draft comparison.
-        if options.pixel_url.is_some()
-            && matches!(
+        let too_large = |choices: &spoke_sync::DeliveryOptions| {
+            matches!(
                 spoke_sync::outgoing_from(
                     &account,
                     &job.sender,
                     &job.draft,
                     parent.as_ref(),
                     &job.internet_id,
-                    &options
+                    choices
                 ),
                 Err(Remote::TooLarge)
             )
-        {
-            options.pixel_url = None;
+        };
+        if (options.pixel_url.is_some() || options.spoke_footer) && too_large(&options) {
+            // Preserve the explicit image choice if removing the optional
+            // signature alone gets the message under the limit.
+            options.spoke_footer = false;
+            if options.pixel_url.is_some() && too_large(&options) {
+                options.pixel_url = None;
+            }
         }
         let mut included_image = false;
         // Only a failed preflight, local connection failure or definite

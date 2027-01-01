@@ -643,6 +643,7 @@ internal static class DraftSessionTests
             && !session.CanSendReplyDirectly(draft, settings with { Receipt = true }, clear)
             && !session.CanSendReplyDirectly(draft, settings with { AccountId = "home" }, clear),
             "Review tracking or an unverified mailbox");
+        That(session.CanSendReplyDirectly(draft, settings with { SpokeFooter = false }, clear), "The footer alone needs no review either way");
         That(!session.CanSendReplyDirectly(draft, settings, clear with { Drafts = [new(draft.Id, "missing")] })
             && !session.CanSendReplyDirectly(draft, settings, clear with { Uncertain = [new(draft.Id, "test-id")] })
             && !session.CanSendReplyDirectly(draft, settings, clear with { Earlier = [new(draft.Id)] })

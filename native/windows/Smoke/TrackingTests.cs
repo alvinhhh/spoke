@@ -12,7 +12,11 @@ internal static class TrackingTests
     [
         ("tracking requests of one mailbox", Requests), ("image service confirmed by its exact address", Approval),
         ("tracked images require a choice for each service", ImageChoice),
+        ("Spoke image service offered only by its exact address", SpokeOffer),
+        ("Spoke image service requires explicit choices", SpokeChoice),
+        ("Spoke image service offer stays out of requests", SpokeRequests),
         ("sample opens toggle preserves receipt requests", SampleOpens),
+        ("Sent with Spoke default and mailbox choice", FooterDefault), ("Sent with Spoke choice of one draft", FooterChoice),
         ("draft close captures edits made during a tracking save", LeaveDuringChoice),
         ("slow tracking choice", Slow), ("tracking choice that cannot be saved", Refused), ("tracking settings that cannot be read", Unreadable),
         ("tracking choice under another draft ID", Moved), ("replaced image service", Replaced),
@@ -44,7 +48,7 @@ internal static class TrackingTests
 
         // The service is always the mailbox's. An image chosen for another one is off.
         public TrackingSettings Asks(string draft) => Choices.TryGetValue(draft, out var own)
-            ? Defaults with { Pixel = own.Pixel && own.Origin == Defaults.Origin, Receipt = own.Receipt } : Defaults;
+            ? Defaults with { Pixel = own.Pixel && own.Origin == Defaults.Origin, Receipt = own.Receipt, SpokeFooter = own.SpokeFooter } : Defaults;
 
         public Mailbox() => Mail = new(new Script().On("tracking", Track).On("identity", _ => "sam@work.example").On("discard", _ => null)
             .On("recoverDraft", r =>
@@ -78,7 +82,7 @@ internal static class TrackingTests
             if (action == "status") return draft == null ? Defaults : Asks(draft);
             That(action == "choose" && Text(r, "accountId") == "w" && r.TryGetProperty("origin", out _), "Only choices for this mailbox that name a service or none");
             if (Text(r, "origin") != Defaults.Origin) throw new MailException("conflict");
-            return Choices[draft!] = Defaults with { Pixel = Field<bool>(r, "pixel"), Receipt = Field<bool>(r, "receipt") };
+            return Choices[draft!] = Defaults with { Pixel = Field<bool>(r, "pixel"), Receipt = Field<bool>(r, "receipt"), SpokeFooter = Field<bool>(r, "spokeFooter") };
         }
     }
 
@@ -105,10 +109,10 @@ internal static class TrackingTests
         That(asked.SequenceEqual([
             """{"op":"tracking","accountId":"w","action":"status"}""",
             """{"op":"tracking","accountId":"w","action":"status","draftId":"d1"}""",
-            """{"op":"tracking","accountId":"w","action":"configure","origin":"https://images.example.org","pixel":true,"receipt":false,"confirmed":true}""",
-            """{"op":"tracking","accountId":"w","action":"choose","draftId":"d1","origin":"https://images.example.org","pixel":true,"receipt":false}""",
-            """{"op":"tracking","accountId":"w","action":"configure","origin":null,"pixel":false,"receipt":true,"confirmed":true}""",
-            """{"op":"tracking","accountId":"w","action":"choose","draftId":"d1","origin":null,"pixel":false,"receipt":true}""",
+            """{"op":"tracking","accountId":"w","action":"configure","origin":"https://images.example.org","pixel":true,"receipt":false,"spokeFooter":true,"confirmed":true}""",
+            """{"op":"tracking","accountId":"w","action":"choose","draftId":"d1","origin":"https://images.example.org","pixel":true,"receipt":false,"spokeFooter":true}""",
+            """{"op":"tracking","accountId":"w","action":"configure","origin":null,"pixel":false,"receipt":true,"spokeFooter":true,"confirmed":true}""",
+            """{"op":"tracking","accountId":"w","action":"choose","draftId":"d1","origin":null,"pixel":false,"receipt":true,"spokeFooter":true}""",
             """{"op":"tracking","accountId":"w","action":"events"}""",
             """{"op":"tracking","accountId":"w","action":"refresh","eventId":"e1","origin":"https://images.example.org"}""",
             """{"op":"tracking","accountId":"w","action":"revoke","eventId":"e1","origin":"https://images.example.org"}"""]), "Requests as documented");
@@ -174,6 +178,99 @@ internal static class TrackingTests
         return Task.CompletedTask;
     }
 
+    private const string Hosted = "https://spoke-open.alvinhua.ng";
+
+    // The settings as the engine returns them when a build offers a service.
+    private static object Offering(TrackingSettings settings, string? hostedOrigin) =>
+        new { settings.AccountId, settings.Sample, settings.Origin, settings.Pixel, settings.Receipt, settings.SpokeFooter, hostedOrigin };
+
+    private static async Task SpokeOffer()
+    {
+        var asked = new ConcurrentQueue<string>();
+        object answer = Nothing;
+        await using var mail = new Mail(new Script().On("tracking", r => { asked.Enqueue(r.GetRawText()); return answer; }));
+        var client = mail.Tracking(Work);
+        That(await client.Options() == (Nothing, false), "An engine without the field offers nothing");
+        foreach (var settings in new[] { Nothing, On, Nothing with { Origin = Hosted }, Nothing with { SpokeFooter = false } })
+        {
+            answer = Offering(settings, Hosted);
+            That(await client.Options() == (settings, true) && await client.Status() == settings, "An offer changes no setting");
+        }
+        foreach (var other in new[] { null, "", Service, Hosted + "/", Hosted + ":443", "HTTPS://SPOKE-OPEN.ALVINHUA.NG", "http://spoke-open.alvinhua.ng",
+            Hosted + ".example.org" })
+        {
+            answer = Offering(Nothing, other);
+            That(await client.Options() == (Nothing, false), "Not offered: " + other);
+        }
+        answer = Offering(Nothing with { Sample = true }, Hosted);
+        That(await mail.Tracking(Work with { Sample = true }).Options() == (Nothing with { Sample = true }, false), "Sample mail gets no offer");
+        await Fails("wrongAccount", () => client.Options());
+        answer = Offering(Nothing with { AccountId = "h" }, Hosted);
+        await Fails("wrongAccount", () => client.Options());
+        That(asked.Distinct().SequenceEqual(["""{"op":"tracking","accountId":"w","action":"status"}"""]), "Looking for an offer only reads the settings");
+    }
+
+    private static Task SpokeChoice()
+    {
+        var plain = new TrackingSelection(On);
+        That(plain.SwitchLabel == null && plain.Switch(Service) == Service && plain.Pixel, "Without an offer there is nothing to switch to");
+
+        var first = new TrackingSelection(Nothing, offersSpoke: true);
+        That(first.SwitchLabel == "Use Spoke’s service" && first.Settings("", false) == Nothing, "An offer alone leaves the mailbox without a service");
+        var address = first.Switch("");
+        var off = Nothing with { Origin = Hosted };
+        That(address == Hosted && !first.Pixel && first.Settings(address, false) == off, "Choosing the service doesn't turn on images");
+        first.ChooseImage(true);
+        That(first.Settings(address, false) == off with { Pixel = true }, "Images need their own choice");
+        That(first.SwitchLabel == "Use a custom service" && first.Switch(address) == "" && first.Settings("", true) == Nothing with { Receipt = true },
+            "Going back leaves no service, and receipts need none");
+
+        var own = new TrackingSelection(On, offersSpoke: true);
+        That(own.SwitchLabel == "Use Spoke’s service" && own.Pixel && own.Settings(Service, false) == On, "An offer doesn't replace a custom service");
+        address = own.Switch(Service);
+        That(address == Hosted && !own.Pixel && own.Settings(address, true) == off with { Receipt = true }, "The choice for the custom service doesn't carry over");
+        address = own.Switch(address);
+        That(address == Service && own.Settings(address, false) == On with { Pixel = false }, "The custom address comes back, with images off");
+        own.ChooseImage(true);
+        That(own.Settings(address, false) == On, "Images can be chosen again for it");
+        That(own.Switch("https://images") == Hosted && own.Switch(Hosted) == "https://images", "An unfinished address comes back as typed");
+
+        var saved = new TrackingSelection(off with { Pixel = true }, offersSpoke: true);
+        That(saved.SwitchLabel == "Use a custom service" && saved.Pixel && saved.Settings(Hosted, false) == off with { Pixel = true }, "A saved choice stays");
+        That(saved.Switch(Hosted) == "" && saved.Switch("") == Hosted && !saved.Pixel, "Coming back to it doesn't turn images on");
+
+        var told = off.ServiceDisclosure();
+        That(told.Contains("image ID, request times and a broad client category") && told.Contains("up to 365 days") && told.Contains("up to 7 more") &&
+            told.Contains("doesn’t send the service account details, email addresses, subjects"), "The confirmation says what Spoke's service gets");
+        told = On.ServiceDisclosure();
+        That(told.Contains("Links last up to 14 days") && told.Contains("decides how long it keeps its records") && told.Contains("broad client category") &&
+            !told.Contains("365") && !told.Contains("Cloudflare"), "It promises no retention for another service");
+        return Task.CompletedTask;
+    }
+
+    private static async Task SpokeRequests()
+    {
+        var asked = new ConcurrentQueue<string>();
+        var chosen = Nothing with { Origin = Hosted, Pixel = true };
+        await using var mail = new Mail(new Script().On("tracking", r => { asked.Enqueue(r.GetRawText()); return Offering(chosen, Hosted); })
+            .On("recoverDraft", r =>
+            {
+                asked.Enqueue(r.GetRawText());
+                return Field<Draft>(r, "draft") with { Id = "d2", SendAt = null, RemindAt = null, Revision = 1 };
+            }));
+        var client = mail.Tracking(Work);
+        await Fails("denied", () => client.Configure(chosen, confirmed: false));
+        That(asked.IsEmpty, "Spoke's service needs the confirmation too");
+        var (settings, _) = await client.Options();
+        That(await client.Configure(settings, confirmed: true) == chosen, "The answer to a change may repeat the offer");
+        await mail.ChooseTracking("d1", settings);
+        var undo = new DiscardUndo(mail);
+        undo.Remember(Letter, Work.Email, await DraftTracking.Read(mail, Letter));
+        await undo.Restore();
+        That(undo.KeptTracking && asked.Any(r => r.Contains("\"restoreDelivery\":{")), "Undo restores the choices of the draft");
+        That(asked.All(r => !r.Contains("hostedOrigin", StringComparison.OrdinalIgnoreCase)), "No request repeats the offer");
+    }
+
     private static async Task Approval()
     {
         That(On.Change(" ", true, true) == Nothing with { Receipt = true }, "No address, no image, and the receipt stays as chosen");
@@ -189,7 +286,7 @@ internal static class TrackingTests
         await Fails("denied", () => client.Configure(On, confirmed: false));
         That(calls == 0, "Nothing is asked without a confirmation");
         That(await client.Configure(On, confirmed: true) == On, "Confirmed");
-        foreach (var other in new[] { On with { Origin = Other }, On with { Receipt = true }, On with { Pixel = false } })
+        foreach (var other in new[] { On with { Origin = Other }, On with { Receipt = true }, On with { Pixel = false }, On with { SpokeFooter = false } })
         {
             answer = other;
             await Fails("internal", () => client.Configure(On, confirmed: true));
@@ -232,6 +329,84 @@ internal static class TrackingTests
             "The toggle only configures local sample settings");
         await Fails("denied", () => Task.FromResult(On.SampleOpens(true)));
         That(asked.Count == 3 && On.Origin == Service && !On.Receipt, "Connected accounts cannot use the sample choice");
+    }
+
+    private static async Task FooterDefault()
+    {
+        var asked = new ConcurrentQueue<string>();
+        object answer = new { accountId = "w", sample = false, origin = Service, pixel = false, receipt = true };
+        await using var mail = new Mail(new Script().On("tracking", r => { asked.Enqueue(r.GetRawText()); return answer; }));
+        var client = mail.Tracking(Work);
+        var saved = On with { Pixel = false, Receipt = true };
+        var off = saved with { SpokeFooter = false };
+        That(saved.SpokeFooter && await client.Status() == saved && (await client.Options()).Settings == saved &&
+            await mail.TrackingStatus("w", "d1") == saved, "An answer without the field means on and changes no other choice");
+        await Fails("internal", () => client.Configure(off, confirmed: true));
+        await Fails("internal", () => mail.ChooseTracking("d1", off));
+
+        asked.Clear();
+        foreach (var next in new[] { off, saved })
+        {
+            answer = next;
+            That(new TrackingSelection(next).Settings(Service, next.Receipt) == next, "Other edits in Settings keep the choice");
+            That(await client.Configure(next, confirmed: true) == next && await client.Status() == next &&
+                (await client.Options()).Settings == next && await mail.ChooseTracking("d1", next) == next, "Stored and read as chosen");
+        }
+        string Change(string action, string draft, string footer, string confirmed) => $$"""
+            {"op":"tracking","accountId":"w","action":"{{action}}"{{draft}},"origin":"https://images.example.org","pixel":false,"receipt":true,"spokeFooter":{{footer}}{{confirmed}}}
+            """;
+        That(asked.Where(r => !r.Contains("\"status\"")).SequenceEqual(new[] { "false", "true" }.SelectMany(footer => new[]
+        {
+            Change("configure", "", footer, ",\"confirmed\":true"), Change("choose", ",\"draftId\":\"d1\"", footer, "")
+        })), "Both values are sent, and nothing else changes with them");
+
+        That(Nothing.Change("", true, false) == Nothing && (Nothing with { SpokeFooter = false }).Change(Service, false, false) ==
+            Nothing with { Origin = Service, SpokeFooter = false }, "Neither value adds an image or a receipt");
+        That((off with { Sample = true }).SampleOpens(true) is { SpokeFooter: false, Receipt: true }, "Sample opens keep it too");
+        That(saved.FooterSummary().Contains("is on") && off.FooterSummary().Contains("is off") && saved.DefaultSummary() == off.DefaultSummary(),
+            "It has its own summary");
+    }
+
+    private static async Task FooterChoice()
+    {
+        // Turning it off or on changes nothing else, whatever the draft asked for.
+        foreach (var defaults in new[] { Nothing, On, On with { Pixel = false, Receipt = true }, Nothing with { SpokeFooter = false } })
+        {
+            var box = new Mailbox { Defaults = defaults };
+            await using var mail = box.Mail;
+            var form = await Form.Open(mail, Letter);
+            var tracking = form.Session.Tracking;
+            await tracking.Load();
+            That(tracking.Current == defaults, "A draft follows its mailbox");
+            var other = defaults with { SpokeFooter = !defaults.SpokeFooter };
+            await tracking.Choose(footer: other.SpokeFooter);
+            That(tracking.Current == other && box.Asks("d1") == other && box.Defaults == defaults, "Only the footer of this draft changes");
+            await tracking.Choose(receipt: !defaults.Receipt);
+            That(box.Asks("d1") == other with { Receipt = !defaults.Receipt }, "Another choice keeps it");
+            await tracking.Choose(receipt: defaults.Receipt);
+            await form.Session.Queue(form.Session.Current, await tracking.Settle());
+            That(box.Queued.Single() == other, "Sent as chosen");
+
+            var undo = new DiscardUndo(mail);
+            undo.Remember(Letter, Work.Email, other);
+            var back = await undo.Restore() ?? throw new InvalidOperationException("Missing draft");
+            That(undo.KeptTracking && box.Asks(back.Id) == other, "Undo restores it");
+            box.Before = action => { if (action == "status") foreach (var id in box.Choices.Keys) box.Choices[id] = defaults; };
+            undo = new DiscardUndo(mail);
+            undo.Remember(Letter, Work.Email, other);
+            await undo.Restore();
+            That(!undo.KeptTracking, "A lost choice is reported");
+        }
+
+        // The mailbox moved to another service while the draft was open.
+        var moved = new Mailbox();
+        await using var store = moved.Mail;
+        var draft = new DraftTracking(store, "w", "d1");
+        await draft.Load();
+        moved.Defaults = On with { Origin = Other };
+        await Fails("trackingChanged", () => draft.Choose(footer: false));
+        That(draft.Current == moved.Defaults with { Pixel = false, SpokeFooter = false } && moved.Asks("d1") == draft.Current,
+            "The footer choice survives and adds no image from the other service");
     }
 
     private static async Task LeaveDuringChoice()
@@ -455,7 +630,7 @@ internal static class TrackingTests
                 Guid.TryParseExact(Text(calls[0].Request, "recoveryId"), "N", out _) &&
                 calls[0].Request.GetRawText() == calls[1].Request.GetRawText() &&
                 calls[0].Request.GetProperty("restoreDelivery").GetRawText() ==
-                    """{"accountId":"w","sample":false,"origin":null,"pixel":false,"receipt":true}""" &&
+                    """{"accountId":"w","sample":false,"origin":null,"pixel":false,"receipt":true,"spokeFooter":true}""" &&
                 Text(calls[2].Request, "action") == "status" && Text(calls[2].Request, "draftId") == "back",
                 "Retry the exact request and only read the recovered choice");
             That(copy is { Id: "back", Attachments: [{ Name: "quote.txt" }] } && !lost.CanRetry && lost.Restored == 1 &&
@@ -710,7 +885,7 @@ internal static class TrackingTests
             That(await client.Configure(next, confirmed: true) == next, typed);
         }
         TrackingSettings Raw(string origin) => Wire.Decode<TrackingSettings>(store.Engine.Call(1UL << 40,
-            Wire.Encode(new { op = "tracking", accountId = "work", action = "configure", origin, pixel = true, receipt = false, confirmed = true })));
+            Wire.Encode(new { op = "tracking", accountId = "work", action = "configure", origin, pixel = true, receipt = false, spokeFooter = true, confirmed = true })));
         foreach (var typed in Unusable) await Fails("invalid", () => Task.Run(() => Raw(typed)));
         foreach (var typed in new[] { "https://images.local", "https://mail.test", "https://-a.example.org", "https://a..example.org" })
             await Fails("trackingAddress", () => client.Configure(nothing.Change(typed, true, false), confirmed: true));
@@ -736,6 +911,14 @@ internal static class TrackingTests
         (client, form) = (store.Mail.Tracking(store.Work), await Form.Open(store.Mail, await store.Mail.OpenDraft("work", draft.Id)));
         var tracking = form.Session.Tracking;
         That(await tracking.Settle() == quiet && await client.Status() == on, "The choice survives a restart and stays with its draft");
+        await tracking.Choose(footer: false);
+        That(await store.Mail.TrackingStatus("work", draft.Id) == quiet with { SpokeFooter = false } && await client.Status() == on,
+            "A draft turns off only its own footer");
+        await tracking.Choose(footer: true);
+        var plain = on with { SpokeFooter = false };
+        That(await client.Configure(plain, confirmed: true) == plain && await client.Status() == plain &&
+            await store.Mail.TrackingStatus("work", draft.Id) == quiet, "The mailbox turns off only its footer, and the draft keeps its choices");
+        await client.Configure(on, confirmed: true);
 
         await tracking.Choose(pixel: true);
         var both = on with { Receipt = true };

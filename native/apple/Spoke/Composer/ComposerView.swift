@@ -129,6 +129,8 @@ struct ComposeDelivery: Sendable {
     let summary: String
     let enabled: Bool
     let compactRequest: String?
+    let addsFooter: Bool
+    let unavailable: Bool
     let show: @MainActor @Sendable () -> Void
 }
 
@@ -1601,7 +1603,8 @@ private struct ComposerContent: View {
             let audience = ComposerAudience(draft)
             #if os(macOS)
             // A folded reply already names every address above its text.
-            let status = facts(audience, route: strong(fieldsVisible ? audience.summary : ""))
+            let status = facts(audience, route: strong(fieldsVisible ? audience.summary : ""),
+                               includeFooter: inline == nil)
             // An empty line is only there for VoiceOver.
             let gap = status.characters.isEmpty ? 0 : Self.factsGap
             let line = Text(status)
@@ -1639,7 +1642,8 @@ private struct ComposerContent: View {
                                     .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                                     .truncationMode(.middle)
                             }
-                            Text(verbatim: audience.compactStatus(request: delivery?.compactRequest))
+                            Text(verbatim: audience.compactStatus(request: delivery?.compactRequest,
+                                                                     addsFooter: delivery?.addsFooter == true))
                                 .foregroundStyle(audience.incomplete == 0 ? MailColor.ink : MailColor.flag)
                                 .lineLimit(2)
                         }
@@ -1704,7 +1708,8 @@ private struct ComposerContent: View {
             + AttributedString(" to ") + strong(target)
     }
 
-    private func facts(_ audience: ComposerAudience, route: AttributedString) -> AttributedString {
+    private func facts(_ audience: ComposerAudience, route: AttributedString,
+                       includeFooter: Bool = true) -> AttributedString {
         var line = route
         func add(_ fact: AttributedString) {
             if !line.characters.isEmpty { line += AttributedString(" · ") }
@@ -1714,6 +1719,10 @@ private struct ComposerContent: View {
         if let delivery, delivery.enabled {
             // The image service can still refuse, so this is not yet a fact about the message.
             add(strong("\(delivery.summary) requested"))
+        }
+        if delivery?.unavailable == true { add(strong("Check delivery options")) }
+        if includeFooter, delivery?.addsFooter == true {
+            add(AttributedString("“Sent with Spoke” footer"))
         }
         return line
     }
@@ -1778,7 +1787,18 @@ private struct ComposerContent: View {
                 .modifier(QuietTool())
                 Spacer(minLength: 4)
                 if inline != nil {
-                    saveStatus.font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+                    // Keep the full height of the text view in a folded reply.
+                    VStack(alignment: .trailing, spacing: 0) {
+                        if let delivery, delivery.addsFooter {
+                            Button("Spoke footer") { delivery.show() }
+                                .buttonStyle(.plain).foregroundStyle(MailColor.read)
+                                .help("Change the “Sent with Spoke” footer")
+                                .accessibilityLabel("Sent with Spoke footer on. Change delivery options")
+                                .desktopIdentifier("compose.footer")
+                        }
+                        saveStatus.foregroundStyle(MailColor.secondary)
+                    }
+                    .font(ComposerStyle.detail)
                 }
                 iconMenu("More actions", "ellipsis") { moreItems }
                     .modifier(QuietTool())
@@ -1883,6 +1903,8 @@ private struct ComposerContent: View {
         #endif
         if let delivery {
             Button("Delivery options…", systemImage: "checkmark.message") { delivery.show() }
+                .accessibilityValue(delivery.unavailable ? "Options unavailable" :
+                                        (delivery.addsFooter ? "Sent with Spoke footer on" : "Sent with Spoke footer off"))
         }
         Button("Insert snippet", systemImage: "text.badge.plus") { sheet = .snippets }
         Menu("Signature", systemImage: "signature") { signatureItems }

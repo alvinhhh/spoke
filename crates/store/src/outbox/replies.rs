@@ -312,13 +312,7 @@ impl Mailbox {
         d.send_at = None;
         d.remind_at = None;
         copy_origin(&tx, id, &d.id, &self.account.email, now)?;
-        self.choose_tracking(
-            &d.id,
-            &tracking::Settings {
-                origin: self.tracking_settings(None)?.origin,
-                ..Default::default()
-            },
-        )?;
+        self.choose_tracking(&d.id, &self.detached_choices(id)?)?;
         store(&tx, &self.account, &d, now)?;
         senders::link_copy(&tx, id, &d.id, now)?;
         tx.execute(
@@ -533,10 +527,7 @@ impl Mailbox {
         } else if linked {
             self.tracking_settings(Some(&previous))?
         } else {
-            tracking::Settings {
-                origin: self.tracking_settings(None)?.origin,
-                ..Default::default()
-            }
+            self.detached_choices(&previous)?
         };
         self.choose_tracking(&draft.id, &choices)?;
         store(&tx, &self.account, &draft, now)?;

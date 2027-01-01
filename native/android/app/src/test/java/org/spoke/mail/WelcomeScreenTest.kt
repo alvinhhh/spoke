@@ -450,7 +450,7 @@ class WelcomeScreenTest {
         assertEquals(2, rule.onAllNodes(hasText("Remove account") and hasClickAction()).fetchSemanticsNodes().size)
         // What covers every mailbox comes before the sections that have a line for each one.
         val shared = heading("Mail list").getUnclippedBoundsInRoot().top
-        for (section in listOf("Suggestions", "Delivery tracking", "Auto-labels and cleanup", "Inbox Zero")) {
+        for (section in listOf("Suggestions", "Delivery options", "Auto-labels and cleanup", "Inbox Zero")) {
             assertTrue("$section is above Mail list", shared < heading(section).getUnclippedBoundsInRoot().top)
         }
     }

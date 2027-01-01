@@ -216,7 +216,7 @@ struct AccountSettings: View {
                 action("Snippets…") { panel = .snippets }
                 action(model.enabledAI.contains(account.id) || model.deviceMailboxes.contains(account.id)
                        ? "AI settings…" : "Set up AI…") { panel = .ai }
-                action("Tracking and receipts…") { panel = .tracking }
+                action("Delivery options…") { panel = .tracking }
             }
             Section("Images") { ReaderImagesSettings(account: account).id(account.id) }
             Section("Inbox") {

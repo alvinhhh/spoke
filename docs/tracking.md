@@ -1,18 +1,36 @@
-# Image loads and read receipts
+# Delivery options
 
-Incoming [remote images](privacy.md#remote-content-and-read-receipts) are blocked by default. Sending a read receipt is never automatic. An outgoing receipt request adds a standard Disposition-Notification-To header. The recipient or their mail software may decline. Requesting a receipt needs no service.
+On Mac, open **Settings → Delivery** and select a mailbox. On iPhone, Android and Windows, open **Delivery options** for the mailbox. A draft can have its own settings.
 
-Both options start off. On Mac, open **Settings → Tracking** and choose a mailbox to set its defaults. For one message, use **More → Delivery options** in the composer.
+## Sent with Spoke
 
-Image tracking requires a separate [image service](open-service.md). Adding or replacing its address leaves tracking off until you enable it. You can save the address for individual messages. Changing services removes tracked images from queued mail and clears saved image choices on drafts. It leaves their receipt requests alone.
+Outgoing messages include a [Sent with Spoke](https://spoke.alvinhua.ng/) link by default. It uses the same address for everyone. Turn it off for a mailbox or just one draft. On Apple devices, choose **More → Delivery options** in the composer. Windows and Android show the switch in the draft.
 
-Only a random public image URL appears in the outgoing HTML. The service or its network operator can see a request's network address and time. It receives no account, message text or recipient address from Spoke. Image caching, blocking, scanners, forwarding and mail privacy proxies can all affect the result. A request does not prove delivery or tell you who read a message.
+Spoke adds the link at send time, below your text and above quoted mail. It leaves your editable text and the copy in your provider’s Drafts folder alone. Changing the default does not rewrite queued mail.
+
+## Read receipts
+
+Read receipts are off by default. Requesting one adds a standard `Disposition-Notification-To` header. The recipient or their mail app can decline. Spoke never sends a read receipt automatically.
+
+## Image tracking
+
+Tracking is off by default. Choose **Use Spoke’s service** or enter the address of a compatible [image service](open-service.md). Saving the address leaves tracking off. Turn it on for one draft or set a mailbox default. Changing services clears the previous image choice on drafts and queued mail. It leaves read receipts and the footer alone.
+
+Spoke’s service at `spoke-open.alvinhua.ng` keeps a random image ID, its expiry, the first and most recent load times and a broad category for the latest request. A link expires after 365 days. Cloudflare can retain recovery copies for up to seven more days. The standalone Unix service uses 14 days.
+
+Only a random public image URL appears in the outgoing HTML. The service sees the request’s network address and headers. Spoke’s service does not save either. Spoke keeps the subject, mailbox and recipient details on your device. To control [incoming images](privacy.md#remote-content-and-read-receipts), use **Images** in the mailbox settings.
 
 ## Opens
 
 Open **Opens** from the right sidebar to see recent image loads. Each entry lists the message subject, sending mailbox and latest known load. A message addressed to a single To recipient can show the address. For group mail you see the recipient count. The app looks up these details on the device. It never lists Bcc addresses in this view.
 
+The latest request may look like a phone, tablet, computer, proxy, scanner or AI agent. These are estimates. Forwarding and privacy features can produce loads without a person opening the message. Image blocking or caching can hide loads. A load alone cannot identify the reader.
+
 Turning off tracking for new messages leaves earlier activity available while the service is connected. Disconnecting hides the feed. You can still use history to revoke earlier images.
+
+## Sending app
+
+Message details can show a mail app named in the sender’s `X-Mailer` or `User-Agent` header. Spoke recognizes Claude, ChatGPT, Codex, Apple Mail, Outlook and Thunderbird. A separate label identifies messages marked as automatic by the sender. Headers can be omitted or forged. Spoke does not infer authorship from writing style.
 
 ## Undoing a discard
 
@@ -25,13 +43,13 @@ Mailbox settings and event history use `op: "tracking"`, an `accountId` and one 
 | Action | Arguments | Result |
 | --- | --- | --- |
 | `status` | Optional `draftId` | Current settings or the effective draft selection |
-| `configure` | `origin` (HTTPS origin string or null to remove), `pixel` and `receipt` booleans, `confirmed: true` | Updated settings |
-| `choose` | `draftId`, `origin` from the displayed settings, `pixel` and `receipt` booleans | Saved selection for that editable draft |
+| `configure` | `origin` (HTTPS origin string or null to remove), `pixel` and `receipt` booleans, optional `spokeFooter`, `confirmed: true` | Updated settings |
+| `choose` | `draftId`, `origin` from the displayed settings, `pixel` and `receipt` booleans, optional `spokeFooter` | Saved selection for that editable draft |
 | `events` | Optional offset, starting at zero | Up to 100 events, newest first. Continue at the previous offset plus the page length. |
 | `refresh` | `eventId`, displayed `origin` | Updated event after one status check |
 | `revoke` | `eventId`, displayed `origin` | Updated event after requesting deletion |
 
-Settings return `{accountId, sample, origin, pixel, receipt}`. A null origin makes image tracking unavailable. Selecting a pixel without a configured origin is invalid. Configure with `pixel: false` and a null origin to remove a service while retaining the independent receipt setting. The ordinary `queue` action captures the current selection. Await pending edits before allowing Send. If saving a draft selection fails, keep the editor open and report the problem.
+Settings return `{accountId, sample, origin, pixel, receipt, spokeFooter}`. Omitting `spokeFooter` when saving preserves its current value. For connected accounts, mailbox settings can also return `hostedOrigin` as a shortcut. Selecting the shortcut fills the field. Only `origin` selects a configured service. A null origin makes image tracking unavailable. Selecting a pixel without a configured origin is invalid. Configure with `pixel: false` and a null origin to remove a service while retaining the independent receipt setting. The ordinary `queue` action captures the current selection. Await pending edits before allowing Send. If saving a draft selection fails, keep the editor open and report the problem.
 
 Events include eventId, subject, origin, createdAt, expiresAt, firstLoadAt and state. Times use Unix seconds. The first load is optional. Only a successful registration can add the image to outgoing HTML. A status check never initiates another send.
 
@@ -48,8 +66,8 @@ Events include eventId, subject, origin, createdAt, expiresAt, firstLoadAt and s
 
 `{"op":"openActivity"}` returns the latest 100 local results across eligible accounts, sorted by most recent load. Include `accountId` to limit the query to one mailbox. Set `statusOnly` to check availability without fetching rows, or `refresh` to check the service. The two flags cannot be combined.
 
-A refresh checks at most 12 events across accounts with a three-second budget. The response includes `accountId`, `enabled`, `partial` and `rows`. Each row includes `accountId`, `eventId`, `sample`, `subject`, `recipient`, `recipientCount`, `firstLoadAt` and `lastLoadAt`. The legacy service reports only the first load, so both times start at that value. A partial response means some events could not be checked.
+A refresh checks at most 12 events across accounts with a three-second budget. The response includes `accountId`, `enabled`, `partial` and `rows`. Each row includes `accountId`, `eventId`, `sample`, `subject`, `recipient`, `recipientCount`, `firstLoadAt` and `lastLoadAt`. If available, `lastLoadSource` describes the same request as `lastLoadAt`. The legacy service reports only the first load, so both times start at that value. A partial response means some events could not be checked.
 
 Refresh only on request. Keep the previous result visible after a failed refresh, mark it stale and offer retry. On expiry the app removes the history and disables the image for outstanding retries, while preserving a separate receipt request.
 
-The status and deletion capability stays inside the encrypted Rust store. The native client receives only a local event identifier. Disconnecting the service stops new registrations. Earlier URLs may remain active until deletion or the 14-day expiry. Removing the mailbox erases local access to those events. Offer revocation from the history before removal.
+The status and deletion capability stays inside the encrypted Rust store. The native client receives only a local event identifier. Disconnecting the service stops new registrations. Earlier URLs may remain active until deletion or the expiry shown in history. Removing the mailbox erases local access to those events. Offer revocation from the history before removal.

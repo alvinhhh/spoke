@@ -414,7 +414,7 @@ private val Outbox.actionLabel: String
                 Section("Model providers")
                 vm.accounts.filter { it.sample == vm.sample }.forEach { account -> EndpointSettings(client, account) }
             }
-            Section("Delivery tracking")
+            Section("Delivery options")
             vm.accounts.forEach { TrackingLine(vm, it) { tracked = it.id } }
             vm.alerts?.let { ReminderAlertSettings(vm, it) }
             Section(ORGANIZE)

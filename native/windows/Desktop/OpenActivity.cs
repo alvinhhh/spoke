@@ -149,13 +149,13 @@ internal sealed partial class Workspace
         if (AccountId == null)
             content.Children.Add(ActivityText(accounts.First(a => a.Id == row.AccountId).Email));
         content.Children.Add(ActivityText("First image load " + When(row.FirstLoadAt)));
-        content.Children.Add(ActivityText("Latest image load " + When(row.LastLoadAt)));
+        content.Children.Add(ActivityText(row.LatestLoad(When)));
         var details = Column(8, ActivityText(Named(row.Subject), strong: true), ActivityText(row.To));
         if (row.Sample) details.Children.Add(ActivityText("Sample activity"));
         if (AccountId == null) details.Children.Add(ActivityText(accounts.First(a => a.Id == row.AccountId).Email));
         details.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle") });
         details.Children.Add(ActivityText("First image load " + When(row.FirstLoadAt)));
-        details.Children.Add(ActivityText("Latest image load " + When(row.LastLoadAt)));
+        details.Children.Add(ActivityText(row.LatestLoad(When)));
         details.MaxWidth = 280;
         var flyout = new Flyout { Content = details };
         flyout.Opening += (_, _) => openActivityDetails = flyout;
@@ -167,10 +167,11 @@ internal sealed partial class Workspace
         button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         StyleContactButton(button);
         Name(button, (row.Sample ? "Sample activity · " : "") + Named(row.Subject) + " · " + row.To +
-            " · First image load " + When(row.FirstLoadAt) + " · Latest image load " + When(row.LastLoadAt), "");
+            " · First image load " + When(row.FirstLoadAt) + " · " + row.LatestLoad(When), "");
         ToolTipService.SetToolTip(button, row.Conversation == null ? "Image load details" : "Open conversation");
         if (row.Conversation == null) return button;
         var more = IconButton("\uE946", "Image load details");
+        AutomationProperties.SetName(more, "Image load details for " + Named(row.Subject));
         more.Flyout = flyout;
         more.Width = more.Height = 28;
         more.VerticalAlignment = VerticalAlignment.Top;

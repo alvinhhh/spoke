@@ -6,12 +6,14 @@ internal const val HOSTED_SERVICE = "https://spoke-open.alvinhua.ng"
 
 /** The engine's tracking command in memory. It follows docs/tracking.md. A service only exists as far as a test scripts it. */
 internal class FakeTracking(private val engine: FakeEngine) {
-    data class Saved(val origin: String? = null, val pixel: Boolean = false, val receipt: Boolean = false)
+    data class Saved(val origin: String? = null, val pixel: Boolean = false, val receipt: Boolean = false, val spokeFooter: Boolean = true)
+    /** A null footer follows this mailbox's default. */
+    data class Choice(val imageOrigin: String? = null, val receipt: Boolean = false, val spokeFooter: Boolean? = null)
 
     val defaults = mutableMapOf<String, Saved>()
     val hostedOrigins = mutableMapOf<String, String>()
-    /** The service and the receipt request chosen for a draft, by account and draft. */
-    val choices = mutableMapOf<Pair<String, String>, Pair<String?, Boolean>>()
+    /** A draft records the image origin only when it asks for an image. */
+    val choices = mutableMapOf<Pair<String, String>, Choice>()
     /** What each queued message was captured with. */
     val queued = mutableMapOf<Pair<String, String>, Saved>()
     /** Newest first. */
@@ -26,8 +28,8 @@ internal class FakeTracking(private val engine: FakeEngine) {
     var before: (String) -> Unit = {}
 
     private val codec = Json { encodeDefaults = true }
-    private val fields = mapOf("status" to setOf("draftId"), "configure" to setOf("origin", "pixel", "receipt", "confirmed"),
-        "choose" to setOf("draftId", "origin", "pixel", "receipt"), "events" to setOf("offset"),
+    private val fields = mapOf("status" to setOf("draftId"), "configure" to setOf("origin", "pixel", "receipt", "spokeFooter", "confirmed"),
+        "choose" to setOf("draftId", "origin", "pixel", "receipt", "spokeFooter"), "events" to setOf("offset"),
         "refresh" to setOf("eventId", "origin"), "revoke" to setOf("eventId", "origin"))
     private fun JsonObject.maybe(name: String) = this[name]?.jsonPrimitive?.contentOrNull
     private fun JsonObject.text(name: String) = maybe(name) ?: throw MailError("invalid")
@@ -44,8 +46,22 @@ internal class FakeTracking(private val engine: FakeEngine) {
 
     private fun resolve(id: String, draft: String?): Saved {
         val own = defaults[id] ?: Saved()
-        val (origin, receipt) = choices[id to draft.orEmpty()] ?: return own
-        return Saved(own.origin, origin != null && origin == own.origin, receipt)
+        val choice = choices[id to draft.orEmpty()] ?: return own
+        return Saved(own.origin, choice.imageOrigin != null && choice.imageOrigin == own.origin, choice.receipt,
+            choice.spokeFooter ?: own.spokeFooter)
+    }
+
+    fun choice(key: Pair<String, String>, imageOrigin: String?, receipt: Boolean, spokeFooter: Boolean): Choice {
+        // Changing only receipts must not pin an inherited footer. Turning it off and back on does.
+        val explicit = !spokeFooter || defaults[key.first]?.spokeFooter == false || choices[key]?.spokeFooter != null
+        return Choice(imageOrigin, receipt, spokeFooter.takeIf { explicit })
+    }
+
+    fun discard(key: Pair<String, String>): Choice {
+        val saved = resolve(key.first, key.second)
+        val selected = choice(key, saved.origin.takeIf { saved.pixel }, saved.receipt, saved.spokeFooter)
+        choices.remove(key)
+        return selected
     }
 
     fun answer(request: JsonObject): JsonElement {
@@ -57,8 +73,13 @@ internal class FakeTracking(private val engine: FakeEngine) {
         if (!known.containsAll(request.keys - setOf("op", "accountId", "action"))) throw MailError("invalid")
         val account = engine.accounts.find { it.id == request.text("accountId") } ?: throw MailError("unavailable")
         val id = account.id
+        // A client that omits this setting leaves the existing choice alone.
+        fun footer(draft: String? = null) = when (request["spokeFooter"]) {
+            null, JsonNull -> resolve(id, draft).spokeFooter
+            else -> request.flag("spokeFooter")
+        }
         fun settings(draft: String? = null): JsonElement {
-            val reply = codec.encodeToJsonElement(resolve(id, draft).run { TrackingSettings(id, account.sample, origin, pixel, receipt) })
+            val reply = codec.encodeToJsonElement(resolve(id, draft).run { TrackingSettings(id, account.sample, origin, pixel, receipt, spokeFooter) })
             val offer = hostedOrigins[id]?.takeIf { draft == null } ?: return reply
             return JsonObject(reply.jsonObject + ("hostedOrigin" to JsonPrimitive(offer)))
         }
@@ -66,11 +87,11 @@ internal class FakeTracking(private val engine: FakeEngine) {
             "status" -> { if (request.maybe("draftId") in gone) throw MailError("unavailable"); settings(request.maybe("draftId")) }
             "configure" -> {
                 if (!request.flag("confirmed")) throw MailError("denied")
-                val next = Saved(request.origin()?.let(::normal), request.flag("pixel"), request.flag("receipt"))
+                val next = Saved(request.origin()?.let(::normal), request.flag("pixel"), request.flag("receipt"), footer())
                 if (next.pixel && next.origin == null) throw MailError("invalid")
                 if (next.origin != defaults[id]?.origin) {
                     // Another service never gets what was meant for this one.
-                    choices.keys.filter { it.first == id }.forEach { choices[it] = null to choices.getValue(it).second }
+                    choices.keys.filter { it.first == id }.forEach { choices[it] = choices.getValue(it).copy(imageOrigin = null) }
                     queued.keys.filter { it.first == id }.forEach { queued[it] = queued.getValue(it).copy(pixel = false) }
                 }
                 defaults[id] = next
@@ -81,7 +102,8 @@ internal class FakeTracking(private val engine: FakeEngine) {
                 val origin = request.origin()
                 if (origin != defaults[id]?.origin || draft in gone || draft in engine.outbox) throw MailError("conflict")
                 if (request.flag("pixel") && origin == null) throw MailError("invalid")
-                choices[id to draft] = origin.takeIf { request.flag("pixel") } to request.flag("receipt")
+                val key = id to draft
+                choices[key] = choice(key, origin.takeIf { request.flag("pixel") }, request.flag("receipt"), footer(draft))
                 settings(draft)
             }
             "events" -> codec.encodeToJsonElement(listed(id).drop(request["offset"]?.jsonPrimitive?.int ?: 0).take(100))

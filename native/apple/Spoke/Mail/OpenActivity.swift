@@ -30,8 +30,25 @@ enum OpenActivity {
         let subject: String
         let firstLoadAt, lastLoadAt: Int64
         let sample: Bool
+        /// A guess about the client that fetched the image, never about a reader.
+        var lastLoadSource: String? = nil
         var id: ID { ID(accountId: accountId, eventId: eventId) }
         var title: String { subject.isEmpty ? "(No subject)" : subject }
+        /// Unfamiliar values stay out of the interface and never hide the load.
+        var sourceNote: String? {
+            switch lastLoadSource {
+            case "phone": "Possibly a phone"
+            case "tablet": "Possibly a tablet"
+            case "computer": "Possibly a computer"
+            case "proxy": "Possibly an image proxy"
+            case "scanner": "Possibly a scanner"
+            case "agent": "Possibly an AI agent"
+            default: nil
+            }
+        }
+        func latestLoad(at time: String) -> String {
+            "Latest image load: " + time + (sourceNote.map { " · " + $0 } ?? "")
+        }
         var recipients: String {
             if recipientCount == 0 { return "Sent message" }
             if recipientCount == 1, let recipient, !recipient.isEmpty { return "To " + recipient }

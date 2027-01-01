@@ -9,6 +9,7 @@ internal static class OpenActivityTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("open activity requests and recipient labels", Requests),
+        ("open activity names only known clients", Clients),
         ("open activity rejects foreign and malformed results", Boundaries),
         ("open activity cache before explicit refresh", CacheThenRefresh),
         ("open activity scope and lifetime races", ScopeChanges),
@@ -54,6 +55,33 @@ internal static class OpenActivityTests
         try { await mail.OpenActivity(refresh: true, statusOnly: true); throw new InvalidOperationException("Expected invalid request"); }
         catch (ArgumentException) { }
         That(asked.Count == 3, "A status check cannot initiate a network refresh");
+    }
+
+    private static async Task Clients()
+    {
+        string? source = null;
+        await using var mail = new Mail(new Script().On("openActivity", _ => Page("w", Loaded with { LastLoadSource = source })));
+        async Task<OpenActivityRow> Row(string? reported)
+        {
+            source = reported;
+            return (await mail.OpenActivity("w")).Rows.Single();
+        }
+        foreach (var (reported, label) in new[]
+        {
+            ("phone", "Possibly a phone"), ("tablet", "Possibly a tablet"), ("computer", "Possibly a computer"), ("proxy", "Possibly an image proxy"),
+            ("scanner", "Possibly a scanner"), ("agent", "Possibly an AI agent")
+        })
+        {
+            var row = await Row(reported);
+            That(row.LatestClient == label && row.LatestLoad(at => "at " + at) == "Latest image load at 3000 · " + label, reported);
+        }
+        foreach (var reported in new[] { null, "unknown", "", "Phone", " phone", "opened by Kim" })
+        {
+            var row = await Row(reported);
+            That(row.LatestClient == null && row.LatestLoad(at => "at " + at) == "Latest image load at 3000",
+                "A missing or unrecognized client adds no text: " + reported);
+        }
+        That(!Wire.Encode(Loaded).Contains("lastLoadSource"), "The legacy row has no such field");
     }
 
     private static async Task Boundaries()

@@ -131,7 +131,7 @@ struct OpenActivityPane: View {
             }
             Text("First image load: " + time(row.firstLoadAt))
                 .font(.caption).foregroundStyle(MailColor.secondary)
-            Text("Latest image load: " + time(row.lastLoadAt))
+            Text(verbatim: row.latestLoad(at: time(row.lastLoadAt)))
                 .font(.caption).foregroundStyle(MailColor.secondary)
         }
         .fixedSize(horizontal: false, vertical: true)

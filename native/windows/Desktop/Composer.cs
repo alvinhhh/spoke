@@ -546,7 +546,7 @@ internal sealed partial class Workspace
         Fill(bar, [attach, schedule],
         [
             Command("Remind me if nobody replies…", "\uEA8F", "", ScheduleReminder), untimed,
-            Command("Read receipt and tracked image", "\uE9D5", "", Do(showChoices)),
+            Command("Delivery options", "\uE9D5", "", Do(showChoices)),
             Command("Insert a snippet…", "\uE70B", "Ctrl+Shift+K", InsertSnippet), Command("Suggest text…", "\uE8D2", "", Suggest),
             Command("Discard draft", "\uE74D", "", Discard)
         ]);

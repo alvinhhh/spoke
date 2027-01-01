@@ -305,6 +305,9 @@ final class ComposerPresentationTests: XCTestCase {
         let valid = ComposerAudience(draft(to: "dana@example.com", bcc: "private@example.com"))
         let unfinished = ComposerAudience(draft(to: "dana@example.com, sam@"))
         XCTAssertEqual(valid.compactStatus(request: nil), "2 recipients · 1 Bcc")
+        XCTAssertEqual(valid.compactStatus(request: nil, addsFooter: true), "2 recipients · 1 Bcc · Spoke footer")
+        XCTAssertEqual(unfinished.compactStatus(request: "Tracking + receipt", addsFooter: true),
+                       "Check addresses · Tracking + receipt · Spoke footer")
         XCTAssertEqual(unfinished.compactStatus(request: nil), "1 incomplete address")
         let both = DeliveryTracking.Selection(accountId: "work", sample: true, origin: nil, pixel: true, receipt: true)
         XCTAssertEqual(valid.compactStatus(request: both.compactRequest), "Tracking + receipt")

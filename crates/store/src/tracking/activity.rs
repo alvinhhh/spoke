@@ -13,6 +13,8 @@ pub struct OpenActivityRow {
     pub subject: String,
     pub first_load_at: i64,
     pub last_load_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_load_source: Option<spoke_model::LoadSource>,
     pub sample: bool,
     pub thread_id: Option<String>,
 }
@@ -70,9 +72,10 @@ impl Mailbox {
         let mut statement = self.db.prepare_cached(
             "SELECT e.event,a.recipient,coalesce(a.recipient_count,0),
                     coalesce(a.subject,o.subject,''),e.first_load,
-                    max(e.first_load,coalesce(a.last_load,0)) AS latest,t.tid
+                    max(e.first_load,coalesce(a.last_load,0)) AS latest,t.tid,s.source
              FROM image_events e
              LEFT JOIN image_activity a ON a.event=e.event
+             LEFT JOIN image_load_source s ON s.event=e.event AND s.loaded_at=a.last_load
              LEFT JOIN outbox o ON o.internet_id=e.internet_id
              LEFT JOIN attempts p ON p.internet_id=e.internet_id
              LEFT JOIN threads t ON t.tid=coalesce(p.tid,o.tid) AND t.trash=0
@@ -91,6 +94,9 @@ impl Mailbox {
                     last_load_at: row.get(5)?,
                     sample: self.account.sample,
                     thread_id: row.get(6)?,
+                    last_load_source: row
+                        .get::<_, Option<String>>(7)?
+                        .and_then(|s| parse(&s).ok()),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

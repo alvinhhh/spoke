@@ -120,7 +120,7 @@ internal class Editor(
     private var timer: Job? = null
     private var working: Job? = null
 
-    /** Image tracking and the read receipt request. They belong to this draft, but are not part of its text. */
+    /** Image tracking, read receipts and the footer belong to this draft without changing its text. */
     val tracking = DraftTracking(host, engine.tracking, scope, account, draft.id) { !busy && !finished && !recoveryPending }
 
     /** The newest mail in the draft's thread, to read while writing. A reply can answer an earlier one. */

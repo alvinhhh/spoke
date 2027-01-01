@@ -2140,7 +2140,7 @@ internal class Mailbox(
                     if (!inEditor) append("${labels[owner.id] ?: owner.email} · ")
                     if (original.threadId != null && copy.threadId == null) append("Restored as a new message in Drafts.")
                     else append("Draft restored.")
-                    if (!restored) append(" Check image tracking and read receipts.")
+                    if (!restored) append(" Check delivery options.")
                     if (original.sendAt != null || original.remindAt != null) {
                         append(if (inEditor) " Set send times and reminders again." else " Set send times and reminders again in that draft.")
                     }

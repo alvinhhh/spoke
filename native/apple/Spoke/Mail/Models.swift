@@ -990,6 +990,8 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch code {
         case "invalid": return "Check the address, dates and attachment size."
+        case "deliveryUnavailable": return "Couldn’t check delivery options. Try again."
+        case "deliveryChanged": return "Delivery options changed. Review them and choose Send again."
         case "emptyReply": return "Write a reply or attach a file."
         case "loadBeforeForward": return "Load the full message before forwarding it."
         case "replyTargetChanged": return "This conversation changed. Check the latest message."

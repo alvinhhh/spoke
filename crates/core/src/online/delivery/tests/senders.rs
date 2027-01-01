@@ -298,10 +298,11 @@ fn revoked_before_upload_remains_editable_and_copy_drops_scheduling_and_receipts
         m.save(&d, now()).unwrap();
         let mut settings = m.tracking_settings(None).unwrap();
         settings.receipt = true;
+        settings.spoke_footer = false;
         m.choose_tracking(&d.id, &settings).unwrap();
         let copy = m.copy_from_primary(&d.id, TEAM, d.revision, now()).unwrap();
         let choice = m.tracking_settings(Some(&copy.id)).unwrap();
-        assert!(!choice.pixel && !choice.receipt);
+        assert!(!choice.pixel && !choice.receipt && !choice.spoke_footer);
         assert_eq!((copy.send_at, copy.remind_at), (None, None));
         assert_eq!(copy.body, d.body);
         assert!(m.tracking_settings(Some(&d.id)).unwrap().receipt);
@@ -490,6 +491,7 @@ fn alias_receipts_go_to_the_approved_from_address() {
     let options = spoke_sync::DeliveryOptions {
         request_receipt: true,
         pixel_url: None,
+        ..Default::default()
     };
     f.client()
         .send_from(TEAM, &d, None, "out@spoke.invalid", &options)

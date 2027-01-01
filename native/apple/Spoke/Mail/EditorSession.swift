@@ -456,7 +456,7 @@ final class EditorSession: Identifiable {
     func deliverySaved(_ choice: DeliveryTracking.Selection) {
         guard choice.accountId == account.id, choice.sample == account.sample else { return }
         // Retrying a lost discard preserves its guard, but Undo must respect a
-        // more recent change to image tracking or read receipts.
+        // more recent change to delivery options.
         pendingDiscard?.delivery = choice
     }
 
@@ -1046,11 +1046,26 @@ struct ComposeHost: View {
     @AppStorage(UndoSendDelay.preference) private var undoDelay: UndoSendDelay = .ten
     @State private var deliveryOptions = false
     @State private var selection: DeliveryTracking.Selection?
+    @State private var deliveryUnavailable = false
     @State private var selectedTool: WritingTool?
     @State private var snippets: [ComposerSnippet] = []
 
     private func queue(_ draft: ComposeDraft, intent: ComposerSendIntent = .send, acknowledgeMissing: Bool = false) async throws {
         do {
+            // A mailbox preference can change without changing the draft's revision.
+            let current: DeliveryTracking.Selection
+            do {
+                current = try await DeliveryTracking.status(session.engine, account: session.account, draft: session.id)
+            } catch {
+                selection = nil
+                deliveryUnavailable = true
+                throw MailFailure(code: "deliveryUnavailable")
+            }
+            deliveryUnavailable = false
+            guard selection == current else {
+                selection = current
+                throw MailFailure(code: "deliveryChanged")
+            }
             try await session.queue(draft, intent: intent, acknowledgeMissing: acknowledgeMissing, undoDelay: undoDelay)
             workspace.didQueue(session, intent: intent)
             return
@@ -1170,7 +1185,9 @@ struct ComposeHost: View {
         .environment(\.composeDelivery, ComposeDelivery(
             summary: selection?.description ?? "Delivery options",
             enabled: selection?.pixel == true || selection?.receipt == true,
-            compactRequest: selection?.compactRequest,
+            compactRequest: deliveryUnavailable ? "Check delivery options" : selection?.compactRequest,
+            addsFooter: selection?.spokeFooter == true,
+            unavailable: deliveryUnavailable,
             show: { deliveryOptions = true }
         ))
         .sheet(item: $session.reading) { mode in
@@ -1179,13 +1196,18 @@ struct ComposeHost: View {
         .sheet(isPresented: $deliveryOptions) {
             DeliveryOptionsSheet(engine: session.engine, account: account, draft: session.id) { choice in
                 session.deliverySaved(choice)
+                deliveryUnavailable = false
                 selection = choice
             }
         }
         .task(id: session.id) {
             selection = nil
+            deliveryUnavailable = false
             let choice = try? await DeliveryTracking.status(session.engine, account: account, draft: session.id)
-            if !Task.isCancelled, selection == nil { selection = choice }
+            if !Task.isCancelled, selection == nil {
+                selection = choice
+                deliveryUnavailable = choice == nil
+            }
         }
         // Edits don't change this ID, so typing never reads the original again.
         .task(id: "\(session.id)/\(session.replyVersion)") {

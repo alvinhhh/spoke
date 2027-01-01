@@ -17,6 +17,7 @@ import kotlinx.serialization.json.*
 /** What mail asks for: the defaults of a mailbox, or what applies to one draft. Without [origin] there is no image service. */
 @Serializable internal data class TrackingSettings(
     val accountId: String, val sample: Boolean, val origin: String? = null, val pixel: Boolean, val receipt: Boolean,
+    val spokeFooter: Boolean = true,
 )
 
 /** What is known about the image of a message. */
@@ -54,10 +55,10 @@ internal enum class ImageState {
     // The engine insists on an origin, even if it is null. Fields without a default are always written.
     /** [confirmed] means that a person chose exactly this. */
     @Serializable @SerialName("configure") data class Configure(
-        val origin: String?, val pixel: Boolean, val receipt: Boolean, val confirmed: Boolean,
+        val origin: String?, val pixel: Boolean, val receipt: Boolean, val spokeFooter: Boolean, val confirmed: Boolean,
     ) : TrackingCommand
     @Serializable @SerialName("choose") data class Choose(
-        val draftId: String, val origin: String?, val pixel: Boolean, val receipt: Boolean,
+        val draftId: String, val origin: String?, val pixel: Boolean, val receipt: Boolean, val spokeFooter: Boolean,
     ) : TrackingCommand
     @Serializable @SerialName("events") data class Events(val offset: Int = 0) : TrackingCommand
     @Serializable @SerialName("refresh") data class Refresh(val eventId: String, val origin: String) : TrackingCommand
@@ -105,7 +106,7 @@ internal class DeliveryTracking(private val engine: Engine) {
      */
     suspend fun configure(account: Account, seen: TrackingSettings, wanted: TrackingSettings) = changing.withLock {
         if (defaults(account).settings != seen) throw MailError("conflict")
-        mailbox(account, TrackingCommand.Configure(wanted.origin, wanted.pixel, wanted.receipt, confirmed = true)).also {
+        mailbox(account, TrackingCommand.Configure(wanted.origin, wanted.pixel, wanted.receipt, wanted.spokeFooter, confirmed = true)).also {
             // The engine has its own way of writing an address.
             val saved = it.settings
             if (saved != wanted.copy(origin = saved.origin) || (saved.origin == null) != (wanted.origin == null)) throw MailError("internal")
@@ -114,9 +115,10 @@ internal class DeliveryTracking(private val engine: Engine) {
 
     /** Refused with `conflict` if the mailbox has another service by now, or the draft can no longer be edited. */
     suspend fun choose(account: Account, draftId: String, wanted: TrackingSettings) =
-        engine.track(account.id, TrackingCommand.Choose(draftId, wanted.origin, wanted.pixel, wanted.receipt)).settingsFor(account).also {
-            if (it != wanted) throw MailError("internal")
-        }
+        engine.track(account.id, TrackingCommand.Choose(draftId, wanted.origin, wanted.pixel, wanted.receipt, wanted.spokeFooter))
+            .settingsFor(account).also {
+                if (it != wanted) throw MailError("internal")
+            }
 
     /** What this device has recorded, newest first and a [PAGE] at a time. Contacts no service. */
     suspend fun images(account: Account, offset: Int = 0) =
@@ -173,6 +175,7 @@ internal class DraftTracking(
 
     fun trackImages(on: Boolean) = change { copy(pixel = on && origin != null) }
     fun requestReceipt(on: Boolean) = change { copy(receipt = on) }
+    fun includeFooter(on: Boolean) = change { copy(spokeFooter = on) }
     private fun change(edit: TrackingSettings.() -> TrackingSettings) {
         if (!free()) return
         shown = (shown ?: return).edit()
@@ -304,6 +307,7 @@ internal class MailboxTracking(
     }
     fun trackImages(on: Boolean) = change { copy(pixel = on) }
     fun requestReceipts(on: Boolean) = change { copy(receipt = on) }
+    fun includeFooter(on: Boolean) = change { copy(spokeFooter = on) }
     private fun change(done: () -> Unit = {}, edit: TrackingSettings.() -> TrackingSettings) {
         val seen = settings ?: return
         if (saving != null) return

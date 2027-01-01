@@ -2,10 +2,25 @@ using System.Text.Json.Serialization;
 
 namespace Spoke;
 
-// What outgoing mail of one mailbox, or one of its drafts, asks for. Without an origin there is no image service. Spoke brings none.
+// What outgoing mail of one mailbox, or one of its drafts, asks for. Without an origin there is no image service.
+// Spoke never sets one by itself. The “Sent with Spoke” link is separate and on unless somebody turned it off.
 public sealed record TrackingSettings(string AccountId, bool Sample,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Origin, bool Pixel, bool Receipt)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Origin, bool Pixel, bool Receipt,
+    bool SpokeFooter = true)
 {
+    // The service Spoke runs. Some builds offer it as a shortcut in Settings.
+    public const string SpokeService = "https://spoke-open.alvinhua.ng";
+
+    // What the confirmation says about the service it names.
+    public string ServiceDisclosure() =>
+        "When you send a tracked image, Spoke registers it here. The service sees the time and IP address of registration and each load. " +
+        (Origin == SpokeService
+            ? "It gets an image ID, request times and a broad client category, such as phone or image proxy. " +
+                "New links and these records last up to 365 days. Cloudflare recovery copies can last up to 7 more. "
+            : "It can also record a broad client category, such as phone or image proxy. " +
+                "Links last up to 14 days. The service decides how long it keeps its records. ") +
+        "Spoke doesn’t send the service account details, email addresses, subjects or message text.";
+
     public string DefaultSummary() => (Pixel, Receipt) switch
     {
         (true, true) => "By default, add a tracked image and ask for a read receipt.",
@@ -13,6 +28,8 @@ public sealed record TrackingSettings(string AccountId, bool Sample,
         (false, true) => "By default, ask for a read receipt without adding a tracked image.",
         _ => "Tracked images and read receipt requests are off by default."
     };
+
+    public string FooterSummary() => SpokeFooter ? "“Sent with Spoke” is on by default." : "“Sent with Spoke” is off by default.";
 
     public TrackingSettings SampleOpens(bool enabled)
     {
@@ -44,8 +61,9 @@ public sealed record TrackingSettings(string AccountId, bool Sample,
 }
 
 // An image choice belongs to one service. Editing the address can clear that choice, never make it.
-public sealed class TrackingSelection(TrackingSettings saved)
+public sealed class TrackingSelection(TrackingSettings saved, bool offersSpoke = false)
 {
+    private string custom = "";
     public string? Origin { get; private set; } = saved.Origin;
     public bool Pixel { get; private set; } = saved.Origin != null && saved.Pixel;
 
@@ -54,6 +72,22 @@ public sealed class TrackingSelection(TrackingSettings saved)
         var origin = TrackingSettings.TryService(address);
         if (origin != Origin) Pixel = false;
         Origin = origin;
+    }
+
+    // The button that switches between Spoke's service and another one. Null if this build doesn't offer Spoke's.
+    public string? SwitchLabel => !offersSpoke ? null
+        : Origin == TrackingSettings.SpokeService ? "Use a custom service" : "Use Spoke’s service";
+
+    // The address to show after somebody pressed that button. A custom address comes back as it was typed. Images stay off until they
+    // are chosen for the new address, and nothing is stored before the usual confirmation.
+    public string Switch(string address)
+    {
+        EditAddress(address);
+        if (!offersSpoke) return address;
+        string next = custom;
+        if (Origin != TrackingSettings.SpokeService) (custom, next) = (address, TrackingSettings.SpokeService);
+        EditAddress(next);
+        return next;
     }
 
     public void ChooseImage(bool enabled) => Pixel = enabled && Origin != null;
@@ -99,13 +133,14 @@ public sealed partial class Mail
 
     // The origin is always part of a change. Null says that there is no service. The engine refuses a change that doesn't say.
     private sealed record TrackingChange(string Op, string AccountId, string Action, string? DraftId,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Origin, bool Pixel, bool Receipt, bool? Confirmed);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Origin, bool Pixel, bool Receipt,
+        bool SpokeFooter, bool? Confirmed);
 
     // Not in the lane of the edits, so a slow answer never holds up saving the text.
     internal async Task<TrackingSettings> ChooseTracking(string draftId, TrackingSettings chosen)
     {
         var saved = await Call<TrackingSettings>(new TrackingChange("tracking", chosen.AccountId, "choose", draftId, chosen.Origin,
-            chosen.Pixel, chosen.Receipt, null)).ConfigureAwait(false);
+            chosen.Pixel, chosen.Receipt, chosen.SpokeFooter, null)).ConfigureAwait(false);
         return saved == chosen ? saved : throw new MailException(saved.AccountId == chosen.AccountId ? "internal" : "wrongAccount");
     }
 
@@ -127,6 +162,17 @@ public sealed partial class Mail
         public async Task<TrackingSettings> Status(CancellationToken ct = default) =>
             Own(await mail.TrackingStatus(account.Id, null, ct).ConfigureAwait(false));
 
+        // Also says whether Settings may offer Spoke's own service. The offer stays apart from the settings, so no request can contain it.
+        public async Task<(TrackingSettings Settings, bool OffersSpoke)> Options(CancellationToken ct = default)
+        {
+            var now = await mail.Call<MailboxStatus>(new { op = "tracking", accountId = account.Id, action = "status" }, ct).ConfigureAwait(false);
+            return (Own(new(now.AccountId, now.Sample, now.Origin, now.Pixel, now.Receipt, now.SpokeFooter)),
+                !account.Sample && now.HostedOrigin == TrackingSettings.SpokeService);
+        }
+
+        private sealed record MailboxStatus(string AccountId, bool Sample, string? Origin, bool Pixel, bool Receipt,
+            bool SpokeFooter = true, string? HostedOrigin = null);
+
         // Confirmed means that a person agreed to these settings with the full address of the service in view.
         public async Task<TrackingSettings> Configure(TrackingSettings next, bool confirmed, CancellationToken ct = default)
         {
@@ -136,7 +182,7 @@ public sealed partial class Mail
             try
             {
                 saved = await Alone<TrackingSettings>(new TrackingChange("tracking", account.Id, "configure", null, next.Origin, next.Pixel,
-                    next.Receipt, confirmed), ct).ConfigureAwait(false);
+                    next.Receipt, next.SpokeFooter, confirmed), ct).ConfigureAwait(false);
             }
             catch (MailException e) when (e.Code == "invalid") { throw new MailException("trackingAddress"); }
             return Own(saved) == next ? saved : throw new MailException("internal");
@@ -254,7 +300,7 @@ public sealed class ImageHistory(Mail.MailboxTracking client)
     }
 }
 
-// The read receipt and tracked image that one open draft asks for. What was chosen last counts, and until the engine has stored that,
+// The read receipt, tracked image and “Sent with Spoke” link that one open draft asks for. What was chosen last counts, and until the engine has stored that,
 // the draft is neither sent nor closed. The text is saved on its own and never waits for this.
 // Access from the window dispatcher only.
 public sealed class DraftTracking(Mail mail, string accountId, string draftId)
@@ -284,11 +330,11 @@ public sealed class DraftTracking(Mail mail, string accountId, string draftId)
     }
 
     // Changes only what is given.
-    public Task Choose(bool? pixel = null, bool? receipt = null)
+    public Task Choose(bool? pixel = null, bool? receipt = null, bool? footer = null)
     {
         if (Locked) return Task.CompletedTask;
         if (Current is not TrackingSettings now) throw new MailException("trackingUnknown");
-        var next = now with { Pixel = pixel ?? now.Pixel, Receipt = receipt ?? now.Receipt };
+        var next = now with { Pixel = pixel ?? now.Pixel, Receipt = receipt ?? now.Receipt, SpokeFooter = footer ?? now.SpokeFooter };
         if (next.Pixel && next.Origin == null) throw new MailException("invalid");
         chosen = next;
         Changed?.Invoke();
@@ -338,7 +384,7 @@ public sealed class DraftTracking(Mail mail, string accountId, string draftId)
                     var latest = await mail.TrackingStatus(accountId, draft);
                     if (latest.Origin == next.Origin) throw;
                     // Nobody chose the other service for this draft, so it adds no image until somebody does.
-                    (stored, chosen, replaced) = (latest, latest with { Pixel = false, Receipt = next.Receipt }, true);
+                    (stored, chosen, replaced) = (latest, latest with { Pixel = false, Receipt = next.Receipt, SpokeFooter = next.SpokeFooter }, true);
                     continue;
                 }
                 if (draft == id && chosen == next) chosen = null;

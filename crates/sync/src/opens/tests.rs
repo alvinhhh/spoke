@@ -131,7 +131,13 @@ fn event_requests_have_only_one_sensitive_credential_and_no_body() {
             "https://images.example.org:8443/v1/events"
         );
         assert!(req.body().is_none());
-        assert_eq!(req.headers().len(), 3);
+        if method == Method::GET {
+            assert_eq!(req.headers().len(), 4);
+            assert_eq!(req.headers()["spoke-opens-version"], "2");
+        } else {
+            assert_eq!(req.headers().len(), 3);
+            assert!(!req.headers().contains_key("spoke-opens-version"));
+        }
         assert_eq!(req.headers()[ACCEPT], accept);
         assert_eq!(req.headers()[CACHE_CONTROL], "no-cache, no-store");
         assert!(req.headers()[AUTHORIZATION].is_sensitive());
@@ -170,6 +176,7 @@ fn exact_protocol_results_and_missing_status() {
         let load = Load {
             first_load_at,
             last_load_at: first_load_at,
+            last_load_source: None,
             expires_at: 1800000000,
         };
         assert_eq!(
@@ -196,6 +203,7 @@ fn modern_status_reports_first_and_last_loads() {
             Ok(Some(Load {
                 first_load_at,
                 last_load_at,
+                last_load_source: None,
                 expires_at: 100,
             }))
         );
@@ -236,8 +244,43 @@ fn malformed_and_oversized_status_are_unavailable() {
 }
 
 #[test]
+fn latest_load_source_uses_only_the_coarse_protocol_categories() {
+    use spoke_model::LoadSource::*;
+    for (name, source) in [
+        ("unknown", Unknown),
+        ("phone", Phone),
+        ("tablet", Tablet),
+        ("computer", Computer),
+        ("proxy", Proxy),
+        ("scanner", Scanner),
+        ("agent", Agent),
+    ] {
+        let body = format!(
+            r#"{{"firstLoadAt":3,"lastLoadAt":5,"lastLoadSource":"{name}","expiresAt":100}}"#
+        );
+        let load = interpret(Method::GET, StatusCode::OK, body.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(load.last_load_source, Some(source));
+        assert_eq!((load.first_load_at, load.last_load_at), (Some(3), Some(5)));
+    }
+    let empty = br#"{"firstLoadAt":null,"lastLoadAt":null,"lastLoadSource":null,"expiresAt":100}"#;
+    assert_eq!(
+        interpret(Method::GET, StatusCode::OK, &empty[..])
+            .unwrap()
+            .unwrap()
+            .last_load_source,
+        None
+    );
+}
+
+#[test]
 fn modern_status_rejects_malformed_or_contradictory_loads() {
     for bad in [
+        r#"{"firstLoadAt":null,"lastLoadAt":null,"lastLoadSource":"proxy","expiresAt":100}"#,
+        r#"{"firstLoadAt":20,"lastLoadSource":"phone","expiresAt":100}"#,
+        r#"{"firstLoadAt":20,"lastLoadAt":23,"lastLoadSource":"device fingerprint","expiresAt":100}"#,
+        r#"{"firstLoadAt":20,"lastLoadAt":23,"lastLoadSource":"agent","lastLoadSource":"phone","expiresAt":100}"#,
         r#"{"lastLoadAt":90,"expiresAt":100}"#,
         r#"{"firstLoadAt":90,"lastLoadAt":null,"expiresAt":100}"#,
         r#"{"firstLoadAt":null,"lastLoadAt":90,"expiresAt":100}"#,

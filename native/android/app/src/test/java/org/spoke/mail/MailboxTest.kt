@@ -2851,6 +2851,7 @@ class MailboxTest {
         val old = vm.editor!!
         val sender = old.from
         old.tracking.requestReceipt(true)
+        old.tracking.includeFooter(false)
         old.edit { copy(body = "Only this text", sendAt = NOW + 900, remindAt = NOW + 1800) }
         val original = old.draft
         runCurrent()
@@ -2871,13 +2872,14 @@ class MailboxTest {
         assertEquals(original.copy(id = back.draft.id, sendAt = null, remindAt = null, revision = 1), back.draft)
         assertEquals("Draft restored. Set send times and reminders again.", vm.notice?.text)
         assertEquals(true, back.tracking.shown?.receipt)
+        assertEquals(false, back.tracking.shown?.spokeFooter)
         val attempts = host.fake.operations("recoverDraft")
         assertEquals(2, attempts.size)
         assertEquals(attempts[0], attempts[1])
         assertNotNull(attempts[0]["recoveryId"])
         assertEquals(JsonPrimitive(true), attempts[0]["undoDiscard"])
         assertEquals(JsonPrimitive(quote.threadId), attempts[0].getValue("draft").jsonObject["threadId"])
-        assertEquals(Json.parseToJsonElement("""{"accountId":"work","sample":true,"origin":null,"pixel":false,"receipt":true}"""),
+        assertEquals(Json.parseToJsonElement("""{"accountId":"work","sample":true,"origin":null,"pixel":false,"receipt":true,"spokeFooter":false}"""),
             attempts[0]["restoreDelivery"])
         assertTrue(host.fake.operations("queue").isEmpty())
         old.flush(); retry.perform(); runCurrent()
@@ -2902,7 +2904,7 @@ class MailboxTest {
         assertFalse("restoreDelivery" in request)
         assertEquals(JsonPrimitive(quote.threadId), request.getValue("draft").jsonObject["threadId"])
         assertEquals(quote, vm.editor!!.draft.key)
-        assertEquals("Draft restored. Check image tracking and read receipts.", vm.notice?.text)
+        assertEquals("Draft restored. Check delivery options.", vm.notice?.text)
     }
 
     @Test fun discardUndoDetachesWhenOnlyAnotherParentIsAvailable() = runTest {
@@ -2924,6 +2926,14 @@ class MailboxTest {
     }
 
     @Test fun discardRetryKeepsTheChoiceMadeAfterTheFirstRestore() = runTest {
+        checkDiscardRetry { copy(pixel = false, receipt = false) }
+    }
+
+    @Test fun discardRetryKeepsANewerFooterChoiceWithoutChangingTracking() = runTest {
+        checkDiscardRetry { copy(spokeFooter = false) }
+    }
+
+    private suspend fun TestScope.checkDiscardRetry(change: TrackingSettings.() -> TrackingSettings) {
         val host = testHost()
         val vm = open(host)
         host.fake.tracking.connect("work")
@@ -2939,7 +2949,7 @@ class MailboxTest {
         assertEquals("Retry", retry.action)
         val copy = host.fake.drafts.values.single()
         assertEquals(choice, host.engine.tracking.choice(old.account, copy.id))
-        val changed = choice.copy(pixel = false, receipt = false)
+        val changed = choice.change()
         host.engine.tracking.choose(old.account, copy.id, changed)
         val before = host.fake.operations("tracking").size
         retry.perform(); runCurrent()
@@ -2950,7 +2960,7 @@ class MailboxTest {
         assertEquals(copy, host.fake.drafts.values.single())
         assertEquals(copy, vm.editor?.draft)
         assertEquals(changed, vm.editor?.tracking?.shown)
-        assertEquals("Draft restored. Check image tracking and read receipts.", vm.notice?.text)
+        assertEquals("Draft restored. Check delivery options.", vm.notice?.text)
         val reads = host.fake.operations("tracking").drop(before)
         assertTrue(reads.isNotEmpty())
         assertTrue(reads.all { it["action"] == JsonPrimitive("status") && it["accountId"] == JsonPrimitive("work") &&
@@ -2970,7 +2980,24 @@ class MailboxTest {
         host.fake.tracking.connect("work", origin = "https://other.example.org", receipt = true)
         vm.notice!!.perform(); runCurrent()
         assertEquals(shown.copy(origin = "https://other.example.org", pixel = false, receipt = false), vm.editor?.tracking?.shown)
-        assertEquals("Draft restored. Check image tracking and read receipts.", vm.notice?.text)
+        assertEquals("Draft restored. Check delivery options.", vm.notice?.text)
+        assertEquals(1, host.fake.operations("tracking").count { it["action"] == JsonPrimitive("choose") })
+    }
+
+    @Test fun discardUndoKeepsAFooterOptOutSavedByAnotherWindow() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.compose("work", Mode.new); runCurrent()
+        val old = vm.editor!!
+        old.edit { copy(body = "Keep this draft") }
+        val shown = old.tracking.shown!!
+        assertTrue(shown.spokeFooter)
+        val newer = shown.copy(spokeFooter = false)
+        host.engine.tracking.choose(old.account, old.draft.id, newer)
+        vm.discardDraft(); runCurrent()
+        vm.notice!!.perform(); runCurrent()
+        assertEquals(newer, vm.editor!!.tracking.shown)
+        assertEquals("Draft restored. Check delivery options.", vm.notice?.text)
         assertEquals(1, host.fake.operations("tracking").count { it["action"] == JsonPrimitive("choose") })
     }
 
@@ -2983,7 +3010,7 @@ class MailboxTest {
         host.fake.tracking.failures["status"] = "storage"
         vm.notice!!.perform(); runCurrent()
         assertEquals(host.fake.drafts.values.single(), vm.editor?.draft)
-        assertEquals("Draft restored. Check image tracking and read receipts.", vm.notice?.text)
+        assertEquals("Draft restored. Check delivery options.", vm.notice?.text)
         assertTrue(host.fake.operations("tracking").none { it["action"] == JsonPrimitive("choose") })
     }
 

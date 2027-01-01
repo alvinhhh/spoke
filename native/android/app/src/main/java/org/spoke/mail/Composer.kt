@@ -321,7 +321,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             { scheduling = true }) { andDone -> send(andDone = andDone) }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
-            if (!statusInBar && status.isNotEmpty()) Text(status,
+            // Keep the status line between saves so autosave doesn't move the footer out of view.
+            if (!statusInBar && !editor.untouched) Text(status,
                 Modifier.padding(horizontal = Edge, vertical = 6.dp), MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall)
             Problems(vm, editor)
@@ -353,6 +354,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             if (comparison != null) Text("Current draft", Modifier.padding(start = Edge, top = 12.dp),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Body(editor, body, enabled, comparison?.draft, bodyFocus, ::update)
+            if (!editor.recoveryPending) DraftFooter(editor.tracking, enabled)
             // A reviewed reply opens at its addresses. Wait for the wrapped rows to be measured
             // before moving From into the toolbar, and never refocus on a later edit or resize.
             if (!focused && (!editor.startAtRecipients || senderEnd != Int.MAX_VALUE && recipientsEnd != Int.MAX_VALUE)) {

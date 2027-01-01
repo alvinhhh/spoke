@@ -10,7 +10,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "General"
         case .mail: "Mail"
         case .ai: "AI"
-        case .delivery: "Tracking"
+        case .delivery: "Delivery"
         case .shortcuts: "Shortcuts"
         case .accounts: "Accounts"
         }
@@ -97,7 +97,7 @@ struct SettingsSearch {
                     || matches("ai local model models server ollama lm studio lmstudio llm openai anthropic compatible endpoint")
                     || matches("ai cloud model provider chatgpt claude")
             case .delivery:
-                return matches("tracking delivery options read receipts open activity recent opens image service history")
+                return matches("tracking delivery options sent with spoke footer read receipts open activity recent opens image service history")
             case .accounts:
                 return matches("accounts mailboxes add manage remove delete connect reconnect email address access")
                     || matches("accounts sign in signin again log login reconnect password app authenticate reauthenticate access")
@@ -269,7 +269,7 @@ struct DesktopSettings: View {
             } else {
                 Text("Add an account to set up AI.").foregroundStyle(MailColor.secondary)
             }
-        case .delivery: Text("Choose an account to edit tracking.").foregroundStyle(MailColor.secondary)
+        case .delivery: Text("Choose an account to edit delivery options.").foregroundStyle(MailColor.secondary)
         case .shortcuts: ShortcutSettings(sections: ShortcutGuide.sections)
         case .accounts: accounts
         }

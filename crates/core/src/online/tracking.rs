@@ -27,6 +27,7 @@ pub enum Command {
         origin: Option<String>,
         pixel: bool,
         receipt: bool,
+        spoke_footer: Option<bool>,
         confirmed: bool,
     },
     Choose {
@@ -35,6 +36,7 @@ pub enum Command {
         origin: Option<String>,
         pixel: bool,
         receipt: bool,
+        spoke_footer: Option<bool>,
     },
     Events {
         offset: Option<usize>,
@@ -50,11 +52,19 @@ pub enum Command {
 }
 
 fn settings(m: &Mailbox, draft: Option<&str>) -> Result<Value> {
+    settings_with_service(m, draft, option_env!("SPOKE_HOSTED_OPENS") != Some("0"))
+}
+
+fn settings_with_service(m: &Mailbox, draft: Option<&str>, offer: bool) -> Result<Value> {
     let s = m.tracking_settings(draft)?;
-    Ok(
-        json!({"accountId":m.account.id,"sample":m.account.sample,"origin":s.origin,
-              "pixel":s.pixel,"receipt":s.receipt}),
-    )
+    let mut result = json!({"accountId":m.account.id,"sample":m.account.sample,"origin":s.origin,
+              "pixel":s.pixel,"receipt":s.receipt,"spokeFooter":s.spoke_footer});
+    // This is a Settings shortcut only. A draft retains exactly the choices
+    // the sender made, including no tracking or a different service.
+    if offer && !m.account.sample && draft.is_none() {
+        result["hostedOrigin"] = json!(spoke_store::tracking::SPOKE_ORIGIN);
+    }
+    Ok(result)
 }
 
 impl Engine {
@@ -85,6 +95,7 @@ impl Engine {
                 origin,
                 pixel,
                 receipt,
+                spoke_footer,
                 confirmed,
             } => {
                 if !confirmed {
@@ -96,10 +107,12 @@ impl Engine {
                 let origin = origin
                     .map(|s| Opens::new(&s).map(|v| v.origin().to_string()))
                     .transpose()?;
+                let spoke_footer = spoke_footer.unwrap_or(m.tracking_settings(None)?.spoke_footer);
                 m.configure_tracking(&Settings {
                     origin,
                     pixel,
                     receipt,
+                    spoke_footer,
                 })?;
                 settings(m, None)
             }
@@ -108,13 +121,17 @@ impl Engine {
                 origin,
                 pixel,
                 receipt,
+                spoke_footer,
             } => {
+                let spoke_footer =
+                    spoke_footer.unwrap_or(m.tracking_settings(Some(&draft_id))?.spoke_footer);
                 m.choose_tracking(
                     &draft_id,
                     &Settings {
                         origin,
                         pixel,
                         receipt,
+                        spoke_footer,
                     },
                 )?;
                 settings(m, Some(&draft_id))
@@ -154,6 +171,7 @@ impl Engine {
                     (false, Some(load)) => Update::Loaded {
                         first: load.first_load_at,
                         last: load.last_load_at,
+                        source: load.last_load_source,
                         expires: load.expires_at,
                     },
                 };
@@ -197,6 +215,7 @@ impl Engine {
         let mut options = DeliveryOptions {
             request_receipt: selection.receipt,
             pixel_url: None,
+            spoke_footer: selection.spoke_footer,
         };
         let Some(origin) = selection.origin.filter(|_| selection.pixel) else {
             return Ok(options);

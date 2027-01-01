@@ -373,11 +373,14 @@ struct ComposerAudience: Equatable {
 
     // Never push a warning or an enabled delivery option off the trailing
     // edge behind a list of recipients. Never show a Bcc address here.
-    func compactStatus(request: String?) -> String {
+    func compactStatus(request: String?, addsFooter: Bool = false) -> String {
+        let status: String
         if let request {
-            return problem != nil ? "Check addresses · " + request : request
+            status = problem != nil ? "Check addresses · " + request : request
+        } else {
+            status = problem ?? text
         }
-        return problem ?? text
+        return addsFooter ? status + " · Spoke footer" : status
     }
 
     /// The Mac keeps the recipient field on screen. Repeat the address only

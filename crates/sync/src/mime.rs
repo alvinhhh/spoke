@@ -442,14 +442,102 @@ pub fn outgoing(
     )
 }
 
-/// Explicit per-send choices. Neither is inherited from incoming messages.
+/// Explicit per-send choices. None is inherited from incoming messages.
 #[derive(Clone, Default)]
 pub struct DeliveryOptions {
     pub request_receipt: bool,
     pub pixel_url: Option<String>,
+    /// Adds a linked "Sent with Spoke" line to the sent copy, never to the draft.
+    pub spoke_footer: bool,
 }
 
-fn pixel_html(body: &str, src: &str) -> Result<String> {
+/// The plain form is what `html_to_text` makes of the HTML form.
+const FOOTER: &str = "Sent with Spoke <https://spoke.alvinhua.ng/>";
+const FOOTER_HTML: &str = "<a href=\"https://spoke.alvinhua.ng/\">Sent with Spoke</a>";
+const FORWARDED: &str = "---------- Forwarded message ----------";
+
+/// The plain text that `outgoing` sends for this body when the footer is on.
+/// Text that already has the footer in its place is not given another.
+pub fn with_spoke_footer(body: &str) -> String {
+    let (before, after) = around_footer(&newlines(body));
+    [before.as_str(), FOOTER, after.as_str()].concat()
+}
+
+/// Splits a body with LF line endings into the text before and after the footer.
+fn around_footer(body: &str) -> (String, String) {
+    let (own, history) = body.split_at(history_start(body));
+    let written = own.trim_end();
+    if let Some(before) = written.strip_suffix(FOOTER)
+        && (before.is_empty() || before.ends_with('\n'))
+    {
+        return (before.into(), body[written.len()..].into());
+    }
+    let gap = if own.is_empty() || own.ends_with("\n\n") {
+        ""
+    } else if own.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    let after = if history.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{history}")
+    };
+    (format!("{own}{gap}"), after)
+}
+
+/// Where a forwarded message or a closing quote with its introduction starts.
+/// Anything less certain, such as answers between quotes, counts as the user's text.
+fn history_start(body: &str) -> usize {
+    // The form in which `compose` starts a forward.
+    let forward = body.match_indices(FORWARDED).find(|&(at, _)| {
+        let mut lines = body[at..].split('\n');
+        (at == 0 || body[..at].ends_with('\n'))
+            && lines
+                .next()
+                .is_some_and(|line| line.trim_end() == FORWARDED)
+            && lines.next().is_some_and(|line| line.starts_with("From:"))
+            && lines
+                .next()
+                .is_some_and(|line| line.starts_with("Subject:"))
+    });
+    if let Some((at, _)) = forward {
+        return at;
+    }
+    let mut end = body.trim_end().len();
+    let mut quoted = false;
+    for line in body[..end].rsplit('\n') {
+        if line.starts_with('>') {
+            quoted = true;
+        } else if !line.trim_end().is_empty() {
+            break;
+        }
+        end = end.saturating_sub(line.len() + 1);
+    }
+    let text = body[..end].trim_end();
+    if !quoted || !text.ends_with("wrote:") {
+        return body.len();
+    }
+    // Long introductions wrap, but never across an empty line.
+    let mut start = text.len() + 1;
+    for line in text.rsplit('\n').take(3) {
+        start -= line.len() + 1;
+        if line.trim_end().is_empty() || line.starts_with('>') {
+            break;
+        }
+        if line.starts_with("On ") {
+            let dated = |c: char| c.is_ascii_digit() || matches!(c, '@' | '<');
+            if text[start..].contains(dated) {
+                return start;
+            }
+            break;
+        }
+    }
+    body.len()
+}
+
+fn check_pixel(src: &str) -> Result<()> {
     if src.len() > 512 {
         return Err(Error::Invalid);
     }
@@ -473,9 +561,13 @@ fn pixel_html(body: &str, src: &str) -> Result<String> {
     {
         return Err(Error::Invalid);
     }
+    Ok(())
+}
+
+/// Adds escaped text. `plain` is the size of the whole plain body.
+fn escape(html: &mut String, text: &str, plain: usize) -> Result<()> {
     // Stop expansion before a large draft can allocate several times the MIME limit.
-    let mut html = String::from("<div style=\"white-space:pre-wrap\">");
-    for c in body.chars() {
+    for c in text.chars() {
         match c {
             '&' => html.push_str("&amp;"),
             '<' => html.push_str("&lt;"),
@@ -484,13 +576,31 @@ fn pixel_html(body: &str, src: &str) -> Result<String> {
             '\'' => html.push_str("&#39;"),
             _ => html.push(c),
         }
-        if html.len() + body.len() > MAX_MIME {
+        if html.len() + plain > MAX_MIME {
             return Err(Error::TooLarge);
         }
     }
-    html.push_str("</div><img width=\"1\" height=\"1\" alt=\"\" src=\"");
-    html.push_str(src);
-    html.push_str("\">");
+    Ok(())
+}
+
+/// The HTML version of a plain body. `after` is the text below the footer, if it has one.
+fn body_html(before: &str, after: Option<&str>, pixel: Option<&str>) -> Result<String> {
+    if let Some(src) = pixel {
+        check_pixel(src)?;
+    }
+    let plain = before.len() + after.map_or(0, |text| FOOTER.len() + text.len());
+    let mut html = String::from("<div style=\"white-space:pre-wrap\">");
+    escape(&mut html, before, plain)?;
+    if let Some(after) = after {
+        html.push_str(FOOTER_HTML);
+        escape(&mut html, after, plain)?;
+    }
+    html.push_str("</div>");
+    if let Some(src) = pixel {
+        html.push_str("<img width=\"1\" height=\"1\" alt=\"\" src=\"");
+        html.push_str(src);
+        html.push_str("\">");
+    }
     Ok(html)
 }
 
@@ -541,7 +651,11 @@ pub fn outgoing_from(
     address(sender)?;
     header(&account.name)?;
     header(&draft.subject)?;
-    let body = newlines(&draft.body);
+    let mut body = newlines(&draft.body);
+    let footer = options.spoke_footer.then(|| around_footer(&body));
+    if let Some((before, after)) = &footer {
+        body = [before.as_str(), FOOTER, after.as_str()].concat();
+    }
     // A personal display name need not belong on a shared address.
     let builder = MessageBuilder::new();
     let builder = if primary {
@@ -556,8 +670,11 @@ pub fn outgoing_from(
     if options.request_receipt {
         builder = builder.header(RECEIPT, Raw::new(sender));
     }
-    if let Some(src) = &options.pixel_url {
-        builder = builder.html_body(pixel_html(&body, src)?);
+    let pixel = options.pixel_url.as_deref();
+    if let Some((before, after)) = &footer {
+        builder = builder.html_body(body_html(before, Some(after), pixel)?);
+    } else if pixel.is_some() {
+        builder = builder.html_body(body_html(&body, None, pixel)?);
     }
     let to = recipients(&draft.to)?;
     let cc = recipients(&draft.cc)?;

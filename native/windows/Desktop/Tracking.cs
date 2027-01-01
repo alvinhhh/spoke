@@ -5,11 +5,14 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Spoke.Desktop;
 
-// Read receipts and tracked images in mail that goes out. Remote images in received mail stay blocked whatever is chosen here.
+// Read receipts, tracked images and the “Sent with Spoke” link in mail that goes out.
+// Remote images in received mail stay blocked whatever is chosen here.
 internal sealed partial class Workspace
 {
     private const string LoadLimits = "A load doesn’t show who opened the message or whether it was read. " +
         "Blocked or cached images, scanners and mail privacy proxies change the result.";
+    private const string FooterNote = "Links to spoke.alvinhua.ng without a tracking ID. " +
+        "Queued mail and drafts with a custom footer setting keep it.";
     private readonly QuerySlot images = new();
 
     private static string OnOff(bool on) => on ? "on" : "off";
@@ -21,10 +24,11 @@ internal sealed partial class Workspace
         {
             var now = await mail.Tracking(account).Status();
             summary = $"Receipt requests {OnOff(now.Receipt)} · " + (account.Sample ? $"Sample opens {OnOff(now.Pixel)}"
-                : now.Origin == null ? "No image service" : $"Tracked images {OnOff(now.Pixel)}\n{now.Origin}");
+                : now.Origin == null ? "No image service" : $"Tracked images {OnOff(now.Pixel)}\n{now.Origin}") +
+                $"\nSent with Spoke {OnOff(now.SpokeFooter)}";
         }
         catch (MailException) { summary = "Unavailable"; }
-        var title = account.Sample ? "Sample opens and read receipts" : "Image loads and read receipts";
+        const string title = "Delivery options";
         return Setting(title, summary, Action("Manage", "Manage " + title.ToLowerInvariant() + " for " + account.Email, async () =>
         {
             await OpenTool(ShowTracking, account);
@@ -35,7 +39,7 @@ internal sealed partial class Workspace
     private async Task ShowTracking(MailboxTool tool)
     {
         var client = tool.Store.Tracking(tool.Account);
-        var saved = await client.Status();
+        var (saved, offersSpoke) = await client.Options();
         if (tool.Account.Sample)
         {
             await ShowSampleTracking(tool, client, saved);
@@ -48,14 +52,23 @@ internal sealed partial class Workspace
         if (!tool.Current()) return;
 
         var receipt = new CheckBox { Content = "Ask for a read receipt", IsChecked = saved.Receipt };
+        var footer = new CheckBox { Content = "Add “Sent with Spoke” by default", IsChecked = saved.SpokeFooter };
         var address = Input("Image service address (optional)");
         (address.Text, address.PlaceholderText, address.IsSpellCheckEnabled) = (saved.Origin ?? "", "https://", false);
-        var selection = new TrackingSelection(saved);
+        var selection = new TrackingSelection(saved, offersSpoke);
         var image = new CheckBox { Content = "Add a tracked image by default" };
         var limits = Theme.Text(LoadLimits, Theme.Secondary);
+        // Only fills in the address. Saving it asks for confirmation like any other service.
+        var change = Action("", Do(() =>
+        {
+            address.Text = selection.Switch(address.Text);
+            address.Focus(FocusState.Programmatic);
+        }));
         void UpdateImage()
         {
             selection.EditAddress(address.Text);
+            change.Content = selection.SwitchLabel;
+            change.Visibility = Shown(selection.SwitchLabel != null);
             image.IsChecked = selection.Pixel;
             image.IsEnabled = selection.Origin != null;
             image.Visibility = limits.Visibility = Shown(!string.IsNullOrWhiteSpace(address.Text));
@@ -69,11 +82,11 @@ internal sealed partial class Workspace
         var options = Column(10, Theme.Text(tool.Email, Theme.Strong),
             Theme.Text("These defaults apply to drafts without their own choices."),
             receipt, Theme.Text("Recipients can decline. Receipt requests don’t need an image service.", Theme.Secondary),
-            address, Theme.Text("Use a service you trust. Clear the address to remove it.", Theme.Secondary),
-            image, limits);
+            address, change, Theme.Text("Use a service you trust. Clear the address to remove it.", Theme.Secondary),
+            image, limits, footer, Theme.Text(FooterNote, Theme.Secondary));
         var form = new ContentDialog
         {
-            Title = "Image loads and read receipts", PrimaryButtonText = "Save", SecondaryButtonText = history ? "Tracked images…" : "", CloseButtonText = "Cancel",
+            Title = "Delivery options", PrimaryButtonText = "Save", SecondaryButtonText = history ? "Tracked images…" : "", CloseButtonText = "Cancel",
             Content = Column(8, ModelPage(options), note)
         };
         if (activityEnabled)
@@ -81,7 +94,7 @@ internal sealed partial class Workspace
         var next = saved;
         Accept(form, async () =>
         {
-            next = selection.Settings(address.Text, receipt.IsChecked == true);
+            next = selection.Settings(address.Text, receipt.IsChecked == true) with { SpokeFooter = footer.IsChecked == true };
             // Another service, or none, has a confirmation of its own.
             if (next.Origin == saved.Origin) await client.Configure(next, confirmed: true);
         }, problem =>
@@ -102,7 +115,7 @@ internal sealed partial class Workspace
             if (composer is Editing open && open.Account.Id == tool.Id)
                 try { await open.Session.Tracking.Reload(); }
                 catch (MailException) { }
-            Notify(next.DefaultSummary());
+            Notify(next.DefaultSummary() + " " + next.FooterSummary());
             return;
         }
     }
@@ -112,19 +125,21 @@ internal sealed partial class Workspace
         if (!tool.Current()) return;
         var opens = new CheckBox { Content = "Show sample opens", IsChecked = saved.Pixel };
         var receipt = new CheckBox { Content = "Ask for a read receipt", IsChecked = saved.Receipt };
+        var footer = new CheckBox { Content = "Add “Sent with Spoke” by default", IsChecked = saved.SpokeFooter };
         var note = DialogNote();
         bool showRecent = false;
         var options = Column(10, Theme.Text(tool.Email, Theme.Strong), opens,
-            Theme.Text("Sample activity stays on this device.", Theme.Secondary), receipt);
+            Theme.Text("Sample activity stays on this device.", Theme.Secondary), receipt,
+            footer, Theme.Text(FooterNote, Theme.Secondary));
         var form = new ContentDialog
         {
-            Title = "Sample opens and read receipts", PrimaryButtonText = "Save", CloseButtonText = "Cancel",
+            Title = "Delivery options", PrimaryButtonText = "Save", CloseButtonText = "Cancel",
             Content = Column(8, ModelPage(options), note)
         };
         if (saved.Pixel)
             options.Children.Add(Action("Recent opens", Do(() => { showRecent = true; form.Hide(); }), quiet: true));
-        Accept(form, () => client.Configure(saved.SampleOpens(opens.IsChecked == true) with { Receipt = receipt.IsChecked == true },
-            confirmed: true), problem => Say(note, Explain(problem), InfoBarSeverity.Error));
+        Accept(form, () => client.Configure(saved.SampleOpens(opens.IsChecked == true) with
+            { Receipt = receipt.IsChecked == true, SpokeFooter = footer.IsChecked == true }, confirmed: true), problem => Say(note, Explain(problem), InfoBarSeverity.Error));
         var result = await Show(form);
         if (!tool.Current()) return;
         if (showRecent) { await ShowRecentOpens(tool.Account); return; }
@@ -145,10 +160,10 @@ internal sealed partial class Workspace
         var body = Column(10, Theme.Text(tool.Email), named);
         void Add(string text) => body.Children.Add(Theme.Text(text));
         Add(next.DefaultSummary());
+        if (next.SpokeFooter != saved.SpokeFooter) Add(next.FooterSummary());
         if (next.Origin != null)
         {
-            Add("When you send a tracked image, Spoke registers it here. The service sees the time and IP address of registration and each load. " +
-                "Spoke sends no account details, message text or recipient address to the service.");
+            Add(next.ServiceDisclosure());
             Add(LoadLimits);
         }
         if (saved.Origin == null)
@@ -156,7 +171,7 @@ internal sealed partial class Workspace
         else
         {
             Add("Messages in the Outbox and drafts with their own choices will send without a tracked image. Their receipt settings won’t change.");
-            Add($"Images already sent through {saved.Origin} stay active until you revoke them under Tracked images or they expire within 14 days.");
+            Add($"Images already sent through {saved.Origin} stay active until they expire or you revoke them. Tracked images shows when each one expires.");
         }
         var note = DialogNote();
         var form = new ContentDialog
@@ -260,7 +275,7 @@ internal sealed partial class Workspace
             more = Action("Load more", More, quiet: true);
             rows.SelectionChanged += (_, _) => Select();
             var intro = Column(6, Theme.Text(tool.Email, Theme.Strong),
-                Theme.Text("Images of the last 14 days, newest first, with the time of their first load. " + LoadLimits, Theme.Secondary));
+                Theme.Text("Images that haven’t expired, newest first, with the time of their first load. " + LoadLimits, Theme.Secondary));
             var footer = Column(8, note);
             if (history.Items.Length > 0) footer.Children.Insert(0, Line(check, revoke, more));
             else intro.Children.Add(Theme.Text(tool.Account.Sample ? "No tracked images. Sample mail never contacts an image service." : "No tracked images."));
@@ -285,6 +300,7 @@ internal sealed partial class Workspace
             Content = Column(10, Theme.Text(Named(item.Subject), Theme.Strong),
                 Theme.Text($"Spoke asks {item.Origin} to delete its record of this image, including the time of the first load. Later loads aren’t recorded. " +
                     (item.State is "reserved" or "unavailable" ? "If the message is sent again, it goes out without an image. " : "") +
+                    (item.Origin == TrackingSettings.SpokeService ? "Cloudflare recovery copies can last up to 7 more days. " : "") +
                     "This doesn’t recall the message and can’t be undone."), note)
         };
         Accept(form, () => history.Revoke(item), problem => Say(note, Explain(problem), InfoBarSeverity.Error));
@@ -298,11 +314,11 @@ internal sealed partial class Workspace
         catch (MailException) { return null; }
     }
 
-    // The choices of one draft, below its text. They stay out of the way until the mailbox has a service, the draft asks for a receipt
-    // or the menu opens them.
+    // Show the footer below the draft even when tracking is off.
     private (StackPanel Row, Action Open) DraftChoices(DraftTracking tracking)
     {
-        CheckBox receipt = new() { Content = "Ask for a read receipt" }, image = new() { Content = "Add a tracked image" };
+        CheckBox receipt = new() { Content = "Ask for a read receipt" }, image = new() { Content = "Add a tracked image" },
+            footer = new() { Content = "Add “Sent with Spoke”" };
         var note = Theme.Text("", Theme.Secondary);
         AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
         bool opened = false;
@@ -314,15 +330,17 @@ internal sealed partial class Workspace
             catch (MailException) { }
         }
         var again = Action("Try again", () => Try(tracking.Unsaved ? tracking.Flush : tracking.Load), quiet: true);
-        var row = Column(4, Line(receipt, image), note, again);
+        var row = Column(4, Line(receipt, image, footer), note, again);
 
         void Render()
         {
             var now = tracking.Current;
             bool stuck = tracking.Problem != null && (tracking.Unsaved || now == null);
-            row.Visibility = Shown(opened || tracking.Problem != null || now is { Origin: not null } or { Receipt: true });
-            receipt.IsEnabled = image.IsEnabled = now != null;
-            (receipt.IsChecked, image.IsChecked) = (now?.Receipt == true, now?.Pixel == true);
+            row.Visibility = Shown(opened || tracking.Problem != null || now != null);
+            footer.Visibility = Shown(now != null);
+            receipt.Visibility = Shown(now != null && (opened || now is { Origin: not null } or { Receipt: true }));
+            receipt.IsEnabled = image.IsEnabled = footer.IsEnabled = now != null;
+            (receipt.IsChecked, image.IsChecked, footer.IsChecked) = (now?.Receipt == true, now?.Pixel == true, now?.SpokeFooter == true);
             image.Content = now?.Sample == true ? "Show sample opens" : "Add a tracked image";
             image.Visibility = Shown(now?.Origin != null);
             again.Visibility = Shown(stuck);
@@ -352,6 +370,7 @@ internal sealed partial class Workspace
         }
         Connect(receipt, s => s.Receipt, on => tracking.Choose(receipt: on));
         Connect(image, s => s.Pixel, on => tracking.Choose(pixel: on));
+        Connect(footer, s => s.SpokeFooter, on => tracking.Choose(footer: on));
         tracking.Changed += Render;
         Render();
         return (row, () =>
@@ -369,5 +388,6 @@ internal sealed partial class Workspace
         if (asks?.Receipt == true) yield return asks.Pixel || asks.Sample ? "Asks for a read receipt" : "Asks for a read receipt without a tracked image";
         if (asks is { Pixel: true, Sample: true }) yield return "Shows sample opens";
         else if (asks?.Pixel == true) yield return "Adds a tracked image from " + asks.Origin;
+        if (asks?.SpokeFooter == true) yield return "Adds “Sent with Spoke” at the end";
     }
 }

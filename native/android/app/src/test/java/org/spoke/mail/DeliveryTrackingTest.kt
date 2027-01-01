@@ -46,13 +46,13 @@ class DeliveryTrackingTest {
         for ((command, fields) in listOf(
             TrackingCommand.Status() to """{"action":"status"}""",
             TrackingCommand.Status("d") to """{"action":"status","draftId":"d"}""",
-            TrackingCommand.Configure(SERVICE, pixel = true, receipt = false, confirmed = true) to
-                """{"action":"configure","origin":"$SERVICE","pixel":true,"receipt":false,"confirmed":true}""",
+            TrackingCommand.Configure(SERVICE, pixel = true, receipt = false, spokeFooter = false, confirmed = true) to
+                """{"action":"configure","origin":"$SERVICE","pixel":true,"receipt":false,"spokeFooter":false,"confirmed":true}""",
             // Without a service the origin is null, not left out.
-            TrackingCommand.Configure(null, pixel = false, receipt = true, confirmed = true) to
-                """{"action":"configure","origin":null,"pixel":false,"receipt":true,"confirmed":true}""",
-            TrackingCommand.Choose("d", null, pixel = false, receipt = true) to
-                """{"action":"choose","draftId":"d","origin":null,"pixel":false,"receipt":true}""",
+            TrackingCommand.Configure(null, pixel = false, receipt = true, spokeFooter = true, confirmed = true) to
+                """{"action":"configure","origin":null,"pixel":false,"receipt":true,"spokeFooter":true,"confirmed":true}""",
+            TrackingCommand.Choose("d", null, pixel = false, receipt = true, spokeFooter = false) to
+                """{"action":"choose","draftId":"d","origin":null,"pixel":false,"receipt":true,"spokeFooter":false}""",
             TrackingCommand.Events() to """{"action":"events"}""",
             TrackingCommand.Events(100) to """{"action":"events","offset":100}""",
             TrackingCommand.Refresh("e", SERVICE) to """{"action":"refresh","eventId":"e","origin":"$SERVICE"}""",
@@ -148,7 +148,7 @@ class DeliveryTrackingTest {
         assertEquals(HOSTED_SERVICE, saved.hostedOrigin)
         assertEquals(FakeTracking.Saved(receipt = true), it.tracking.defaults["work"])
         val draft = engine.save(engine.compose("work", Mode.new).copy(subject = "Only a draft", revision = 1))
-        val expected = Json.parseToJsonElement("""{"accountId":"work","sample":false,"origin":null,"pixel":false,"receipt":true}""")
+        val expected = Json.parseToJsonElement("""{"accountId":"work","sample":false,"origin":null,"pixel":false,"receipt":true,"spokeFooter":true}""")
         // Even an unexpected offer in a draft reply must stay out of its saved options.
         it.fake.answers["tracking"] = JsonObject(expected.jsonObject + ("hostedOrigin" to JsonPrimitive(HOSTED_SERVICE)))
         val choice = it.client.choice(it.account, draft.id)
@@ -166,7 +166,7 @@ class DeliveryTrackingTest {
         page.requestReceipts(true); runCurrent()
         page.showSampleOpens(true); runCurrent()
         assertEquals(settings(pixel = true, receipt = true), page.settings)
-        assertEquals(TrackingCommand.Configure(SERVICE, true, true, confirmed = true).fields,
+        assertEquals(TrackingCommand.Configure(SERVICE, true, true, spokeFooter = true, confirmed = true).fields,
             JsonObject(it.calls("configure").last().filterKeys { key -> key != "op" && key != "accountId" }))
         page.showSampleOpens(false); runCurrent()
         assertEquals(settings(pixel = false, receipt = true), page.settings)
@@ -248,6 +248,106 @@ class DeliveryTrackingTest {
 
     // Drafts
 
+    @Test fun olderRepliesDefaultToAFooterButCannotSilentlyIgnoreAnOptOut() = runTest {
+        val it = setup(sample = false)
+        it.fake.answers["tracking"] = Json.parseToJsonElement(
+            """{"accountId":"work","sample":false,"origin":null,"pixel":false,"receipt":false}""")
+        assertTrue(it.client.defaults(it.account).settings.spokeFooter)
+        val editor = compose(it)
+        assertTrue(editor.tracking.shown!!.spokeFooter)
+        editor.tracking.includeFooter(false); runCurrent()
+        assertEquals("internal", editor.tracking.problem)
+        assertFalse(editor.tracking.saved)
+        editor.send {}; runCurrent()
+        assertTrue(it.fake.operations("queue").isEmpty())
+        it.fake.answers.remove("tracking")
+        editor.tracking.retry(); runCurrent()
+        assertTrue(editor.tracking.saved)
+        editor.send {}; runCurrent()
+        assertEquals(FakeTracking.Saved(spokeFooter = false), it.captured(editor))
+    }
+
+    @Test fun mailboxAndDraftFootersAreIndependentWithNoImageService() = runTest {
+        val it = setup(sample = false)
+        it.tracking.hostedOrigins["work"] = HOSTED_SERVICE
+        val page = it.window(); runCurrent()
+        assertTrue(page.settings!!.spokeFooter)
+        page.includeFooter(false); runCurrent()
+        assertEquals(FakeTracking.Saved(spokeFooter = false), it.tracking.defaults["work"])
+        val editor = compose(it)
+        assertFalse(editor.tracking.shown!!.spokeFooter)
+        val before = editor.draft
+        editor.tracking.includeFooter(true); runCurrent()
+        assertEquals(before, editor.draft)
+        editor.close {}; runCurrent()
+        val reopened = it.edit(it.host.engine.openDraft("work", before.id)); runCurrent()
+        assertTrue(reopened.tracking.shown!!.spokeFooter)
+        assertFalse(compose(it).tracking.shown!!.spokeFooter)
+        assertTrue(it.calls("choose").all { call -> call["spokeFooter"] == JsonPrimitive(true) })
+        assertTrue(it.calls("refresh").isEmpty() && it.calls("revoke").isEmpty())
+        assertTrue(it.fake.operations("tracking").none { call -> "hostedOrigin" in call || HOSTED_SERVICE in call.toString() })
+    }
+
+    @Test fun footerChangesKeepImageAndReceiptChoicesAndSurviveAChangeOfService() = runTest {
+        val it = setup(sample = false)
+        it.tracking.connect("work", receipt = true)
+        val page = it.window(); runCurrent()
+        page.includeFooter(false); runCurrent()
+        val off = FakeTracking.Saved(SERVICE, pixel = true, receipt = true, spokeFooter = false)
+        assertEquals(off, it.tracking.defaults["work"])
+        val editor = compose(it)
+        editor.tracking.includeFooter(true); runCurrent()
+        assertEquals(FakeTracking.Choice(SERVICE, receipt = true, spokeFooter = true), it.tracking.choices["work" to editor.draft.id])
+        editor.tracking.includeFooter(false); runCurrent()
+        page.includeFooter(true); runCurrent()
+        editor.send {}; runCurrent()
+        assertEquals(off, it.captured(editor))
+        page.disconnect {}; runCurrent()
+        assertEquals(off.copy(pixel = false), it.captured(editor))
+        assertEquals(FakeTracking.Saved(receipt = true), it.tracking.defaults["work"])
+    }
+
+    @Test fun receiptChangesInheritTheMailboxFooterUntilTheDraftMakesItsOwnChoice() = runTest {
+        val it = setup(sample = false)
+        it.tracking.connect("work")
+        val page = it.window(); runCurrent()
+        val inherited = compose(it)
+        val disabled = compose(it)
+        val enabled = compose(it)
+        disabled.tracking.includeFooter(false); runCurrent()
+        enabled.tracking.includeFooter(false); runCurrent()
+        enabled.tracking.includeFooter(true); runCurrent()
+        for (editor in listOf(inherited, disabled, enabled)) {
+            editor.tracking.requestReceipt(true); runCurrent()
+            editor.close {}; runCurrent()
+        }
+        suspend fun checkSaved(editor: Editor, footer: Boolean) {
+            val saved = it.client.choice(it.account, editor.draft.id)
+            assertEquals(TrackingSettings("work", false, SERVICE, pixel = true, receipt = true, spokeFooter = footer), saved)
+        }
+        page.includeFooter(false); runCurrent()
+        checkSaved(inherited, false)
+        checkSaved(enabled, true)
+        page.includeFooter(true); runCurrent()
+        checkSaved(inherited, true)
+        checkSaved(disabled, false)
+    }
+
+    @Test fun changingOtherDeliveryOptionsKeepsAnExistingFooterOptOut() = runTest {
+        val it = setup(sample = false)
+        it.tracking.defaults["work"] = FakeTracking.Saved(spokeFooter = false)
+        val page = it.window(); runCurrent()
+        page.requestReceipts(true); runCurrent()
+        page.connect(SERVICE, pixel = false) {}; runCurrent()
+        page.trackImages(true); runCurrent()
+        val editor = compose(it)
+        editor.tracking.trackImages(false); runCurrent()
+        editor.tracking.requestReceipt(false); runCurrent()
+        assertEquals(FakeTracking.Saved(SERVICE, pixel = true, receipt = true, spokeFooter = false), it.tracking.defaults["work"])
+        assertEquals(FakeTracking.Choice(spokeFooter = false), it.tracking.choices["work" to editor.draft.id])
+        for (call in it.calls("configure") + it.calls("choose")) assertEquals(JsonPrimitive(false), call["spokeFooter"])
+    }
+
     @Test fun draftStartsFromItsMailboxAndKeepsItsOwnChoice() = runTest {
         val it = setup()
         it.tracking.connect("work")
@@ -255,7 +355,7 @@ class DeliveryTrackingTest {
         val before = editor.draft
         assertEquals(settings(pixel = true), editor.tracking.shown)
         editor.tracking.trackImages(false); editor.tracking.requestReceipt(true); runCurrent()
-        assertEquals(null to true, it.tracking.choices["work" to before.id])
+        assertEquals(FakeTracking.Choice(receipt = true), it.tracking.choices["work" to before.id])
         // The message and its sender have nothing to do with it.
         assertEquals(before, editor.draft)
         assertEquals("alex@northwind.example", editor.from)
@@ -388,7 +488,7 @@ class DeliveryTrackingTest {
         it.tracking.failures.clear()
         editor.close { closed = true }; runCurrent()
         assertTrue(closed)
-        assertEquals(null to true, it.tracking.choices["work" to editor.draft.id])
+        assertEquals(FakeTracking.Choice(receipt = true), it.tracking.choices["work" to editor.draft.id])
     }
 
     @Test fun copyAndUndoKeepWhatAMessageAsksFor() = runTest {
@@ -398,7 +498,7 @@ class DeliveryTrackingTest {
         vm.compose("work", Mode.new); runCurrent()
         val original = vm.editor!!
         original.edit { copy(to = "maya@paper.example", subject = "Proofs", body = "Are these final?") }
-        original.tracking.trackImages(false); original.tracking.requestReceipt(true); runCurrent()
+        original.tracking.trackImages(false); original.tracking.requestReceipt(true); original.tracking.includeFooter(false); runCurrent()
         // Someone changed the draft in another window.
         it.fake.drafts[original.draft.id] = original.draft.copy(body = "Other", revision = 9)
         vm.copyDraft(); runCurrent()
@@ -410,14 +510,16 @@ class DeliveryTrackingTest {
         assertEquals(1, it.fake.operations("compose").size)
         assertTrue(it.fake.operations("save").isEmpty())
         assertEquals("Are these final?", copy.draft.body)
-        assertEquals(settings(receipt = true), copy.tracking.shown)
-        assertEquals(null to true, it.tracking.choices["work" to copy.draft.id])
+        val choice = settings(receipt = true).copy(spokeFooter = false)
+        assertEquals(choice, copy.tracking.shown)
+        assertEquals(FakeTracking.Choice(receipt = true, spokeFooter = false), it.tracking.choices["work" to copy.draft.id])
         vm.send(); runCurrent()
         assertNull(vm.editor)
+        assertEquals(false, it.captured(copy)?.spokeFooter)
         assertEquals(JsonPrimitive(1L), it.fake.operations("queue").single()["expectedRevision"])
         vm.notice!!.perform(); runCurrent()
         assertEquals(copy.draft.id, vm.editor!!.draft.id)
-        assertEquals(settings(receipt = true), vm.editor!!.tracking.shown)
+        assertEquals(choice, vm.editor!!.tracking.shown)
     }
 
     // History

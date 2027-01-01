@@ -35,6 +35,7 @@ fn send(
                 origin: Some(ORIGIN.into()),
                 pixel: true,
                 receipt: true,
+                spoke_footer: None,
                 confirmed: true,
             },
             &cancel,
@@ -82,7 +83,10 @@ fn send(
     let (url, secret) = registered.expect("registration attempted");
     let raw = mime.get().expect("message submitted");
     let message = spoke_sync::parse_mime(raw).unwrap();
-    assert_eq!(message.body.trim_end(), draft.body);
+    assert_eq!(
+        message.body.trim_end(),
+        spoke_sync::with_spoke_footer(&draft.body)
+    );
     assert!(message.receipt_requested);
     let images = u32::from(registration.is_ok());
     assert_eq!(

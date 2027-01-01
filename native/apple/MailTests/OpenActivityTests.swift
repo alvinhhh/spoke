@@ -272,4 +272,23 @@ final class OpenActivityTests: XCTestCase {
             recipient: nil, recipientCount: 1, subject: "Proofs", firstLoadAt: 100, lastLoadAt: 200, sample: true)
         XCTAssertThrowsError(try response(all, rows: [wrongSample]).checked(for: all))
     }
+
+    func testLatestLoadSourceIsTentativeAndUnfamiliarValuesAreOmitted() throws {
+        let notes = ["phone": "Possibly a phone", "tablet": "Possibly a tablet", "computer": "Possibly a computer",
+                     "proxy": "Possibly an image proxy", "scanner": "Possibly a scanner", "agent": "Possibly an AI agent"]
+        func decode(_ source: String) throws -> OpenActivity.Row {
+            try JSONDecoder().decode(OpenActivity.Row.self, from: Data("""
+            {"accountId":"work","eventId":"e","threadId":null,"recipient":null,"recipientCount":1,
+             "subject":"Proofs","firstLoadAt":100,"lastLoadAt":200,"sample":false\(source)}
+            """.utf8))
+        }
+        for (source, note) in notes {
+            let row = try decode(",\"lastLoadSource\":\"\(source)\"")
+            XCTAssertEqual(row.latestLoad(at: "noon"), "Latest image load: noon · " + note)
+        }
+        for source in ["", ",\"lastLoadSource\":null", ",\"lastLoadSource\":\"unknown\"",
+                       ",\"lastLoadSource\":\"Phone\"", ",\"lastLoadSource\":\"device fingerprint\""] {
+            XCTAssertEqual(try decode(source).latestLoad(at: "noon"), "Latest image load: noon")
+        }
+    }
 }

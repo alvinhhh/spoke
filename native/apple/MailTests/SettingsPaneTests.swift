@@ -317,6 +317,7 @@ final class SettingsPaneTests: XCTestCase {
             XCTAssertEqual(SettingsSearch(query, hasAccount: true).pages, [.mail], query)
         }
         XCTAssertEqual(SettingsSearch("tracking", hasAccount: true).pages, [.mail, .delivery])
+        XCTAssertEqual(SettingsSearch("footer", hasAccount: true).pages, [.delivery])
         XCTAssertEqual(SettingsSearch("image service", hasAccount: true).pages, [.delivery])
     }
 

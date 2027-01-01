@@ -57,6 +57,42 @@ fn run(app: &Engine, mut request: Value) -> Result<Value> {
     }
     app.execute(serde_json::from_value(request)?)
 }
+#[test]
+fn only_new_spoke_links_get_a_year_and_retries_do_not_reset_the_clock() {
+    for (origin, days) in [
+        (spoke_store::tracking::SPOKE_ORIGIN, 365),
+        ("https://spoke-open.alvinhua.ng.example.org", 14),
+        (ROOT, 14),
+    ] {
+        let (_dir, app, d) = prepare(false);
+        run(&app, json!({"action":"configure","confirmed":true,"origin":origin,"pixel":true,"receipt":false})).unwrap();
+        let job = claim(&app, &d);
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox("work").unwrap();
+        let created = now();
+        let (first, fresh) = m
+            .reserve_image(&job, origin, &"a".repeat(43), created)
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(first.event.expires_at, created + days * 86_400);
+        let (retried, fresh) = m
+            .reserve_image(&job, origin, &"b".repeat(43), created + 60)
+            .unwrap();
+        assert!(!fresh);
+        assert_eq!(retried.event.expires_at, first.event.expires_at);
+        assert!(
+            !m.image_events(first.event.expires_at - 1, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            m.image_events(first.event.expires_at, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 fn configure(app: &Engine) {
     let cfg = run(
         app,
@@ -143,7 +179,11 @@ fn offline_edits_keep_same_id_drafts_independent_through_mime_encoding() {
                 })
                 .unwrap();
             let message = outgoing(&app, &job, &options);
-            assert_eq!(message.body.trim_end(), format!("Edited offline for {id}"));
+            assert!(options.spoke_footer);
+            assert_eq!(
+                message.body.trim_end(),
+                spoke_sync::with_spoke_footer(&format!("Edited offline for {id}"))
+            );
             assert_eq!(message.remote_images, u32::from(pixel));
             assert_eq!(message.receipt_requested, receipt);
         }
@@ -372,6 +412,7 @@ fn one_capability_survives_retry_and_never_crosses_the_native_boundary() {
             Update::Loaded {
                 first: Some(first),
                 last: Some(first),
+                source: None,
                 expires: first + 3600
             }
         )
@@ -422,8 +463,169 @@ fn observed(at: i64, last: i64) -> spoke_sync::Result<Option<Load>> {
     Ok(Some(Load {
         first_load_at: Some(at),
         last_load_at: Some(last),
+        last_load_source: None,
         expires_at: at + 3600,
     }))
+}
+
+#[test]
+fn footer_preferences_are_independent_of_tracking_and_frozen_before_restart() {
+    for (account, draft) in [
+        (true, None),
+        (false, None),
+        (true, Some(false)),
+        (false, Some(true)),
+    ] {
+        let (dir, app, d) = prepare(false);
+        let initial = run(&app, json!({"action":"status"})).unwrap();
+        assert_eq!(initial["spokeFooter"], true);
+        assert!(initial["origin"].is_null());
+        assert_eq!(
+            (initial["pixel"].as_bool(), initial["receipt"].as_bool()),
+            (Some(false), Some(false))
+        );
+        if option_env!("SPOKE_HOSTED_OPENS") != Some("0") {
+            assert_eq!(initial["hostedOrigin"], spoke_store::tracking::SPOKE_ORIGIN);
+        }
+        let configure = |on| json!({"action":"configure","origin":null,"pixel":false,"receipt":false,"spokeFooter":on,"confirmed":true});
+        let status = json!({"action":"status","draftId":d.id});
+        run(&app, configure(account)).unwrap();
+        // Older clients change receipt options without overwriting the footer.
+        run(
+            &app,
+            json!({"action":"configure","origin":null,"pixel":false,"receipt":false,"confirmed":true}),
+        )
+        .unwrap();
+        assert_eq!(run(&app, status.clone()).unwrap()["spokeFooter"], account);
+        let expected = draft.unwrap_or(account);
+        if let Some(on) = draft {
+            run(&app, json!({"action":"choose","draftId":d.id,"origin":null,"pixel":false,"receipt":false,"spokeFooter":on})).unwrap();
+            run(
+                &app,
+                json!({"action":"choose","draftId":d.id,"origin":null,"pixel":false,"receipt":false}),
+            )
+            .unwrap();
+        }
+        assert_eq!(run(&app, status.clone()).unwrap()["spokeFooter"], expected);
+        assert_eq!(
+            run(
+                &app,
+                json!({"action":"status","accountId":"home","draftId":d.id})
+            )
+            .unwrap()["spokeFooter"],
+            true
+        );
+        app.lock()
+            .unwrap()
+            .store
+            .mailbox_mut("work")
+            .unwrap()
+            .queue(&d, now() - 20)
+            .unwrap();
+        run(&app, configure(!expected)).unwrap();
+        drop(app);
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        let restored = run(&app, status).unwrap();
+        assert_eq!(restored["spokeFooter"], expected);
+        assert!(restored.get("hostedOrigin").is_none());
+        let job = app
+            .lock()
+            .unwrap()
+            .store
+            .mailbox_mut("work")
+            .unwrap()
+            .claim(now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.draft.body, d.body);
+        let options = app
+            .options_with("work", &job, &Arc::default(), |_, _| {
+                panic!("footer attempted image registration")
+            })
+            .unwrap();
+        assert_eq!(options.spoke_footer, expected);
+        assert!(!options.request_receipt && options.pixel_url.is_none());
+        let parsed = outgoing(&app, &job, &options);
+        assert_eq!(
+            parsed.body.trim_end(),
+            if expected {
+                spoke_sync::with_spoke_footer(&d.body)
+            } else {
+                d.body
+            }
+        );
+        assert_eq!(parsed.remote_images, 0);
+        assert_eq!(run(&app, json!({"action":"events"})).unwrap(), json!([]));
+    }
+}
+
+#[test]
+fn offering_a_service_never_configures_tracking_or_changes_a_draft() {
+    for sample in [false, true] {
+        let (_dir, app, d) = prepare(sample);
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox("work").unwrap();
+        let no_offer = settings_with_service(m, None, false).unwrap();
+        assert!(no_offer.get("hostedOrigin").is_none());
+        let mut offer = settings_with_service(m, None, true).unwrap();
+        if !sample {
+            assert_eq!(
+                offer.as_object_mut().unwrap().remove("hostedOrigin"),
+                Some(json!("https://spoke-open.alvinhua.ng"))
+            );
+        }
+        assert_eq!(offer, no_offer);
+        let draft = settings_with_service(m, Some(&d.id), true).unwrap();
+        assert!(draft.get("hostedOrigin").is_none());
+        assert!(draft["origin"].is_null());
+        assert_eq!(draft["pixel"], false);
+        assert_eq!(draft["receipt"], false);
+    }
+}
+
+#[test]
+fn the_client_label_follows_only_the_latest_load_even_after_reopening() {
+    use spoke_model::LoadSource::*;
+    let (dir, app, draft) = prepare(false);
+    configure(&app);
+    let work = activate(&app, &draft);
+    let first = now();
+    let load = |app: &Engine, delta, source| {
+        let feed = app
+            .activity_with(Some("work"), true, false, &Arc::default(), |_, key| {
+                assert_eq!(key.expose(), work);
+                Ok(Some(Load {
+                    first_load_at: Some(first),
+                    last_load_at: Some(first + delta),
+                    last_load_source: source,
+                    expires_at: first + 3600,
+                }))
+            })
+            .unwrap();
+        assert_eq!(feed["partial"], false);
+        assert_eq!(feed["rows"].as_array().unwrap().len(), 1);
+        feed["rows"][0].clone()
+    };
+    let phone = load(&app, 2, Some(Phone));
+    assert_eq!(phone["lastLoadSource"], "phone");
+    assert_eq!(phone["lastLoadAt"], first + 2);
+    assert_eq!(load(&app, 1, Some(Computer)), phone);
+    assert_eq!(load(&app, 2, Some(Scanner)), phone);
+    assert_eq!(load(&app, 2, None), phone);
+    assert_eq!(activity(&app, Some("home"), false)["rows"], json!([]));
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_eq!(activity(&app, Some("work"), false)["rows"][0], phone);
+    assert_eq!(load(&app, 4, Some(Proxy))["lastLoadSource"], "proxy");
+    // A server that only reports times must not inherit the previous device.
+    let old_server = load(&app, 5, None);
+    assert!(old_server.get("lastLoadSource").is_none());
+    assert_eq!(old_server["firstLoadAt"], first);
+    assert_eq!(old_server["lastLoadAt"], first + 5);
+    assert_eq!(load(&app, 4, Some(Phone)), old_server);
+    assert_eq!(load(&app, 5, Some(Agent))["lastLoadSource"], "agent");
+    update(&app, &history(&app)[0], true, Ok(None)).unwrap();
+    assert_eq!(activity(&app, None, false)["rows"], json!([]));
 }
 
 #[test]
@@ -632,6 +834,7 @@ fn activity_disconnected_mailbox_does_not_hide_or_delay_another_mailbox() {
             Ok(Some(Load {
                 first_load_at: Some(0),
                 last_load_at: Some(0),
+                last_load_source: None,
                 expires_at: at + 3600,
             }))
         })
@@ -800,6 +1003,7 @@ fn a_missing_status_is_not_a_delete_receipt() {
             Ok(Some(Load {
                 first_load_at: Some(time),
                 last_load_at: Some(time),
+                last_load_source: None,
                 expires_at: expires,
             })),
         )

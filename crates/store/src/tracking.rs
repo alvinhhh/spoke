@@ -7,13 +7,53 @@ mod activity;
 pub use activity::OpenActivityRow;
 
 pub const LIFETIME: i64 = 14 * 86_400;
+pub const SPOKE_ORIGIN: &str = "https://spoke-open.alvinhua.ng";
+const SPOKE_LIFETIME: i64 = 365 * 86_400;
 
-#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub origin: Option<String>,
     pub pixel: bool,
     pub receipt: bool,
+    #[serde(default = "footer_on")]
+    pub spoke_footer: bool,
+}
+
+fn footer_on() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            origin: None,
+            pixel: false,
+            receipt: false,
+            spoke_footer: true,
+        }
+    }
+}
+
+pub(crate) fn install_footer(db: &Connection) -> Result<()> {
+    // Existing drafts can inherit a preference. Already queued mail must leave
+    // the device with exactly the options it had when the sender queued it.
+    for (table, definition) in [
+        ("tracking_choices", "INTEGER"),
+        ("discard_delivery", "INTEGER"),
+        ("delivery_choices", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='spoke_footer')",
+            [table],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN spoke_footer {definition}"
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 /// The choices the user saw before discarding. They are an upper bound on
@@ -26,6 +66,7 @@ pub struct RestoreDelivery {
     origin: Option<String>,
     pixel: bool,
     receipt: bool,
+    spoke_footer: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -51,6 +92,7 @@ pub enum Update {
     Loaded {
         first: Option<i64>,
         last: Option<i64>,
+        source: Option<spoke_model::LoadSource>,
         expires: i64,
     },
     Missing,
@@ -67,16 +109,35 @@ fn defaults(db: &Connection) -> Result<Settings> {
     Ok(saved.as_deref().map(parse).transpose()?.unwrap_or_default())
 }
 
+// An inherited footer should not become permanent because a sender changed
+// receipts. Keep an explicit opt-out even if the mailbox later enables it.
+fn footer_override(
+    db: &Connection,
+    draft: &str,
+    enabled: bool,
+    mailbox: bool,
+) -> Result<Option<bool>> {
+    // A sender who turns the footer off and back on explicitly has made
+    // a per-message choice, even if it now matches the account default.
+    let explicit = !enabled || !mailbox || db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tracking_choices WHERE draft=?1 AND spoke_footer IS NOT NULL)",
+        [draft],
+        |r| r.get::<_, bool>(0),
+    )?;
+    Ok(explicit.then_some(enabled))
+}
+
 fn resolve(db: &Connection, draft: &str) -> Result<Settings> {
     let mut selected = defaults(db)?;
-    let choice: Option<(Option<String>, bool)> = db
+    let choice: Option<(Option<String>, bool, Option<bool>)> = db
         .query_row(
-            "SELECT origin, receipt FROM tracking_choices WHERE draft=?1",
+            "SELECT origin, receipt, spoke_footer FROM tracking_choices WHERE draft=?1",
             [draft],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((origin, receipt)) = choice {
+    if let Some((origin, receipt, footer)) = choice {
+        selected.spoke_footer = footer.unwrap_or(selected.spoke_footer);
         selected.pixel = origin.is_some() && origin == selected.origin;
         selected.receipt = receipt;
     }
@@ -87,8 +148,10 @@ fn resolve(db: &Connection, draft: &str) -> Result<Settings> {
 /// and one use, even across restarts. Keep at most 1,024 recent discards.
 pub(crate) fn remember_discard(db: &Connection, draft: &str) -> Result<()> {
     let choice = resolve(db, draft)?;
+    let footer = footer_override(db, draft, choice.spoke_footer, defaults(db)?.spoke_footer)?;
     if !choice.pixel
         && !choice.receipt
+        && footer.is_none()
         && !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM reply_targets WHERE draft=?1)",
             [draft],
@@ -98,9 +161,9 @@ pub(crate) fn remember_discard(db: &Connection, draft: &str) -> Result<()> {
         return Ok(());
     }
     db.execute(
-        "INSERT OR IGNORE INTO discard_delivery(draft,pixel,receipt,discarded_at)
-         SELECT id,?2,?3,unixepoch() FROM origins WHERE id=?1",
-        params![draft, choice.pixel, choice.receipt],
+        "INSERT OR IGNORE INTO discard_delivery(draft,pixel,receipt,discarded_at,spoke_footer)
+         SELECT id,?2,?3,unixepoch(),?4 FROM origins WHERE id=?1",
+        params![draft, choice.pixel, choice.receipt, footer],
     )?;
     db.execute(
         "DELETE FROM discard_delivery
@@ -120,24 +183,28 @@ pub(crate) fn undo_delivery(
 ) -> Result<Settings> {
     // Consume even an expired or future-dated permission. A later clock
     // adjustment must never make it available to another recovery.
-    let (pixel, receipt) = db
+    let (pixel, receipt, footer) = db
         .query_row(
             "DELETE FROM discard_delivery WHERE draft=?1
-             RETURNING pixel,receipt,discarded_at BETWEEN unixepoch()-86400 AND unixepoch()",
+             RETURNING pixel,receipt,discarded_at BETWEEN unixepoch()-86400 AND unixepoch(),spoke_footer",
             [draft],
             |row| {
                 let valid = row.get::<_, bool>(2)?;
-                Ok((valid && row.get(0)?, valid && row.get(1)?))
+                let footer = if valid { row.get::<_, Option<bool>>(3)? } else { None };
+                Ok((valid && row.get(0)?, valid && row.get(1)?, footer))
             },
         )
         .optional()?
         .unwrap_or_default();
-    let origin = defaults(db)?.origin;
+    let saved = defaults(db)?;
+    let origin = saved.origin;
     Ok(Settings {
         pixel: pixel
             && origin.is_some()
             && requested.is_some_and(|r| r.pixel && r.origin == origin),
         receipt: receipt && requested.is_some_and(|r| r.receipt),
+        spoke_footer: footer.unwrap_or(saved.spoke_footer)
+            && requested.and_then(|r| r.spoke_footer).unwrap_or(true),
         origin,
     })
 }
@@ -150,11 +217,11 @@ pub(crate) fn capture(db: &Connection, draft: &str, internet_id: &str) -> Result
     // cleared image origin or switch services on that delivery. The receipt
     // request can still change independently in the editor.
     db.execute(
-        "INSERT INTO delivery_choices(internet_id,origin,receipt) VALUES (?1,?2,?3)
+        "INSERT INTO delivery_choices(internet_id,origin,receipt,spoke_footer) VALUES (?1,?2,?3,?4)
          ON CONFLICT(internet_id) DO UPDATE SET
              origin=CASE WHEN delivery_choices.origin=excluded.origin THEN excluded.origin END,
-             receipt=excluded.receipt",
-        params![internet_id, origin, selected.receipt],
+             receipt=excluded.receipt,spoke_footer=excluded.spoke_footer",
+        params![internet_id, origin, selected.receipt, selected.spoke_footer],
     )?;
     Ok(())
 }
@@ -192,7 +259,7 @@ impl Mailbox {
             .db
             .query_row(
                 "SELECT c.origin,coalesce(c.receipt,0),
-             coalesce(e.state IN ('removing','revoked','missing'),0)
+             coalesce(e.state IN ('removing','revoked','missing'),0),coalesce(c.spoke_footer,0)
              FROM outbox o LEFT JOIN delivery_choices c ON c.internet_id=o.internet_id
              LEFT JOIN image_events e ON e.internet_id=o.internet_id WHERE o.id=?1",
                 [draft],
@@ -201,16 +268,18 @@ impl Mailbox {
                         r.get::<_, Option<String>>(0)?,
                         r.get::<_, bool>(1)?,
                         r.get::<_, bool>(2)?,
+                        r.get::<_, bool>(3)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((origin, receipt, blocked)) = captured {
+        if let Some((origin, receipt, blocked, spoke_footer)) = captured {
             let service = defaults(&self.db)?.origin;
             return Ok(Settings {
                 pixel: !blocked && origin.is_some() && origin == service,
                 origin: service,
                 receipt,
+                spoke_footer,
             });
         }
         resolve(&self.db, draft)
@@ -241,23 +310,45 @@ impl Mailbox {
         Ok(tx.commit()?)
     }
 
+    /// A detached copy has no permission to track anyone. Preserve a
+    /// footer opt-out even if another editor already discarded its source.
+    pub(crate) fn detached_choices(&self, source: &str) -> Result<Settings> {
+        let mut saved = defaults(&self.db)?;
+        saved.pixel = false;
+        saved.receipt = false;
+        if saved.spoke_footer {
+            saved.spoke_footer = match self.tracking_settings(Some(source)) {
+                Ok(s) => s.spoke_footer,
+                Err(Error::Unavailable) => !self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM discard_delivery WHERE draft=?1
+                     AND spoke_footer=0 AND discarded_at BETWEEN unixepoch()-86400 AND unixepoch())",
+                    [source], |r| r.get::<_, bool>(0),
+                )?,
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(saved)
+    }
+
     pub fn choose_tracking(&self, draft: &str, selected: &Settings) -> Result<()> {
-        if selected.origin != defaults(&self.db)?.origin {
+        let mailbox = defaults(&self.db)?;
+        if selected.origin != mailbox.origin {
             return Err(Error::Conflict);
         }
         if selected.pixel && selected.origin.is_none() {
             return Err(Error::Invalid);
         }
         if self.db.execute(
-            "INSERT INTO tracking_choices(draft,origin,receipt)
-             SELECT id,?2,?3 FROM origins WHERE id=?1
+            "INSERT INTO tracking_choices(draft,origin,receipt,spoke_footer)
+             SELECT id,?2,?3,?4 FROM origins WHERE id=?1
              AND NOT EXISTS(SELECT 1 FROM outbox WHERE id=?1)
              AND NOT EXISTS(SELECT 1 FROM retired WHERE draft=?1)
-             ON CONFLICT(draft) DO UPDATE SET origin=excluded.origin,receipt=excluded.receipt",
+             ON CONFLICT(draft) DO UPDATE SET origin=excluded.origin,receipt=excluded.receipt,spoke_footer=excluded.spoke_footer",
             params![
                 draft,
                 selected.origin.as_deref().filter(|_| selected.pixel),
-                selected.receipt
+                selected.receipt,
+                footer_override(&self.db, draft, selected.spoke_footer, mailbox.spoke_footer)?
             ],
         )? != 1
         {
@@ -271,17 +362,17 @@ impl Mailbox {
             return Err(Error::WrongAccount);
         }
         self.prune_images(now)?;
-        let (origin, receipt) = self
+        let (origin, receipt, spoke_footer) = self
             .db
             .query_row(
                 "SELECT CASE WHEN e.state IN ('removing','revoked','missing') THEN NULL ELSE c.origin END,
-                    coalesce(c.receipt,0) FROM outbox o
+                    coalesce(c.receipt,0),coalesce(c.spoke_footer,0) FROM outbox o
              LEFT JOIN image_events e ON e.internet_id=o.internet_id
              JOIN attempts a ON a.internet_id=o.internet_id AND a.claim=?3
              LEFT JOIN delivery_choices c ON c.internet_id=o.internet_id
              WHERE o.id=?1 AND o.internet_id=?2 AND o.state='sending'",
                 params![job.draft.id, job.internet_id, job.claim],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?)),
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)),
             )
             .optional()?
             .ok_or(Error::Conflict)?;
@@ -291,6 +382,7 @@ impl Mailbox {
             origin,
             pixel,
             receipt,
+            spoke_footer,
         })
     }
 
@@ -308,10 +400,16 @@ impl Mailbox {
             return Err(Error::Invalid);
         }
         let tx = self.db.unchecked_transaction()?;
+        // Other implementations may expire sooner. Never lengthen an existing link on retry.
+        let lifetime = if origin == SPOKE_ORIGIN {
+            SPOKE_LIFETIME
+        } else {
+            LIFETIME
+        };
         let fresh = tx.execute(
             "INSERT OR IGNORE INTO image_events(event,internet_id,origin,capability,created,expires,state)
              VALUES(?1,?2,?3,?4,?5,?6,'unavailable')",
-            params![random_id(),job.internet_id,origin,secret,now,now.saturating_add(LIFETIME)]
+            params![random_id(),job.internet_id,origin,secret,now,now.saturating_add(lifetime)]
         )?==1;
         let id: String = tx.query_row(
             "SELECT event FROM image_events WHERE internet_id=?1",
@@ -401,15 +499,17 @@ impl Mailbox {
             Loaded {
                 first,
                 last,
+                source,
                 expires,
             } if matches!(reference.state.as_str(), "active" | "missing") => {
                 if first.is_some() != last.is_some()
+                    || (source.is_some() && last.is_none())
                     || last < first
                     || last.is_some_and(|t| t >= expires.min(reference.expires_at))
                 {
                     return Err(Error::Invalid);
                 }
-                latest = last;
+                latest = last.map(|time| (time, source));
                 ("active", first, expires.min(reference.expires_at))
             }
             Removing if reference.state != "revoked" => ("removing", None, reference.expires_at),
@@ -442,12 +542,26 @@ impl Mailbox {
         }
         if next == "revoked" {
             tx.execute("DELETE FROM image_activity WHERE event=?1", [event_id])?;
-        } else if let Some(last) = latest {
+        } else if let Some((last, source)) = latest {
             tx.execute(
                 "INSERT INTO image_activity(event,last_load) VALUES(?1,?2)
                  ON CONFLICT(event) DO UPDATE SET last_load=max(coalesce(last_load,0),?2)",
                 params![event_id, last],
             )?;
+            if let Some(source) = source {
+                tx.execute(
+                    "INSERT INTO image_load_source(event,loaded_at,source)
+                     SELECT event,last_load,?3 FROM image_activity WHERE event=?1 AND last_load=?2
+                     ON CONFLICT(event) DO UPDATE SET loaded_at=?2,source=?3
+                     WHERE loaded_at<?2",
+                    params![event_id, last, json(&source)?],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM image_load_source WHERE event=?1 AND loaded_at<?2",
+                    params![event_id, last],
+                )?;
+            }
         }
         let updated = tx.query_row(&format!("{EVENTS} WHERE e.event=?1"), [event_id], event)?;
         tx.commit()?;
@@ -480,6 +594,7 @@ fn uncertain_retry_keeps_the_image_expired_and_uses_the_edited_receipt() -> Resu
         origin: Some(service.into()),
         pixel: true,
         receipt: false,
+        spoke_footer: false,
     };
     m.configure_tracking(&selected)?;
     let mut draft = Draft {
@@ -526,5 +641,35 @@ fn uncertain_retry_keeps_the_image_expired_and_uses_the_edited_receipt() -> Resu
     assert_ne!(next.internet_id, first.internet_id);
     let options = m.delivery_settings(&next, expiry + 23)?;
     assert!(options.pixel && options.receipt);
+    Ok(())
+}
+
+#[test]
+fn upgrading_preserves_existing_queued_mail_and_inherits_defaults_for_edits() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE tracking_choices(draft TEXT);
+                       CREATE TABLE discard_delivery(draft TEXT);
+                       CREATE TABLE delivery_choices(internet_id TEXT);
+                       INSERT INTO tracking_choices VALUES ('existing');
+                       INSERT INTO discard_delivery VALUES ('discarded');
+                       INSERT INTO delivery_choices VALUES ('queued');",
+    )?;
+    install_footer(&db)?;
+    install_footer(&db)?;
+    for table in ["tracking_choices", "discard_delivery"] {
+        let setting: Option<bool> =
+            db.query_row(&format!("SELECT spoke_footer FROM {table}"), [], |r| {
+                r.get(0)
+            })?;
+        assert!(setting.is_none());
+    }
+    let queued: bool = db.query_row("SELECT spoke_footer FROM delivery_choices", [], |r| {
+        r.get(0)
+    })?;
+    assert!(!queued);
+    let saved: Settings =
+        serde_json::from_str(r#"{"origin":null,"pixel":false,"receipt":false}"#).unwrap();
+    assert!(saved == Settings::default());
     Ok(())
 }

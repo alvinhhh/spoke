@@ -361,7 +361,7 @@ internal sealed partial class Workspace
             ("Undo", "Z or Ctrl+Z", () => Undo(undoStep)), ("Snooze…", "H", ReaderChoice(SnoozeUntil)), ("Add a label…", "", () => Label(true)), ("Remove a label…", "", () => Label(false)),
             ("Auto-label rules…", "", () => OpenTool(ShowRules)), ("Local labels and exceptions…", "", LocalLabels),
             ("Sender cleanup…", "", CleanupSender), ("Inbox achievements…", "", () => OpenTool(ShowAchievements)),
-            ("Image loads and read receipts…", "", () => OpenTool(ShowTracking)), ("Tracked images…", "", () => OpenTool(ShowImages)),
+            ("Mailbox delivery options…", "", () => OpenTool(ShowTracking)), ("Tracked images…", "", () => OpenTool(ShowImages)),
             ("Writing style…", "", () => OpenTool(ShowStyle)), ("Prepared replies…", "", () => OpenTool(ShowPreparedReplies)),
             ("Next message", "J", () => Navigate(1)), ("Previous message", "K", () => Navigate(-1)),
             ("Back", "Esc", () => StepBack()?.Invoke() ?? Task.CompletedTask), ("Next area of the window", "F6", Do(() => NextPane(false))),
@@ -453,7 +453,7 @@ internal sealed partial class Workspace
             if (WindowsWriter.Packaged) commands.Insert(2, ("Write on this PC…", "Ctrl+Shift+L", WriteOnDevice));
             if (Mail.ChatGptClient.Writes(composer.Account)) commands.Insert(2, ("Ask ChatGPT…", "", AskChatGpt));
             commands.Insert(2, (AskModelLabel(composer.Account) + "…", "Ctrl+Shift+M", AskModel));
-            commands.Insert(2, ("Read receipt and tracked image", "", Do(composer.ShowChoices)));
+            commands.Insert(2, ("Delivery options", "", Do(composer.ShowChoices)));
         }
         else if (DraftCommand(rows) is { } open)
             commands.Insert(1, ("Open draft", "", open));

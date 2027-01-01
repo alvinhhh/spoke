@@ -11,7 +11,8 @@ public sealed record OpenActivityRow(
     [property: JsonRequired] long FirstLoadAt,
     [property: JsonRequired] long LastLoadAt,
     [property: JsonRequired] bool Sample,
-    string? ThreadId = null)
+    string? ThreadId = null,
+    string? LastLoadSource = null)
 {
     public override string ToString() => nameof(OpenActivityRow);
 
@@ -19,6 +20,21 @@ public sealed record OpenActivityRow(
         : RecipientCount == 1 && !string.IsNullOrWhiteSpace(Recipient)
         ? "To " + Recipient.ReplaceLineEndings(" ").Trim()
         : RecipientCount.ToString("N0") + (RecipientCount == 1 ? " recipient" : " recipients");
+
+    // What asked for the latest image, which is not necessarily a reader. Only these words are ever shown, never the response itself.
+    [JsonIgnore] public string? LatestClient => LastLoadSource switch
+    {
+        "phone" => "Possibly a phone",
+        "tablet" => "Possibly a tablet",
+        "computer" => "Possibly a computer",
+        "proxy" => "Possibly an image proxy",
+        "scanner" => "Possibly a scanner",
+        "agent" => "Possibly an AI agent",
+        _ => null
+    };
+
+    public string LatestLoad(Func<long, string> time) =>
+        "Latest image load " + time(LastLoadAt) + (LatestClient is string client ? " · " + client : "");
 
     [JsonIgnore] public ThreadKey? Conversation => string.IsNullOrWhiteSpace(ThreadId) ? null : new(AccountId, ThreadId);
 }

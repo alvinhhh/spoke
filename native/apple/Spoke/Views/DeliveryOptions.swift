@@ -41,7 +41,7 @@ struct DeliveryOptionsSheet: View {
             if !embedded {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(draft == nil ? "Tracking and receipts" : "Delivery options")
+                        Text("Delivery options")
                             .font(.title3.bold()).accessibilityAddTraits(.isHeader)
                         Text(verbatim: account.email).mailAddressLayout().foregroundStyle(MailColor.secondary)
                             .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
@@ -73,10 +73,16 @@ struct DeliveryOptionsSheet: View {
                                                 .allowsHitTesting(false)
                                         }
                                 }
+                                serviceSwitch.buttonStyle(ComposerToolStyle())
                             } else if let site = preferences.site, !account.sample {
                                 Text(verbatim: site).textSelection(.enabled).foregroundStyle(MailColor.secondary)
                             }
                             caption(imageNote)
+                        }
+                        ComposerRule()
+                        VStack(alignment: .leading, spacing: 6) {
+                            footerToggle
+                            caption(footerNote)
                         }
                         if draft == nil {
                             VStack(alignment: .leading, spacing: 2) {
@@ -106,13 +112,13 @@ struct DeliveryOptionsSheet: View {
         }
         .background(MailColor.paper)
         .frame(minWidth: embedded ? nil : 440, idealWidth: embedded ? nil : 480,
-               minHeight: embedded ? nil : 305, idealHeight: embedded ? nil : draft == nil ? 430 : 335)
+               minHeight: embedded ? nil : 305, idealHeight: embedded ? nil : draft == nil ? 540 : 425)
         #else
         VStack(spacing: 0) {
             HStack {
                 cancel
                 Spacer()
-                Text(draft == nil ? "Tracking and receipts" : "Delivery options")
+                Text("Delivery options")
                     .font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 saveButton
@@ -126,12 +132,14 @@ struct DeliveryOptionsSheet: View {
                         if !account.sample {
                             if draft == nil {
                                 serviceField.keyboardType(.URL).textInputAutocapitalization(.never)
+                                serviceSwitch
                             } else if let site = preferences.site {
                                 Text(verbatim: site).foregroundStyle(.secondary).textSelection(.enabled)
                             }
                         }
                         imageToggle
                     } footer: { Text(imageNote) }
+                    Section { footerToggle } footer: { Text(footerNote) }
                     if draft == nil { Section { historyLinks.disabled(editing) } }
                 } else if problem == nil {
                     ProgressView("Loading options")
@@ -145,7 +153,7 @@ struct DeliveryOptionsSheet: View {
     private var cancel: some View {
         Button(editing ? "Cancel" : "Done") {
             if embedded {
-                preferences = .init(preferences.original)
+                preferences = .init(preferences.original, offer: preferences.offer)
                 problem = nil
             } else {
                 dismiss()
@@ -155,7 +163,7 @@ struct DeliveryOptionsSheet: View {
 
     private var saveButton: some View {
         Button("Save") {
-            if draft == nil && !account.sample { confirm = true } else { save() }
+            if draft == nil && preferences.requiresConfirmation { confirm = true } else { save() }
         }.keyboardShortcut(.defaultAction).disabled(!preferences.changed)
     }
 
@@ -173,6 +181,19 @@ struct DeliveryOptionsSheet: View {
         }
         .disabled(preferences.site == nil && (!account.sample || draft != nil))
         .accessibilityIdentifier(account.sample ? "opens.sample.toggle" : "delivery.images")
+    }
+
+    private var footerToggle: some View {
+        Toggle(isOn: $preferences.spokeFooter) {
+            Text(draft == nil ? "Add “Sent with Spoke” by default" : "Add “Sent with Spoke”")
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }.accessibilityIdentifier("delivery.footer")
+    }
+
+    @ViewBuilder private var serviceSwitch: some View {
+        if let label = preferences.switchLabel {
+            Button(label) { preferences.switchService() }.accessibilityIdentifier("delivery.service.switch")
+        }
     }
 
     private var serviceField: some View {
@@ -193,9 +214,18 @@ struct DeliveryOptionsSheet: View {
 
     private var imageNote: String {
         if account.sample { return "Sample image loads stay on this device." }
-        if preferences.site != nil { return "Mail apps and scanners can load images without anyone reading the message." }
-        return draft == nil ? "Use an HTTPS image service you trust. Spoke doesn’t host one."
-            : "Add an image service in Settings to track loads."
+        if let site = preferences.site {
+            return "Mail apps and scanners can load images without anyone reading the message. "
+                + DeliveryTracking.retention(for: site)
+        }
+        if draft != nil { return "Add an image service in Settings to track loads." }
+        return preferences.offer == nil ? "Use an HTTPS image service you trust."
+            : "Use Spoke’s service or another HTTPS service you trust."
+    }
+
+    private var footerNote: String {
+        let link = "Links to spoke.alvinhua.ng without a tracking ID."
+        return draft == nil ? link + " Queued mail and drafts with a custom footer setting keep it." : link
     }
 
     private func caption(_ value: String) -> some View {
@@ -212,9 +242,15 @@ struct DeliveryOptionsSheet: View {
     private func load() async {
         problem = nil
         do {
-            let current = try await DeliveryTracking.status(engine, account: account, draft: draft)
+            let current: DeliveryTracking.Preferences
+            if let draft {
+                current = .init(try await DeliveryTracking.status(engine, account: account, draft: draft))
+            } else {
+                let options = try await DeliveryTracking.options(engine, account: account)
+                current = .init(options.selection, offer: options.offer)
+            }
             guard !Task.isCancelled else { return }
-            preferences = .init(current)
+            preferences = current
         } catch {
             if !Task.isCancelled { problem = "Couldn’t load delivery options." }
         }
@@ -229,10 +265,11 @@ struct DeliveryOptionsSheet: View {
             defer { working = false }
             do {
                 let selection = try await DeliveryTracking.save(engine, account: account, draft: draft,
-                    origin: choice.site, pixel: choice.pixel, receipt: choice.receipt, confirmed: draft == nil)
+                    origin: choice.site, pixel: choice.pixel, receipt: choice.receipt,
+                    spokeFooter: choice.spokeFooter, confirmed: draft == nil)
                 if draft == nil { NotificationCenter.default.post(name: OpenActivity.changed, object: account.id) }
                 saved(selection)
-                if embedded { preferences = .init(selection) } else { dismiss() }
+                if embedded { preferences = .init(selection, offer: choice.offer) } else { dismiss() }
             } catch let error as MailFailure where error.code == "invalid" && !account.sample {
                 problem = "Use a public HTTPS address with no path, query or credentials."
             } catch {
@@ -263,7 +300,7 @@ private struct ImageHistory: View {
                         if items == nil { Button("Try again") { Task { await load() } } }
                     }
                     if let items {
-                        if items.isEmpty { Text("No tracked messages in the last 14 days.").foregroundStyle(.secondary) }
+                        if items.isEmpty { Text("No unexpired tracked images.").foregroundStyle(.secondary) }
                         ForEach(items) { item in event(item) }
                         if let nextOffset {
                             Button(loadingPage ? "Loading…" : "Load more") { Task { await load(nextOffset) } }
@@ -280,20 +317,25 @@ private struct ImageHistory: View {
         ), titleVisibility: .visible, presenting: stopping) { item in
             MailPromptAction("Cancel", role: .cancel) {}
             MailPromptAction("Stop tracking", role: .destructive) { update(item, revoke: true) }
-        } message: { item in Text("This asks \(item.origin) to delete the recorded load and ignore future requests.") }
+        } message: { item in
+            Text("This asks \(item.origin) to delete the recorded load and ignore future requests."
+                + (item.origin == DeliveryTracking.spokeOrigin ? " Cloudflare recovery copies can last up to 7 more days." : ""))
+        }
     }
 
     private func event(_ item: DeliveryTracking.Event) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: item.subject.isEmpty ? "(No subject)" : item.subject).fontWeight(.medium)
             Text(verbatim: item.origin).font(.callout).foregroundStyle(.secondary)
-            Text(Date(timeIntervalSince1970: TimeInterval(item.createdAt)), format: .dateTime.month().day().hour().minute())
+            Text(Date(timeIntervalSince1970: TimeInterval(item.createdAt)), format: .dateTime.year().month().day().hour().minute())
                 .font(.caption).foregroundStyle(.secondary)
             Text(item.label)
             if let first = item.firstLoadAt {
-                Text(Date(timeIntervalSince1970: TimeInterval(first)), format: .dateTime.month().day().hour().minute())
+                Text(Date(timeIntervalSince1970: TimeInterval(first)), format: .dateTime.year().month().day().hour().minute())
             }
             if item.state != .revoked {
+                Text("Expires \(Date(timeIntervalSince1970: TimeInterval(item.expiresAt)), format: .dateTime.year().month().day())")
+                    .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     if item.state == .active || item.state == .missing {
                         Button("Check now") { update(item, revoke: false) }

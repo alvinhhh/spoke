@@ -200,6 +200,7 @@ impl Engine {
             Some(load) => Update::Loaded {
                 first: load.first_load_at,
                 last: load.last_load_at,
+                source: load.last_load_source,
                 expires: load.expires_at,
             },
         };
@@ -243,6 +244,7 @@ fn sample_activity(m: &Mailbox, now: i64, rows: &mut Vec<OpenActivityRow>) -> Re
             event_id: format!("sample-{id}"),
             first_load_at: message.at + 600,
             last_load_at: last,
+            last_load_source: None,
             recipient: message.to.first().cloned(),
             recipient_count: message.to.len() as u32,
             subject: message.subject,

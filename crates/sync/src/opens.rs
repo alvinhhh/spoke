@@ -64,6 +64,7 @@ impl Capability {
 pub struct Load {
     pub first_load_at: Option<i64>,
     pub last_load_at: Option<i64>,
+    pub last_load_source: Option<spoke_model::LoadSource>,
     pub expires_at: i64,
 }
 
@@ -76,6 +77,7 @@ struct LoadResponse {
     // Distinguish a legacy response without this key from an explicit null.
     #[serde(default, deserialize_with = "deserialize_last_load_at")]
     last_load_at: Option<Option<i64>>,
+    last_load_source: Option<spoke_model::LoadSource>,
     expires_at: i64,
 }
 
@@ -92,7 +94,11 @@ impl TryFrom<LoadResponse> for Load {
     type Error = &'static str;
 
     fn try_from(response: LoadResponse) -> std::result::Result<Self, Self::Error> {
+        if response.last_load_source.is_some() && response.last_load_at.flatten().is_none() {
+            return Err("source without a last load");
+        }
         let load = Self {
+            last_load_source: response.last_load_source,
             first_load_at: response.first_load_at,
             last_load_at: response.last_load_at.unwrap_or(response.first_load_at),
             expires_at: response.expires_at,
@@ -155,6 +161,13 @@ impl Opens {
         let bearer = Zeroizing::new(format!("Bearer {}", token.secret.as_str()));
         let mut auth = HeaderValue::from_bytes(bearer.as_bytes()).map_err(|_| Error::Invalid)?;
         auth.set_sensitive(true);
+        // Older services require the exact V1 media type for repeat loads.
+        // They can ignore the new request header and still return both times.
+        if request.method() == Method::GET {
+            request
+                .headers_mut()
+                .insert("spoke-opens-version", HeaderValue::from_static("2"));
+        }
         let headers = request.headers_mut();
         headers.insert(AUTHORIZATION, auth);
         headers.insert(ACCEPT, HeaderValue::from_static(accept));

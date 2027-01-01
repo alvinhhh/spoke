@@ -27,7 +27,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val changedRecipients = mutableSetOf<String>()
     private val recoveries = mutableMapOf<String, Pair<JsonObject, Draft>>()
     private val retired = mutableSetOf<String>()
-    private val discarded = mutableMapOf<Pair<String, String>, Pair<String?, Boolean>>()
+    private val discarded = mutableMapOf<Pair<String, String>, FakeTracking.Choice>()
     private val replyParents = mutableMapOf<Pair<String, String>, String>()
     val gmailAlternates = mutableMapOf<String, List<String>>()
     val draftSenders = mutableMapOf<String, String>()
@@ -280,9 +280,13 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
                 draftSenders[saved.id] = sender
                 if (old.id in retired) {
                     val origin = restore?.origin?.takeIf {
-                        restore.pixel && it == deleted?.first && it == tracking.defaults[owner.id]?.origin
+                        restore.pixel && it == deleted?.imageOrigin && it == tracking.defaults[owner.id]?.origin
                     }
-                    tracking.choices[owner.id to saved.id] = origin to (restore?.receipt == true && deleted?.second == true)
+                    val footer = deleted?.spokeFooter ?: tracking.defaults[owner.id]?.spokeFooter ?: true
+                    val copyKey = owner.id to saved.id
+                    tracking.choices[copyKey] = tracking.choice(copyKey, origin,
+                        receipt = restore?.receipt == true && deleted?.receipt == true,
+                        spokeFooter = footer && restore?.spokeFooter != false)
                 }
                 if (recoveryId != null) recoveries[recoveryId] = request to saved
                 json(saved)
@@ -342,9 +346,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (key !in discarded || id in drafts) {
                 request.checkRevision(id)
                 if (id in outbox) throw MailError("conflict")
-                val defaults = tracking.defaults[key.first] ?: FakeTracking.Saved()
-                val (origin, receipt) = tracking.choices.remove(key) ?: (defaults.origin.takeIf { defaults.pixel } to defaults.receipt)
-                discarded[key] = origin.takeIf { it == defaults.origin } to receipt
+                discarded[key] = tracking.discard(key)
                 settle(request); drafts -= id; retired += id
             }
             JsonNull

@@ -1400,7 +1400,10 @@ fn a_file_added_later_stays_on_this_device_until_the_message_is_sent() {
     assert_eq!(names(&writes), ["POST messages", "POST sendMail", &removal]);
     let sent = writes[1].message();
     assert_eq!(sent.attachments, draft.attachments);
-    assert_eq!(sent.body.trim_end(), draft.body);
+    assert_eq!(
+        sent.body.trim_end(),
+        spoke_sync::with_spoke_footer(&draft.body)
+    );
 }
 
 #[test]

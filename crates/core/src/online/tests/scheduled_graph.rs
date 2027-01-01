@@ -26,7 +26,7 @@ impl Transport for Graph<'_> {
         if call.verb == Method::POST {
             let mime = STANDARD.decode(request.body()).unwrap();
             let message = spoke_sync::parse_mime(&mime).unwrap();
-            assert_eq!(message.body.trim_end(), BODY);
+            assert_eq!(message.body.trim_end(), spoke_sync::with_spoke_footer(BODY));
         }
         call.reply
     }

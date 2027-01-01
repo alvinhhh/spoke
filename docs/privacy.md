@@ -23,7 +23,7 @@ The app keeps a catalog and separate encrypted mailbox databases. They contain c
 
 Apple Keychain, Android Keystore-backed storage and Windows DPAPI protect keys or credential records on their respective platforms. The provider’s SDK or system browser may also retain a sign-in session. Keychain and browser state can survive an uninstall.
 
-The Drafts list can show a short excerpt of a draft and whether it has Cc or Bcc recipients. Saving a copy keeps the active draft’s delivery choices. A copy of a sent or removed draft starts with image tracking and read receipts off. Undo can restore the original reply and the options that were on at deletion. The encrypted mailbox keeps up to 1,024 recent entries with a draft ID, the two options and the time. For replies it also keeps a reference to the cached message, whether you chose Reply All and a fingerprint of the sender, conversation and original message. These records contain no draft text, attachments or recipient list. Undo uses an entry once, within 24 hours. Opening the mailbox or adding another entry clears expired records. If the original message cannot be verified, Undo restores a standalone draft.
+The Drafts list can show a short excerpt of a draft and whether it has Cc or Bcc recipients. Saving a copy keeps the active draft’s delivery choices. A copy of a sent or removed draft starts with image tracking and read receipts off. Undo can restore the original reply and the options that were on at deletion. The encrypted mailbox keeps up to 1,024 recent entries with a draft ID, delivery choices and the time. For replies it also keeps a reference to the cached message, whether you chose Reply All and a fingerprint of the sender, conversation and original message. These records contain no draft text, attachments or recipient list. Undo uses an entry once, within 24 hours. Opening the mailbox or adding another entry clears expired records. If the original message cannot be verified, Undo restores a standalone draft.
 
 On Apple devices and Android, **Share latest message** passes the plain text of the most recent non-draft message to the system share sheet. This can include quoted text and signatures within that message. Spoke excludes attachments, address fields, separate earlier messages and draft text.
 
@@ -46,6 +46,12 @@ Spoke does not send message text to product analytics or a crash reporting servi
 - [Hand off reply](handoff-api.md) on Mac and Windows lets a Claude Code session read the excerpts you approve for Outlook, IMAP or POP3. **Copy request** puts a one-time code and instructions on the clipboard. Anyone with access to the code and the local connector could read the preview before the intended session. It expires within five minutes. Claude Code sends the excerpts to its provider and can keep a [local history](https://code.claude.com/docs/en/data-usage). Disable other tools in that session. Stopping prevents a future read but can’t recall text.
 - [Desktop pairing](pairing.md) is optional for each Outlook, IMAP or POP3 mailbox. It uses the phone camera to scan a code. The Mac or Windows PC listens on a private address you select. Both devices confirm the pairing. Approving a request on the phone sends the displayed instructions and excerpts to the computer. The computer shows them before asking whether to run its local model. Pairing keys and removal records use separate encrypted stores. Revoke a device or turn pairing off to stop future use. Revocation cannot withdraw text already seen on the other device.
 - The [installed Codex route](local-codex.md) is disabled until its isolation requirements can be met. No CLI sign-in file is imported.
+
+## The footer and sending app
+
+Outgoing mail includes a [Sent with Spoke](https://spoke.alvinhua.ng/) link by default. Everyone gets the same link, with no message or recipient identifier. You can disable it per mailbox or per draft.
+
+When mail headers identify a sending app or an automated message, Spoke can display those details locally. They are self-reported and cannot establish who wrote the message.
 
 ## Remote content and read receipts
 

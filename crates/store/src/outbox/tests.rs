@@ -3681,6 +3681,94 @@ fn a_pending_provider_deletion_or_edit_scrubs_the_recovery_receipt() {
 }
 
 #[test]
+fn footer_follows_mailbox_until_disabled_for_a_draft() {
+    let mut m = mailbox();
+    let d = draft("receipt", "Please confirm.");
+    compose(&m, &d);
+    let mut choice = m.tracking_settings(Some(&d.id)).unwrap();
+    choice.receipt = true;
+    m.choose_tracking(&d.id, &choice).unwrap();
+    let mut defaults = m.tracking_settings(None).unwrap();
+    defaults.spoke_footer = false;
+    m.configure_tracking(&defaults).unwrap();
+    let inherited = m.tracking_settings(Some(&d.id)).unwrap();
+    assert!(inherited.receipt && !inherited.spoke_footer);
+    m.choose_tracking(&d.id, &inherited).unwrap();
+    defaults.spoke_footer = true;
+    m.configure_tracking(&defaults).unwrap();
+    let explicit = m.tracking_settings(Some(&d.id)).unwrap();
+    assert!(explicit.receipt && !explicit.spoke_footer);
+    m.discard(&d.id).unwrap();
+    reopen(&m);
+    // Save a detached copy after a second editor deleted the source.
+    let recovered = m.recover_draft(d, ME, 131).unwrap();
+    let saved = m.tracking_settings(Some(&recovered.id)).unwrap();
+    assert!(!saved.pixel && !saved.receipt && !saved.spoke_footer);
+}
+
+#[test]
+fn footer_switched_back_on_is_an_explicit_choice() {
+    let mut m = mailbox();
+    let d = draft("intent", "One message.");
+    compose(&m, &d);
+    let mut choice = m.tracking_settings(None).unwrap();
+    for enabled in [false, true] {
+        choice.spoke_footer = enabled;
+        m.choose_tracking(&d.id, &choice).unwrap();
+    }
+    choice.spoke_footer = false;
+    m.configure_tracking(&choice).unwrap();
+    assert!(m.tracking_settings(Some(&d.id)).unwrap().spoke_footer);
+    assert!(!m.tracking_settings(None).unwrap().spoke_footer);
+}
+
+#[test]
+fn footer_opt_out_survives_detaching_without_restoring_receipts() {
+    let mut m = mailbox();
+    let d = draft("detached", "Save my edits.");
+    compose(&m, &d);
+    let mut choice = m.tracking_settings(Some(&d.id)).unwrap();
+    choice.spoke_footer = false;
+    choice.receipt = true;
+    m.choose_tracking(&d.id, &choice).unwrap();
+    m.discard(&d.id).unwrap();
+    reopen(&m);
+    let copy = m.recover_draft(d, ME, 125).unwrap();
+    let result = m.tracking_settings(Some(&copy.id)).unwrap();
+    assert!(!result.spoke_footer && !result.pixel && !result.receipt);
+}
+
+#[test]
+fn footer_only_draft_override_survives_discard_and_undo_in_both_directions() {
+    for requested in [true, false] {
+        let mut m = mailbox();
+        let d = draft("discard", "Keep this setting.");
+        let mut defaults = m.tracking_settings(None).unwrap();
+        defaults.spoke_footer = !requested;
+        m.configure_tracking(&defaults).unwrap();
+        compose(&m, &d);
+        let mut choice = m.tracking_settings(Some(&d.id)).unwrap();
+        choice.spoke_footer = requested;
+        m.choose_tracking(&d.id, &choice).unwrap();
+        m.discard(&d.id).unwrap();
+        reopen(&m);
+        let copy = m
+            .recover_with_options(
+                d,
+                ME,
+                118,
+                Some("98765432101234567890123456789012"),
+                None,
+                true,
+            )
+            .unwrap();
+        let restored = m.tracking_settings(Some(&copy.id)).unwrap();
+        assert_eq!(restored.spoke_footer, requested);
+        assert!(!restored.pixel && !restored.receipt);
+    }
+}
+
+#[test]
 fn discard_permissions_expire_and_rollback_with_the_draft() {
     for age in [0, 86_401, -3_600] {
         let mut m = mailbox();
@@ -3690,6 +3778,7 @@ fn discard_permissions_expire_and_rollback_with_the_draft() {
             origin: Some("https://images.example.org".to_owned()),
             pixel: true,
             receipt: true,
+            spoke_footer: false,
         };
         m.configure_tracking(&selected).unwrap();
         let choice: tracking::RestoreDelivery = serde_json::from_value(serde_json::json!({

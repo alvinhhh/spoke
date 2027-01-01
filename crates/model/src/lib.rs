@@ -7,6 +7,19 @@ pub const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_ATTACHMENT_COUNT: usize = 256;
 pub const MAX_BODY_RUNS: usize = 1024;
 
+/// What requested the latest image. A proxy can obscure the original device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoadSource {
+    Unknown,
+    Phone,
+    Tablet,
+    Computer,
+    Proxy,
+    Scanner,
+    Agent,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Provider {

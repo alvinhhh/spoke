@@ -119,7 +119,8 @@ CREATE TABLE IF NOT EXISTS retired (draft TEXT PRIMARY KEY);
 -- No service address, message or recipient is kept in this record.
 CREATE TABLE IF NOT EXISTS discard_delivery (
     draft TEXT PRIMARY KEY REFERENCES retired(draft) ON DELETE CASCADE,
-    pixel INTEGER NOT NULL, receipt INTEGER NOT NULL, discarded_at INTEGER NOT NULL
+    pixel INTEGER NOT NULL, receipt INTEGER NOT NULL, discarded_at INTEGER NOT NULL,
+    spoke_footer INTEGER
 );
 -- A discarded reply can be linked only while its original message remains
 -- cached and still matches the recorded thread, sender and content.
@@ -143,11 +144,11 @@ CREATE INDEX IF NOT EXISTS reply_origins ON origins(tid,id);
 -- Draft preferences and submission choices have different lifetimes.
 CREATE TABLE IF NOT EXISTS tracking_choices (
     draft TEXT PRIMARY KEY REFERENCES origins(id) ON DELETE CASCADE,
-    origin TEXT, receipt INTEGER NOT NULL
+    origin TEXT, receipt INTEGER NOT NULL, spoke_footer INTEGER
 );
 CREATE TABLE IF NOT EXISTS delivery_choices (
     internet_id TEXT PRIMARY KEY REFERENCES attempts(internet_id) ON DELETE CASCADE,
-    origin TEXT, receipt INTEGER NOT NULL
+    origin TEXT, receipt INTEGER NOT NULL, spoke_footer INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS image_events (
     event TEXT PRIMARY KEY, internet_id TEXT NOT NULL UNIQUE, origin TEXT NOT NULL,
@@ -159,6 +160,12 @@ CREATE TABLE IF NOT EXISTS image_activity (
     event TEXT PRIMARY KEY REFERENCES image_events(event) ON DELETE CASCADE,
     last_load INTEGER, checked_at INTEGER NOT NULL DEFAULT 0,
     recipient TEXT, recipient_count INTEGER, subject TEXT
+);
+-- Match the time as well as the event. Older apps can update last_load
+-- without a source, and a delayed response can describe an earlier load.
+CREATE TABLE IF NOT EXISTS image_load_source (
+    event TEXT PRIMARY KEY REFERENCES image_activity(event) ON DELETE CASCADE,
+    loaded_at INTEGER NOT NULL, source TEXT NOT NULL
 );
 
 -- Snapshot before another device can move the source. An existing copy

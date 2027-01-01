@@ -484,7 +484,7 @@ internal sealed partial class Workspace
         else if (lost.Unchanged > 0)
             message += "The unconfirmed draft was still in Drafts. ";
         if (lost.HadTimes) message += "Set send times and reminders again. ";
-        if (!lost.KeptTracking) message += "Check receipt and image settings before sending.";
+        if (!lost.KeptTracking) message += "Check delivery options before sending.";
         return message.TrimEnd();
     }
 

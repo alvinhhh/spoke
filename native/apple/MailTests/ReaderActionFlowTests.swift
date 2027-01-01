@@ -1,4 +1,5 @@
 #if os(macOS)
+import Observation
 import XCTest
 @testable import Spoke
 
@@ -483,6 +484,371 @@ final class ReaderActionFlowTests: XCTestCase {
             XCTAssertNotEqual(next, current)
             XCTAssertEqual(mail.imageVisit, next)
             XCTAssertNil(mail.failure)
+        }
+    }
+
+    func testSavedReplyDoesNotDisqualifyTheReceiptOrGainItsImagePermission() async throws {
+        try await withInbox { mail, _ in
+            mail.showsSplitReader = true
+            mail.markReadOnOpen = false
+            var row = try XCTUnwrap(mail.selectedRow)
+            let index = try XCTUnwrap(mail.messages.indices.last)
+            let layout = PictureLayout(version: "receipt", sender: nil,
+                                       items: [.init(offset: 0, alt: "Product", remote: true)])
+            mail.messages[index].pictures = layout
+            let receipt = mail.messages[index]
+            let reply = MailMessage(id: "reply-draft", accountId: row.accountId, threadId: row.threadId,
+                                    internetId: "", inReplyTo: receipt.id, references: [], from: "me@example.org",
+                                    senderName: "Me", subject: "Re: Receipt", body: "Question", revision: "1",
+                                    to: [], cc: [], at: row.at + 60, attachments: [], labels: [], unread: false,
+                                    starred: false, pictures: layout, folder: "drafts")
+            mail.messages.append(reply)
+            XCTAssertTrue(mail.matchesReaderSummary(row))
+            mail.readSelection()
+            XCTAssertTrue(mail.openedImages(in: receipt))
+            XCTAssertFalse(mail.openedImages(in: reply))
+
+            row.count += 1
+            XCTAssertFalse(mail.matchesReaderSummary(row))
+            row.count -= 1
+            row.at = reply.at
+            XCTAssertFalse(mail.matchesReaderSummary(row))
+        }
+    }
+
+    func testRapidDoneContinuesOnlyTheFinalSplitReader() async throws {
+        try await withInbox { mail, _ in
+            mail.showsSplitReader = true
+            mail.markReadOnOpen = false
+            let first = try XCTUnwrap(mail.selectedRow)
+            let second = try XCTUnwrap(mail.rows.dropFirst().first)
+            let third = try XCTUnwrap(mail.rows.dropFirst(2).first)
+            mail.readSelection()
+            mail.markReadOnOpen = true
+            ReaderActions(first, in: mail).run(.archive)
+            XCTAssertEqual(mail.selection, second.id)
+            XCTAssertNil(mail.imageVisit)
+            MailCommand.archive.run(in: mail)
+            XCTAssertEqual(mail.selection, third.id)
+            XCTAssertNil(mail.imageVisit)
+            try await settle(mail)
+            XCTAssertEqual(mail.undo.count, 2)
+            XCTAssertEqual(mail.imageVisit, third.id)
+            XCTAssertEqual(mail.selectedRow?.unread, third.unread)
+        }
+    }
+
+    // Complete the neighbor read on this actor turn, before the queued edit
+    // can return. Observing the next reset catches even a transient approval.
+    @discardableResult
+    private func doneWithCachedNeighbor(_ mail: Workspace, _ engine: MailEngine,
+                                        then action: (MailRow) throws -> Void) async throws -> MailRow {
+        mail.showsSplitReader = true
+        mail.markReadOnOpen = false
+        let first = try XCTUnwrap(mail.selection)
+        let next = try XCTUnwrap(mail.rows.dropFirst().first)
+        var cached: [MailMessage] = try await engine.call(.init(op: "thread", accountId: next.accountId, threadId: next.threadId))
+        XCTAssertEqual(cached.count, next.count)
+        let last = try XCTUnwrap(cached.indices.last)
+        cached[last].pictures = PictureLayout(version: "cached", sender: nil,
+                                              items: [.init(offset: 0, alt: "Receipt", remote: true)])
+        cached[last].needsHtmlRefresh = true
+        cached[last].contentVersion = "cached"
+        let generation = try XCTUnwrap(mail.beginThreadRead(first, showMobile: false))
+        mail.finishThreadRead(.success(mail.messages), for: first, generation: generation)
+        mail.readSelection()
+        mail.perform(.archive, label: "Done")
+        XCTAssertEqual(mail.selection, next.id)
+        mail.finishThreadRead(.success(cached), for: next.id, generation: generation + 1)
+        XCTAssertEqual(mail.messages.last?.contentVersion, "cached")
+        XCTAssertNil(mail.imageVisit)
+        try action(next)
+        return next
+    }
+
+    private func expectPassiveUntilDeparture(_ mail: Workspace) {
+        // Trash resets the visit at receipt time, then changes selection
+        // when the page arrives. Check both sides of that interval.
+        withObservationTracking {
+            _ = mail.readerVisitID
+        } onChange: {
+            MainActor.assumeIsolated { XCTAssertNil(mail.imageVisit) }
+        }
+        withObservationTracking {
+            _ = mail.selection
+        } onChange: {
+            MainActor.assumeIsolated { XCTAssertNil(mail.imageVisit) }
+        }
+    }
+
+    func testImmediateUndoNeverApprovesCachedNeighborAndReturnsToOpenedThread() async throws {
+        try await withInbox { mail, engine in
+            let first = try XCTUnwrap(mail.selection)
+            let original = mail.messages
+            try await doneWithCachedNeighbor(mail, engine) { _ in
+                expectPassiveUntilDeparture(mail)
+                mail.undoLast()
+            }
+            try await settle(mail)
+            XCTAssertEqual(mail.selection, first)
+            XCTAssertEqual(mail.imageVisit, first)
+            XCTAssertEqual(mail.messages.map(\.body), original.map(\.body))
+            XCTAssertTrue(mail.undo.isEmpty)
+        }
+    }
+
+    func testImmediateTrashNeverApprovesCachedNeighbor() async throws {
+        try await withInbox { mail, engine in
+            let next = try await doneWithCachedNeighbor(mail, engine) { row in
+                expectPassiveUntilDeparture(mail)
+                ReaderActions(row, in: mail).run(.trash)
+            }
+            try await settle(mail)
+            XCTAssertEqual(mail.undo.count, 2)
+            XCTAssertFalse(mail.rows.contains { $0.id == next.id })
+            mail.undoLast()
+            try await settle(mail)
+            XCTAssertEqual(mail.selection, next.id)
+            XCTAssertNil(mail.imageVisit)
+            mail.readSelection()
+            XCTAssertEqual(mail.imageVisit, next.id)
+        }
+    }
+
+    func testImmediateSwipeNeverApprovesCachedNeighborOrItsSuccessor() async throws {
+        try await withInbox { mail, engine in
+            let next = try await doneWithCachedNeighbor(mail, engine) { row in
+                expectPassiveUntilDeparture(mail)
+                SwipeCommand.archive.run(row, in: mail)
+            }
+            try await settle(mail)
+            XCTAssertEqual(mail.undo.count, 2)
+            XCTAssertFalse(mail.rows.contains { $0.id == next.id })
+            XCTAssertNil(mail.imageVisit)
+        }
+    }
+
+    func testUnrelatedSwipeAndExplicitReopenPreserveReaderApproval() async throws {
+        try await withInbox { mail, engine in
+            let next = try await doneWithCachedNeighbor(mail, engine) { _ in
+                SwipeCommand.archive.run(try XCTUnwrap(mail.rows.dropFirst(2).first), in: mail)
+            }
+            try await settle(mail)
+            XCTAssertEqual(mail.imageVisit, next.id)
+            try await doneWithCachedNeighbor(mail, engine) { _ in
+                mail.undoLast()
+                let reopened = try XCTUnwrap(mail.messages.last)
+                mail.readSelection()
+                XCTAssertTrue(mail.openedImages(in: reopened))
+            }
+            try await settle(mail)
+            XCTAssertEqual(mail.selection, next.id)
+            XCTAssertEqual(mail.imageVisit, next.id)
+        }
+    }
+
+    func testImmediateUndoCompletesOnlyTheMatchingExplicitOpenWhileLoading() async throws {
+        try await withInbox { mail, _ in
+            mail.showsSplitReader = true
+            mail.markReadOnOpen = false
+            let first = try XCTUnwrap(mail.selection)
+            let original = mail.messages
+            for changed in [false, true] {
+                mail.messages = []
+                if changed { mail.rows[0].count += 1 }
+                _ = try XCTUnwrap(mail.beginThreadRead(first, showMobile: false))
+                mail.readSelection()
+                mail.perform(.archive, label: "Done")
+                mail.undoLast()
+                try await settle(mail)
+                XCTAssertEqual(mail.selection, first)
+                XCTAssertEqual(mail.messages.map(\.body), original.map(\.body))
+                XCTAssertEqual(mail.imageVisit, changed ? nil : first)
+                mail.readSelection()
+                XCTAssertEqual(mail.imageVisit, first)
+            }
+        }
+    }
+
+    func testDoneUndoAndRejectionRestoreOnlyOpenedVersions() async throws {
+        try await withInbox { mail, engine in
+            mail.showsSplitReader = true
+            mail.markReadOnOpen = false
+            let key = try XCTUnwrap(mail.selection)
+            var original = try XCTUnwrap(mail.messages.last)
+            let image = PictureLayout.Item(offset: 0, alt: "Receipt", remote: true)
+            original.pictures = PictureLayout(version: "opened", sender: nil, items: [image])
+            var changed = original
+            changed.pictures = PictureLayout(version: "replacement", sender: nil, items: [image])
+            mail.messages = [original]
+            mail.readSelection()
+            mail.perform(.archive, label: "Done")
+            mail.undoLast()
+            try await settle(mail)
+            XCTAssertEqual(mail.selection, key)
+            XCTAssertTrue(mail.openedImages(in: original))
+            XCTAssertFalse(mail.openedImages(in: changed))
+
+            // A different window filed the same thread before the next press.
+            let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [key], action: .archive), lane: .write)
+            mail.perform(.archive, label: "Done")
+            try await settle(mail)
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertEqual(mail.selection, key)
+            XCTAssertTrue(mail.openedImages(in: original))
+            XCTAssertFalse(mail.openedImages(in: changed))
+        }
+    }
+
+    func testSearchFilingRetainsOnlyOpenedImagesAndFormatting() async throws {
+        try await withInbox { mail, _ in
+            mail.showsSplitReader = true
+            mail.markReadOnOpen = false
+            mail.navigate(.all, account: "work", search: "800")
+            try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+            let key = try XCTUnwrap(mail.selection)
+            var latest = try XCTUnwrap(mail.messages.last)
+            var inserted = try XCTUnwrap(mail.messages.first { $0.id == "q1" })
+            latest.pictures = PictureLayout(version: "opened", sender: nil,
+                                            items: [.init(offset: 0, alt: "Receipt", remote: true)])
+            latest.needsHtmlRefresh = true
+            latest.contentVersion = "original"
+            mail.messages = [latest]
+            mail.readSelection()
+            inserted.pictures = latest.pictures
+            inserted.needsHtmlRefresh = true
+            inserted.contentVersion = latest.contentVersion
+            mail.messages = [inserted, latest]
+            mail.presentFiling(for: key)
+            mail.file(.archive, label: "Done")
+            XCTAssertFalse(mail.readerImagesVisible)
+            mail.sheet = nil
+            try await settle(mail)
+            XCTAssertEqual(mail.undo.count, 1)
+            XCTAssertEqual(mail.selection, key)
+            XCTAssertTrue(mail.openedImages(in: latest))
+            XCTAssertFalse(mail.openedImages(in: inserted))
+
+            // Only evaluate eligibility. No provider request is made.
+            mail.accounts = [MailAccount(id: key.accountId, provider: .imap, email: "test@example.test",
+                                         name: "Test", aliases: [], signature: "", sample: false)]
+            XCTAssertTrue(mail.canRefreshFormatting(try XCTUnwrap(mail.messageLoad(for: latest))))
+            XCTAssertFalse(mail.canRefreshFormatting(try XCTUnwrap(mail.messageLoad(for: inserted))))
+            latest.contentVersion = "replaced"
+            mail.messages = [latest]
+            XCTAssertFalse(mail.canRefreshFormatting(try XCTUnwrap(mail.messageLoad(for: latest))))
+        }
+    }
+
+    func testReaderSnoozeTrashAndMoveFollowOnlyTheExpectedNeighbor() async throws {
+        try await withInbox { mail, _ in
+            mail.showsSplitReader = true
+            mail.markReadOnOpen = false
+            mail.readSelection()
+            let next = try XCTUnwrap(mail.rows.dropFirst().first)
+            ReaderActions(try XCTUnwrap(mail.selectedRow), in: mail).run(.snooze)
+            mail.confirmSnooze(mail.snoozeRequest, until: Date(timeIntervalSinceNow: 3600))
+            try await settle(mail)
+            XCTAssertEqual(mail.imageVisit, next.id)
+            for _ in 0..<2 {
+                let neighbor = try XCTUnwrap(mail.rows.dropFirst().first)
+                ReaderActions(try XCTUnwrap(mail.selectedRow), in: mail).run(.trash)
+                try await settle(mail)
+                XCTAssertEqual(mail.imageVisit, neighbor.id)
+            }
+            mail.navigate(.trash, account: nil)
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit)
+            mail.readSelection()
+            let remaining = try XCTUnwrap(mail.rows.dropFirst().first)
+            let key = try XCTUnwrap(mail.selection)
+            mail.presentFiling(for: key)
+            mail.file(.restore, label: "Moved to Inbox")
+            mail.sheet = nil
+            try await settle(mail)
+            XCTAssertEqual(mail.imageVisit, remaining.id)
+
+            // A stale list has a different neighbor than the page returned by the store.
+            mail.navigate(.inbox, account: nil)
+            try await settle(mail)
+            let actual = try XCTUnwrap(mail.rows.dropFirst().first)
+            let stale = try XCTUnwrap(mail.rows.dropFirst(2).first)
+            mail.rows.swapAt(1, 2)
+            XCTAssertNotEqual(stale.id, actual.id)
+            mail.readSelection()
+            mail.perform(.trash, label: "Moved to Trash")
+            try await settle(mail)
+            XCTAssertEqual(mail.selection, actual.id)
+            XCTAssertNil(mail.imageVisit)
+        }
+    }
+
+    func testListBatchAndUnrelatedUndoLeavePreviewsPassive() async throws {
+        try await withInbox { mail, _ in
+            mail.showsSplitReader = true
+            mail.markReadOnOpen = false
+            mail.readSelection()
+            SwipeCommand.archive.run(try XCTUnwrap(mail.selectedRow), in: mail)
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit)
+            mail.undoLast()
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit)
+            mail.readSelection()
+            mail.marked = Set(mail.rows.prefix(2).map(\.id))
+            mail.perform(.archive, label: "Done")
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit)
+            mail.undoLast()
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit)
+
+            mail.readSelection()
+            mail.perform(.archive, label: "Done")
+            try await settle(mail)
+            let anchor = try XCTUnwrap(mail.selectedRow)
+            mail.perform(.star(!anchor.starred), label: "Star")
+            try await settle(mail)
+            mail.open(try XCTUnwrap(mail.rows.first { $0.id != anchor.id }).id)
+            mail.undoLast()
+            try await settle(mail)
+            XCTAssertEqual(mail.selection, anchor.id)
+            XCTAssertNil(mail.imageVisit)
+        }
+    }
+
+    func testPendingDoneCannotFollowSettingsNavigationOrAReplacementRead() async throws {
+        try await withInbox { mail, _ in
+            mail.showsSplitReader = true
+            mail.markReadOnOpen = false
+            mail.readSelection()
+            mail.perform(.archive, label: "Done")
+            let next = try XCTUnwrap(mail.selection)
+            mail.readerImageChanges[next.accountId, default: 0] &+= 1
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit)
+
+            mail.readSelection()
+            mail.perform(.archive, label: "Done")
+            mail.open(try XCTUnwrap(mail.selection))
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit)
+
+            mail.readSelection()
+            mail.perform(.archive, label: "Done")
+            mail.sheet = .options
+            try await settle(mail)
+            mail.sheet = nil
+            XCTAssertNil(mail.imageVisit)
+
+            mail.readSelection()
+            mail.perform(.archive, label: "Done")
+            mail.search("800")
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit)
+            mail.undoLast()
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit)
         }
     }
 

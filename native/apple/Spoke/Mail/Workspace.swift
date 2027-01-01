@@ -59,8 +59,10 @@ final class Workspace {
         .init(key: key, visit: readerVisitID, settings: readerImageChanges[key.accountId] ?? 0)
     }
 
-    var readerImagesVisible: Bool {
-        guard readerVisible, sheet == nil, threadFailure == nil else { return false }
+    var readerImagesVisible: Bool { sheet == nil && readerUnobstructed }
+
+    private var readerUnobstructed: Bool {
+        guard readerVisible, threadFailure == nil else { return false }
         #if os(macOS)
         if let editor { return readerEditor === editor && !editor.expandedReply && editor.reading == nil }
         #else
@@ -70,7 +72,7 @@ final class Workspace {
     }
 
     func openedImages(in message: MailMessage) -> Bool {
-        guard let version = message.pictures?.version,
+        guard !message.isUnsent, let version = message.pictures?.version,
               imageVisit == MailKey(accountId: message.accountId, threadId: message.threadId) else { return false }
         return openedPictures[message.id] == version
     }
@@ -79,20 +81,21 @@ final class Workspace {
         guard readerImagesVisible, selection == scope.key,
               scope == imageScope(for: scope.key) else { return }
         if let message {
-            guard message.accountId == scope.key.accountId, message.threadId == scope.key.threadId,
+            guard !message.isUnsent, message.accountId == scope.key.accountId, message.threadId == scope.key.threadId,
                   let version = message.pictures?.version,
                   messages.contains(where: { $0.id == message.id && $0.pictures?.version == version }) else { return }
             imageVisit = scope.key
             openedPictures[message.id] = version
             return
         }
+        pendingAdvance = nil
         imageVisit = scope.key
         // A background refresh can insert older mail or replace an existing
         // body. Only the images present at the time of the open are eligible.
         awaitingPictures = messages.isEmpty ? scope : nil
         var versions: [String: String] = [:]
         var formatting: [String: String] = [:]
-        for item in messages where item.accountId == scope.key.accountId && item.threadId == scope.key.threadId {
+        for item in messages where !item.isUnsent && item.accountId == scope.key.accountId && item.threadId == scope.key.threadId {
             if let layout = item.pictures { versions[item.id] = layout.version }
             if item.canLoadFormatting || item.formatSender != nil, let version = item.contentVersion {
                 formatting[item.id] = version
@@ -1954,7 +1957,7 @@ final class Workspace {
     }
 
     func reload(searchChange: Bool = false, adding: Int? = nil, preferred: Int? = nil, focus: MailKey? = nil,
-                reveal: MailWindow.Anchor? = nil) {
+                reveal: MailWindow.Anchor? = nil, readerEdit: UUID? = nil) {
         if adding == nil { cancelInboxRefresh() }
         loadTask?.cancel()
         sequence += 1
@@ -2043,6 +2046,8 @@ final class Workspace {
                     let remaining = marked.intersection(rows.lazy.map(\.id))
                     if remaining.count != marked.count { marked = remaining }
                 }
+                let reading = readerEdit != nil && readerFiling?.token == readerEdit && showsSplitReader
+                    && readerImagesVisible && selectionVersion == focusVersion ? readerFiling : nil
                 // Both rows and selection update selectedRow synchronously.
                 if selection != nil && selectedRow == nil {
                     threadTask?.cancel()
@@ -2087,16 +2092,36 @@ final class Workspace {
                     #endif
                     return
                 }
-                #if os(macOS)
-                if let focus, selectionVersion == focusVersion, rows.contains(where: { $0.id == focus }) {
+                if let reading, let focus, focus == reading.source.key, rows.contains(where: { $0.id == focus }) {
                     open(focus)
-                } else if selection == nil, sendRecovery == nil {
-                    // Selecting the first row during Undo would cancel the draft's reopen.
-                    // The cancellation refreshes the page again when it finishes.
-                    let candidates = navigableRows
-                    if !candidates.isEmpty { open(candidates[min(preferred ?? 0, candidates.count - 1)].id) }
+                    restoreReader(reading, reopening: true)
+                    readerFiling = nil
+                } else if let reading, focus == nil, selection == nil, undoing.contains(reading.token) {
+                    // The filing page beat Undo. Retain the return visit across
+                    // the empty selection without starting a neighbor read.
+                    readerFiling = reading
+                } else if let reading, focus == nil, selection == nil, let preferred, let next = reading.next,
+                          !rows.isEmpty, rows[min(preferred, rows.count - 1)].actionTarget == next.row,
+                          imageScope(for: next.row.key).settings == next.settings {
+                    // Outside optimistic Done, only the same neighbor at the
+                    // vacated position can continue the reader after a reload.
+                    open(next.row.key)
+                    if selection == next.row.key {
+                        readerFiling = reading
+                        pendingAdvance = (messageGeneration, next, true)
+                    }
+                } else {
+                    #if os(macOS)
+                    if let focus, selectionVersion == focusVersion, rows.contains(where: { $0.id == focus }) {
+                        open(focus)
+                    } else if selection == nil, sendRecovery == nil {
+                        // Selecting the first row during Undo would cancel the draft's reopen.
+                        // The cancellation refreshes the page again when it finishes.
+                        let candidates = navigableRows
+                        if !candidates.isEmpty { open(candidates[min(preferred ?? 0, candidates.count - 1)].id) }
+                    }
+                    #endif
                 }
-                #endif
                 if onlineStart == .afterLocalResults {
                     onlineStart = .none
                     if onlinePages.isEmpty { remoteSearch() }
@@ -2170,6 +2195,7 @@ final class Workspace {
         releaseReaderFrame()
         #endif
         defer {
+            finishImageAdvance()
             if let scope = awaitingPictures, scope.key == key {
                 awaitingPictures = nil
                 if threadFailure == nil, !messages.isEmpty { allowVisibleImages(in: scope) }
@@ -2380,6 +2406,8 @@ final class Workspace {
         cancelSummary()
         readerVisitID &+= 1
         imageVisit = nil
+        readerFiling = nil
+        pendingAdvance = nil
         awaitingPictures = nil
         if !openedPictures.isEmpty { openedPictures.removeAll() }
         if !openedForFormatting.isEmpty { openedForFormatting.removeAll() }
@@ -2501,12 +2529,14 @@ final class Workspace {
         let keys = filingKeys
         guard !working, !keys.isEmpty else { return }
         change(.init(op: "mutate", keys: keys, action: action), label: label,
-               advance: marked.isEmpty && !selecting && action.kind == "archive")
+               advance: marked.isEmpty && !selecting && action.kind == "archive",
+               fromReader: filing?.readerVisit != nil)
     }
 
     func perform(_ action: MailAction, label: String, on keys: [MailKey]? = nil) {
         change(.init(op: "mutate", keys: keys ?? activeKeys, action: action), label: label,
-               advance: keys == nil && marked.isEmpty && !selecting && action.kind == "archive")
+               advance: keys == nil && marked.isEmpty && !selecting && action.kind == "archive",
+               fromReader: keys == nil)
     }
 
     var canFileConversations: Bool {
@@ -2556,16 +2586,85 @@ final class Workspace {
         if let visit = request.readerVisit {
             guard readerVisible, visit == readerVisitID, selectedRow?.id == request.keys.first else { return }
         }
-        snooze(to: date, keys: request.keys)
+        snooze(to: date, keys: request.keys, fromReader: request.readerVisit != nil)
     }
 
-    func snooze(to date: Date, keys: [MailKey]? = nil) {
+    func snooze(to date: Date, keys: [MailKey]? = nil, fromReader: Bool = false) {
         let until = Int64(date.timeIntervalSince1970)
         let label = until == 0 ? "Snooze removed" : "Snoozed until \(date.formatted(.dateTime.month(.abbreviated).day().hour().minute()))"
-        change(.init(op: "snooze", keys: keys ?? activeKeys, until: until), label: label)
+        change(.init(op: "snooze", keys: keys ?? activeKeys, until: until), label: label,
+               fromReader: fromReader || keys == nil)
     }
 
-    private func change(_ request: MailRequest, label: String, advance: Bool = false) {
+    // Only the current split visit can return to the thread it filed. Keep
+    // version identifiers, never message bodies or a blanket permission for Undo.
+    private typealias ReaderTarget = (row: MailRow.ActionTarget, settings: UInt64)
+    private struct ReaderFiling {
+        enum Visit {
+            case skipped
+            case loading(MailRow.ActionTarget)
+            case opened(pictures: [String: String], formatting: [String: String], requested: Set<String>)
+        }
+        let token: UUID
+        let source: ImageScope
+        var visit: Visit
+        let next: ReaderTarget?
+    }
+    @ObservationIgnored private var readerFiling: ReaderFiling?
+    @ObservationIgnored private var pendingAdvance: (generation: Int, target: ReaderTarget, confirmed: Bool)?
+
+    private func filingVisit(in scope: ImageScope) -> ReaderFiling.Visit {
+        guard imageVisit == scope.key else { return .skipped }
+        if awaitingPictures == scope, pendingRead == scope.key, messages.isEmpty, let row = selectedRow {
+            return .loading(row.actionTarget)
+        }
+        return .opened(pictures: openedPictures, formatting: openedForFormatting, requested: requestedFormatting)
+    }
+
+    private func restoreReader(_ edit: ReaderFiling, reopening: Bool = false) {
+        guard showsSplitReader, readerImagesVisible, selection == edit.source.key,
+              imageScope(for: edit.source.key).settings == edit.source.settings else { return }
+        switch edit.visit {
+        case .skipped:
+            return
+        case .loading(let row):
+            // Only the first matching body of the reopened conversation can
+            // complete an explicit open interrupted before any body arrived.
+            guard reopening, pendingRead == row.key, messages.isEmpty, selectedRow?.actionTarget == row else { return }
+            pendingAdvance = (messageGeneration, (row, edit.source.settings), true)
+        case .opened(let pictures, let formatting, let requested):
+            imageVisit = edit.source.key
+            openedPictures = pictures
+            openedForFormatting = formatting
+            requestedFormatting = requested
+        }
+    }
+
+    private var advancingReader: Bool {
+        guard pendingAdvance?.generation == messageGeneration, let next = pendingAdvance?.target,
+              selectedRow?.actionTarget == next.row,
+              imageScope(for: next.row.key).settings == next.settings else { return false }
+        return true
+    }
+
+    // The list counts delivered messages. The reader can also contain a
+    // saved reply, including one newer than the last delivered message.
+    func matchesReaderSummary(_ row: MailRow) -> Bool {
+        let delivered = messages.lazy.filter { !$0.isUnsent }
+        return delivered.count == row.count && delivered.last?.at == row.at
+    }
+
+    // Either the body or the receipt can arrive first. A second Done may
+    // continue the intent in between, but cannot authorize the skipped body.
+    private func finishImageAdvance() {
+        guard pendingAdvance?.confirmed == true, pendingRead == nil else { return }
+        defer { pendingAdvance = nil }
+        guard advancingReader, showsSplitReader, let row = selectedRow, !hasNewMessage,
+              matchesReaderSummary(row) else { return }
+        allowVisibleImages(in: imageScope(for: row.id))
+    }
+
+    private func change(_ request: MailRequest, label: String, advance: Bool = false, fromReader: Bool = false) {
         guard let engine, !removingAccount, !changingAddress, let keys = request.keys, !keys.isEmpty else { return }
         if request.action?.kind == "read", let selection, keys.contains(selection) { readVisitGeneration = nil }
         let markingDone = request.action?.kind == "archive"
@@ -2587,29 +2686,45 @@ final class Workspace {
         let wasReading = readerPresented
         let filteredRead = markingDone && folder == .unreadInbox && query.isEmpty && keys.count == 1
             ? readInFilter?.row : nil
+        var entry = UndoEntry(id: nil, accounts: Set(keys.map(\.accountId)), anchor: anchor)
+        let filingAction = ["archive", "trash", "move"].contains(request.action?.kind ?? "") || request.op == "snooze"
+        let next = index.flatMap { index in
+            rows[(index + 1)...].first { !departing.contains($0.id) }
+                ?? rows[..<index].last { !departing.contains($0.id) }
+        }
+        var reading: ReaderFiling?
+        if filingAction, fromReader, !stale, keys.count == 1, marked.isEmpty, !selecting,
+           showsSplitReader, readerUnobstructed, sheet == nil || sheet == .label,
+           let anchor, imageVisit == anchor || advancingReader {
+            let source = imageScope(for: anchor)
+            reading = ReaderFiling(token: entry.token, source: source, visit: filingVisit(in: source),
+                                   next: next.map { ($0.actionTarget, imageScope(for: $0.id).settings) })
+        }
+        // Capture rapid reader actions first. Even a list swipe can retire
+        // the selected preview before the previous receipt or body arrives.
+        if filingAction, !stale, anchor != nil { pendingAdvance = nil }
         var advanced: MailKey?
         #if os(macOS)
-        var nextReading: ImageScope?
-        if advance, !stale, folder == .inbox || folder == .unreadInbox, query.isEmpty, let anchor, let index {
+        if advance, !stale, folder == .inbox || folder == .unreadInbox, query.isEmpty, let anchor, index != nil {
             guard departing.insert(anchor).inserted else { return }
             advanced = anchor
-            let reading = showsSplitReader && readerImagesVisible && imageVisit == anchor
             readerPresented = false
-            let next = rows[(index + 1)...].first { !departing.contains($0.id) }
-                ?? rows[..<index].last { !departing.contains($0.id) }
             if let next {
                 open(next.id)
-                if reading, selection == next.id { nextReading = imageScope(for: next.id) }
+                if let reading, let target = reading.next, selection == next.id {
+                    readerFiling = reading
+                    pendingAdvance = (messageGeneration, target, false)
+                }
             } else {
                 threadTask?.cancel()
                 selection = nil
                 messages = []
                 summary = nil
+                readerFiling = reading
             }
         }
         #endif
         let version = selectionVersion
-        var entry = UndoEntry(id: nil, accounts: Set(keys.map(\.accountId)), anchor: anchor)
         if let row = filteredRead, row.id == anchor {
             entry.readFromUnread = MailWindow.Anchor(id: row.id, at: row.at)
         }
@@ -2624,8 +2739,10 @@ final class Workspace {
                     if scope == scopeGeneration, let advanced {
                         departing.remove(advanced)
                         if selectionVersion == version, rows.contains(where: { $0.id == advanced }) {
+                            let returning = readerFiling
                             open(advanced)
                             readerPresented = wasReading
+                            if let returning, returning.token == entry.token { restoreReader(returning, reopening: true) }
                         }
                     }
                 }
@@ -2647,24 +2764,31 @@ final class Workspace {
                 trimUndoHistory()
                 refreshCountsAfterEdit()
                 if scopeGeneration == scope {
-                    #if os(macOS)
-                    // Done advances an open split reader. A list highlight
-                    // alone must not contact the next message's image hosts.
-                    if let nextReading, let advanced, affected.contains(advanced), showsSplitReader {
-                        allowVisibleImages(in: nextReading)
+                    if let advanced, affected.contains(advanced), readerFiling?.token == entry.token {
+                        pendingAdvance?.confirmed = true
+                        finishImageAdvance()
                     }
-                    #endif
                     if !marked.isDisjoint(with: keys) {
                         marked.subtract(keys)
                         if marked.isEmpty { selecting = false }
                     }
-                    if let selected = selection, keys.contains(selected), ["archive","trash","move"].contains(request.action?.kind ?? "") || request.op == "snooze" {
+                    if let selected = selection, keys.contains(selected), filingAction {
+                        let continuing = reading?.source == imageScope(for: selected) && affected.contains(selected)
+                        // A non-optimistic edit may have waited for the original
+                        // body. Preserve its actual versions once available.
+                        if continuing, let edit = reading, case .loading = edit.visit, awaitingPictures == nil {
+                            reading?.visit = filingVisit(in: edit.source)
+                        }
                         resetReadVisit()
                         updateSelectedRow()
                         mobileThread = false
                         readerPresented = false
+                        if continuing, let reading, showsSplitReader, readerImagesVisible {
+                            restoreReader(reading)
+                            readerFiling = reading
+                        }
                     }
-                    reload(preferred: index)
+                    reload(preferred: index, readerEdit: entry.token)
                     if let k = selection, keys.contains(k), readerPresented || mobileThread { open(k) }
                 } else {
                     refreshVisiblePage()
@@ -2988,6 +3112,7 @@ final class Workspace {
             undoEntries[index].discardRequested = true
         }
         undoing.insert(token)
+        if readerFiling?.token == token { pendingAdvance = nil }
         let scope = scopeGeneration
         let version = selectionVersion
         let previous = editTask
@@ -3016,7 +3141,8 @@ final class Workspace {
                 if scope == scopeGeneration {
                     if answered { announce("A reply arrived. No follow-up is needed.") }
                     if let anchor = entry.anchor { departing.remove(anchor) }
-                    reload(focus: version == selectionVersion ? entry.anchor : nil)
+                    let stillReading = readerFiling?.token == token
+                    reload(focus: version == selectionVersion || stillReading ? entry.anchor : nil, readerEdit: token)
                 } else { refreshVisiblePage() }
             } catch {
                 if engine === self.engine, undoEntries.contains(where: { $0.token == token }) {

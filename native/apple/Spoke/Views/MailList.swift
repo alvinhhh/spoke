@@ -47,20 +47,25 @@ enum SwipeCommand: String, CaseIterable, Identifiable {
         }
     }
 
-    @MainActor func run(_ row: MailRow, in model: Workspace) {
+    @MainActor func run(_ row: MailRow, in model: Workspace, fromReader: Bool = false) {
         // A swipe or context menu can outlive the page it came from.
         guard let current = model.currentRow(for: row.id),
               current.actionTarget == row.actionTarget,
               available(current, in: model) else { return }
         if self == .star && current.starred != row.starred { return }
         if self == .read && current.unread != row.unread { return }
+        if fromReader, !model.readerVisible || model.selection != row.id { return }
+        // Only a reader command follows the selection into the next thread.
+        // A row swipe or a reader alongside a batch always targets one row.
+        let followsReader = fromReader && model.showsSplitReader && model.marked.isEmpty && !model.selecting
+        let targets = followsReader ? nil : [row.id]
         switch self {
-        case .archive: model.perform(.archive, label: "Done", on: [row.id])
-        case .moveToInbox: model.perform(.restore, label: "Moved to Inbox", on: [row.id])
-        case .trash: model.perform(.trash, label: "Moved to Trash", on: [row.id])
+        case .archive: model.perform(.archive, label: "Done", on: targets)
+        case .moveToInbox: model.perform(.restore, label: "Moved to Inbox", on: targets)
+        case .trash: model.perform(.trash, label: "Moved to Trash", on: targets)
         case .star: model.perform(.star(!row.starred), label: row.starred ? "Star removed" : "Starred", on: [row.id])
         case .read: model.perform(.read(row.unread), label: row.unread ? "Marked read" : "Marked unread", on: [row.id])
-        case .snooze: model.presentSnooze([row.id])
+        case .snooze: model.presentSnooze([row.id], fromReader: fromReader)
         }
     }
 }

@@ -794,7 +794,7 @@ struct ReaderActions {
     var canMarkDone: Bool {
         enabled && target.inInbox && model.selectedRow?.actionTarget == target
             && model.canFileConversations && source != nil && source == model.composeSource
-            && model.threadFailure == nil && target.count <= model.messages.count
+            && model.threadFailure == nil && target.count <= model.messages.lazy.filter { !$0.isUnsent }.count
     }
     #endif
 
@@ -806,8 +806,7 @@ struct ReaderActions {
         // Keep the intent of the displayed label if a refresh changed a flag.
         if command == .star && current.starred != starred { return }
         if command == .read && (current.unread != unread || unread && model.hasNewMessage) { return }
-        if command == .snooze { model.presentSnooze([key], fromReader: true) }
-        else { command.run(current, in: model) }
+        command.run(current, in: model, fromReader: true)
     }
 
     func compose(_ command: MailCommand) {

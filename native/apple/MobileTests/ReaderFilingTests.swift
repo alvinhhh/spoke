@@ -52,6 +52,128 @@ final class ReaderFilingTests: XCTestCase {
         return Dictionary(uniqueKeysWithValues: page.rows.map { ($0.id, $0) })
     }
 
+    private func versioned(_ message: MailMessage, _ version: String) -> MailMessage {
+        var copy = message
+        copy.pictures = PictureLayout(version: version, sender: nil,
+                                      items: [.init(offset: 0, alt: "Quote", remote: true)])
+        copy.needsHtmlRefresh = true
+        copy.contentVersion = version
+        return copy
+    }
+
+    private func queueSplitDone(_ mail: Workspace) throws -> (opened: MailMessage, earlier: MailMessage) {
+        let opened = versioned(try XCTUnwrap(mail.messages.last { $0.id == "q2" }), "opened")
+        let earlier = versioned(try XCTUnwrap(mail.messages.first { $0.id == "q1" }), "opened")
+        mail.leaveReader()
+        mail.marked.removeAll()
+        mail.markReadOnOpen = false
+        mail.showsSplitReader = true
+        mail.selectConversation(reading, besideList: true)
+
+        // Complete the explicit open with q2, then backfill q1 with the same version names.
+        let ticket = try XCTUnwrap(mail.beginThreadRead(reading, showMobile: false))
+        mail.finishThreadRead(.success([opened]), for: reading, generation: ticket)
+        mail.messages = [earlier, opened]
+        XCTAssertFalse(mail.mobileThread)
+        XCTAssertTrue(mail.openedImages(in: opened))
+        XCTAssertFalse(mail.openedImages(in: earlier))
+        let actions = ReaderActions(try XCTUnwrap(mail.selectedRow), in: mail)
+        XCTAssertTrue(actions.canMarkDone)
+        actions.run(.archive)
+        XCTAssertTrue(mail.canUndo)
+        XCTAssertTrue(mail.undo.isEmpty)
+        return (opened, earlier)
+    }
+
+    private func assertEligibility(_ expected: Bool, for message: MailMessage, in mail: Workspace,
+                                   file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(mail.openedImages(in: message), expected, file: file, line: line)
+        // MessageLoad excludes sample accounts. Check eligibility without requesting a body.
+        let accounts = mail.accounts
+        let messages = mail.messages
+        defer {
+            mail.accounts = accounts
+            mail.messages = messages
+        }
+        mail.accounts = [MailAccount(id: message.accountId, provider: .imap, email: "test@example.test",
+                                     name: "Test", aliases: [], signature: "", sample: false)]
+        mail.messages = [message]
+        let load = try XCTUnwrap(mail.messageLoad(for: message), file: file, line: line)
+        XCTAssertEqual(mail.canRefreshFormatting(load), expected, file: file, line: line)
+    }
+
+    func testSplitReaderDoneAdvancesToNeighborAndUndoRestoresOnlyOpenedVersions() async throws {
+        try await withInbox { mail, engine in
+            let index = try XCTUnwrap(mail.rows.firstIndex { $0.id == reading })
+            let neighbor = try XCTUnwrap(mail.rows.dropFirst(index + 1).first ?? mail.rows.prefix(index).last)
+            let (opened, earlier) = try queueSplitDone(mail)
+            try await settle(mail)
+
+            let filed = try await storedRows(engine)
+            XCTAssertEqual(filed[reading]?.isInInbox, false)
+            XCTAssertEqual(filed[neighbor.id]?.isInInbox, true)
+            XCTAssertEqual(mail.selection, neighbor.id)
+            XCTAssertFalse(mail.mobileThread)
+            XCTAssertEqual(mail.imageVisit, neighbor.id)
+            XCTAssertFalse(mail.openedImages(in: opened))
+            let next = try XCTUnwrap(mail.messages.last)
+            XCTAssertEqual(MailKey(accountId: next.accountId, threadId: next.threadId), neighbor.id)
+            try assertEligibility(false, for: versioned(next, "replacement"), in: mail)
+
+            mail.undoLast()
+            try await settle(mail)
+            let restored = try await storedRows(engine)
+            XCTAssertEqual(restored[reading]?.isInInbox, true)
+            XCTAssertEqual(mail.selection, reading)
+            XCTAssertEqual(mail.messages.map(\.id), ["q1", "q2"])
+            XCTAssertFalse(mail.mobileThread)
+            try assertEligibility(true, for: opened, in: mail)
+            try assertEligibility(false, for: earlier, in: mail)
+            try assertEligibility(false, for: versioned(opened, "replacement"), in: mail)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
+    func testSplitReaderUndoBeforeDoneReceiptRestoresOnlyOpenedVersions() async throws {
+        try await withInbox { mail, engine in
+            let (opened, earlier) = try queueSplitDone(mail)
+            mail.undoLast()
+            try await settle(mail)
+
+            let restored = try await storedRows(engine)
+            XCTAssertEqual(restored[reading]?.isInInbox, true)
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertEqual(mail.selection, reading)
+            try assertEligibility(true, for: opened, in: mail)
+            try assertEligibility(false, for: earlier, in: mail)
+            try assertEligibility(false, for: versioned(opened, "replacement"), in: mail)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
+    func testLeavingSplitReaderBeforeDoneReceiptCancelsApproval() async throws {
+        try await withInbox { mail, engine in
+            let (opened, _) = try queueSplitDone(mail)
+            // Return to split view before the write completes, without reopening the row.
+            mail.showsSplitReader = false
+            mail.showsSplitReader = true
+            try await settle(mail)
+
+            let filed = try await storedRows(engine)
+            XCTAssertEqual(filed[reading]?.isInInbox, false)
+            XCTAssertNil(mail.selection)
+            XCTAssertNil(mail.imageVisit)
+            mail.undoLast()
+            try await settle(mail)
+            let restored = try await storedRows(engine)
+            XCTAssertEqual(restored[reading]?.isInInbox, true)
+            XCTAssertNil(mail.selection)
+            XCTAssertNil(mail.imageVisit)
+            XCTAssertFalse(mail.openedImages(in: opened))
+            XCTAssertNil(mail.failure)
+        }
+    }
+
     func testReaderSwipeUsesOnlyConfiguredDoneEdgesAndReleaseDistance() throws {
         func motion(_ x: CGFloat, y: CGFloat = 0, start: CGFloat = 200, delay: TimeInterval = 0.1,
                     leading: SwipeCommand = .read, trailing: SwipeCommand = .archive,

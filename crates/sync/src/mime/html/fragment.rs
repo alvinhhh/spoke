@@ -262,21 +262,8 @@ impl Fragment {
         }
         self.html.push('"');
         for key in ["width", "height"] {
-            let mut size = tag.get(key).and_then(|v| pixels(&v));
-            let mut maximum = None;
-            for (property, value) in declarations(style) {
-                if property.eq_ignore_ascii_case(key) {
-                    size = pixels(value).or(size);
-                } else if property
-                    .get(..4)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("max-"))
-                    && property[4..].eq_ignore_ascii_case(key)
-                {
-                    maximum = pixels(value);
-                }
-            }
-            if let Some(n) = size.into_iter().chain(maximum).min() {
-                let _ = write!(self.html, " {key}=\"{}\"", n.clamp(3, 1024));
+            if let Some(n) = image_dimension(tag, style, key) {
+                let _ = write!(self.html, " {key}=\"{n}\"");
             }
         }
         self.html.push('>');
@@ -327,6 +314,26 @@ fn pixels(value: &str) -> Option<u16> {
     let value = value.trim().to_ascii_lowercase();
     let digits = value.strip_suffix("px").unwrap_or(&value);
     digits.parse().ok()
+}
+
+pub(super) fn image_dimension(tag: &Tag, style: &str, key: &str) -> Option<u16> {
+    let mut size = tag.get(key).and_then(|v| pixels(&v));
+    let mut maximum = None;
+    for (property, value) in declarations(style) {
+        if property.eq_ignore_ascii_case(key) {
+            size = pixels(value).or(size);
+        } else if property
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("max-"))
+            && property[4..].eq_ignore_ascii_case(key)
+        {
+            maximum = pixels(value);
+        }
+    }
+    size.into_iter()
+        .chain(maximum)
+        .min()
+        .map(|n| n.clamp(3, 1024))
 }
 
 fn declarations(style: &str) -> impl Iterator<Item = (&str, &str)> {

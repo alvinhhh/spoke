@@ -469,37 +469,58 @@ struct ReaderImagesSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: Binding(get: { policy?.formatted ?? true }, set: { value in
+            if failed {
+                Text(policy == nil ? "Couldn’t load display settings." : "Couldn’t save display settings.")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                Button("Reload display settings") { Task { await read() } }
+                    .buttonStyle(.borderless).disabled(busy)
+            }
+            if let policy {
+                controls(policy)
+            } else if !failed {
+                ProgressView().controlSize(.small).accessibilityLabel("Loading display settings")
+            }
+        }
+        .task(id: account.id) { await read() }
+    }
+
+    @ViewBuilder private func controls(_ policy: ReaderImageSettings) -> some View {
+        Group {
+            Toggle(isOn: Binding(get: { policy.formatted ?? true }, set: { value in
                 update(ReaderImageRequest(accountId: account.id, action: "setFormatted", formatted: value))
             })) {
                 Text("Show formatted email").frame(maxWidth: .infinity, alignment: .leading)
             }
-            .disabled(busy || policy == nil)
             .accessibilityIdentifier("settings.images.formatted")
-            if let senders = policy?.formattedSenders, !senders.isEmpty {
-                senderList("Formatted email senders", senders: senders, formatting: true)
-            }
-            Toggle(isOn: Binding(get: { policy?.always == true }, set: { value in
+            Toggle(isOn: Binding(get: { policy.always }, set: { value in
                 update(ReaderImageRequest(accountId: account.id, action: "setMailbox", always: value))
             })) {
                 Text("Always load remote images").frame(maxWidth: .infinity, alignment: .leading)
             }
-            .disabled(busy || policy == nil)
             .accessibilityIdentifier("settings.images.always")
             Text("Remote images can reveal when you open mail. Junk and Trash always ask first.")
                 .font(.caption).foregroundStyle(MailColor.secondary).fixedSize(horizontal: false, vertical: true)
-            if let policy, !policy.senders.isEmpty {
-                senderList("Remote image senders", senders: policy.senders, formatting: false)
+            if !policy.always || policy.formatted == false {
+                Text("To add an exception, open a message from that sender.")
+                    .font(.caption).foregroundStyle(MailColor.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            if failed {
-                Button("Reload image settings") { Task { await read() } }
+            if let senders = policy.formattedSenders, !senders.isEmpty {
+                senderList("Formatting exceptions", senders: senders, formatting: true)
+            }
+            if !policy.senders.isEmpty {
+                senderList("Remote image exceptions", senders: policy.senders, formatting: false)
             }
         }
-        .task(id: account.id) { policy = nil; await read() }
+        .disabled(busy)
     }
 
     @ViewBuilder private func senderList(_ title: String, senders: [String], formatting: Bool) -> some View {
-        Text(verbatim: title).font(.callout.weight(.medium))
+        Divider()
+        Text(verbatim: title).font(.callout.weight(.medium)).accessibilityAddTraits(.isHeader)
+        if !formatting {
+            Text("Each exception covers only the image sites you approved for that sender.")
+                .font(.caption).foregroundStyle(MailColor.secondary).fixedSize(horizontal: false, vertical: true)
+        }
         ForEach(senders, id: \.self) { sender in
             HStack(spacing: 10) {
                 Text(verbatim: sender).lineLimit(2).truncationMode(.middle)
@@ -509,14 +530,18 @@ struct ReaderImagesSettings: View {
                                               action: formatting ? "setFormattedSender" : "removeSender",
                                               sender: sender, allowed: formatting ? false : nil))
                 }
-                .disabled(busy)
+                .buttonStyle(.borderless)
                 .accessibilityLabel(Text(verbatim: "Remove " + sender + " from " + title))
             }
         }
     }
 
     private func read() async {
-        guard let engine = model.engine else { return }
+        guard !busy else { return }
+        guard let engine = model.engine else { policy = nil; failed = true; return }
+        busy = true
+        failed = false
+        defer { busy = false }
         let request = ReaderImageRequest(accountId: account.id, action: "status")
         let result: ReaderImageSettings? = try? await engine.extensionCall(request)
         guard !Task.isCancelled, model.engine === engine else { return }

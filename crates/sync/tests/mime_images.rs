@@ -196,17 +196,159 @@ fn unsafe_or_suspicious_sources_are_never_placements() {
         "<img width=1 src='//cdn.example.org/a'><img style='opacity:0' src='//cdn.example.org/b'>",
         "<div hidden><img src='//cdn.example.org/c'></div>",
         "<img src='//cdn.example.org/d' srcset='//cdn.example.org/open 2x'>",
-        "<img srcset='//cdn.example.org/f 2x'><img src='//cdn.example.org/g.webp'>",
+        "<img src='//cdn.example.org/g.webp'>",
     ));
     let msg = parse(&html(&page));
     assert_eq!(msg.body, "Receipt");
     // The eighth tracker is the alternate resolution in the mixed srcset.
-    assert_eq!((msg.remote_images, msg.suspected_trackers), (23, 8));
+    assert_eq!((msg.remote_images, msg.suspected_trackers), (22, 8));
     assert_eq!(msg.body_images.len(), 1);
     assert_eq!(
         msg.body_images[0].source,
         ImageSource::Remote("https://cdn.example.org/g.webp".into())
     );
+}
+
+#[test]
+fn srcset_only_selects_one_remote_image_without_exposing_urls() {
+    for (set, expected) in [
+        ("//cdn.example.org/f 2x", "f"),
+        (
+            "//cdn.example.org/large 2x, https://CDN.example.org/item?a=1&amp;b=2 1x",
+            "item?a=1&b=2",
+        ),
+        (
+            "//cdn.example.org/item, //cdn.example.org/large 1.5x",
+            "item",
+        ),
+        (
+            "//cdn.example.org/large 960w,//cdn.example.org/item 480w",
+            "item",
+        ),
+    ] {
+        let msg = parse(&html(&format!("Receipt<img srcset='{set}'>")));
+        assert_eq!((msg.remote_images, msg.suspected_trackers), (1, 0));
+        assert_eq!(msg.body_images.len(), 1, "{set}");
+        assert_eq!(
+            msg.body_images[0].source,
+            ImageSource::Remote(format!("https://cdn.example.org/{expected}"))
+        );
+        assert_eq!(msg.body, "Receipt");
+        assert_eq!(
+            msg.reader_html.as_deref(),
+            Some(r#"Receipt<img src="spoke-image://local/0" alt="">"#)
+        );
+        assert!(msg.html_targets.is_empty());
+    }
+}
+
+#[test]
+fn responsive_receipts_keep_cdn_options_and_pick_a_legible_image() {
+    for (attributes, set, expected) in [
+        (
+            "width='600'",
+            "/thumb 32w, /w_640,c_fill/hat.jpg 640w, /large 1024w",
+            "/w_640,c_fill/hat.jpg",
+        ),
+        (
+            "style='width: 600px; max-width: 180px'",
+            "/small 240w, /large 640w",
+            "/small",
+        ),
+        ("width='800'", "/thumb 32w, /large 640w", "/large"),
+        ("", "/thumb 32w, /full 640w", "/full"),
+        (
+            "",
+            "/thumb 0.25x, /width=480,quality=75/hat.jpg 1x, /large 2x",
+            "/width=480,quality=75/hat.jpg",
+        ),
+        ("", "/thumb 0.25x, /icon 0.75x", "/icon"),
+    ] {
+        let host = "https://img.shop.example.org";
+        let sources = set
+            .split(", ")
+            .map(|item| format!("{host}{item}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msg = parse(&html(&format!(
+            "Order<img {attributes} srcset='{sources}'>"
+        )));
+        assert_eq!((msg.remote_images, msg.suspected_trackers), (1, 0));
+        assert_eq!(msg.body_images.len(), 1, "{set}");
+        assert_eq!(
+            msg.body_images[0].source,
+            ImageSource::Remote(format!("{host}{expected}")),
+            "{set}"
+        );
+        assert!(!msg.reader_html.as_deref().unwrap().contains(host));
+    }
+}
+
+#[test]
+fn srcset_never_overrides_src_or_supplies_hidden_or_source_images() {
+    let page = html(concat!(
+        "Receipt<img src='' srcset='//cdn.example.org/a'>",
+        "<img src='http://cdn.example.org/plain' srcset='//cdn.example.org/b'>",
+        "<img src='cid:missing' srcset='//cdn.example.org/c'>",
+        "<img src='cid:Product@example.test' srcset='//cdn.example.org/d'>",
+        "<img src='//cdn.example.org/item' srcset='//cdn.example.org/e'>",
+        "<source srcset='//cdn.example.org/f'>",
+        "<img hidden srcset='//cdn.example.org/g'><img width=1 srcset='//cdn.example.org/h'>",
+        "<img srcset='//cdn.example.org/item 1x, //cdn.example.org/%70ixel.gif 2x'>",
+    ));
+    let msg = parse(&multipart("related", "r", &[&page, PRODUCT]));
+    assert_eq!((msg.remote_images, msg.suspected_trackers), (9, 3));
+    assert_eq!(msg.body_images.len(), 2);
+    assert_eq!(msg.body_images[0].source, ImageSource::Attachment(0));
+    assert_eq!(
+        msg.body_images[1].source,
+        ImageSource::Remote("https://cdn.example.org/item".into())
+    );
+}
+
+#[test]
+fn srcset_rejects_ambiguous_or_ineligible_alternatives() {
+    for set in [
+        ",//cdn.example.org/a 1x",
+        "//cdn.example.org/a 1x,",
+        "//cdn.example.org/a,, //cdn.example.org/b 2x",
+        "//cdn.example.org/a,//cdn.example.org/b 2x",
+        "//cdn.example.org/a,https://cdn.example.org/b 2x",
+        "//cdn.example.org/a,http://cdn.example.org/b 2x",
+        "//cdn.example.org/a 1x 2x",
+        "//cdn.example.org/a 0x",
+        "//cdn.example.org/a 1w",
+        "//cdn.example.org/a 1.x",
+        "//cdn.example.org/a 1x, //cdn.example.org/b 640w",
+        "//cdn.example.org/a, //cdn.example.org/b 1.0x",
+        "//cdn.example.org/a 1x, http://cdn.example.org/b 2x",
+        "//cdn.example.org/a 1x, //127.0.0.1/b 2x",
+        "//cdn.example.org/a 1x, //cdn.example.org/b.svg 2x",
+        "data:image/png;base64,AAAA 1x, //cdn.example.org/b 2x",
+        "data:image/png;base64,//cdn.example.org/a 1x",
+        "//cdn.example.org/a 1x, //cdn.example.org/b\u{202e} 2x",
+        &format!(
+            "//cdn.example.org/a 1x, //cdn.example.org/{} 2x",
+            "b".repeat(2048)
+        ),
+    ] {
+        let msg = parse(&html(&format!("Receipt<img srcset='{set}'>")));
+        assert!(msg.body_images.is_empty(), "{set}");
+        assert_eq!(msg.body, "Receipt");
+    }
+}
+
+#[test]
+fn srcset_placement_limits_do_not_stop_tracker_inspection() {
+    let many = (1..=17)
+        .map(|n| format!("//cdn.example.org/item{n} {n}x"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let msg = parse(&html(&format!(
+        "Receipt<img srcset='{many}'><img srcset='{many}, //cdn.example.org/open 18x'>"
+    )));
+    assert_eq!((msg.remote_images, msg.suspected_trackers), (2, 1));
+    assert!(msg.body_images.is_empty());
 }
 
 #[test]

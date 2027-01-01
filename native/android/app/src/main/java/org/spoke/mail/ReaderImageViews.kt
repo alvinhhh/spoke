@@ -5,6 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,6 +19,7 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -31,6 +33,15 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
 private const val ImageDisclosure = "Remote images can reveal when you open a message. Tracker filtering can miss some."
+
+@Composable private fun DisplaySwitch(label: String, on: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+    HStack(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        .toggleable(on, enabled = enabled, role = Role.Switch, onValueChange = change),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f).padding(end = 12.dp))
+        Switch(on, onCheckedChange = null, enabled = enabled)
+    }
+}
 
 @Composable internal fun ImageSettingsButton(vm: Mailbox, owner: Account, ready: Boolean) {
     var open by remember(vm, owner) { mutableStateOf(false) }
@@ -53,16 +64,19 @@ private const val ImageDisclosure = "Remote images can reveal when you open a me
             }
             if (settings != null) {
                 item {
-                    HStack(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        val title = "Show formatted email"
-                        Text(title, Modifier.weight(1f))
-                        Switch(settings.formatted, enabled = enabled, modifier = Modifier.semantics { contentDescription = title },
-                            onCheckedChange = { value -> vm.setFormatted(prefs, value) })
+                    DisplaySwitch("Show formatted email", settings.formatted, enabled) { vm.setFormatted(prefs, it) }
+                    DisplaySwitch("Always load remote images", settings.always, enabled) { value ->
+                        vm.setMailboxImages(prefs, value)
+                    }
+                    Text("Remote images can reveal when you open mail. Spam and Trash always ask first.",
+                        style = MaterialTheme.typography.bodySmall)
+                    if (!settings.formatted || !settings.always) {
+                        Text("To add an exception, open a message from that sender.", Modifier.padding(top = 8.dp),
+                            style = MaterialTheme.typography.bodySmall)
                     }
                     if (settings.formattedSenders.isNotEmpty()) {
-                        Heading("Always format mail from")
-                        if (settings.formatted) Text("These senders stay formatted when the account setting is off.",
-                            style = MaterialTheme.typography.bodySmall)
+                        HorizontalDivider(Modifier.padding(vertical = 12.dp))
+                        Heading("Formatting exceptions")
                     }
                 }
                 items(settings.formattedSenders) { sender ->
@@ -72,30 +86,19 @@ private const val ImageDisclosure = "Remote images can reveal when you open a me
                             modifier = Modifier.semantics { contentDescription = "Remove formatting for $sender" }) { Text("Remove") }
                     }
                 }
-                item {
-                    HorizontalDivider(Modifier.padding(vertical = 12.dp))
-                    Heading("Remote images")
-                    Text(ImageDisclosure, Modifier.padding(vertical = 8.dp))
-                    HStack(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        val title = "Always load in this account"
-                        Text(title, Modifier.weight(1f))
-                        Switch(settings.always, enabled = enabled, modifier = Modifier.semantics { contentDescription = title },
-                            onCheckedChange = { value -> scope.launch { prefs.setAlways(value) } })
-                    }
-                    Text("Images in Spam and Trash never load automatically.", style = MaterialTheme.typography.bodySmall)
-                    if (settings.senders.isNotEmpty()) {
+                if (settings.senders.isNotEmpty()) {
+                    item {
                         HorizontalDivider(Modifier.padding(vertical = 12.dp))
-                        Heading("Allowed senders")
-                        Text("Images load only from the sites in the message you chose for each sender.",
+                        Heading("Remote image exceptions")
+                        Text("Each exception covers only the image sites you approved for that sender.",
                             style = MaterialTheme.typography.bodySmall)
-                        if (settings.always) Text("These senders stay allowed when the account setting is off.")
                     }
                 }
                 items(settings.senders) { sender ->
                     HStack(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(sender, Modifier.weight(1f))
-                        TextButton(enabled = enabled, onClick = { scope.launch { prefs.remove(sender) } },
-                            modifier = Modifier.semantics { contentDescription = "Remove $sender" }) { Text("Remove") }
+                        TextButton(enabled = enabled, onClick = { vm.removeImageSender(prefs, sender) },
+                            modifier = Modifier.semantics { contentDescription = "Remove image exception for $sender" }) { Text("Remove") }
                     }
                 }
             }

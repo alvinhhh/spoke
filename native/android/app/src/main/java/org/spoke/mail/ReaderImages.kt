@@ -146,8 +146,9 @@ internal class ImagePreferences(
         return policy != null
     }
 
-    private suspend fun update(changesImages: Boolean = true, revoke: Boolean = false, request: suspend () -> ImageSettings) {
-        if (busy || !current() || owner.sample) return
+    // The mailbox still needs the write result if Settings closed while the engine was saving.
+    private suspend fun update(changesImages: Boolean = true, revoke: Boolean = false, request: suspend () -> ImageSettings): Boolean {
+        if (busy || !current() || owner.sample) return false
         busy = true
         failed = false
         if (changesImages) imageChangeFailed = false
@@ -158,11 +159,13 @@ internal class ImagePreferences(
         try {
             val result = request()
             if (current()) settings = result
+            return true
         } catch (_: MailError) {
             if (current()) {
                 failed = true
                 if (changesImages) imageChangeFailed = true
             }
+            return false
         } finally {
             // A failed or cancelled request may still have been saved.
             if (revoke) revoked.pending--

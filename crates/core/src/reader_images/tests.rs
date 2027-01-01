@@ -385,6 +385,79 @@ fn persistent_permissions_are_scoped_and_revocation_discards_in_flight_data() {
 }
 
 #[test]
+fn sender_exceptions_cover_only_the_sites_chosen_from_responsive_images() {
+    let app = App::new();
+    app.disable("work");
+    let saved = app.layout("work");
+    app.act(
+        "work",
+        json!({"action":"allowSender","messageId":"receipt","version":saved["version"]}),
+    )
+    .unwrap();
+    let app = app.reopen();
+    for (id, small, large, expected) in [
+        ("same", "receipts", "other", true),
+        ("new", "other", "receipts", false),
+    ] {
+        let raw = format!(
+            "From: {FROM}\r\nSubject: Receipt\r\nContent-Type: text/html\r\n\r\n\
+             Receipt<img src='https://receipts.example.com/hero.jpg'>\
+             <img srcset='https://{small}.example.com/item.jpg 1x, https://{large}.example.com/item.jpg 2x'>"
+        );
+        let message = Message {
+            id: id.into(),
+            thread_id: id.into(),
+            account_id: "work".into(),
+            folder: "inbox".into(),
+            ..spoke_sync::parse_mime(raw.as_bytes()).unwrap()
+        };
+        assert_eq!(message.body_images.len(), 2);
+        let version = {
+            let mut state = app.engine.lock().unwrap();
+            let mailbox = state.store.mailbox_mut("work").unwrap();
+            mailbox
+                .apply(
+                    &Page {
+                        messages: vec![message],
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            mailbox.reader_image_version(id).unwrap().unwrap()
+        };
+        let policy = app
+            .act(
+                "work",
+                json!({"action":"policy","messageId":id,"version":version}),
+            )
+            .unwrap();
+        assert_eq!(policy["allowed"], expected);
+        for index in 0..2 {
+            let answer = app.engine.reader_images(
+                "work",
+                Command::Load {
+                    message_id: id.into(),
+                    version: version.clone(),
+                    index,
+                    once: false,
+                },
+                &Cancel::default(),
+                |url| {
+                    assert!(expected && url.starts_with("https://receipts.example.com/"));
+                    Ok(IMAGE.into())
+                },
+            );
+            if expected {
+                assert!(answer.is_ok());
+            } else {
+                assert_eq!(answer, Err(Error::Denied));
+            }
+        }
+    }
+}
+
+#[test]
 fn cancelled_and_replaced_message_images_are_never_published() {
     let app = App::new();
     let version = &app.layout("work")["version"];

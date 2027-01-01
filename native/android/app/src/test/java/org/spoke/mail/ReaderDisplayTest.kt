@@ -1,7 +1,9 @@
 package org.spoke.mail
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -77,6 +79,82 @@ class ReaderDisplayTest {
         assertSame(visit, vm.visit)
         assertNull(vm.messages.single().readerHtml)
         assertTrue(host.fake.operations("loadMessage").isEmpty())
+    }
+
+    @Test fun remoteImageChangesSurviveDismissalAndImmediateReopen() = runTest {
+        val host = testHost()
+        host.fake.accounts += owner
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(owner)) {}
+        vm.show(Place.Settings)
+        val prefs = vm.imagePreferences(owner)
+        val reader = vm.imagePreferences(owner, ThreadVisit(key, false, null))
+        vm.setMailboxImages(prefs, true) // No settings yet.
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":true,"senders":["store@example.org"]}""")
+        prefs.status()
+        vm.setMailboxImages(prefs, true)
+        vm.removeImageSender(prefs, "unknown@example.org")
+        assertFalse(prefs.busy)
+        val version = reader.revocation
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":false,"senders":["store@example.org"]}""")
+        val dialog = launch(start = CoroutineStart.UNDISPATCHED) {
+            vm.setMailboxImages(prefs, false)
+            awaitCancellation()
+        }
+        dialog.cancel()
+        assertTrue(reader.revoking)
+        assertEquals(version + 1, reader.revocation)
+        val reopened = vm.imagePreferences(owner)
+        assertTrue(reopened.busy)
+        reopened.status()
+        vm.removeImageSender(reopened, old.from)
+        runCurrent()
+        assertFalse(reader.revoking)
+        assertFalse(requireNotNull(reopened.settings).always)
+        assertEquals(listOf(old.from), reopened.settings?.senders)
+
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":false,"senders":[]}""")
+        vm.removeImageSender(reopened, old.from)
+        assertTrue(reader.revoking)
+        assertEquals(version + 2, reader.revocation)
+        val afterRemoval = vm.imagePreferences(owner)
+        afterRemoval.status()
+        runCurrent()
+        assertTrue(requireNotNull(afterRemoval.settings).senders.isEmpty())
+        assertFalse(reader.revoking)
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":true,"senders":[]}""")
+        vm.setMailboxImages(afterRemoval, true)
+        assertFalse(reader.revoking)
+        vm.back()
+        runCurrent()
+        vm.setMailboxImages(afterRemoval, true)
+        runCurrent()
+        val calls = host.fake.operations("readerImages")
+        assertEquals(listOf("status", "setMailbox", "removeSender", "setMailbox").map { JsonPrimitive(it) },
+            calls.map { it["action"] })
+        assertEquals(JsonPrimitive(false), calls[1]["always"])
+        assertEquals(JsonPrimitive(old.from), calls[2]["sender"])
+        assertEquals(JsonPrimitive(true), calls[3]["always"])
+        assertTrue(calls.all { it["accountId"] == JsonPrimitive(owner.id) })
+        assertTrue(host.fake.operations("loadMessage").isEmpty())
+    }
+
+    @Test fun failedImageRemovalAfterLeavingSettingsStillReportsTheFailure() = runTest {
+        val host = testHost()
+        host.fake.accounts += owner
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(owner)) {}
+        vm.show(Place.Settings)
+        val prefs = vm.imagePreferences(owner)
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":false,"senders":["store@example.org"]}""")
+        prefs.status()
+        host.fake.failures["readerImages"] = "storage"
+        vm.removeImageSender(prefs, old.from)
+        vm.back()
+        runCurrent()
+        assertFalse(prefs.revoking)
+        assertFalse(prefs.busy)
+        assertEquals("Couldn’t update remote image settings.", vm.notice?.text)
+        vm.show(Place.Settings)
+        assertNull(vm.imagePreferences(owner).settings)
     }
 
     @Test fun visibleLegacyMessageRefreshesOnceEvenIfTheEngineReturnsNoChange() = runTest {

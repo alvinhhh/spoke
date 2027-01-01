@@ -1,6 +1,7 @@
 package org.spoke.mail
 
 import android.graphics.Bitmap
+import androidx.activity.compose.setContent
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -10,6 +11,7 @@ import java.util.Base64
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
@@ -51,6 +53,47 @@ class ReaderFallbackScreenTest {
 
     private fun awaitText(text: String) {
         rule.waitUntil(5_000) { rule.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test @Config(qualifiers = "w360dp-h640dp-mdpi")
+    fun bothDisplaySwitchesStayAboveLongExceptionListsAndOnlyChangeTheirOwnSetting() {
+        host.settings = Settings(sample = false)
+        fake.install(sample = false)
+        val senders = (1..18).joinToString(",") { "\"store$it@example.org\"" }
+        fun settings(always: Boolean, formatted: Boolean) {
+            fake.answers["readerImages"] = Json.parseToJsonElement(
+                """{"always":$always,"formatted":$formatted,"formattedSenders":[$senders],"senders":["news@example.org"]}""")
+        }
+        settings(always = true, formatted = true)
+        activity = ActivityScenario.launch(MainActivity::class.java)
+        rule.waitForIdle()
+        activity.onActivity {
+            val vm = requireNotNull(ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox)
+            vm.show(Place.Settings)
+            val owner = requireNotNull(vm.account("work"))
+            it.setContent { SpokeTheme { ImageSettingsButton(vm, owner, ready = true) } }
+        }
+        rule.onNodeWithText("Email display").performClick()
+        val images = "Always load remote images"
+        val formatting = "Show formatted email"
+        val tip = "To add an exception, open a message from that sender."
+        awaitText(images)
+        rule.onNodeWithText(images).assertIsDisplayed().assertIsOn()
+        rule.onNodeWithText(formatting).assertIsDisplayed().assertIsOn()
+        rule.onNodeWithText(tip).assertDoesNotExist()
+        settings(always = false, formatted = true)
+        rule.onNodeWithText(images).performClick()
+        awaitText(tip)
+        rule.onNodeWithText(images).assertIsOff()
+        rule.onNodeWithText(formatting).assertIsOn()
+        settings(always = false, formatted = false)
+        rule.onNodeWithText(formatting).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText(formatting).assertIsOff()
+        rule.onNodeWithText(images).assertIsOff()
+        val writes = fake.operations("readerImages").filter { it["action"] != JsonPrimitive("status") }
+        assertTrue(writes.all { it["accountId"] == JsonPrimitive("work") })
+        assertEquals(listOf("setMailbox", "setFormatted"), writes.map { it.getValue("action").jsonPrimitive.content })
     }
 
     @Test fun invalidFragmentKeepsTheNativePictureAndPermissionControl() {

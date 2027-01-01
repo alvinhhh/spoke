@@ -8,6 +8,7 @@ use url::Url;
 
 const MAX_URL: usize = 2048;
 const MAX_ALT: usize = 512;
+const MAX_CANDIDATES: usize = 16;
 
 #[derive(Default)]
 pub(in crate::mime) struct Images {
@@ -51,21 +52,8 @@ impl Images {
         if tag.name != "input"
             && let Some(set) = tag.get("srcset")
         {
-            // A URL can include commas (in particular data: images). Skip
-            // descriptors up to the next separator after each URL.
-            let mut rest = set.as_ref();
-            while !rest.is_empty() {
-                rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
-                let end = rest
-                    .find(|c: char| c.is_ascii_whitespace())
-                    .unwrap_or(rest.len());
-                let (src, tail) = rest.split_at(end);
+            for (src, _) in candidates(&set) {
                 inspect(src.trim_end_matches(','));
-                rest = if src.ends_with(',') {
-                    tail
-                } else {
-                    tail.split_once(',').map_or("", |(_, tail)| tail)
-                };
             }
         }
         if remote {
@@ -85,12 +73,14 @@ impl Images {
             .or_insert_with(|| index.map(|index| (index, scope.to_vec())));
     }
 
-    pub(super) fn source(&self, tag: &Tag) -> Option<ImageSource> {
-        let src = tag.get("src")?;
+    pub(super) fn source(&self, tag: &Tag, style: &str) -> Option<ImageSource> {
+        let Some(src) = tag.get("src") else {
+            let set = tag.get("srcset")?;
+            let width = super::fragment::image_dimension(tag, style, "width");
+            return responsive(&set, width).map(ImageSource::Remote);
+        };
         let src = src.trim_ascii();
-        if src.len() > MAX_URL
-            || src.contains(|c: char| c.is_whitespace() || c.is_control() || reorders(c))
-        {
+        if !bounded(src) {
             return None;
         }
         if src
@@ -114,6 +104,96 @@ impl Images {
         }
         remote(src).map(ImageSource::Remote)
     }
+}
+
+fn bounded(src: &str) -> bool {
+    src.len() <= MAX_URL
+        && !src.contains(|c: char| c.is_whitespace() || c.is_control() || reorders(c))
+}
+
+// Commas inside a URL (especially data:) do not start new candidates.
+// Preserve empty entries so placement can reject them without stopping inspection.
+fn candidates(set: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = Some(set);
+    std::iter::from_fn(move || {
+        let input = rest.take()?.trim_ascii_start();
+        if input.starts_with(',') {
+            rest = Some(input.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ','));
+            return Some(("", ""));
+        }
+        let token = input.split_ascii_whitespace().next().unwrap_or("");
+        let src = token.strip_suffix(',').unwrap_or(token);
+        let tail = &input[src.len()..];
+        let descriptor = if let Some((descriptor, next)) = tail.split_once(',') {
+            rest = Some(next);
+            descriptor
+        } else {
+            tail
+        };
+        Some((src, descriptor.trim_ascii()))
+    })
+}
+
+// Pick the smallest image that fills the declared width, or the largest
+// available if none do. With no layout yet, aim for a narrow reading column.
+fn responsive(set: &str, display_width: Option<u16>) -> Option<String> {
+    if set.len() > MAX_LINK {
+        return None;
+    }
+    let mut widths = None;
+    let mut sizes = Vec::new();
+    let mut best: Option<(f64, String)> = None;
+    for (src, descriptor) in candidates(set) {
+        // CDN sizing options can contain commas, but two URLs without
+        // a clear separator must never be interpreted as one request.
+        if sizes.len() == MAX_CANDIDATES
+            || !bounded(src)
+            || src
+                .split(',')
+                .skip(1)
+                .any(|part| part.is_empty() || part.starts_with("//") || part.contains("://"))
+        {
+            return None;
+        }
+        let url = remote(src)?;
+        let width = descriptor.ends_with('w');
+        if *widths.get_or_insert(width) != width {
+            return None;
+        }
+        let size = if let Some(w) = descriptor.strip_suffix('w') {
+            if !w.bytes().all(|b| b.is_ascii_digit()) || super::tiny(w) {
+                return None;
+            }
+            f64::from(w.parse::<u32>().ok()?)
+        } else if descriptor.is_empty() {
+            1.0
+        } else {
+            let x = descriptor.strip_suffix('x')?;
+            if x.ends_with('.') || !x.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                return None;
+            }
+            x.parse::<f64>().ok()?
+        };
+        if !size.is_finite() || size <= 0.0 || sizes.contains(&size) {
+            return None;
+        }
+        sizes.push(size);
+        let target = if width {
+            f64::from(display_width.unwrap_or(480))
+        } else {
+            1.0
+        };
+        if best.as_ref().is_none_or(|&(chosen, _)| {
+            if chosen < target {
+                size > chosen
+            } else {
+                size >= target && size < chosen
+            }
+        }) {
+            best = Some((size, url));
+        }
+    }
+    best.map(|(_, url)| url)
 }
 
 pub(super) fn alt(tag: &Tag) -> String {

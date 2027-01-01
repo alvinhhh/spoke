@@ -454,7 +454,7 @@ impl Page {
                     && !self.in_head
                     && !suspicious
                     && self.body.image_room()
-                    && let Some(source) = images.source(tag)
+                    && let Some(source) = images.source(tag, &style)
                 {
                     let alt = images::alt(tag);
                     let slot = self

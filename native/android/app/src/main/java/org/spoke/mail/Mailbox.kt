@@ -442,12 +442,37 @@ internal class Mailbox(
         catch (e: Exception) { notice = Notice(e.description()) }
     }
 
-    fun imagePreferences(owner: Account, source: ThreadVisit? = null) = ImagePreferences(engine, owner, source) {
-        scope.isActive && !removing && account(owner.id) == owner && owner.sample == sample &&
-            if (source == null) place == Place.Settings
-            else visible && place == Place.Mail && visit === source && source.key.accountId == owner.id &&
-                (filter == null || filter == owner.id) && editor == null && setup == null && labeling == null &&
-                contactPreview == null
+    // Status reads can overtake edits. A reopened dialog observes the pending save instead.
+    private val savingDisplay = mutableMapOf<String, ImagePreferences>()
+
+    fun imagePreferences(owner: Account, source: ThreadVisit? = null): ImagePreferences {
+        val pending = savingDisplay[owner.id]
+        if (source == null && pending?.owner == owner) return pending
+        return ImagePreferences(engine, owner, source) {
+            scope.isActive && !removing && account(owner.id) == owner && owner.sample == sample &&
+                if (source == null) place == Place.Settings
+                else visible && place == Place.Mail && visit === source && source.key.accountId == owner.id &&
+                    (filter == null || filter == owner.id) && editor == null && setup == null && labeling == null &&
+                    contactPreview == null
+        }
+    }
+
+    fun setMailboxImages(prefs: ImagePreferences, always: Boolean) {
+        val settings = prefs.settings ?: return
+        if (settings.always != always) saveImageSettings(prefs) { prefs.setAlways(always) }
+    }
+
+    fun removeImageSender(prefs: ImagePreferences, sender: String) {
+        if (sender in prefs.settings?.senders.orEmpty()) saveImageSettings(prefs) { prefs.remove(sender) }
+    }
+
+    private fun saveImageSettings(prefs: ImagePreferences, save: suspend () -> Boolean) {
+        if (place != Place.Settings || account(prefs.owner.id) != prefs.owner) return
+        saveDisplay(prefs) {
+            if (!save() && account(prefs.owner.id) == prefs.owner && !removing) {
+                notice = Notice("Couldn’t update remote image settings.")
+            }
+        }
     }
 
     // Saving outlives the dialog. Settings can cover an open thread without ending its visit.
@@ -490,11 +515,19 @@ internal class Mailbox(
     }
 
     private fun saveFormatting(prefs: ImagePreferences, onRead: ((List<Message>) -> Unit)? = null,
-                               save: suspend () -> Unit) {
+                               save: suspend () -> Unit) = saveDisplay(prefs) {
+        save()
+        if (opened?.accountId == prefs.owner.id && account(prefs.owner.id) == prefs.owner) loadThread(onRead = onRead)
+    }
+
+    private fun saveDisplay(prefs: ImagePreferences, save: suspend () -> Unit) {
         if (!prefs.current() || prefs.busy || prefs.owner.sample) return
+        val inSettings = place == Place.Settings
+        val id = prefs.owner.id
+        if (inSettings && id in savingDisplay) return
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            save()
-            if (opened?.accountId == prefs.owner.id && account(prefs.owner.id) == prefs.owner) loadThread(onRead = onRead)
+            if (inSettings) savingDisplay[id] = prefs
+            try { save() } finally { if (inSettings) savingDisplay.remove(id) }
         }
     }
 

@@ -550,19 +550,25 @@ internal sealed partial class Workspace
     private async Task<UIElement> ImageSettings(Account account)
     {
         const string always = "Always load remote images", detail =
-            "Loading them can tell senders that you opened a message, and when. Spoke can’t recognize every tracker. Spam and trash always ask.";
+            "Remote images can reveal when you open mail. Spam and Trash always ask first.";
         var store = mail;
         ReaderImageSettings saved;
         try { saved = await store.ReaderImages(account.Id); }
-        catch (MailException e) { return SettingGroup("Reading", Setting(always, Explain(e))); }
+        catch (MailException e) { return SettingGroup("Email display", Setting("Display settings unavailable", Explain(e))); }
 
-        var group = SettingGroup("Reading",
-            Toggle("Show formatted email", saved.Formatted, async on =>
-            {
-                await store.SetFormatted(account.Id, on);
-                await RefreshFormatting(store, account.Id);
-            }),
-            Toggle(always, saved.Always, on => store.AlwaysLoadImages(account.Id, on), detail));
+        var formatting = new ToggleSetting(saved.Formatted, async on =>
+        {
+            await store.SetFormatted(account.Id, on);
+            await RefreshFormatting(store, account.Id);
+        });
+        var images = new ToggleSetting(saved.Always, on => store.AlwaysLoadImages(account.Id, on));
+        var hint = Theme.Text("To add an exception, open a message from that sender.", Theme.Secondary);
+        void UpdateHint() => hint.Visibility = formatting.Saved && images.Saved
+            ? Visibility.Collapsed : Visibility.Visible;
+        UpdateHint();
+        var group = SettingGroup("Email display",
+            Toggle("Show formatted email", formatting, "", _ => UpdateHint()),
+            Toggle(always, images, detail, _ => UpdateHint()), hint);
         if (saved.FormattedSenders is { Length: > 0 } addresses)
         {
             var formatted = Column(12);
@@ -578,19 +584,20 @@ internal sealed partial class Workspace
                 AutomationProperties.SetAutomationId(remove, "RemoveFormattedSender");
                 formatted.Children.Add(Setting(address, "", remove));
             }
-            group.Children.Add(Column(8, Theme.Text("Always format mail from"),
+            group.Children.Add(Column(8, Theme.Text("Formatting exceptions"),
                 new ScrollViewer { Content = formatted, MaxHeight = 320, Padding = new(0, 0, 16, 0) }));
         }
         if (saved.Senders.Length == 0) return group;
         var senders = Column(12);
         foreach (var address in saved.Senders.Order(StringComparer.OrdinalIgnoreCase))
-            senders.Children.Add(Setting(address, "", Action("Remove", "Stop loading remote images from " + address, async () =>
+            senders.Children.Add(Setting(address, "", Action("Remove", "Remove image exception for " + address, async () =>
             {
+                if (store != mail || closing || MailShown) return;
                 await store.RemoveImageSender(account.Id, address);
-                if (store == mail && !closing) await ShowSettings();
+                if (store == mail && !closing && !MailShown) await ShowSettings();
             })));
-        group.Children.Add(Column(8, Theme.Text("Always load from these senders"),
-            Theme.Text("Only from the sites in the message where you allowed each one.", Theme.Secondary),
+        group.Children.Add(Column(8, Theme.Text("Remote image exceptions"),
+            Theme.Text("Each exception covers only the image sites you approved for that sender.", Theme.Secondary),
             new ScrollViewer { Content = senders, MaxHeight = 320, Padding = new(0, 0, 16, 0) }));
         return group;
     }

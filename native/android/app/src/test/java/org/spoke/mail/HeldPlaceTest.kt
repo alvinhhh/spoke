@@ -1,8 +1,19 @@
 package org.spoke.mail
 
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.core.app.ActivityScenario
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 class HeldPlaceTest {
     private fun mail(age: Int, account: String = "personal", thread: String = "m$age") =
@@ -186,6 +197,30 @@ class HeldPlaceTest {
         assertNull(held.jumpToNewMail)
     }
 
+    @Test fun withoutMeasurementsEachTapVisitsOneArrivalAndKeepsTheLeadingNotice() {
+        val rows = (1..70).map { mail(10 * it, "work") }
+        fun show(vararg arrivals: Row) {
+            val page = (rows + arrivals).sortedByDescending { it.at }
+            held.update("all", MailItems(mapOf("Today" to page), true), lead = 1)
+        }
+        list.requestScrollToItem(61, 19)
+        show()
+        val home = mail(385)
+        show(home)
+        show(home, mail(5, "work"))
+        assertEquals(61, list.firstVisibleItemIndex)
+        assertEquals(19, list.firstVisibleItemScrollOffset)
+        val jump = checkNotNull(held.jumpToNewMail)
+        jump()
+        assertEquals(41, list.firstVisibleItemIndex) // Notice, heading, then Home at row 40.
+        held.scrolled(list.firstVisibleItemIndex)
+        assertNotNull(held.jumpToNewMail)
+        jump()
+        assertEquals(1, list.firstVisibleItemIndex) // Heading above the new Work row.
+        held.scrolled(list.firstVisibleItemIndex)
+        assertNull(held.jumpToNewMail)
+    }
+
     @Test fun switchingAccountsDropsTheOldShortcutAndDoesNotCompareAcrossListings() {
         display(older)
         display(older, mail(35))
@@ -194,5 +229,66 @@ class HeldPlaceTest {
         assertNull(held.jumpToNewMail)
         display(older, mail(35))
         assertNull(held.jumpToNewMail)
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(application = TestApp::class, qualifiers = "w411dp-h891dp-420dpi")
+class NewMailJumpScreenTest {
+    @get:Rule val rule = createEmptyComposeRule()
+
+    @Test fun separatedArrivalsAreReachableAcrossASavedSearch() = checkJumps(nearby = false, search = true)
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun theSecondTapStillWorksOnASmallScreenWithLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        checkJumps(nearby = false)
+    }
+
+    @Test fun nearbyArrivalsShareOneJumpToTheTop() = checkJumps(nearby = true)
+
+    private fun checkJumps(nearby: Boolean, search: Boolean = false) {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.fake.install()
+        val work = fake.messages.first().copy(accountId = "work", folder = "inbox", unread = true)
+        fake.messages.clear()
+        for (n in 1..42) fake.messages += work.copy(id = "w$n", threadId = "w$n", subject = "Order $n", at = NOW - 10 * n)
+        val home = work.copy(accountId = "personal", id = "home", threadId = "home", subject = "Home delivery",
+            at = NOW - if (nearby) 5 else 185)
+        val latest = work.copy(id = "latest", threadId = "latest", subject = "Office delivery", at = NOW)
+        fake.messages += home.copy(id = "saved", threadId = "saved", subject = "MapleBookmark", folder = "archive")
+        runBlocking { host.engine.saveSearch("personal", "Maple", "maplebookmark") }
+
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            fun act(block: (Mailbox) -> Unit) {
+                activity.onActivity { block(ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!) }
+                rule.waitForIdle()
+            }
+            fun row(subject: String) = rule.onNode(hasText(subject, substring = true) and hasClickAction())
+            val jump = rule.onNode(hasText("New mail") and hasClickAction())
+            rule.onNode(hasScrollToIndexAction()).performScrollToIndex(30)
+            val anchor = row("Order 30").assertIsDisplayed().getUnclippedBoundsInRoot().top
+            act { fake.deliver(home); it.reload() }
+            act { fake.deliver(latest); it.reload() }
+            assertEquals(anchor, row("Order 30").assertIsDisplayed().getUnclippedBoundsInRoot().top)
+            jump.assertIsDisplayed().performClick()
+            val reached = row(home.subject).assertIsDisplayed().getUnclippedBoundsInRoot().top
+            act { assertNull(it.opened); assertNull(it.selected) }
+            if (search) {
+                row(latest.subject).assertIsNotDisplayed()
+                jump.assertIsDisplayed()
+                rule.onNodeWithContentDescription("Search").performClick()
+                act { it.run(it.searches.single()) }
+                row("MapleBookmark").assertIsDisplayed()
+                jump.assertDoesNotExist()
+                act { it.back() }
+                assertEquals(reached, row(home.subject).assertIsDisplayed().getUnclippedBoundsInRoot().top)
+            }
+            if (!nearby) jump.assertIsDisplayed().performClick()
+            row(latest.subject).assertIsDisplayed()
+            jump.assertDoesNotExist()
+            act { assertFalse(it.searching); assertNull(it.opened); assertNull(it.selected) }
+        }
     }
 }

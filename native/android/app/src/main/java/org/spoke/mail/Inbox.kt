@@ -95,11 +95,27 @@ internal class HeldPlace(private val list: LazyListState) {
     private var items = emptyList<Any>()
     private var seenThrough = emptyMap<String, Long>()
     private var oldestAt: Long? = null
-    private class Arrival(val key: ThreadKey, val at: Long, val index: Int)
+    private class Arrival(val key: ThreadKey, val at: Long, val index: Int) {
+        // Keep the heading above the first message.
+        val target get() = if (index == 1) 0 else index
+    }
     private val pending = mutableListOf<Arrival>()
     private var lead = 0
-    private var newMailIndex by mutableStateOf<Int?>(null)
-    val jumpToNewMail: (() -> Unit)? get() = newMailIndex?.let { index -> { list.requestScrollToItem(index) } }
+    private var hasNewMail by mutableStateOf(false)
+    val jumpToNewMail: (() -> Unit)? get() = if (hasNewMail) ::jump else null
+
+    private fun jump() {
+        val nearest = pending.lastOrNull() ?: return
+        val layout = list.layoutInfo
+        val rows = layout.visibleItemsInfo.count {
+            it.contentType == "row" && it.offset >= layout.viewportStartOffset &&
+                it.offset + it.size <= layout.viewportEndOffset
+        }
+        // Visit the closest group first. Index distance includes headings between arrivals.
+        val start = pending.firstOrNull { nearest.index - it.target < rows } ?: nearest
+        list.requestScrollToItem(lead + start.target)
+    }
+
     /** Oldest first. Each one settled where the next one was removed. */
     private val gaps = mutableListOf<Gap>()
 
@@ -165,7 +181,7 @@ internal class HeldPlace(private val list: LazyListState) {
     fun scrolled(first: Int) {
         if (pending.isEmpty()) return
         while (pending.isNotEmpty() && pending.last().index + lead >= first) pending.removeAt(pending.lastIndex)
-        if (pending.isEmpty()) newMailIndex = null
+        if (pending.isEmpty()) hasNewMail = false
     }
 
     private fun restore(position: MailPosition, items: List<Any>, lead: Int): Int {
@@ -189,8 +205,7 @@ internal class HeldPlace(private val list: LazyListState) {
         if (!sameList || before !== next || returning != null) {
             arrivals(page, sameList, returning?.takeIf { it.listing == listing }, target)
         }
-        // Keep the heading for the top row. Another account's arrival can be several screens down.
-        newMailIndex = pending.firstOrNull()?.index?.let { if (it == 1) lead else lead + it }
+        hasNewMail = pending.isNotEmpty()
         if (!sameList || next.isEmpty()) {
             gaps.clear()
             return target != null

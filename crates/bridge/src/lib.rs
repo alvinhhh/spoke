@@ -2,7 +2,10 @@
 //! An in-flight operation retains the engine until both execution and cleanup finish.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
-use spoke_core::{Cancel, Error};
+use spoke_core::{
+    Cancel, Error,
+    open_diagnostic::{self, Step},
+};
 #[cfg(not(feature = "callback-probe"))]
 use spoke_core::{Engine, Request};
 #[cfg(feature = "callback-probe")]
@@ -74,6 +77,7 @@ fn open(path: &str, base64: &str, mailboxes: Mailboxes) -> Option<u64> {
     // The callback check never opens mail.
     #[cfg(feature = "callback-probe")]
     let _ = mailboxes;
+    open_diagnostic::at(Step::Internal);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     if id == 0 {
         return None;
@@ -156,27 +160,74 @@ fn boundary(f: impl FnOnce() -> Result<String, Error>) -> String {
 
 /// # Safety
 /// Both pointers must be null or refer to readable, NUL-terminated strings for this call.
-unsafe fn open_strings(directory: *const c_char, key: *const c_char, mailboxes: Mailboxes) -> u64 {
-    catch_unwind(|| {
-        if directory.is_null() || key.is_null() {
-            return None;
-        }
-        // SAFETY: checked non-null and the caller guarantees valid strings.
-        let path = unsafe { CStr::from_ptr(directory) }.to_str().ok()?;
-        let secret = unsafe { CStr::from_ptr(key) }.to_str().ok()?;
-        open(path, secret, mailboxes)
-    })
-    .ok()
-    .flatten()
-    .unwrap_or(0)
+unsafe fn open_strings(
+    directory: *const c_char,
+    key: *const c_char,
+    mailboxes: Mailboxes,
+) -> Option<u64> {
+    if directory.is_null() || key.is_null() {
+        return None;
+    }
+    // SAFETY: checked non-null and the caller guarantees valid strings.
+    let path = unsafe { CStr::from_ptr(directory) }.to_str().ok()?;
+    let secret = unsafe { CStr::from_ptr(key) }.to_str().ok()?;
+    open(path, secret, mailboxes)
 }
+
+/// A successful open has a nonzero handle and zero diagnostic fields.
+/// Failure only reports numeric categories, never native error strings.
+#[derive(Debug, Default)]
+#[repr(C)]
+pub struct OpenStatus {
+    pub handle: u64,
+    pub step: u32,
+    pub sqlite_code: i32,
+}
+
+/// As spoke_open_connected for include_samples=0, or spoke_open for 1.
+/// # Safety
+/// Both pointers must be null or refer to readable, NUL-terminated strings for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spoke_open_with_status(
+    directory: *const c_char,
+    key: *const c_char,
+    include_samples: u8,
+) -> OpenStatus {
+    let attempt = catch_unwind(|| {
+        open_diagnostic::capture(|| {
+            let mailboxes = match include_samples {
+                0 => Mailboxes::Connected,
+                1 => Mailboxes::All,
+                _ => return None,
+            };
+            // SAFETY: the caller upholds the same contract.
+            unsafe { open_strings(directory, key, mailboxes) }
+        })
+    });
+    match attempt {
+        Ok(Ok(handle)) => OpenStatus {
+            handle,
+            ..OpenStatus::default()
+        },
+        Ok(Err(failure)) => OpenStatus {
+            handle: 0,
+            step: failure.step as u32,
+            sqlite_code: failure.sqlite_code,
+        },
+        Err(_) => OpenStatus {
+            step: Step::Internal as u32,
+            ..OpenStatus::default()
+        },
+    }
+}
+
 /// Opens every mailbox, including samples. For isolated checks and explicit sample databases.
 /// # Safety
 /// Both pointers must be null or refer to readable, NUL-terminated strings for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn spoke_open(directory: *const c_char, key: *const c_char) -> u64 {
     // SAFETY: the caller upholds the same contract.
-    unsafe { open_strings(directory, key, Mailboxes::All) }
+    unsafe { spoke_open_with_status(directory, key, 1) }.handle
 }
 /// Opens real mailboxes only. Samples in an older profile stay on disk, unopened and unchanged.
 /// # Safety
@@ -184,7 +235,7 @@ pub unsafe extern "C" fn spoke_open(directory: *const c_char, key: *const c_char
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn spoke_open_connected(directory: *const c_char, key: *const c_char) -> u64 {
     // SAFETY: the caller upholds the same contract.
-    unsafe { open_strings(directory, key, Mailboxes::Connected) }
+    unsafe { spoke_open_with_status(directory, key, 0) }.handle
 }
 /// # Safety
 /// payload must be null or a valid NUL-terminated byte string. The caller
@@ -339,6 +390,35 @@ mod tests {
         assert!(fill["commandWaitNs"].is_null());
         assert!(fill["data"]["waitNs"].is_u64());
         spoke_close(h);
+    }
+
+    #[cfg(not(feature = "callback-probe"))]
+    #[test]
+    fn opening_reports_only_the_failing_step_and_sqlite_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().to_str().unwrap()).unwrap();
+        let key = CString::new(STANDARD.encode([31; 32])).unwrap();
+        let wrong = CString::new(STANDARD.encode([54; 32])).unwrap();
+        let attempt = |key: &CStr, samples| unsafe {
+            spoke_open_with_status(path.as_ptr(), key.as_ptr(), samples)
+        };
+        let bad = attempt(&key, 2);
+        assert_eq!((bad.handle, bad.step, bad.sqlite_code), (0, 1, 0));
+        let opened = attempt(&key, 1);
+        assert_ne!(opened.handle, 0);
+        assert_eq!((opened.step, opened.sqlite_code), (0, 0));
+        let busy = attempt(&key, 0);
+        assert_eq!((busy.handle, busy.step, busy.sqlite_code), (0, 4, 0));
+        spoke_close(opened.handle);
+        let mismatch = attempt(&wrong, 0);
+        assert_eq!((mismatch.handle, mismatch.step), (0, 5));
+        assert_ne!(mismatch.sqlite_code, 0);
+        let bad = unsafe { spoke_open_with_status(std::ptr::null(), key.as_ptr(), 0) };
+        assert_eq!((bad.handle, bad.step, bad.sqlite_code), (0, 1, 0));
+        let retry = attempt(&key, 0);
+        assert_ne!(retry.handle, 0);
+        assert_eq!((retry.step, retry.sqlite_code), (0, 0));
+        spoke_close(retry.handle);
     }
 
     #[cfg(not(feature = "callback-probe"))]

@@ -262,12 +262,8 @@ internal sealed class Store : IAsyncDisposable
         Mail = new(Engine);
     }
 
-    internal static async Task<NativeEngine> OpenNative(string folder, byte[] key)
-    {
-        var handle = await Native.WithKey(key, bytes => Native.spoke_open(folder, bytes));
-        if (handle == 0) throw new MailException("storage");
-        return new NativeEngine(handle);
-    }
+    internal static Task<NativeEngine> OpenNative(string folder, byte[] key) =>
+        Native.WithKey(key, bytes => Native.OpenProfile(folder, bytes, sample: true));
 
     // The app was closed and started again.
     public async Task Restart()

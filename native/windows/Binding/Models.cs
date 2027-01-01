@@ -393,6 +393,7 @@ public sealed class MailException(string code) : Exception(code switch
     "wrongAccount" => "The account doesn’t match. Choose the original account.",
     "unsent" => "This account has unsent mail.",
     "native" => "This version of Spoke needs a matching mail engine. Reinstall the app.",
+    "profileInUse" => "This profile is already open. Close the other copy of Spoke and try again.",
     "storage" => "Cannot open or save local mail. Check the Windows profile and available disk space.",
     "invalid" => "Check the address, date and attachment size.",
     "denied" => "Mail access wasn’t allowed. Sign in again and allow it, or ask your administrator.",
@@ -449,6 +450,8 @@ public sealed class MailException(string code) : Exception(code switch
 })
 {
     public string Code { get; } = code;
+    internal OpenStep OpenFailure { get; init; }
+    internal int SqliteCode { get; init; }
     public string SignInMessage => Code switch
     {
         "offline" => "Check your connection and try signing in again.",

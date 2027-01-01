@@ -680,11 +680,33 @@ internal static class LibraryTests
             await mail.Sample();
             await mail.Save((await mail.Compose("work")) with { Revision = 1, Body = "Kept" });
         }
-        await using (var mail = await vault.Open(true)) That((await Drafts(mail)).Single().Body == "Kept", "The same key opens the store again");
+        await using (var mail = await vault.Open(true))
+        {
+            That((await Drafts(mail)).Single().Body == "Kept", "The same key opens the store again");
+            try
+            {
+                await using var second = await vault.Open(true);
+                That(false, "A second writer cannot take the profile");
+            }
+            catch (MailException ex)
+            {
+                That(ex is { Code: "profileInUse", OpenFailure: OpenStep.InUse, SqliteCode: 0 },
+                    "A busy profile is distinct from a broken database");
+            }
+        }
         var keyFile = Path.Combine(root, "sample.dpapi");
         var key = File.ReadAllBytes(keyFile);
         File.WriteAllBytes(keyFile, Mask(RandomNumberGenerator.GetBytes(32), Encoding.UTF8.GetBytes("sample.dpapi")));
-        await Fails("storage", () => vault.Open(true));
+        try
+        {
+            await using var wrong = await vault.Open(true);
+            That(false, "A mismatched key cannot open the profile");
+        }
+        catch (MailException ex)
+        {
+            That(ex is { Code: "storage", OpenFailure: OpenStep.Catalog, SqliteCode: not 0 }
+                && !ex.Message.Contains(root, StringComparison.Ordinal), "A failed read names the stage without a path");
+        }
         File.WriteAllBytes(keyFile, key);
         await using (var mail = await vault.Open(true)) That((await Drafts(mail)).Length == 1, "A wrong key damages nothing");
 

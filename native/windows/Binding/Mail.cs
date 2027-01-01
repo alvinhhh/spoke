@@ -8,6 +8,11 @@ using System.Text.Json.Serialization;
 
 namespace Spoke;
 
+internal enum OpenStep : uint
+{
+    None, Input, Directory, LockFile, InUse, Catalog, Mailbox, Schema, Recovery, Sample, Startup, Readers, Internal
+}
+
 internal static class Native
 {
     const string Lib = "spoke";
@@ -35,12 +40,29 @@ internal static class Native
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern nint spoke_build();
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct OpenStatus
+    {
+        public readonly ulong Handle;
+        public readonly OpenStep Step;
+        public readonly int SqliteCode;
+    }
+
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern ulong spoke_open([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-        [In] byte[] key);
-    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern ulong spoke_open_connected([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-        [In] byte[] key);
+    private static extern OpenStatus spoke_open_with_status([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        [In] byte[] key, byte includeSamples);
+
+    internal static NativeEngine OpenProfile(string path, byte[] secret, bool sample)
+    {
+        var result = spoke_open_with_status(path, secret, sample ? (byte)1 : (byte)0);
+        if (result.Handle != 0) return new NativeEngine(result.Handle);
+        throw new MailException(result.Step == OpenStep.InUse ? "profileInUse" : "storage")
+        {
+            OpenFailure = result.Step,
+            SqliteCode = result.SqliteCode
+        };
+    }
+
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern nint spoke_call(ulong handle, ulong id, [MarshalAs(UnmanagedType.LPUTF8Str)] string json);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, EntryPoint = "spoke_call")]
@@ -102,8 +124,7 @@ public sealed partial class Mail : IAsyncDisposable
             const string expected = "spoke.v1.mail";
 #endif
             if (Marshal.PtrToStringUTF8(Native.spoke_build()) != expected) throw new MailException("native");
-            var h = sample ? Native.spoke_open(path, secret) : Native.spoke_open_connected(path, secret);
-            return h == 0 ? throw new MailException("storage") : new Mail(new NativeEngine(h));
+            return new Mail(Native.OpenProfile(path, secret, sample));
         });
     }
 

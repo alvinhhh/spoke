@@ -15,6 +15,8 @@ internal static class CrashRecoveryTests
     private static void ReportFailure(string phase, Exception error)
     {
         var code = error is MailException mail ? $" code={mail.Code}" : "";
+        if (error is MailException { OpenFailure: not OpenStep.None } open)
+            code += $" step={open.OpenFailure} sqlite={open.SqliteCode}";
         Console.Error.WriteLine($"Crash recovery failed phase={phase}{code}");
     }
 

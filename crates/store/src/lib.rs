@@ -8,6 +8,7 @@ mod benchmark;
 mod checkpoint;
 mod follow_up;
 mod mail;
+pub mod open_diagnostic;
 mod operations;
 mod outbox;
 mod overview;
@@ -69,6 +70,7 @@ pub enum Error {
 }
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
+        open_diagnostic::database(&e);
         if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
             Self::Cancelled
         } else {
@@ -237,6 +239,7 @@ impl Owner {
                 Ok(()) => return Ok(Self(file)),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     let Some(&ms) = waits.next() else {
+                        open_diagnostic::at(open_diagnostic::Step::InUse);
                         return Err(Error::Conflict);
                     };
                     sleep(std::time::Duration::from_millis(ms));
@@ -291,6 +294,8 @@ impl Store {
     }
 
     fn open_with(dir: &Path, root: &[u8; 32], connected_only: bool) -> Result<Self> {
+        use open_diagnostic::{Step, at};
+        at(Step::Directory);
         std::fs::create_dir_all(dir).map_err(|_| Error::Storage)?;
         #[cfg(unix)]
         {
@@ -326,6 +331,7 @@ impl Store {
         let canonical = dir.canonicalize().map_err(|_| Error::Storage)?;
         #[cfg(unix)]
         let dir = canonical.as_path();
+        at(Step::LockFile);
         let lockfile = dir.join("mail.lock");
         if let Ok(meta) = lockfile.symlink_metadata()
             && !meta.file_type().is_file()
@@ -347,6 +353,7 @@ impl Store {
             &[]
         };
         let owner = Owner::acquire(owner, waits, std::thread::sleep)?;
+        at(Step::Catalog);
         let catalog = open_db(&dir.join("accounts.db"), root)?;
         catalog.execute_batch("CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, generation TEXT NOT NULL UNIQUE, profile TEXT NOT NULL, secret BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS cleanup (generation TEXT PRIMARY KEY); PRAGMA user_version=1;")?;
@@ -378,12 +385,15 @@ impl Store {
                     continue;
                 }
                 let key = Zeroizing::new(r.get::<_, Vec<u8>>(3)?);
+                at(Step::Mailbox);
                 let path = store.path(&generation)?;
                 if !path.is_file() {
                     return Err(Error::Storage);
                 }
                 let db = open_db(&path, &key)?;
+                at(Step::Schema);
                 apply_schema(&db)?;
+                at(Step::Recovery);
                 outbox::migrate_and_recover(&db, &account)?;
                 operations::moves::recover(&db, account.provider)?;
                 store.boxes.insert(
@@ -396,8 +406,10 @@ impl Store {
                         db,
                     },
                 );
+                at(Step::Catalog);
             }
         }
+        at(Step::Recovery);
         for id in store.boxes.keys().cloned().collect::<Vec<_>>() {
             store.finish_primary(&id)?;
         }

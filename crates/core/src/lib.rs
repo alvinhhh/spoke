@@ -28,6 +28,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 pub use spoke_model as model;
 use spoke_model::{Mutation, ThreadKey};
+pub use spoke_store::open_diagnostic;
+use spoke_store::open_diagnostic::{Step, at};
 use spoke_store::{InboxReaders, Mailbox, Store};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -369,6 +371,7 @@ pub struct Engine {
 impl Engine {
     pub fn open(dir: &Path, key: &[u8; 32]) -> Result<Self> {
         let mut store = Store::open(dir, key)?;
+        at(Step::Sample);
         sample::upgrade(&mut store)?;
         Self::start(store)
     }
@@ -378,12 +381,14 @@ impl Engine {
         Self::start(Store::open_connected(dir, key)?)
     }
     fn start(mut store: Store) -> Result<Self> {
+        at(Step::Startup);
         let clock = now();
         for m in store.iter() {
             m.prune_images(clock)?;
             m.expire_follow_ups(clock)?;
         }
         let _ = pairing::Service::finish_removal(&mut store);
+        at(Step::Readers);
         let readers = store.inbox_readers()?;
         let version = Arc::new(AtomicU64::new(1));
         Ok(Self {

@@ -40,6 +40,78 @@ class HeldPlaceTest {
         assertEquals(0, list.firstVisibleItemIndex)
     }
 
+    @Test fun firstArrivalFromAnotherMailboxCanLandBelowTheFirstRow() {
+        checkArrival(back = false)
+    }
+
+    @Test fun searchBackUsesTheOriginalPageForTheFirstArrivalFromAnotherMailbox() {
+        checkArrival(back = true)
+    }
+
+    @Test fun aSentReplyDoesNotHideDelayedIncomingMailFromTheSameAccount() {
+        val original = mail(80).copy(at = 80)
+        held.update("all", timeline(original), 0)
+        checkArrival(back = false, original.copy(at = 130, folder = "sent", inInbox = true))
+    }
+
+    @Test fun searchBackFindsTheFirstIncomingMailAfterASentRow() {
+        checkArrival(back = true, mail(130).copy(at = 130, folder = "sent", inInbox = true))
+    }
+
+    @Test fun aSentReplyDoesNotResetTheIncomingCutoffForOlderHistory() {
+        val original = mail(35)
+        display(original)
+        val reply = original.copy(at = NOW, folder = "sent", inInbox = true)
+        display(reply)
+        assertNull(held.jumpToNewMail)
+        display(reply, mail(45))
+        assertNull(held.jumpToNewMail)
+    }
+
+    private val office = listOf(120, 100, 80).map { mail(it, "work").copy(at = it.toLong()) }
+    private fun timeline(vararg extra: Row) =
+        MailItems(mapOf("Today" to (office + extra).sortedByDescending { it.at }), inbox = true)
+
+    private fun checkArrival(back: Boolean, vararg existing: Row) {
+        val home = mail(110).copy(at = 110)
+        val initial = timeline(*existing)
+        val anchor = initial.keys.lastIndex // Work 80
+        list.requestScrollToItem(anchor, 19)
+        held.update("all", initial, 0)
+        assertNull(held.jumpToNewMail)
+        val position = if (back) {
+            val saved = held.position().copy(key = initial.keys[anchor])
+            held.update("search", MailItems(mapOf("Results" to listOf(mail(1))), inbox = false), 1)
+            list.requestScrollToItem(0)
+            saved
+        } else null
+        val updated = timeline(*existing, home)
+        held.update("all", updated, 0, position)
+        if (back) {
+            assertEquals(anchor + 1, list.firstVisibleItemIndex)
+            assertEquals(19, list.firstVisibleItemScrollOffset)
+        }
+        assertNotNull(held.jumpToNewMail)
+        held.jumpToNewMail!!.invoke()
+        assertEquals(2 + existing.size, list.firstVisibleItemIndex)
+        assertEquals(0, list.firstVisibleItemScrollOffset)
+        held.scrolled(list.firstVisibleItemIndex)
+        assertNull(held.jumpToNewMail)
+        list.requestScrollToItem(anchor)
+        held.update("all", initial, 0)
+        held.update("all", updated, 0) // Undo restores the same Home row.
+        assertNull(held.jumpToNewMail)
+    }
+
+    @Test fun anUnseenMailboxDoesNotAnnounceHistoryTiesOrSentMail() {
+        display() // The last loaded work row is 120 seconds old.
+        // Removal of newer work rows places the history rows above the old scroll index.
+        val additions = listOf(mail(15, "sent").copy(folder = "sent"), mail(120, "tie"), mail(125, "history"))
+        val rows = (work.take(3) + additions + (13..16).map { mail(10 * it, "work") }).sortedByDescending { it.at }
+        held.update("all", MailItems(mapOf("Today" to rows), inbox = true), 0)
+        assertNull(held.jumpToNewMail)
+    }
+
     @Test fun undoDoesNotAnnounceARemovedArrivalEvenIfTheAccountWasTemporarilyAbsent() {
         display(older)
         display(older, mail(35))

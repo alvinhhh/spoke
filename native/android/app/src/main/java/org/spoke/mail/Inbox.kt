@@ -68,6 +68,7 @@ internal fun Clock.inboxSections(rows: List<Row>, now: Long) = rows.groupBy { ro
 internal data class MailPosition(
     val key: Any?, val index: Int, val offset: Int, val listing: Any? = null,
     val seenThrough: Map<String, Long> = emptyMap(), val pending: Map<ThreadKey, Long> = emptyMap(),
+    val oldestAt: Long? = null,
 )
 
 internal class MailItems(sections: Map<String, List<Row>>, inbox: Boolean) {
@@ -93,6 +94,7 @@ internal class HeldPlace(private val list: LazyListState) {
     private var listing: Any? = null
     private var items = emptyList<Any>()
     private var seenThrough = emptyMap<String, Long>()
+    private var oldestAt: Long? = null
     private class Arrival(val key: ThreadKey, val at: Long, val index: Int)
     private val pending = mutableListOf<Arrival>()
     private var lead = 0
@@ -107,7 +109,7 @@ internal class HeldPlace(private val list: LazyListState) {
     private fun pendingTimes() = pending.associate { it.key to it.at }
 
     fun position() = MailPosition(spot()?.key, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset,
-        listing, seenThrough, pendingTimes())
+        listing, seenThrough, pendingTimes(), oldestAt)
 
     // The list keeps its first visible key when rows are inserted just above it.
     private fun firstAfterChange(next: List<Any>): Int {
@@ -122,35 +124,41 @@ internal class HeldPlace(private val list: LazyListState) {
         val groups = page.inboxGroups
         if (groups == null) {
             seenThrough = emptyMap()
+            oldestAt = null
             pending.clear()
             return
         }
         val seen = origin?.seenThrough ?: if (sameList) seenThrough else emptyMap()
         val waiting = origin?.pending ?: if (sameList) pendingTimes() else emptyMap()
         val first = (target ?: firstAfterChange(page.keys)) - lead
-        val latest = seen.values.maxOrNull()
+        val floor = if (origin != null) origin.oldestAt else oldestAt.takeIf { sameList }
         val updated = seen.toMutableMap()
+        var oldest: Row? = null
         pending.clear()
-        var index = 0
+        var nextIndex = 0
         for (group in groups) {
-            index++ // Section heading
+            nextIndex++ // Section heading
             for (row in group) {
+                val index = nextIndex++
+                if (oldest == null || row.at < oldest.at) oldest = row
+                // A reply we sent can be the latest message in an Inbox thread.
+                if (row.folder != "inbox") continue
                 val id = row.accountId
                 // Keep each maximum across removal and Undo, even while an arrival is pending.
                 if (row.at > (updated[id] ?: Long.MIN_VALUE)) updated[id] = row.at
-                if (index < first && row.folder == "inbox") {
-                    // A first observation on a history page is quiet. A new overall head still counts.
-                    val previous = seen[id] ?: latest.takeIf { index == 1 }
+                if (index < first) {
+                    // A mailbox's first row can land inside the loaded range. An older page only extends it.
+                    val previous = seen[id] ?: floor
                     val arrived = previous != null && row.at > previous
                     // A pending conversation may advance without overtaking the newest one.
                     val since = if (waiting.isEmpty()) null else waiting[row.key]
                     if (arrived || (since != null && row.at >= since))
                         pending += Arrival(row.key, row.at, index)
                 }
-                index++
             }
         }
         seenThrough = updated
+        oldestAt = oldest?.at
     }
 
     /** Pending rows are in display order. Scrolling only consumes the ones just reached. */

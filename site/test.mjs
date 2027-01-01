@@ -372,6 +372,15 @@ try {
     assert.equal(await link.getAttribute('href'), 'https://github.com/alvinhhh/spoke/blob/main/docs/' + guide);
     await link.click({trial: true});
   }
+  assert.match(await writing.innerText(), /In Spoke 1\.0\.2, Gmail uses local tools only/);
+  assert.equal(await writing.getByRole('link', {name: 'Gmail setup instructions'}).getAttribute('href'),
+    'https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#gmail');
+  await writing.getByRole('link', {name: 'what each service receives'}).click();
+  await page.waitForURL(url + '/privacy#gmail-writing');
+  assert.match(await page.locator('#gmail-writing').innerText(), /Gmail in source builds.*local by default.*training/);
+  assert.match(await page.locator('article').innerText(), /Gmail in Spoke 1\.0\.2\..*Writing stays on this device/);
+  await page.goBack();
+  await page.waitForURL(url + '/support#writing');
   await page.getByRole('link', {name: 'text and destination'}).click();
   await page.waitForURL(url + '/privacy#writing');
   assert.ok(await page.locator('#writing').isVisible());

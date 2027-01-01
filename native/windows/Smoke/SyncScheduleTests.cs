@@ -12,6 +12,7 @@ internal static class SyncScheduleTests
         Account gmail = new("home", "gmail", "me@example.net", "", [], "", false);
         await SuspendedMailbox(outlook, gmail, duringSync: false);
         await SuspendedMailbox(outlook, gmail, duringSync: true);
+        await SuspendedMailbox(outlook, gmail, duringSync: false, manual: true);
         await SelectedRefresh(gmail, outlook);
         await InboxPages(outlook);
         await OutlookRefreshAcrossEmptyPage(gmail, outlook);
@@ -485,6 +486,7 @@ internal static class SyncScheduleTests
         var first = cached with { ThreadId = "first", At = clock.Now - 1 };
         var last = cached with { ThreadId = "last", At = clock.Now };
         MailPage inbox = new([other, cached], false, false, false, 1);
+        var checkedNow = new MailStatus(0, false, false, false, 0, null, InboxCheckedAt: clock.Now);
         int page = 0;
         var third = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
@@ -503,10 +505,13 @@ internal static class SyncScheduleTests
                 return new SyncPage(page == 1, 1);
             })
             .On("deliverySchedule", _ => new Dictionary<string, long>())
-            .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+            .On("status", request => request.GetProperty("accountId").GetString() == outlook.Id
+                ? checkedNow : checkedNow with { InboxCheckedAt = clock.Now - 600 }));
         await using var mail = new Mail(engine);
         var pump = new SyncPump(mail, (account, _) => Task.FromResult("token " + account.Id), clock);
         List<Row> shown = [.. (await mail.List()).Rows];
+        List<string?> checks = [];
+        pump.InboxCheckSaved += () => checks.Add(pump.MailboxNote(outlook));
         That(shown.SequenceEqual([other, cached]), "The unified Inbox starts with both cached conversations");
         List<int> updates = [];
         bool onDispatcher = true;
@@ -524,6 +529,9 @@ internal static class SyncScheduleTests
             That(!run.IsCompleted && pump.CheckingMailbox(outlook) && updates.SequenceEqual([1]) &&
                 shown.SequenceEqual([first, other, cached]),
                 "Page one reaches the Inbox before page three returns and the empty second page adds no update");
+            var note = checkedNow.LastSyncNote(outlook, clock.Now, System.Globalization.CultureInfo.CurrentCulture);
+            That(note != null && pump.MailboxNote(outlook) == note && checks.SequenceEqual([note]),
+                "The Outlook check is visible in the account picker while older pages are still loading");
         }
         finally
         {
@@ -539,7 +547,7 @@ internal static class SyncScheduleTests
             "Each page uses the credentials of its own mailbox");
     }
 
-    private static async Task SuspendedMailbox(Account slow, Account ready, bool duringSync)
+    private static async Task SuspendedMailbox(Account slow, Account ready, bool duringSync, bool manual = false)
     {
         var dispatcher = SynchronizationContext.Current;
         var credential = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -559,6 +567,7 @@ internal static class SyncScheduleTests
                 }
                 return new SyncPage(false, 1);
             })
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
             .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
         await using var mail = new Mail(engine);
         var pump = new SyncPump(mail, (account, ct) =>
@@ -569,7 +578,11 @@ internal static class SyncScheduleTests
         });
         int changes = 0;
         bool onDispatcher = true;
-        var run = pump.Run([slow, ready], async () =>
+        Account[] all = [slow, ready];
+        if (manual) pump.RequestRefresh(all);
+        That(pump.RefreshCaption(all) == (manual ? "Updating 2 inboxes…" : null),
+            "A requested refresh names both inboxes before either starts");
+        var run = pump.Run(all, async () =>
         {
             onDispatcher &= SynchronizationContext.Current == dispatcher;
             changes++;
@@ -597,6 +610,11 @@ internal static class SyncScheduleTests
                 var checkedForReplies = pump.ReplySnapshot();
                 That(checkedForReplies(ready.Id) && !checkedForReplies(slow.Id),
                     "Only the completed mailbox is ready for reminders while sign-in waits");
+                string? pending = manual ? $"Updating {slow.Email}…" : null;
+                That(pump.RefreshCaption(all) == pending && pump.RefreshCaption([slow]) == pending &&
+                    pump.RefreshCaption([ready]) == null && pump.RefreshingMailbox(slow) == manual &&
+                    !pump.RefreshingMailbox(ready) && pump.RefreshCaption([slow with { Email = "other@example.org" }]) == null,
+                    "Reloading the list shows only the waiting mailbox and keeps automatic polls quiet");
             }
         }
         finally
@@ -610,6 +628,7 @@ internal static class SyncScheduleTests
         That(calls.Length == 2 && calls.All(r => r.GetProperty("token").GetString() == "token " + r.GetProperty("accountId").GetString())
             && changes == 2 && onDispatcher && pump.Revision == 2 && !pump.Running && !pump.Syncing,
             "Both mailboxes use their own credentials and publish their changes on the dispatcher");
+        That(pump.RefreshCaption(all) == null, "The caption clears when the final mailbox finishes");
     }
 
     private static async Task SelectedRefresh(Account first, Account outlook)
@@ -644,6 +663,8 @@ internal static class SyncScheduleTests
             That(reads.SequenceEqual([outlook.Id, first.Id, second.Id]) && pump.Revision == 1 &&
                 engine.Count("sync") == 1 && !run.IsCompleted,
                 "Manual refresh finishes the selected Inbox before two slow sign-ins can occupy both workers");
+            That(pump.RefreshCaption(accounts) == "Updating 2 inboxes…" && pump.RefreshCaption([outlook]) == null,
+                "A paused account is excluded while both other mailboxes are still refreshing");
         }
         finally
         {

@@ -530,21 +530,26 @@ internal sealed partial class Workspace : Window
         var before = current.Revision;
         void Checking()
         {
-            if (current == pump && !closing && syncRow.Visibility == Visibility.Visible) ShowSync();
+            if (current != pump || closing) return;
+            UpdateMailboxCaption();
+            if (syncRow.Visibility == Visibility.Visible) ShowSync();
         }
         void Checked(string accountId)
         {
             if (current != pump || closing) return;
+            UpdateMailboxCaption();
             // A slow second mailbox must not leave the previous Retry on screen.
             ShowSync();
             if (!MailShown) refreshMailboxSettings?.Invoke(accountId);
         }
         current.Started += Checking;
+        current.InboxCheckSaved += RefreshOpenChoices;
         current.MailboxChecked += Checked;
         try { await current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token); }
         finally
         {
             current.Started -= Checking;
+            current.InboxCheckSaved -= RefreshOpenChoices;
             current.MailboxChecked -= Checked;
         }
         if (current == pump && !current.Running)
@@ -562,7 +567,7 @@ internal sealed partial class Workspace : Window
     private async Task Refresh()
     {
         pump.RequestRefresh(accounts, chosen);
-        if (!sample) mailboxNote.Text = "Updating…";
+        UpdateMailboxCaption();
         await Sync();
         await Load(reread: true);
     }

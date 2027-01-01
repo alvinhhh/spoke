@@ -711,7 +711,6 @@ internal sealed partial class Workspace
             if (searching) ShowGuideKeys(HasFocus(search));
             AutomationProperties.SetItemStatus(menu, current.Name + ", " + address);
             ToolTipService.SetToolTip(menu, address);
-            mailboxNote.Text = sample ? scope + " · Sample mail" : address;
             UpdateMailboxScope();
             if (MailShown) Title = current.Name + " - Spoke";
             if (today != DateTime.Today)

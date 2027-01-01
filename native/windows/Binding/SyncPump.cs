@@ -12,7 +12,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     {
         public DateTimeOffset Next, Retry, ReadAfter, Blocked, LastAttempt;
         public DateTimeOffset? RegularFrom, ProbeAt;
-        public bool Pulling, Checked, Requested, InboxFirst, Incomplete, OfflineFailure;
+        public bool Pulling, Checked, Requested, Refreshing, InboxFirst, Incomplete, OfflineFailure;
         public Account Mailbox { get; private set; } = account;
         private Account? statusOwner;
         public MailStatus? LastStatus;
@@ -94,6 +94,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     // Run also looks for due mail without a sync. Only an exchange with a provider leaves the inbox in doubt.
     public bool Syncing => lanes.Values.Any(lane => lane.Pulling);
     public event Action? Started;
+    public event Action? InboxCheckSaved;
     public event Action<string>? MailboxChecked;
     // Moves on after every attempt, whether or not it changed any mail.
     public long Revision => revision;
@@ -266,6 +267,28 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             !lanes.TryGetValue(account.Id, out var lane) || !lane.Matches(account)) return false;
         // A receive-only follow-up can be interrupted by a full refresh.
         return lane.Requested || (lane.Pulling && lane.Completed == 0 && checking?.Lane != lane);
+    }
+
+    // Keep the caption through list reloads and account switches. Routine polls stay quiet.
+    public bool RefreshingMailbox(Account account) => CheckingMailbox(account) &&
+        (lanes[account.Id].Requested || lanes[account.Id].Refreshing);
+
+    public string? RefreshCaption(IEnumerable<Account> scope)
+    {
+        Account? waiting = null;
+        int count = 0;
+        foreach (var account in scope)
+        {
+            if (!RefreshingMailbox(account)) continue;
+            waiting = account;
+            count++;
+        }
+        return count switch
+        {
+            0 => null,
+            1 => $"Updating {waiting!.Email}…",
+            _ => $"Updating {count} inboxes…"
+        };
     }
 
     public bool RequestMailbox(Account account)
@@ -490,6 +513,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             // A refresh during this pull belongs to the next turn.
                             bool inboxFirst = lane.InboxFirst;
                             lane.InboxFirst = false;
+                            lane.Refreshing = lane.Requested;
                             lane.Requested = false;
                             lane.Pulling = true;
                             lane.Completed = 0;
@@ -502,7 +526,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                         }
                         finally
                         {
-                            lane.Pulling = false;
+                            lane.Pulling = lane.Refreshing = false;
                             assigned.Remove(account.Id);
                             if (account.Standard) standardBusy = false;
                             wake?.TrySetResult(false);
@@ -641,6 +665,10 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         {
             // A schedule lookup failure must not count as a failure of this mailbox.
             if (page > 0 && await waiting()) break;
+            // A provider can record a successful Inbox check on page one.
+            // Show it in the picker even if older mail takes minutes to download.
+            if (page == 1 && !account.Standard && await ReadStatus(account.Id, lane) != null)
+                InboxCheckSaved?.Invoke();
             try
             {
                 var result = account.Standard
@@ -705,16 +733,20 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         }
     }
 
-    private async Task Pause(string accountId, Lane lane, bool limited, DateTimeOffset now)
+    private async Task<MailStatus?> ReadStatus(string accountId, Lane lane)
     {
-        long? after = null;
         try
         {
             var status = await mail.Status(accountId);
             lane.LastStatus = status;
-            after = status.RetryAfter;
+            return status;
         }
-        catch (MailException) { /* Keep the last successful status. */ }
+        catch (MailException) { return null; } // Keep the previous check without extending an old pause.
+    }
+
+    private async Task Pause(string accountId, Lane lane, bool limited, DateTimeOffset now)
+    {
+        long? after = (await ReadStatus(accountId, lane))?.RetryAfter;
         if (after != null || limited) lane.Blocked = Resume(after, now);
     }
 

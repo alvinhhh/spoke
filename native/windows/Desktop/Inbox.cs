@@ -146,21 +146,39 @@ internal sealed partial class Workspace
         return item;
     }
 
+    // Update open menu rows in place so a background check never moves keyboard focus.
+    private event Action? openChoicesChanged;
+    private void RefreshOpenChoices() => openChoicesChanged?.Invoke();
+
+    private void TrackChoice(FrameworkElement item, Action update)
+    {
+        update();
+        item.Loaded += (_, _) =>
+        {
+            openChoicesChanged += update;
+            update();
+        };
+        item.Unloaded += (_, _) => openChoicesChanged -= update;
+    }
+
     private RadioMenuFlyoutItem MailboxRadio(Account? account, string group, bool on, Func<Task> run)
     {
         var item = Radio(account?.Email ?? "All accounts", group, on, run);
         if (account == null) return item;
         var provider = Mailboxes.PickerProvider(account);
-        var note = pump.MailboxNote(account);
-        if (provider != null || note != null)
+        item.Height = double.NaN;
+        AutomationProperties.SetName(item, provider == null ? account.Email : $"{account.Email}, {provider}");
+        TrackChoice(item, () =>
         {
+            var note = pump.MailboxNote(account);
+            if (pump.RefreshingMailbox(account)) note = note == null ? "Updating…" : "Updating…\n" + note;
             var detail = provider == null ? note : note == null ? provider : $"{provider} · {note}";
-            item.Text = account.Email + "\n" + detail;
-            item.Height = double.NaN;
-            AutomationProperties.SetName(item, provider == null ? account.Email : $"{account.Email}, {provider}");
-            if (note != null) AutomationProperties.SetHelpText(item, note);
-            ToolTipService.SetToolTip(item, item.Text);
-        }
+            string label = detail == null ? account.Email : account.Email + "\n" + detail;
+            if (item.Text == label) return;
+            item.Text = label;
+            AutomationProperties.SetHelpText(item, note ?? "");
+            ToolTipService.SetToolTip(item, label);
+        });
         return item;
     }
 
@@ -171,6 +189,7 @@ internal sealed partial class Workspace
         {
             if (sample || owner != pump || !accounts.Any(a => ReferenceEquals(a, account))) return;
             if (!owner.RequestMailbox(account)) return;
+            UpdateMailboxCaption();
             if (!MailShown) refreshMailboxSettings?.Invoke(account.Id);
             // Each row updates on MailboxChecked, even if another mailbox is still waiting.
             _ = Run(Sync);
@@ -205,15 +224,16 @@ internal sealed partial class Workspace
                 reconnect.Add(action);
             }
             var item = Choice(account.Email, RefreshMailbox(account));
-            var status = RefreshStatus(account);
             AutomationProperties.SetName(item, "Refresh " + account.Email);
-            if (status != null)
+            item.Height = double.NaN;
+            TrackChoice(item, () =>
             {
-                item.Text = account.Email + "\n" + status;
-                item.Height = double.NaN;
-                item.IsEnabled = false;
-                AutomationProperties.SetHelpText(item, status);
-            }
+                var status = RefreshStatus(account);
+                string label = status == null ? account.Email : account.Email + "\n" + status;
+                if (item.Text != label) item.Text = label;
+                item.IsEnabled = status == null && accounts.Any(a => ReferenceEquals(a, account));
+                AutomationProperties.SetHelpText(item, status ?? "");
+            });
             items.Add(item);
         }
         if (items.Count == 0) return;
@@ -598,21 +618,26 @@ internal sealed partial class Workspace
             double scale = display.TextScaleFactor;
             ArrangeMailbox((listPane.ActualWidth - 2 * toolbar.Margin.Right) / scale, scale);
         }
+        UpdateMailboxCaption();
+    }
+
+    private void UpdateMailboxCaption()
+    {
+        if (accounts.Length == 0 || closing) return;
+        RefreshOpenChoices();
+        var pending = sample ? null : pump.RefreshCaption(Scope);
         bool unified = accounts.Length > 1 && AccountId == null;
-        if (unified)
-        {
-            // A sidebar toggle can change the caption without reloading mail.
-            // Only swap account captions, leaving transient sync status alone.
-            string full = sample ? "All accounts · Sample mail" : "All accounts";
-            string brief = sample ? "Sample mail" : "";
-            if (MailboxInline && mailboxNote.Text == full) mailboxNote.Text = brief;
-            else if (!MailboxInline && mailboxNote.Text == brief) mailboxNote.Text = full;
-        }
-        if (chooserScope.Visibility != Visibility.Visible) return;
-        string scope = AccountId is string id ? compactLabels.GetValueOrDefault(id) ?? accounts.FirstOrDefault(a => a.Id == id)?.Email ?? "Account unavailable"
+        string address = AccountId is string id ? accounts.FirstOrDefault(a => a.Id == id)?.Email ?? "Account unavailable"
             : accounts.Length == 1 ? accounts[0].Email : "All accounts";
-        if (!searching && unified && MailboxInline) scope = sample ? "Sample mail" : "";
-        else if (!searching && sample) scope += " · Sample mail";
+        string Caption(string label) => pending ?? (unified && MailboxInline
+            ? sample ? "Sample mail" : ""
+            : sample ? label + " · Sample mail" : label);
+        string wide = Caption(sample && AccountId is string key ? labels.GetValueOrDefault(key, address) : address);
+        if (mailboxNote.Text != wide) mailboxNote.Text = wide;
+        if (chooserScope.Visibility != Visibility.Visible) return;
+        string compact = AccountId is string selected ? compactLabels.GetValueOrDefault(selected, address) : address;
+        // Keep the search scope visible while the two accounts finish independently.
+        string scope = searching ? compact : Caption(compact);
         if (chooserScope.Text != scope) chooserScope.Text = scope;
     }
 

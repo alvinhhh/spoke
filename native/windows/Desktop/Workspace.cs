@@ -854,6 +854,13 @@ internal sealed partial class Workspace : Window
         var owner = mail;
         var updated = await owner.Accounts();
         if (owner != mail || closed) return;
+        if (searching && !SearchSession.SameMailboxes(accounts, updated, AccountId))
+        {
+            // Removing the searched account can otherwise run its query in
+            // every remaining inbox as soon as the user leaves Settings.
+            RestoreSearchMailbox();
+            Searching(false);
+        }
         accounts = updated;
         ResetInboxCounts();
         RefreshContextSidebar(false);

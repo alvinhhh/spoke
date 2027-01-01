@@ -20,6 +20,17 @@ public sealed record SuggestedFilters(SearchFilters Before, SearchFilters Filled
 // replace a page without interrupting an explicit server search.
 public sealed class SearchSession
 {
+    // A one-account window also uses null for its selection. Compare the
+    // actual mailboxes before reusing a query after a connection change.
+    public static bool SameMailboxes(Account[] before, Account[] after, string? selection)
+    {
+        static IEnumerable<(string, string, string, bool)> Owners(Account[] accounts, string? id) =>
+            accounts.Where(a => id == null || a.Id == id).Select(a => (a.Id, a.Provider, a.Email, a.Sample));
+
+        var previous = Owners(before, selection).ToHashSet();
+        return previous.Count != 0 && previous.SetEquals(Owners(after, after.Length == 1 ? null : selection));
+    }
+
     public static string Hint(Account[] accounts, string? accountId)
     {
         if (accounts.Length > 1 && accountId == null) return "Search all accounts";

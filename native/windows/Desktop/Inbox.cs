@@ -753,8 +753,10 @@ internal sealed partial class Workspace
     private async Task Go(Location next, Func<bool>? current = null)
     {
         if (!await Leave(current) || current?.Invoke() == false) return;
+        var previous = searching ? RestoreSearchMailbox() : null;
+        var sameFolder = next == place;
         Select(next);
-        await Load(reset: true, focus: true);
+        await Load(reset: true, focus: true, position: sameFolder ? previous : null);
     }
 
     private Task Go(View view, Func<bool>? current = null) => Go(Places.First(p => p.View == view && p.Kind == Kind.Mail), current);

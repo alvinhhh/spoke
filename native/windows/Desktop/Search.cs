@@ -167,23 +167,31 @@ internal sealed partial class Workspace
         }
     }
 
+    // Opening a bookmark from All accounts narrows the results. Keep the
+    // other bookmarks available, including copies that share the same name.
+    private bool FromAllAccounts => savedOrigin is { } origin && origin.Store == mail && origin.Id == AccountId;
+    private string? SavedSearchAccount => FromAllAccounts ? null : AccountId;
+
+    private SearchPosition? RestoreSearchMailbox()
+    {
+        if (!FromAllAccounts || savedOrigin is not { } origin)
+            return results.InMailbox(mail, accounts, AccountId) ? beforeSearch : null;
+        if (AccountId != null) SelectMailbox(null);
+        // A refreshed account list can invalidate the row without changing
+        // the folder the user should return to.
+        return origin.Accounts == accounts ? origin.Position : null;
+    }
+
     private async Task CloseSearch()
     {
-        var previous = results.InMailbox(mail, accounts, AccountId) ? beforeSearch : null;
-        if (savedOrigin is { } origin && origin.Store == mail && origin.Id == AccountId)
-        {
-            SelectMailbox(null);
-            // An account refresh can invalidate the old row, but the user
-            // still entered this search from All accounts.
-            previous = origin.Accounts == accounts ? origin.Position : null;
-        }
+        var previous = RestoreSearchMailbox();
         Searching(false);
         await Load(reset: true, focus: true, position: previous);
     }
 
     private async Task OpenSavedSearch(SavedSearch choice)
     {
-        bool Current() => !closing && choice.Current(accounts, AccountId) && saved.Contains(choice);
+        bool Current() => !closing && choice.Current(accounts, SavedSearchAccount) && saved.Contains(choice);
         if (!Current()) return;
         var narrow = choice.AccountId != AccountId;
         if (narrow && (!await Leave(Current) || !Current())) return;
@@ -192,7 +200,10 @@ internal sealed partial class Workspace
         // local list and any subsequent request to search the provider.
         if (narrow)
         {
-            savedOrigin = (mail, accounts, choice.AccountId, beforeSearch);
+            var position = FromAllAccounts && savedOrigin is { } origin
+                ? origin.Accounts == accounts ? origin.Position : null
+                : beforeSearch;
+            savedOrigin = (mail, accounts, choice.AccountId, position);
             SelectMailbox(choice.AccountId);
         }
         await ApplyQuery(choice.Query, edit: false, reset: narrow);
@@ -241,7 +252,7 @@ internal sealed partial class Workspace
         bool Current() => results.Saved.Active(source) && scope == SearchMailbox && !closing;
         try
         {
-            var rows = await mail.SavedSearches(accounts, AccountId);
+            var rows = await mail.SavedSearches(accounts, SavedSearchAccount);
             if (Current()) SetSearches(rows);
         }
         catch (Exception) when (!Current()) { }
@@ -274,7 +285,7 @@ internal sealed partial class Workspace
     }
 
     private Task RemoveSavedSearch(SavedSearch row) =>
-        row.Current(accounts, AccountId) && !closing
+        row.Current(accounts, SavedSearchAccount) && saved.Contains(row) && !closing
             ? EditSearch(row.AccountIds, row.Name, row.Query, remove: true)
             : Task.CompletedTask;
 

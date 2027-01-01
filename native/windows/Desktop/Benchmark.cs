@@ -332,10 +332,20 @@ internal sealed partial class Workspace
                 !app.Rows.Any() || app.Rows.Any(row => row.Key.Account != "work") ||
                 app.Scope.Any(owner => owner.Id != "work") || app.providerSearch != null)
                 throw new BenchmarkStop("The saved search included another mailbox or started an online search.");
+            var other = app.saved.SingleOrDefault(row => row.Name == name && row.AccountId == "personal");
+            if (other == null) throw new BenchmarkStop("The other mailbox’s saved search disappeared.");
+            await Do(() => app.OpenSavedSearch(other));
+            if (app.AccountId != "personal" || app.Query != "is:unread" || app.providerSearch != null ||
+                app.Rows.Any(row => row.Key.Account != "personal"))
+                throw new BenchmarkStop("Choosing the second saved search kept the wrong mailbox.");
+            await Do(() => app.Go(Inbox));
+            if (app.AccountId != null || app.searching || app.place != Inbox)
+                throw new BenchmarkStop("The Inbox button kept a saved search’s temporary mailbox.");
+            await Do(() => app.OpenSavedSearch(app.saved.Single(row => row.Name == name && row.AccountId == "work")));
             await Do(app.ShowSettings);
             var signature = app.accounts.Single(a => a.Id == "work").Signature;
             await Do(() => app.SaveSignature("work", signature + " Updated"));
-            if (!app.saved.Any(row => row.Name == name && row.Current(app.accounts, app.AccountId)))
+            if (!app.saved.Any(row => row.Name == name && row.Current(app.accounts, app.SavedSearchAccount)))
                 throw new BenchmarkStop("Editing a signature left Settings with an outdated search.");
             await Do(app.CloseSettings);
             await Do(app.CloseSearch);

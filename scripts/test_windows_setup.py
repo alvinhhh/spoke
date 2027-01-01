@@ -284,7 +284,7 @@ class WindowsSetupTests(unittest.TestCase):
             "AddressReview(account, change)",
             "mail.DismissLostEdits(account.Id)",
             "outboxEdits.Retry(store, account.Id)",
-            "mail.SetSignature(account.Id",
+            "await SaveSignature(account.Id, box.Text",
             "ShowSnippets(account)",
             "await TrackingSetting(account)",
             "await AlertSetting(alerts, account)",
@@ -300,6 +300,19 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertIn('add = Action("Add account", Do(Expand))', self.connections)
         self.assertIn('AccountForm(Cancel)', self.connections)
         self.assertIn('Enter(address);', self.connections)
+
+    def test_signature_changes_reload_the_saved_search_buttons_for_the_same_account(self):
+        save = between(self.settings, "private async Task SaveSignature(", "private async Task CloseSettings(")
+        steps = [
+            "await mail.SetSignature(id, signature)",
+            "await scope.Store.Accounts()",
+            "if (scope != SearchMailbox || closing) return",
+            "accounts = updated",
+            "await LoadSearches()",
+            "await ShowSettings()",
+        ]
+        positions = [save.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
 
     def test_pairing_is_a_device_setting_separate_from_adding_a_mailbox(self):
         settings = between(self.settings, "private async Task ShowSettings()", "FocusedSetting()")
@@ -321,7 +334,7 @@ class WindowsSetupTests(unittest.TestCase):
             '"Choose a sender in " + account.Email',
             '"View inbox achievements for " + account.Email',
             '"Manage paired phones"',
-            '"Remove search " + label',
+            '"Remove search " + row.Title, () => RemoveSavedSearch(row)',
             '"Third-party notices"',
             '"Reading pane beside the list"',
             '"Compact list"',

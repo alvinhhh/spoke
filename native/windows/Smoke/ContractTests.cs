@@ -411,6 +411,19 @@ internal static class ContractTests
         await using var replacement = new Mail(new Script());
         var search = new SearchSession();
         Account[] accounts = [Work, Home];
+        That(!SearchSession.SameMailboxes(accounts, [Home], Work.Id)
+            && !SearchSession.SameMailboxes(accounts, [Home, Sample], Work.Id),
+            "Removing Work must not rerun its query in the remaining inboxes");
+        That(!SearchSession.SameMailboxes([Work], accounts, null)
+            && !SearchSession.SameMailboxes(accounts, [Work, Home, Sample], null),
+            "Adding a mailbox must not extend a search to that mailbox");
+        That(SearchSession.SameMailboxes(accounts, [Work], Work.Id)
+            && SearchSession.SameMailboxes(accounts, [Home with { Signature = "New" }, Work], null)
+            && SearchSession.SameMailboxes(accounts, [Home, Work, Sample], Work.Id),
+            "Signature edits, reordering and changes outside the searched mailbox keep the query");
+        That(!SearchSession.SameMailboxes(accounts, [Work with { Email = Home.Email }, Home], Work.Id)
+            && !SearchSession.SameMailboxes(accounts, [Work with { Provider = "imap" }, Home], Work.Id),
+            "A reused id cannot transfer a search to another provider or address");
         That(SearchSession.Hint(accounts, null) == "Search all accounts" &&
             SearchSession.Hint(accounts, Work.Id) == "Search sam@work.example" &&
             SearchSession.Hint(accounts, Home.Id) == "Search sam@home.example",

@@ -158,9 +158,13 @@ internal static class ContractTests
     private static Task Arrivals()
     {
         var arrivals = new InboxArrivals();
+        Row[] InboxRows(string? account, long? newest) => newest is long at ?
+            new long[] { at, 20, 10 }.Distinct().Where(time => time <= at)
+                .Select(time => ListedRow() with { AccountId = account ?? Home.Id, At = time, ThreadId = time.ToString() })
+                .ToArray() : [];
         void Page(string? account, long? newest, bool pending, string reason, bool atTop = false)
         {
-            arrivals.Update(account, newest, atTop);
+            arrivals.Update(account, InboxRows(account, newest), atTop);
             That(arrivals.Pending == pending, reason);
         }
 
@@ -196,22 +200,67 @@ internal static class ContractTests
 
         var origin = arrivals.Capture();
         arrivals.Reset();
-        arrivals.Update(Home.Id, 140, atTop: false, returning: origin);
+        arrivals.Update(Home.Id, InboxRows(Home.Id, 140), atTop: false, returning: origin);
         That(arrivals.Pending, "A later message remains reachable after closing search");
         var pending = arrivals.Capture();
         arrivals.Reset();
-        arrivals.Update(Home.Id, 140, atTop: false, returning: pending);
+        arrivals.Update(Home.Id, InboxRows(Home.Id, 140), atTop: false, returning: pending);
         That(arrivals.Pending, "A second search keeps the pending shortcut");
         arrivals.Reset();
-        arrivals.Update(Home.Id, 140, atTop: true, returning: pending);
+        arrivals.Update(Home.Id, InboxRows(Home.Id, 140), atTop: true, returning: pending);
         That(!arrivals.Pending, "Mail already in view needs no shortcut");
         arrivals.Reset();
-        arrivals.Update(Work.Id, 150, atTop: false, returning: pending);
+        arrivals.Update(Work.Id, InboxRows(Work.Id, 150), atTop: false, returning: pending);
         That(!arrivals.Pending, "A search cannot transfer arrivals to another account");
         arrivals.Reset();
-        arrivals.Update(Home.Id, 130, atTop: false, returning: pending);
+        arrivals.Update(Home.Id, InboxRows(Home.Id, 130), atTop: false, returning: pending);
         That(!arrivals.Pending, "Removing the new thread during search clears the shortcut");
         Page(Home.Id, 140, false, "Undo after returning from search is not another arrival");
+
+        var top = ListedRow() with { AccountId = Work.Id, At = 120 };
+        var older = top with { AccountId = Home.Id, At = 75, ThreadId = "older" };
+        var home = top with { AccountId = Home.Id, At = 90 };
+        var reading = top with { At = 60, ThreadId = "reading" };
+        var before = new[] { top, older, reading };
+        var after = new[] { top, home, older, reading };
+        void Combined(Row[] rows, InboxArrivals.Position? saved = null) =>
+            arrivals.Update(null, rows, atTop: false, returning: saved, firstVisible: reading.Key);
+        arrivals.Reset();
+        Combined(before);
+        var both = arrivals.Capture();
+        Combined(after);
+        That(arrivals.Target == home.Key, "Another mailbox can deliver mail below the newest Work row");
+        arrivals.Reset();
+        Combined(after, both);
+        That(arrivals.Pending, "Return from search still surfaces the new Home message");
+        Combined(before);
+        That(!arrivals.Pending, "Removed mail loses its shortcut");
+        Combined(after);
+        That(!arrivals.Pending, "Undo cannot lower a mailbox's previous high point");
+        arrivals.Reset();
+        Combined([top, reading]);
+        var workOnly = arrivals.Capture();
+        Combined([top, home, reading]);
+        That(arrivals.Target == home.Key, "The first delivery to a mailbox may be below the top row");
+        var latest = top with { At = 130, ThreadId = "reply" };
+        Combined([latest, top, home, reading]);
+        That(arrivals.Target == latest.Key, "The shortcut goes to the newest pending row");
+        arrivals.Reached(2);
+        That(arrivals.Target == latest.Key, "Scrolling to one arrival leaves newer mail above");
+        Combined([top, home, reading]);
+        That(!arrivals.Pending, "Removing the unseen row leaves no pending arrivals");
+        Combined([top, home, reading], workOnly);
+        That(arrivals.Target == home.Key, "Search history retains the page boundary");
+        arrivals.Reset();
+        Combined([top, reading]);
+        Combined([top, reading, older with { At = 50 }]);
+        That(!arrivals.Pending, "An older page can introduce an account without announcing mail");
+        Combined([top, home with { Folder = "sent", InboxMembership = true }, reading]);
+        That(!arrivals.Pending, "A sent reply moves the conversation quietly");
+        Combined([top, home, reading]);
+        That(arrivals.Target == home.Key, "A sent reply does not suppress incoming mail");
+        arrivals.Update(null, [top, home, reading], atTop: false, firstVisible: top.Key);
+        That(!arrivals.Pending, "A visible row below a clipped head needs no shortcut");
         return Task.CompletedTask;
     }
 

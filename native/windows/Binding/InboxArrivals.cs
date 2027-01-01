@@ -2,44 +2,64 @@ namespace Spoke;
 
 public sealed class InboxArrivals
 {
-    private string? accountId;
-    private long? newest;
-    private long? pendingAfter;
+    public readonly record struct Arrival(ThreadKey Key, long At, int Index);
+    public sealed record Position(string? AccountId, IReadOnlyDictionary<string, long> Newest,
+        long Oldest, IReadOnlyList<Arrival> Waiting);
 
-    public bool Pending => pendingAfter != null;
+    private Position? position;
+    public Position? Capture() => position;
+    public bool Pending => position?.Waiting.Count > 0;
+    public ThreadKey? Target => Pending ? position!.Waiting[0].Key : null;
 
-    public readonly record struct Position(string? AccountId, long Newest, long? PendingAfter);
-    public Position? Capture() => newest is long at ? new(accountId, at, pendingAfter) : null;
-
-    public void Update(string? accountId, long? newestAt, bool atTop, Position? returning = null)
+    public void Update(string? accountId, IEnumerable<Row> rows, bool atTop,
+        Position? returning = null, ThreadKey? firstVisible = null)
     {
-        if (returning is Position saved && saved.AccountId == accountId)
+        var previous = returning != null && returning.AccountId == accountId ? returning : position;
+        if (previous?.AccountId != accountId) previous = null;
+        // Each captured position owns its collections, including while Search is open.
+        Dictionary<string, long> newest = previous == null ? [] : new(previous.Newest);
+        var earlier = previous?.Waiting.Count > 0
+            ? previous.Waiting.ToDictionary(item => item.Key, item => item.At) : null;
+        var waiting = new List<Arrival>();
+        int index = 0;
+        long oldest = 0;
+        bool above = !atTop;
+        foreach (var row in rows)
         {
-            this.accountId = accountId;
-            newest = saved.Newest;
-            pendingAfter = saved.PendingAfter;
+            oldest = row.At;
+            int current = index++;
+            bool anchor = firstVisible != null && firstVisible.AccountId == row.AccountId &&
+                firstVisible.ThreadId == row.ThreadId;
+            if (row.Folder != "inbox")
+            {
+                if (anchor) above = false;
+                continue;
+            }
+            // Never lower the high point on removal. Undo must stay quiet.
+            if (!newest.TryGetValue(row.AccountId, out var latest) || row.At > latest)
+                newest[row.AccountId] = row.At;
+            if (!above || previous == null) continue;
+            // A formerly absent mailbox can deliver above the old page end,
+            // while history appended below it should never count as new.
+            long since = previous.Newest.GetValueOrDefault(row.AccountId, previous.Oldest);
+            bool arrived = row.At > since;
+            if (arrived || (earlier != null && earlier.TryGetValue(row.Key, out var at) && row.At >= at))
+                waiting.Add(new(row.Key, row.At, current));
+            else if (anchor) above = false;
         }
-        if (this.accountId != accountId || newest is not long previous || newestAt is not long current)
-        {
-            this.accountId = accountId;
-            newest = newestAt;
-            Acknowledge();
-            return;
-        }
-
-        // Keep the highest timestamp across removals so Undo isn't an arrival.
-        newest = Math.Max(previous, current);
-        if (atTop) Acknowledge();
-        else if (current > previous) pendingAfter ??= previous;
-        else if (current <= pendingAfter) Acknowledge();
+        position = index == 0 ? null : new(accountId, newest, oldest, waiting);
     }
 
-    public void Acknowledge() => pendingAfter = null;
-
-    public void Reset()
+    public void Reached(int index)
     {
-        accountId = null;
-        newest = null;
-        Acknowledge();
+        if (position is not { Waiting.Count: > 0 } page || page.Waiting[^1].Index < index) return;
+        position = page with { Waiting = page.Waiting.TakeWhile(item => item.Index < index).ToArray() };
     }
+
+    public void Acknowledge()
+    {
+        if (Pending) position = position! with { Waiting = [] };
+    }
+
+    public void Reset() => position = null;
 }

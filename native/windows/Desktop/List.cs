@@ -174,8 +174,22 @@ internal sealed partial class Workspace
         void Scrolled(object? sender, ScrollViewerViewChangedEventArgs args)
         {
             Reveal(null);
-            if (!args.IsIntermediate && arrivals.Pending && listScroller is { VerticalOffset: < 1 })
-                DismissArrivals();
+            if (args.IsIntermediate || !arrivals.Pending) return;
+            if (listScroller is { VerticalOffset: < 1 }) DismissArrivals();
+            else if (FirstVisibleInboxRow() is Entry first)
+            {
+                int index = 0;
+                foreach (var entry in Rows)
+                {
+                    if (ReferenceEquals(entry, first))
+                    {
+                        arrivals.Reached(index);
+                        newMail.Visibility = Shown(arrivals.Pending);
+                        break;
+                    }
+                    if (!entry.OutsidePage) index++;
+                }
+            }
         }
         list.Loaded += (_, _) =>
         {
@@ -282,10 +296,22 @@ internal sealed partial class Workspace
         WatchShortcuts();
     }
 
-    private void UpdateArrivals(long? newest, InboxArrivals.Position? returning = null)
+    private Entry? FirstVisibleInboxRow()
+    {
+        if (list.ItemsPanelRoot is not ItemsStackPanel { FirstVisibleIndex: >= 0 } panel ||
+            list.ContainerFromIndex(panel.FirstVisibleIndex) is not ListViewItem item ||
+            list.ItemFromContainer(item) is not Entry { OutsidePage: false } first ||
+            RowTop(first) is not double top || top + item.ActualHeight <= 0 || top >= list.ActualHeight)
+            return null;
+        return first;
+    }
+
+    private void UpdateArrivals(IEnumerable<Entry> entries, InboxArrivals.Position? returning = null)
     {
         bool announce = !arrivals.Pending;
-        arrivals.Update(AccountId, newest, listScroller is not { VerticalOffset: >= 1 }, returning);
+        bool atTop = listScroller is not { VerticalOffset: >= 1 };
+        var rows = entries.Where(e => !e.OutsidePage).Select(e => e.Source).OfType<Row>();
+        arrivals.Update(AccountId, rows, atTop, returning, atTop ? null : FirstVisibleInboxRow()?.Thread);
         newMail.Visibility = Shown(arrivals.Pending);
         if (announce && arrivals.Pending && listPane.Visibility == Visibility.Visible)
             FrameworkElementAutomationPeer.FromElement(newMail)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
@@ -299,16 +325,23 @@ internal sealed partial class Workspace
 
     private Task ShowArrivals()
     {
-        if (arrivals.Pending && ShowingInboxCoverage && Rows.FirstOrDefault() is Entry first)
+        if (arrivals.Target is ThreadKey key && ShowingInboxCoverage &&
+            Rows.FirstOrDefault(e => !e.OutsidePage && e.Thread == key) is Entry target)
         {
-            // Focus the first row without opening it or clearing a multi-selection.
-            FocusList(first);
-            StartResults();
-            // WinUI may need a layout pass to realize and focus the first row.
+            // Another account may have newer mail. Focus the arrival without
+            // opening it or changing an existing selection.
+            FocusList(target);
+            if (target == Rows.FirstOrDefault()) StartResults();
+            else
+            {
+                endPositioning?.Invoke();
+                list.ScrollIntoView(target, ScrollIntoViewAlignment.Leading);
+            }
+            // WinUI may need a layout pass to realize and focus this row.
             if (HasFocus(newMail) && DispatcherQueue.TryEnqueue(() =>
                 {
                     if (HasFocus(newMail)) menu.Focus(FocusState.Keyboard);
-                    if (listScroller is { VerticalOffset: < 1 }) DismissArrivals();
+                    if (arrivals.Target == key && RowTop(target, visible: true) != null) DismissArrivals();
                 })) return Task.CompletedTask;
         }
         DismissArrivals();
@@ -396,7 +429,17 @@ internal sealed partial class Workspace
         endPositioning?.Invoke();
         var key = row.Key;
         bool beside = panes;
-        var before = (windowInput, results.Position(listInput));
+        var before = (windowInput, Page: results.Position(listInput));
+        void ResumeArrivals(ScrollViewer viewer)
+        {
+            // A key press or a manual scroll can end positioning before the
+            // first settled frame. Keep the old Inbox history in either case.
+            if (inbox is not { } saved || viewer.VerticalOffset < 1 ||
+                results.Generation != before.Page.Generation || !ShowingInboxCoverage ||
+                Rows.FirstOrDefault(e => !e.OutsidePage)?.Thread == row.Thread) return;
+            inbox = null;
+            UpdateArrivals(Rows, saved);
+        }
         double? Correction(ScrollViewer viewer)
         {
             // Never measure between an edit and its layout.
@@ -423,23 +466,17 @@ internal sealed partial class Workspace
             double target = Listing.VisibleTop(top ?? found, item.ActualHeight, list.ActualHeight);
             top ??= target;
             double? correction = Listing.Offset(viewer.VerticalOffset, viewer.ScrollableHeight, found, target);
-            // The replacement list starts at zero. Compare arrivals after
-            // the original row settles and only if newer mail is above it.
-            if (correction == null && inbox is { } saved && viewer.VerticalOffset >= 1 && ShowingInboxCoverage &&
-                Rows.FirstOrDefault(e => !e.OutsidePage) is { Source: Row head } && head.Key != row.Thread)
-            {
-                inbox = null;
-                UpdateArrivals(head.At, saved);
-            }
+            if (correction == null) ResumeArrivals(viewer);
             return correction;
         }
         // The first frame lays out the edit, so there is nothing to measure yet.
         HoldPosition(() => before == (windowInput, results.Position(listInput)) && panes == beside && Selected?.Key == key &&
             (restoreFocus ? list.SelectedItems.Count == 1 : FocusedRow is not Entry focus || focus.Key == key),
-            Correction, now: false);
+            Correction, now: false, ended: inbox != null ? ResumeArrivals : null);
     }
 
-    private void HoldPosition(Func<bool> current, Func<ScrollViewer, double?> correction, bool now)
+    private void HoldPosition(Func<bool> current, Func<ScrollViewer, double?> correction, bool now,
+        Action<ScrollViewer>? ended = null)
     {
         if (ListScroller(list) is not ScrollViewer viewer) return;
         var expiry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
@@ -456,6 +493,7 @@ internal sealed partial class Workspace
             viewer.DirectManipulationStarted -= Touched;
             expiry.Stop();
             expiry.Tick -= Expired;
+            ended?.Invoke(viewer);
         }
         void Touched(object? sender, object args) => Stop();
         void Expired(object? sender, object args)
@@ -671,10 +709,6 @@ internal sealed partial class Workspace
                 () => Fetch(current, query, count, offset, source.Token, follow, selectionWindow), source.Token);
             if (!Current()) return false;
             int fetched = entries.Count;
-            // Fetch returns the last page. The beginning of the contiguous list
-            // is still first in entries, before we add a sidebar-only row.
-            long? newestInbox = current == Inbox && query.Length == 0 && entries.FirstOrDefault()?.Source is Row top
-                ? top.At : null;
             // Only the contiguous pages count towards the next offset.
             int known = 0;
             if (append)
@@ -718,7 +752,10 @@ internal sealed partial class Workspace
             // A refresh can replace a draft without a SelectionChanged event.
             if (current.Kind == Kind.Drafts && readingCc is { } cc && draftReads.Active(cc.Request) &&
                 !entries.Any(e => e.Source is DraftRow row && row == cc.Draft)) draftReads.Cancel();
-            if (!append) UpdateArrivals(newestInbox);
+            // Fetch returns only the final page. Compare the full list, including
+            // older pages that may contain the first row from another mailbox.
+            if (current == Inbox && query.Length == 0) UpdateArrivals(entries);
+            else if (!append) UpdateArrivals([]);
             bool inboxRefresh = !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0;
 #if SPOKE_BENCHMARK
             benchmark.MergingPage();

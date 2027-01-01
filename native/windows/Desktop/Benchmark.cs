@@ -451,12 +451,12 @@ internal sealed partial class Workspace
             bool AtOriginal() => app.Selected?.Key == original.Key && app.FocusedRow?.Key == original.Key;
             await Settle(() => AtOriginal() && app.RowTop(original, visible: true) != null,
                 "selecting an older conversation");
-            async Task ReturnToInbox()
+            async Task ReturnToInbox(bool interrupt = false)
             {
                 // Simulate mail that arrives between leaving the Inbox and returning to it.
                 var head = (Row)app.Rows.First().Source;
                 app.arrivals.Reset();
-                app.arrivals.Update(app.AccountId, head.At - 1, atTop: true);
+                app.arrivals.Update(app.AccountId, new[] { head with { At = head.At - 1 } }, atTop: true);
                 await Do(() => app.Find(BenchmarkFixture.Common.Query));
                 Expect(BenchmarkFixture.Common);
                 await Do(async () =>
@@ -464,6 +464,7 @@ internal sealed partial class Workspace
                     var returning = app.CloseSearch();
                     // A resize requests another page while the first one is still loading.
                     await Task.WhenAll(returning, app.Load(reread: true));
+                    if (interrupt) app.windowInput++;
                 });
                 await Settle(() => AtOriginal() && app.newMail.Visibility == Visibility.Visible &&
                     app.Selected is Entry selected && app.RowTop(selected, visible: true) != null,
@@ -478,7 +479,28 @@ internal sealed partial class Workspace
             // The next search cannot use a screen coordinate to restore it.
             if (app.SelectedPosition(app.AccountId) is not { Top: null, Inbox: not null })
                 throw new BenchmarkStop("The offscreen selection lost its Inbox position.");
-            await ReturnToInbox();
+            await ReturnToInbox(interrupt: true);
+
+            // A later refresh can leave one pending message well below newer
+            // rows in another mailbox. Keep the selection on the original row.
+            var entries = app.Rows.Where(e => !e.OutsidePage).ToArray();
+            var selectedRow = entries.Single(e => e.Key == original.Key);
+            var target = entries.Skip(17).First(e => e.Source is Row { Folder: "inbox" } &&
+                e.Key.Account != entries[0].Key.Account);
+            app.list.ScrollIntoView(selectedRow);
+            app.FocusList(selectedRow);
+            await Settle(() => AtOriginal() && app.RowTop(selectedRow, visible: true) != null &&
+                app.RowTop(target, visible: true) == null, "selecting a message below the new mail");
+            var seen = app.arrivals.Capture() ?? throw new BenchmarkStop("Missing Inbox history.");
+            var pending = new InboxArrivals.Arrival(((Row)target.Source).Key, ((Row)target.Source).At,
+                Array.IndexOf(entries, target));
+            app.UpdateArrivals(entries, seen with { Waiting = new[] { pending } });
+            if (app.newMail.Visibility != Visibility.Visible || app.arrivals.Target != target.Thread)
+                throw new BenchmarkStop("The second mailbox lost its pending message.");
+            await Do(app.ShowArrivals);
+            await Settle(() => app.FocusedRow?.Key == target.Key && app.RowTop(target, visible: true) != null &&
+                app.listScroller is { VerticalOffset: >= 1 } && app.newMail.Visibility == Visibility.Collapsed &&
+                app.Selected?.Key == original.Key, "showing the other mailbox’s new message");
 
             // Changing mailbox can retain a matching conversation, never one from the other account.
             await Do(() => app.Find(BenchmarkFixture.Common.Query));

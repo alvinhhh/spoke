@@ -442,7 +442,8 @@ internal sealed partial class Workspace
     // Done and Undo put a neighbor in the same place. A scroll that WinUI
     // queued around the edit can arrive after the first frame and move it away.
     // Any key, press, touch or new selection ends this at once.
-    private void HoldRow(Entry row, double? top, bool restoreFocus = false, InboxArrivals.Position? inbox = null)
+    private void HoldRow(Entry row, double? top, bool restoreFocus = false, InboxArrivals.Position? inbox = null,
+        Entry? selection = null, bool focusNewMail = false)
     {
         endPositioning?.Invoke();
         var key = row.Key;
@@ -484,11 +485,18 @@ internal sealed partial class Workspace
             double target = Listing.VisibleTop(top ?? found, item.ActualHeight, list.ActualHeight);
             top ??= target;
             double? correction = Listing.Offset(viewer.VerticalOffset, viewer.ScrollableHeight, found, target);
-            if (correction == null) ResumeArrivals(viewer);
+            if (correction == null)
+            {
+                ResumeArrivals(viewer);
+                if (focusNewMail && arrivals.Pending && HasFocus(list))
+                    newMail.Focus(FocusState.Keyboard);
+                focusNewMail = false;
+            }
             return correction;
         }
         // The first frame lays out the edit, so there is nothing to measure yet.
-        HoldPosition(() => before == (windowInput, results.Position(listInput)) && panes == beside && Selected?.Key == key &&
+        HoldPosition(() => before == (windowInput, results.Position(listInput)) && panes == beside &&
+            Selected?.Key == (selection ?? row).Key &&
             (restoreFocus ? list.SelectedItems.Count == 1 : FocusedRow is not Entry focus || focus.Key == key),
             Correction, now: false, ended: inbox != null ? ResumeArrivals : null);
     }
@@ -797,8 +805,14 @@ internal sealed partial class Workspace
             // Leave an empty search editable. An empty inbox uses the folder
             // menu as its keyboard stop until the first sync supplies rows.
             if (!waiting && results.WaitingForRows && !searching) menu.Focus(FocusState.Programmatic);
+            // Restore the viewport separately from the selected conversation. A
+            // reply can move the old anchor to the top while Search is open.
+            var anchor = restore != null && position?.Viewport is { } first && ShowingInboxCoverage &&
+                Selected?.Thread == position.Key
+                ? Rows.FirstOrDefault(e => !e.OutsidePage && e.Thread == first.Key && e.Source is Row row && row.At == first.At)
+                : null;
             if ((append || requested) && visible)
-                FocusList(append ? Rows.ElementAtOrDefault(known) : null);
+                FocusList(append ? Rows.ElementAtOrDefault(known) : anchor);
             if (results.TakeInitialPosition(days.Count != 0) && !append && restore == null)
                 StartResults();
             if (restore != null && Selected is Entry restored)
@@ -808,8 +822,11 @@ internal sealed partial class Workspace
                 {
                     // ScrollIntoView alone can clip the selected result once
                     // WinUI measures the new groups beside the reading pane.
-                    if (panes || position.Top == null) list.ScrollIntoView(restored);
-                    HoldRow(restored, position.Top, restoreFocus: requested && !panes, inbox: position.Inbox);
+                    var targetRow = anchor ?? restored;
+                    if (panes || position.Top == null) list.ScrollIntoView(targetRow);
+                    HoldRow(targetRow, anchor == null ? position.Top : position.Viewport?.Top,
+                        restoreFocus: requested && !panes, inbox: position.Inbox, selection: restored,
+                        focusNewMail: requested && anchor != null && position.Viewport?.NewMailFocused == true);
                 }
                 else list.ScrollIntoView(restored);
             }

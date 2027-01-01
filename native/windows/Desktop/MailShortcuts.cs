@@ -196,8 +196,19 @@ internal sealed record LoadedSelection(int Loaded, ThreadKey[] Keys)
 // A mailbox switch can keep a matching result, but never a row from another account.
 internal sealed record SearchPosition(ThreadKey Key, long At, bool Related, double? Top, InboxArrivals.Position? Inbox)
 {
-    internal static SearchPosition? Capture(Row row, string? account, double? top, InboxArrivals.Position? inbox = null) =>
-        account == null || row.AccountId == account ? new(row.Key, row.At, row.Related, top, inbox) : null;
+    internal sealed record Anchor(ThreadKey Key, long At, bool Related, double Top, bool NewMailFocused);
+    internal Anchor? Viewport { get; private init; }
+
+    internal static SearchPosition? Capture(Row row, string? account, double? top, InboxArrivals.Position? inbox = null,
+        Row? first = null, double? firstTop = null, bool newMailFocused = false)
+    {
+        if (account != null && row.AccountId != account) return null;
+        var position = new SearchPosition(row.Key, row.At, row.Related, top, inbox);
+        // New mail and ordinary scrolling can leave the selection offscreen.
+        if (top != null || inbox == null || inbox.AccountId != account || first == null || first.Key == row.Key ||
+            firstTop == null || (account != null && first.AccountId != account)) return position;
+        return position with { Viewport = new(first.Key, first.At, first.Related, firstTop.Value, newMailFocused) };
+    }
 
     internal ThreadKey[]? Restore(IEnumerable<ThreadKey?> visible, bool current) =>
         current && visible.Contains(Key) ? [Key] : null;
@@ -226,6 +237,7 @@ internal sealed class SelectionWindow
     internal SelectionWindow(SearchPosition position)
     {
         pending[position.Key] = (position.At, position.Related);
+        if (position.Viewport is { } first) pending[first.Key] = (first.At, first.Related);
     }
 
     public SelectionWindow(IEnumerable<Row> selected, bool followUps)

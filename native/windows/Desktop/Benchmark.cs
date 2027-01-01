@@ -515,6 +515,16 @@ internal sealed partial class Workspace
                 app.listScroller is { VerticalOffset: >= 1 } && app.newMail.Visibility == Visibility.Visible &&
                 app.NewMailTarget()?.Key == first.Key && app.Selected?.Key == original.Key,
                 "showing the other mailbox’s new message with focus still on New mail");
+
+            // A search with no matches discards every list container. Coming
+            // back should show the same message and keep the second jump.
+            await Do(() => app.Find("spokeabsentmail"));
+            if (app.Rows.Any()) throw new BenchmarkStop("Expected no search hits.");
+            await Do(app.CloseSearch);
+            target = app.Rows.Single(e => e.Thread == pending.Key);
+            await Settle(() => app.HasFocus(app.newMail) && Uncovered() &&
+                app.NewMailTarget()?.Key == first.Key && app.Selected?.Key == original.Key,
+                "returning to the first arrival without selecting it");
             jump.Invoke();
             await Settle(() => app.FocusedRow?.Key == entries[0].Key && app.listScroller is { VerticalOffset: < 1 } &&
                 app.newMail.Visibility == Visibility.Collapsed && app.Selected?.Key == original.Key,

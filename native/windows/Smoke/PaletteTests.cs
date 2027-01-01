@@ -147,6 +147,21 @@ internal static class PaletteTests
         That(position.Restore([other.Key, original.Key], true) is [var restored] && restored == original.Key &&
             position.Restore([other.Key], true) == null && position.Restore([original.Key], false) == null,
             "a moved selection, a missing thread or another account wins over going back");
+        var arrivals = new InboxArrivals();
+        arrivals.Update(null, [original, other], atTop: true);
+        var history = arrivals.Capture();
+        var scrolled = SearchPosition.Capture(original, null, null, history, other, 8)!;
+        That(scrolled.Viewport?.Key == other.Key && scrolled.Viewport.Top == 8 &&
+            scrolled.Restore([other.Key, original.Key], true) is [var active] && active == original.Key,
+            "return to the visible message without selecting or opening it");
+        var afterJump = new SelectionWindow(scrolled);
+        That(afterJump.NeedsMore([original]) && !afterJump.NeedsMore([other]),
+            "keep both the offscreen selection and the visible row when a search closes");
+        That(SearchPosition.Capture(original, null, 20, history, other, 8)?.Viewport == null &&
+            SearchPosition.Capture(original, null, null, null, other, 8)?.Viewport == null &&
+            SearchPosition.Capture(original, "work", null, history, other, 8)?.Viewport == null &&
+            SearchPosition.Capture(original, null, null, history, original, 8)?.Viewport == null,
+            "ignore a separate anchor when the selection is visible or the mailbox changed");
         var visits = new SearchSession();
         var returning = new SearchReturn(position, visits, 12, 25);
         That(returning.Pending(12, 25, null) == position && returning.Pending(12, 25, "work") == position &&

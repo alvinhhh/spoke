@@ -2,6 +2,8 @@ package org.spoke.mail
 
 import android.graphics.Bitmap
 import androidx.activity.compose.setContent
+import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.platform.InspectableValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.text.AnnotatedString
@@ -48,11 +50,11 @@ class ReaderFallbackScreenTest {
         host.settings = Settings(sample = false, markReadOnOpen = false)
         fake.install(sample = false)
         fake.accounts.replaceAll { if (it.id == "work") it.copy(provider = Provider.gmail) else it }
+        fake.answers["readerImages"] = Json.parseToJsonElement(
+            """{"allowed":false,"onceOnly":false,"always":false,"senders":[],"formatted":true}""")
         val latest = fake.thread(ThreadKey("work", "quote")).last().copy(body = "Saved text",
             attachments = emptyList(), imagesScanned = true, revision = "v1").change()
         fake.deliver(latest)
-        fake.answers["readerImages"] = Json.parseToJsonElement(
-            """{"allowed":false,"onceOnly":false,"always":false,"senders":[],"formatted":true}""")
         fake.answers["loadMessage"] = Json.parseToJsonElement("""{"more":false,"changed":0}""")
         activity = ActivityScenario.launch(MainActivity::class.java)
         rule.waitForIdle()
@@ -187,7 +189,8 @@ class ReaderFallbackScreenTest {
             recycle()
         }
         val png = Base64.getEncoder().encodeToString(bytes.toByteArray())
-        fake.answers["readerImages"] = Json.parseToJsonElement("""{"allowed":false,"onceOnly":false,"data":"$png"}""")
+        fake.answers["readerImages"] = Json.parseToJsonElement(
+            """{"allowed":false,"onceOnly":false,"always":false,"senders":[],"formatted":true,"data":"$png"}""")
     }
 
     @Test fun stoppingDuringPolicyAndQueuedPicturesResumesOnlyUnfinishedRequests() {
@@ -271,6 +274,27 @@ class ReaderFallbackScreenTest {
         rule.onNodeWithText("Retry image").assertIsEnabled().performClick()
         rule.waitUntil(5_000) { rule.onAllNodesWithContentDescription("Tea").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(2, fake.operations("readerImages").count { it["action"] == JsonPrimitive("load") })
+    }
+
+    @Test fun aSingleShortDimensionDoesNotTurnTicketsAndBannersIntoIcons() = runBlocking {
+        fake.install(sample = false)
+        val owner = fake.accounts.first { it.id == "work" }
+        val prefs = ImagePreferences(Engine(fake, 1), owner) { true }
+        val html = """<img src="spoke-image://local/0" width="190"><img src="spoke-image://local/1" height="150">"""
+        val manifest = ReaderPictures("hints", items = listOf(
+            ReaderPicture(0, "Ticket", remote = false), ReaderPicture(0, "Banner", remote = false)))
+        val message = fake.thread(ThreadKey(owner.id, "quote")).last().copy(
+            body = "Receipt", readerHtml = html, pictures = manifest, imagesScanned = true)
+        val layout = PictureLayout(manifest.items.withIndex().toList(), requireNotNull(parseReaderHtml(html, setOf(0, 1))))
+        providePicture(600, 3000)
+        val ticket = requireNotNull(prefs.load(message, 0, ImageAccess.Normal, layout = layout) { true })
+        providePicture(2400, 600)
+        val banner = requireNotNull(prefs.load(message, 1, ImageAccess.Normal, layout = layout) { true })
+        assertTrue("Ticket ${ticket.bitmap.width}px", ticket.bitmap.width >= 380)
+        assertTrue("Banner ${banner.bitmap.width}px", banner.bitmap.width >= 636)
+        assertEquals(2, pictureLoads().size)
+        prefs.release(ticket)
+        prefs.release(banner)
     }
 
     @Test fun scaledProductIconAndFullColumnTicketKeepTheirPixelsAndOriginalDimensions() = runBlocking {
@@ -426,6 +450,77 @@ class ReaderFallbackScreenTest {
         assertEquals(6, fake.operations("readerImages").size)
         assertTrue((held + allowed).sumOf { it.bitmap.allocationByteCount } <= 12 * 1024 * 1024)
         (held + allowed).forEach(prefs::release)
+    }
+
+    private fun awaitPictures(label: String, count: Int) {
+        rule.waitUntil(5_000) {
+            rule.onAllNodesWithContentDescription(label, substring = true).fetchSemanticsNodes().size == count
+        }
+    }
+
+    private fun pictureLoads() = fake.operations("readerImages").filter { it["action"] == JsonPrimitive("load") }
+
+    // Keep both expanded rows in view so scrolling cannot release either receipt's pixels.
+    @Test @Config(qualifiers = "w360dp-h3200dp-mdpi")
+    fun lateCouponLoadsOnceWhileBothReceiptsHaveBlockedImages() {
+        val receipt = open {
+            providePicture(1600, 1000)
+            val earlier = fake.thread(ThreadKey("work", "quote")).first()
+            fake.deliver(earlier.copy(senderName = "Other store", body = "Earlier receipt", readerHtml = null,
+                imagesScanned = true, attachments = emptyList(), pictures = ReaderPictures("earlier", items =
+                    List(3) { ReaderPicture(0, "Earlier photo $it", remote = false) } +
+                    List(4) { ReaderPicture(0, "Blocked offer $it", remote = true) })))
+            copy(body = "Latest receipt", readerHtml = null, pictures = ReaderPictures("latest", items =
+                List(7) { ReaderPicture(0, "Latest photo $it", remote = false) } +
+                ReaderPicture(0, "Coupon", remote = true)))
+        }
+        awaitPictures("Latest photo", 7)
+        awaitText("Load images once")
+        rule.onNode(hasText("Other store") and hasClickAction() and hasStateDescription("Collapsed")).performClick()
+        awaitPictures("Earlier photo", 3)
+        val grants = rule.onAllNodesWithText("Load images once")
+        rule.waitUntil(5_000) { grants.fetchSemanticsNodes().size == 2 }
+        assertEquals(10, pictureLoads().size)
+        providePicture(1200, 600)
+        grants.onLast().assertIsDisplayed().assertIsEnabled().performClick()
+        awaitPictures("Coupon", 1)
+        // The displayed width is in layout pixels and can conceal an upscaled thumbnail.
+        val coupon = rule.onNodeWithContentDescription("Coupon").fetchSemanticsNode()
+        val width = rule.runOnIdle {
+            coupon.layoutInfo.getModifierInfo().mapNotNull { it.modifier as? InspectableValue }
+                .flatMap { it.inspectableElements.toList() }.mapNotNull { it.value as? BitmapPainter }
+                .single().intrinsicSize.width
+        }
+        assertTrue("Coupon decoded at ${width}px", width >= 400f)
+        rule.onAllNodesWithText("Blocked offer", substring = true).assertCountEquals(4)
+        rule.onNodeWithText("Load images once").assertIsEnabled()
+        val remote = pictureLoads().single {
+            val index = it.getValue("index").jsonPrimitive.content.toInt()
+            if (it["messageId"] == JsonPrimitive(receipt.id)) index >= 7 else index >= 3
+        }
+        assertEquals(JsonPrimitive(receipt.id), remote["messageId"])
+        assertEquals(JsonPrimitive(7), remote["index"])
+        assertEquals(JsonPrimitive(true), remote["once"])
+    }
+
+    @Test fun expandingAPlainTextQuoteLoadsBothEmbeddedPhotos() {
+        open {
+            providePicture(1600, 1000)
+            val text = "Receipt\n\n> First item\n> Second item"
+            copy(body = text, readerHtml = null, pictures = ReaderPictures("quoted", items =
+                List(4) { ReaderPicture(0, "Receipt photo $it", remote = false) } +
+                ReaderPicture(text.indexOf("First"), "First quoted photo", remote = false) +
+                ReaderPicture(text.indexOf("Second"), "Second quoted photo", remote = false)))
+        }
+        awaitPictures("Receipt photo", 4)
+        assertEquals(4, pictureLoads().size)
+        rule.onAllNodesWithContentDescription("quoted photo", substring = true).assertCountEquals(0)
+        rule.onNodeWithText("Show quoted text").performScrollTo().performClick()
+        awaitPictures("quoted photo", 2)
+        rule.onNodeWithContentDescription("First quoted photo").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithContentDescription("Second quoted photo").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Collapse another message to load images.").assertDoesNotExist()
+        rule.onNodeWithText("Retry image").assertDoesNotExist()
     }
 
     @Test fun allEightPhotosCanSharpenAfterAnotherLetterScrollsAway() = runBlocking {

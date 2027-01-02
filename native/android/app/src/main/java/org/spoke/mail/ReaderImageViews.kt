@@ -130,10 +130,17 @@ private suspend fun Lifecycle.readerRequest(visible: () -> Boolean, request: sus
     vm: Mailbox, prefs: ImagePreferences, message: Message, content: AnnotatedString, folded: Boolean,
     document: ReaderDocument?, reading: () -> Boolean,
 ) {
-    val visible = remember(content, message, folded, document) {
-        message.visiblePictures(content, folded).filter { document == null || it.index in document.ordinals }
+    val eligible = remember(content, message, document) {
+        message.visiblePictures(content, false).filter { document == null || it.index in document.ordinals }
     }
-    val layout = remember(visible, document) { PictureLayout(visible, document) }
+    // Plain messages keep their original rows when a quote opens. Leave
+    // room for hidden pictures without loading them or asking for access.
+    val visible = remember(eligible, folded, content.length) {
+        if (folded) eligible.takeWhile { it.value.offset <= content.length } else eligible
+    }
+    val layout = remember(visible, document, eligible.size) {
+        PictureLayout(visible, document, folded = eligible.size - visible.size)
+    }
     val sections = remember(content, visible, document) {
         if (document != null) return@remember emptyList<AnnotatedString?>()
         val cuts = listOf(0) + visible.map { it.value.offset.coerceAtMost(content.length) } + content.length
@@ -401,7 +408,7 @@ internal fun pictureSize(available: Float, hint: ReaderBlock.Picture?, pixelsWid
     val h = pixelsHigh ?: hint?.height ?: return null
     if (w <= 0 || h <= 0 || available <= 0f) return null
     val ratio = w.toFloat() / h
-    val natural = hint?.width?.toFloat() ?: hint?.height?.let { it * ratio } ?: w.toFloat()
+    val natural = hint.naturalWidth(w, h)
     // Tickets can be several screens tall. Keep the column readable while
     // bounding the total height of pictures in one composed message.
     val count = pictures.coerceIn(1, 64)

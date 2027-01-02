@@ -190,7 +190,7 @@ extension View {
             do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
             catch { return }
             guard !Task.isCancelled else { return }
-            lastWake.wrappedValue = deadline
+            lastWake.wrappedValue = max(lastWake.wrappedValue, deadline)
         }
     }
 }
@@ -200,17 +200,35 @@ private struct HistoryButton: View {
     @State private var lastWake = Date.distantPast
 
     var body: some View {
-        if let history = model.historyNotice(at: max(.now, lastWake)) {
+        ForEach(model.historyRows(at: max(.now, lastWake))) { row in
+            let history = row.notice
             Button { model.openHistorySettings(history) } label: {
                 HStack(spacing: 5) {
                     if history.needsAttention {
                         Image(systemName: "exclamationmark.triangle")
                             .accessibilityHidden(true)
                     }
-                    Text(verbatim: history.title).layoutPriority(1)
-                    if let name = history.name {
-                        Text("·")
-                        Text(verbatim: name).truncationMode(.middle).layoutPriority(1)
+                    ViewThatFits(in: .horizontal) {
+                        if let count = row.count {
+                            HStack(spacing: 5) {
+                                title(history)
+                                Text(verbatim: "· \(count)").monospacedDigit()
+                            }
+                            .fixedSize()
+                        }
+                        if let name = history.name {
+                            title(history).fixedSize()
+                            VStack(alignment: .leading, spacing: 2) {
+                                if let count = row.count {
+                                    Text(verbatim: "\(history.title) · \(count)").monospacedDigit().lineLimit(nil)
+                                } else {
+                                    Text(verbatim: history.title).lineLimit(nil)
+                                }
+                                Text(verbatim: name).truncationMode(.middle)
+                            }
+                        } else {
+                            Text(verbatim: history.title).lineLimit(nil)
+                        }
                     }
                     Image(systemName: "chevron.right").accessibilityHidden(true)
                 }
@@ -223,8 +241,20 @@ private struct HistoryButton: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help(Text(verbatim: row.detail))
+            .accessibilityLabel(Text(verbatim: row.detail))
             .accessibilityHint("Show account status")
-            .redrawHistory(at: history.retryAt, lastWake: $lastWake)
+            .redrawHistory(at: row.refreshAt, lastWake: $lastWake)
+        }
+    }
+
+    private func title(_ history: Workspace.HistoryNotice) -> some View {
+        HStack(spacing: 5) {
+            Text(verbatim: history.title).layoutPriority(1)
+            if let name = history.name {
+                Text("·")
+                Text(verbatim: name).truncationMode(.middle).layoutPriority(1)
+            }
         }
     }
 }

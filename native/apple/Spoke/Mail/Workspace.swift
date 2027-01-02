@@ -363,6 +363,7 @@ final class Workspace {
         let state: State
         let stalled: Bool
         let retryAt: Date?
+        let resumeAt: Date?
         var retryTime: String? { retryAt?.formatted(date: .omitted, time: .shortened) }
         let messages: Int?
         let rechecked: Int?
@@ -385,6 +386,15 @@ final class Workspace {
             } else {
                 state = refreshing ? .refreshing : .pending
             }
+            // Local pacing applies to the next listing page only. A provider
+            // hold or a failed folder has its own, more important explanation.
+            if state == .pending, !stalled, let seconds = coverage.historyResumeAt,
+               seconds > 0, TimeInterval(seconds) > now.timeIntervalSince1970,
+               TimeInterval(seconds) <= now.timeIntervalSince1970 + 60 {
+                resumeAt = Date(timeIntervalSince1970: TimeInterval(seconds))
+            } else {
+                resumeAt = nil
+            }
         }
 
         var count: String? {
@@ -397,7 +407,11 @@ final class Workspace {
         }
 
         var title: String {
-            switch state {
+            if let resumeAt {
+                let time = resumeAt.formatted(date: .omitted, time: .standard)
+                return rechecked == nil ? "Older mail resumes after \(time)" : "Mail recheck resumes after \(time)"
+            }
+            return switch state {
             case .pending: rechecked == nil ? "Older mail pending" : "Mail recheck pending"
             case .refreshing: rechecked == nil ? "Refreshing mailbox" : "Rechecking mail"
             case .paused: rechecked == nil ? "Older mail paused" : "Mail recheck paused"
@@ -442,7 +456,7 @@ final class Workspace {
 
     func coverageSummary(_ account: MailAccount, at now: Date) -> (note: String, retryAt: Date?)? {
         if let progress = historyProgress(account, at: now) {
-            return (progress.note, progress.state == .paused ? nil : progress.retryAt)
+            return (progress.note, progress.state == .paused ? nil : progress.retryAt ?? progress.resumeAt)
         }
         guard mailboxCoverage[account.id] != nil, isCurrent(account) else { return nil }
         return ("Some mail may be missing on this device.", nil)
@@ -467,21 +481,44 @@ final class Workspace {
         var destination: String? { accounts.count == 1 ? accounts.first?.id : nil }
     }
 
-    // Inbox status and its destination always describe the same mailboxes.
-    // Keep changing counts and per-folder details on the account page.
+    // Counts can change between a press and its release. Only the mailbox
+    // selection and the warning itself determine where the button goes.
+    struct HistoryRow: Identifiable {
+        enum Kind { case warning, progress }
+        let notice: HistoryNotice
+        let count: String?
+        let detail: String
+        let refreshAt: Date?
+        var id: Kind { notice.needsAttention || notice.retryAt != nil ? .warning : .progress }
+    }
+
     var historyNotice: HistoryNotice? { historyNotice(at: .now) }
 
     func historyNotice(at now: Date) -> HistoryNotice? {
+        historyRows(at: now).first?.notice
+    }
+
+    func historyRows(at now: Date) -> [HistoryRow] {
         let visible = historyItems(at: now)
         let stalled = visible.filter { $0.progress.stalled }
         let issues = stalled.filter { $0.progress.retryAt == nil }
-        let targets = issues.isEmpty ? (stalled.isEmpty ? visible : stalled) : issues
+        let active = visible.filter { !$0.progress.stalled }
+        // Even a pause hidden behind a more important warning can end and
+        // change which mailboxes the progress button opens.
+        let next = stalled.compactMap { $0.progress.retryAt }.min()
+        return [historyRow(issues.isEmpty ? stalled : issues, nextChange: next),
+                historyRow(active)].compactMap { $0 }
+    }
+
+    private func historyRow(_ targets: [(account: MailAccount, progress: HistoryProgress)],
+                            nextChange: Date? = nil) -> HistoryRow? {
         guard let first = targets.first else { return nil }
         let count = targets.count
+        let needsAttention = first.progress.stalled && first.progress.retryAt == nil
         let title: String
-        if !issues.isEmpty {
+        if needsAttention {
             title = count == 1 ? first.progress.folderNote : "Folder sync issues in \(count) accounts"
-        } else if !stalled.isEmpty {
+        } else if first.progress.stalled {
             title = count == 1 ? first.progress.folderNote : "Folders paused in \(count) accounts"
         } else if count == 1 {
             title = first.progress.inboxTitle
@@ -493,12 +530,28 @@ final class Workspace {
             title = "Mail history in \(count) accounts"
         }
         let name = count == 1 && accountId == nil && accounts.count > 1 ? first.account.shortName : nil
-        return HistoryNotice(title: title, name: name, needsAttention: !issues.isEmpty,
-                             accounts: targets.map(\.account), retryAt: targets.compactMap { $0.progress.retryAt }.min())
+        let notice = HistoryNotice(title: title, name: name, needsAttention: needsAttention,
+                                   accounts: targets.map(\.account), retryAt: targets.compactMap { $0.progress.retryAt }.min())
+        let detail = targets.map { "\($0.account.shortName) · \($0.progress.note)" }.joined(separator: "\n")
+        return HistoryRow(notice: notice, count: historyCount(targets.map(\.progress)), detail: detail,
+                          refreshAt: nextChange ?? targets.compactMap { $0.progress.resumeAt }.min())
+    }
+
+    private func historyCount(_ items: [HistoryProgress]) -> String? {
+        guard let first = items.first, !first.stalled else { return nil }
+        let rechecking = first.rechecked != nil
+        var total = 0
+        for item in items {
+            guard rechecking == (item.rechecked != nil), let n = item.rechecked ?? item.messages else { return nil }
+            let (sum, overflow) = total.addingReportingOverflow(n)
+            guard !overflow else { return nil }
+            total = sum
+        }
+        return rechecking ? "\(total.formatted()) checked" : "\(total.formatted()) on device"
     }
 
     func openHistorySettings(_ notice: HistoryNotice, at now: Date = .now) {
-        guard sheet == nil, historyNotice(at: now) == notice else { return }
+        guard sheet == nil, historyRows(at: now).contains(where: { $0.notice == notice }) else { return }
         syncSettingsAccount = notice.destination
         sheet = .accounts
     }

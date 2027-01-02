@@ -613,6 +613,7 @@ struct MailStatus: Decodable, Sendable {
     var historyChecked: Int?
     var historyStalled: Bool?
     var historyRetryAfter: Int64?
+    var historyResumeAt: Int64?
     let deviceModel: Bool?
     let pending, failed: Int
     var lostEdits: Int?
@@ -630,6 +631,7 @@ struct MailStatus: Decodable, Sendable {
         let rechecked: Int?
         let stalled: Bool
         let historyRetryAfter: Int64?
+        let historyResumeAt: Int64?
         let offline: Bool
         let retryAfter: Int64?
         let outgoingIssue: String?
@@ -639,6 +641,7 @@ struct MailStatus: Decodable, Sendable {
             historyPending = status.historyPending == true
             stalled = status.historyStalled == true
             historyRetryAfter = stalled ? status.historyRetryAfter : nil
+            historyResumeAt = historyPending ? status.historyResumeAt : nil
             rechecked = status.historyChecked.flatMap { $0 >= 0 ? $0 : nil }
             messages = historyPending ? status.historyMessages.flatMap { $0 >= 0 ? $0 : nil } : nil
             offline = status.offline

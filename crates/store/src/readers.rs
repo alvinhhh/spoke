@@ -26,6 +26,7 @@ pub struct Matches {
     pub more: bool,
     pub incomplete: bool,
     pub offline: bool,
+    pub offline_accounts: Vec<String>,
     pub can_try_related: bool,
     pub shorter_query: Option<String>,
 }
@@ -326,6 +327,7 @@ impl InboxRead<'_> {
             more: false,
             incomplete: false,
             offline: false,
+            offline_accounts: vec![],
             can_try_related: false,
             shorter_query: None,
         };
@@ -349,7 +351,9 @@ impl InboxRead<'_> {
             let tx = m.db.unchecked_transaction()?;
             let (partial, disconnected) = m.status()?;
             matches.incomplete |= partial;
-            matches.offline |= disconnected;
+            if disconnected {
+                matches.offline_accounts.push(m.account.id.clone());
+            }
             let mut rows = m.list_filtered(view, filter.as_ref(), clock, limit, cancel.clone())?;
             if let Some(filter) = &filter
                 && let Some(search) = m.get::<serde_json::Value>("remoteSearch")?
@@ -381,6 +385,16 @@ impl InboxRead<'_> {
                 snapshots.push(tx);
             } else {
                 tx.commit()?;
+            }
+        }
+        // A failed login or connection in one mailbox must not make every
+        // account look offline. A combined search still has a coverage gap.
+        if !matches.offline_accounts.is_empty() {
+            if matches.offline_accounts.len() == accounts.len() {
+                matches.offline = true;
+                matches.offline_accounts.clear();
+            } else {
+                matches.incomplete = true;
             }
         }
         // Match each mailbox's ordering before applying the global offset.

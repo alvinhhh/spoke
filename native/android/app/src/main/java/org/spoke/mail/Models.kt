@@ -94,6 +94,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val rows: List<Row>, val more: Boolean, val incomplete: Boolean,
     val offline: Boolean, val version: Long, val canTryRelated: Boolean = false,
     val shorterQuery: String? = null,
+    val offlineAccounts: Set<String> = emptySet(),
 )
 @Serializable data class Attachment(val name: String, val mime: String, val data: String = "")
 @Serializable data class AttachmentInfo(val bytes: Long, val version: String, val canPreviewText: Boolean = false) {

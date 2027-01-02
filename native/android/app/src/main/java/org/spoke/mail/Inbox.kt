@@ -482,7 +482,8 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
             vm.providerLimited -> "Some mail couldn’t be searched online."
             vm.providerPending || (page.rows.isEmpty() && vm.incompleteSearch) -> null
             page.incomplete && !page.offline && vm.terms.isEmpty() ->
-                incompleteMailNote(vm.accounts, vm.folderAccount, vm.sync.health, vm.now())
+                incompleteMailNote(vm.accounts, vm.folderAccount, vm.sync.health, vm.now(), page.offlineAccounts)
+            vm.terms.isNotEmpty() && page.offlineAccounts.isNotEmpty() -> "Search results may be incomplete."
             page.incomplete || vm.incompleteSearch -> "Some mail has not been downloaded yet."
             else -> null
         }
@@ -892,14 +893,13 @@ private fun Mailbox.notes(recovery: Account?): List<Note> = buildList {
     problem?.let { add(Note(MailError(it).description)) }
     if (stuck > 0) add(Note(if (stuck == 1) "1 message in the outbox needs attention." else "$stuck messages in the outbox need attention.",
         action = "Open outbox", perform = ::showStuck))
-    var offline = page?.offline == true && recovery == null
     accounts.filter { filter == null || it.id == filter }.forEach { account ->
         val health = sync.health[account.id] ?: return@forEach
         val name = labels[account.id]
         if (account != recovery) when (val code = health.problem) {
             // The note about the outbox covers a delivery that is not confirmed.
             null, "uncertain" -> {}
-            "offline" -> if (recovery == null) offline = true
+            "offline" -> Unit // Group disconnected mailboxes below.
             "unauthorized", "denied", "otherAccount", "addressChanged" -> add(Note("$name: ${MailError(code).description}", account.id, action = "Open settings") { show(Place.Settings) })
             "smtpLogin", "appPassword", "serverDenied", "certificate" -> add(Note("$name: ${MailError(code).description}", account.id, action = "Sign in again") { connectServers(account) })
             else -> add(Note("$name: ${MailError(code).description}", account.id))
@@ -912,7 +912,7 @@ private fun Mailbox.notes(recovery: Account?): List<Note> = buildList {
         if (failed > 0) add(Note("$name: ${if (failed == 1) "1 change was" else "$failed changes were"} not accepted by the provider.",
             account.id, action = "Try again") { retry(account.id) })
     }
-    if (offline) add(Note("Offline. Showing mail saved on this device.", problem = false))
+    offlineNotice(accounts, filter, sync.health, page, recovery)?.let { add(Note(it, problem = false)) }
 }
 @Composable private fun Notes(notes: List<Note>) = Column(Modifier.padding(horizontal = Edge)) {
     notes.forEach { note ->

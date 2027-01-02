@@ -75,49 +75,67 @@ private fun Status.listingNote(now: Long): String {
     return "$title · ${java.text.NumberFormat.getIntegerInstance().format(count)} $unit $detail"
 }
 
-internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long): String? {
+// A provider failure can affect just one mailbox. Avoid repeating the
+// recovery card, or describing a sign-in problem as a network outage.
+internal fun offlineNotice(accounts: List<Account>, scope: String?, health: Map<String, Health>, page: Page?,
+                           recovery: Account?): String? {
+    val visible = accounts.filter { scope == null || scope == it.id }
+    val offline = visible.filter { account ->
+        account != recovery && when (health[account.id]?.problem) {
+            "offline" -> true
+            null -> page != null && (page.offline || account.id in page.offlineAccounts)
+            else -> false
+        }
+    }
+    return when {
+        offline.isEmpty() -> null
+        offline.size == visible.size -> "Offline. Showing mail saved on this device."
+        offline.size == 1 -> "${offline.first().email} · Showing cached mail"
+        else -> "Showing cached mail for ${offline.size} accounts"
+    }
+}
+
+// The account chooser keeps the per-mailbox counts. Avoid adding together
+// cached messages and rechecks, or changing the caption with every page.
+internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long,
+                           offlineAccounts: Set<String> = emptySet()): String? {
     val visible = accounts.filter { !it.sample && (scope == null || scope == it.id) }
     val progress = visible.mapNotNull { account ->
         val state = health[account.id] ?: return@mapNotNull null
         val status = state.status ?: return@mapNotNull null
-        if (state.refreshProblem != null || !status.historyPending && !status.historyStalled) return@mapNotNull null
+        if (state.refreshProblem != null || account.id in offlineAccounts || (status.retryAfter ?: 0) > now ||
+            !status.historyPending && !status.historyStalled) return@mapNotNull null
         account to status
     }
-    fun named(account: Account, text: String) = if (visible.size == 1) text else "${account.email} · $text"
-    progress.singleOrNull()?.let { (account, status) -> return status.historyNote(now)?.let { named(account, it) } }
-    val pending = progress.filter { it.second.historyPending && (it.second.retryAfter ?: 0) <= now }
-    val listing = when (pending.size) {
-        0 -> null
-        1 -> named(pending.first().first, pending.first().second.listingNote(now))
-        else -> combinedListing(pending.map { it.second })
-    }
+    if (progress.isEmpty()) return null
     val stalled = progress.filter { it.second.historyStalled }
-    val problem = when (stalled.size) {
-        0 -> null
-        1 -> named(stalled.first().first, "Some folders couldn’t update")
-        else -> "Folder sync issues in ${stalled.size} accounts"
+    val targets = stalled.ifEmpty { progress }
+    if (targets.size == 1) {
+        val (account, status) = targets.first()
+        val title = when {
+            status.historyStalled -> "Some folders couldn’t update"
+            (status.historyChecked ?: -1) >= 0 -> "Mail recheck"
+            else -> "Older mail"
+        }
+        return if (visible.size == 1) title else "${account.email} · $title"
     }
-    return listOfNotNull(listing, problem).joinToString("\n").ifEmpty { null }
-}
-
-private fun combinedListing(statuses: List<Status>): String {
-    val title = "Older mail in ${statuses.size} accounts"
-    val checking = statuses.all { (it.historyChecked ?: -1) >= 0 }
-    var total = 0L
-    for (status in statuses) {
-        val value = (if (checking) status.historyChecked else status.historyMessages) ?: return title
-        if (value < 0 || value > Long.MAX_VALUE - total) return title
-        total += value
+    val checking = targets.count { (it.second.historyChecked ?: -1) >= 0 }
+    val title = when {
+        stalled.isNotEmpty() -> "Folder sync issues"
+        checking == targets.size -> "Mail recheck"
+        checking > 0 -> "Mail history"
+        else -> "Older mail"
     }
-    val suffix = if (checking) "checked" else "on device"
-    return "$title · ${java.text.NumberFormat.getIntegerInstance().format(total)} $suffix"
+    return "$title in ${targets.size} accounts"
 }
 
 // Old engines and saved pages can report an incomplete list without an
 // account status. Once we know the cause, never turn a single missing body
 // or a separately displayed refresh error into a perpetual import notice.
-internal fun incompleteMailNote(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long): String? {
-    historyNotice(accounts, scope, health, now)?.let { return it }
+internal fun incompleteMailNote(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long,
+                                offlineAccounts: Set<String> = emptySet()): String? {
+    historyNotice(accounts, scope, health, now, offlineAccounts)?.let { return it }
+    if (offlineAccounts.isNotEmpty()) return null
     val visible = accounts.filter { scope == null || scope == it.id }
     return if (visible.any { account ->
         val state = health[account.id]

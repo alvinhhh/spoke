@@ -35,6 +35,47 @@ fn cancelled(app: &Engine, input: Value) {
 }
 
 #[test]
+fn a_disconnected_mailbox_keeps_combined_results_partial_without_hiding_connected_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(sample(&dir));
+    {
+        let store = spoke_store::Store::open(dir.path(), &KEY).unwrap();
+        store
+            .mailbox("personal")
+            .unwrap()
+            .set("offline", &true)
+            .unwrap();
+    }
+    {
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        for query in ["", "no such receipt"] {
+            let page = run(&app, json!({"op":"list","query":query}));
+            assert_eq!(page["offline"], false);
+            assert_eq!(page["offlineAccounts"], json!(["personal"]));
+            assert_eq!(page["incomplete"], true);
+        }
+        for id in ["personal", "work"] {
+            let page = run(&app, json!({"op":"list","accountId":id}));
+            assert_eq!(page["offline"], id == "personal");
+            assert!(page.get("offlineAccounts").is_none());
+            assert_eq!(page["incomplete"], false);
+        }
+    }
+    {
+        let store = spoke_store::Store::open(dir.path(), &KEY).unwrap();
+        store
+            .mailbox("work")
+            .unwrap()
+            .set("offline", &true)
+            .unwrap();
+    }
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let page = run(&app, json!({"op":"list"}));
+    assert_eq!(page["offline"], true);
+    assert!(page.get("offlineAccounts").is_none());
+}
+
+#[test]
 fn cancelled_search_then_account_switch_preserves_scope_order_and_coverage() {
     let dir = tempfile::tempdir().unwrap();
     drop(sample(&dir));

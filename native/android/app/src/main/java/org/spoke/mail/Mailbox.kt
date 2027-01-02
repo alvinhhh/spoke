@@ -684,6 +684,7 @@ internal class Mailbox(
         var more = true
         var incomplete = first.incomplete
         var offline = first.offline
+        var offlineAccounts = first.offlineAccounts
         while (more && (offset < count || selectionContinues(rows, seen))) {
             val part = if (offset < count) minOf(count - offset, CHUNK) else PAGE
             val next = engine.list(filter, folder, text, part, offset, unread)
@@ -696,8 +697,10 @@ internal class Mailbox(
             more = next.more
             incomplete = incomplete || next.incomplete
             offline = offline || next.offline
+            if (next.offlineAccounts.isNotEmpty()) offlineAccounts = offlineAccounts + next.offlineAccounts
         }
-        return first.copy(rows = rows, more = more, incomplete = incomplete, offline = offline)
+        return first.copy(rows = rows, more = more, incomplete = incomplete, offline = offline,
+            offlineAccounts = if (offline) emptySet() else offlineAccounts)
     }
     /** New mail can push marked rows past the loaded window. The list is ordered, so looking for them ends where they were. */
     private fun selectionContinues(rows: List<Row>, found: Set<ThreadKey>): Boolean {

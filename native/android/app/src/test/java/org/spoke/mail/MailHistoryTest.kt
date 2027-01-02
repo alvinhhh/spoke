@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -23,16 +24,16 @@ class MailHistoryTest {
 
     @Test fun aStuckFolderDoesNotMakeEveryMailboxLookBusy() {
         val mixed = mapOf(home.id to Health(status = listing), work.id to Health(status = Status(0, false, historyStalled = true)))
-        assertEquals("home@example.test · ${listing.historyNote(100)}\nwork@example.test · Some folders couldn’t update",
+        assertEquals("work@example.test · Some folders couldn’t update",
             historyNotice(accounts, null, mixed, 100))
         assertEquals("Some folders couldn’t update", historyNotice(accounts, work.id, mixed, 100))
-        assertEquals(listing.historyNote(100), historyNotice(accounts, home.id, mixed, 100))
+        assertEquals("Older mail", historyNotice(accounts, home.id, mixed, 100))
         assertNull(historyNotice(listOf(home), null, mixed - home.id, 100))
         assertNull(historyNotice(accounts, "missing", mixed, 100))
         val settled = mixed + (work.id to Health(status = Status(0, false)))
-        assertEquals("home@example.test · ${listing.historyNote(100)}", historyNotice(accounts, null, settled, 100))
+        assertEquals("home@example.test · Older mail", historyNotice(accounts, null, settled, 100))
         val busy = mixed + (work.id to Health(status = listing))
-        assertEquals("Older mail in 2 accounts · ${count.format(10)} on device", historyNotice(accounts, null, busy, 100))
+        assertEquals("Older mail in 2 accounts", historyNotice(accounts, null, busy, 100))
     }
 
     @Test fun repairsAndExplicitRefreshErrorsDoNotBringBackTheGenericImportFooter() {
@@ -47,13 +48,33 @@ class MailHistoryTest {
             listing.copy(historyStalled = true).historyNote(100))
     }
 
-    @Test fun combinedMailboxesCountOneMeasureAndSkipPartialTotals() {
+    @Test fun combinedMailboxesKeepHistoryTypesSeparateWithoutChangingTotals() {
         val checking = listing.copy(historyChecked = 2)
         fun summary(status: Status) = historyNotice(accounts, null,
             mapOf(home.id to Health(status = checking), work.id to Health(status = status)), 100)
-        assertEquals("Older mail in 2 accounts · ${count.format(10)} on device", summary(listing))
-        assertEquals("Older mail in 2 accounts · ${count.format(4)} checked", summary(checking))
-        assertEquals("Older mail in 2 accounts", summary(listing.copy(historyMessages = null)))
-        assertEquals("Older mail in 2 accounts", summary(checking.copy(historyChecked = Long.MAX_VALUE)))
+        assertEquals("Mail history in 2 accounts", summary(listing))
+        assertEquals("Mail recheck in 2 accounts", summary(checking))
+        assertEquals("Mail history in 2 accounts", summary(listing.copy(historyMessages = null)))
+        assertEquals("Mail recheck in 2 accounts", summary(checking.copy(historyChecked = Long.MAX_VALUE)))
+        assertEquals("home@example.test · Mail recheck", summary(listing.copy(retryAfter = 200)))
+    }
+
+    @Test fun offlineMailboxDoesNotReplaceConnectedHistoryOrAnExistingRecovery() {
+        val page = Json.decodeFromString<Page>(
+            """{"rows":[],"more":false,"incomplete":true,"offline":false,"version":1,"offlineAccounts":["work"]}""")
+        val health = accounts.associate { it.id to Health(status = listing) }
+        assertEquals("work@example.test · Showing cached mail", offlineNotice(accounts, null, health, page, null))
+        assertEquals("home@example.test · Older mail", incompleteMailNote(accounts, null, health, 100, page.offlineAccounts))
+        assertNull(incompleteMailNote(accounts, null, emptyMap(), 100, page.offlineAccounts))
+        assertNull(offlineNotice(accounts, home.id, health, page, null))
+        assertNull(offlineNotice(accounts, null, health, page, work))
+        val expired = health + (work.id to Health(refreshProblem = "unauthorized"))
+        assertNull(offlineNotice(accounts, null, expired, page, null))
+        assertEquals("Offline. Showing mail saved on this device.",
+            offlineNotice(accounts, null, health, page.copy(offline = true, offlineAccounts = emptySet()), null))
+        val connected = page.copy(offlineAccounts = emptySet())
+        assertNull(offlineNotice(accounts, null, health, connected, null))
+        val failed = health + (home.id to Health(refreshProblem = "offline"))
+        assertEquals("home@example.test · Showing cached mail", offlineNotice(accounts, null, failed, connected, null))
     }
 }

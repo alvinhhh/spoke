@@ -725,6 +725,7 @@ impl Engine {
                     more,
                     incomplete,
                     offline,
+                    offline_accounts,
                     can_try_related,
                     shorter_query,
                 } = reader.list(
@@ -742,6 +743,9 @@ impl Engine {
                     self.arrivals.mark(&mut rows, version);
                 }
                 let mut page = json!({"rows":rows,"more":more,"incomplete":incomplete,"offline":offline,"version":version});
+                if !offline_accounts.is_empty() {
+                    page["offlineAccounts"] = json!(offline_accounts);
+                }
                 if can_try_related {
                     page["canTryRelated"] = json!(true);
                 }

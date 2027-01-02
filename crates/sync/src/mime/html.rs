@@ -305,14 +305,13 @@ impl<'a> Tag<'a> {
             })
     }
 
-    fn hidden(&self, style: &str) -> bool {
+    fn hidden(&self) -> bool {
         unseen(&self.name)
             || matches!(
                 self.name.as_str(),
                 "annotation" | "annotation-xml" | "datalist" | "svg" | "template"
             )
             || self.get("hidden").is_some()
-            || conceals(style)
     }
 }
 
@@ -347,15 +346,18 @@ impl<'a> Reader<'a> {
             if body.starts_with(|c: char| c.is_ascii_alphabetic()) {
                 self.rest = body;
                 // Browsers also drop a tag that never ends, with all that follows.
-                let Some(tag) = self.tag() else {
+                let Some(mut tag) = self.tag() else {
                     self.rest = "";
                     return None;
                 };
-                return Some(if end {
-                    Token::End(tag.name)
-                } else {
-                    Token::Start(tag)
-                });
+                if end {
+                    if tag.name != "br" {
+                        return Some(Token::End(tag.name));
+                    }
+                    // Browsers read </br> as a line break without attributes.
+                    tag.values.fill(None);
+                }
+                return Some(Token::Start(tag));
             }
             if let Some(comment) = body.strip_prefix("!--") {
                 self.rest = comment;
@@ -376,19 +378,9 @@ impl<'a> Reader<'a> {
             .rest
             .find(|c: char| space(c) || matches!(c, '/' | '>'))?;
         let name = self.take(end).chars().take(MAX_NAME).collect::<String>();
-        // Elements that behave the same here share a name.
         let original = name.to_ascii_lowercase();
-        let name = match original.as_str() {
-            "h2" | "h3" | "h4" | "h5" | "h6" => "h1",
-            "listing" => "pre",
-            "dt" => "dd",
-            "th" => "td",
-            "thead" | "tfoot" => "tbody",
-            other => other,
-        }
-        .to_owned();
         let mut tag = Tag {
-            name,
+            name: category(&original).to_owned(),
             presentation: fragment::element(&original),
             values: [None; ATTRIBUTES.len()],
             closed: false,
@@ -453,12 +445,26 @@ impl<'a> Reader<'a> {
     }
 }
 
+// Elements that share parsing and line boundary rules.
+fn category(name: &str) -> &str {
+    match name {
+        "h2" | "h3" | "h4" | "h5" | "h6" => "h1",
+        "listing" => "pre",
+        "dt" => "dd",
+        "th" => "td",
+        "thead" | "tfoot" => "tbody",
+        other => other,
+    }
+}
+
 /// White space owed before the next character. The largest one asked for wins.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Gap {
     #[default]
     None,
     Space,
+    // A styled line also followed by <br> only needs one newline.
+    SoftLine,
     Line,
     Blank,
 }
@@ -466,6 +472,8 @@ enum Gap {
 struct Element {
     name: String,
     presentation: Option<&'static str>,
+    own_line: bool,
+    preserve_lines: bool,
     omit: bool,
     tiny_text: bool,
     style: u8,
@@ -499,6 +507,7 @@ struct Page {
     suppress_images: bool,
     in_head: bool,
     pre: usize,
+    preserve_lines: usize,
     foreign: usize,
     link: Option<Link>,
     /// Where the last link destination ended.
@@ -523,7 +532,9 @@ impl Page {
         let aria_hidden = tag
             .get("aria-hidden")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
-        let hidden = tag.hidden(&style)
+        let display = inline_display(&style);
+        let hidden = tag.hidden()
+            || display == Display::Hidden
             || (aria_hidden && !matches!(name, "table" | "tbody" | "tr" | "td" | "img"));
         let shown = !hidden && self.hidden == 0;
         let mut visibility = visibility(tag, &style);
@@ -551,6 +562,17 @@ impl Page {
                 closed: false,
             };
             self.start(&row, images, render, fallback);
+        }
+        // Account for a picture's leading break before recording its position.
+        let own_line = display == Display::Block
+            && !block(name)
+            && match name {
+                "img" => !omit,
+                "source" | "link" | "meta" | "base" => false,
+                _ => true,
+            };
+        if shown {
+            self.surround(name, own_line);
         }
         if matches!(name, "img" | "source")
             || (name == "input"
@@ -606,7 +628,7 @@ impl Page {
                                 .min()
                                 .is_some_and(|size| size >= 24))
                     {
-                        self.visible_text(&alt);
+                        self.visible_caption(&alt);
                         if render && (suspicious || concealed) && self.link.is_none() {
                             fallback.space(Gap::Line);
                             fallback.text(&alt);
@@ -617,9 +639,6 @@ impl Page {
                     self.image(tag, suspicious, fallback);
                 }
             }
-        }
-        if shown {
-            self.surround(name);
         }
         match name {
             "head" => {
@@ -646,6 +665,9 @@ impl Page {
                 if shown && render {
                     self.empty(tag);
                 }
+                if own_line {
+                    self.surround(name, true);
+                }
                 return;
             }
             _ => {}
@@ -663,6 +685,10 @@ impl Page {
             let mut presentation = tag
                 .presentation
                 .filter(|&tag| !omit && !(tiny_text && tag == "span"));
+            // Links retain a destination index but no inline style.
+            let pre = matches!(name, "plaintext" | "pre" | "textarea" | "xmp");
+            let preserve_lines =
+                pre || (presentation.is_some() && fragment::preserves_lines(&style));
             if let Some(fragment) = &mut self.fragment {
                 if name == "a" && !omit {
                     if self.open.iter().any(|e| e.presentation == Some("a")) {
@@ -676,13 +702,15 @@ impl Page {
                     fragment.open(name, tag, &style);
                 }
             }
-            let pre = matches!(name, "plaintext" | "pre" | "textarea" | "xmp");
             self.hidden += usize::from(hidden);
             self.pre += usize::from(pre);
+            self.preserve_lines += usize::from(preserve_lines);
             self.foreign += usize::from(foreign);
             self.open.push(Element {
                 name: name.into(),
                 presentation,
+                own_line,
+                preserve_lines,
                 omit,
                 tiny_text,
                 style: match name {
@@ -723,9 +751,6 @@ impl Page {
         if name == "a" {
             self.end_link();
         }
-        if name == "br" && self.hidden == 0 {
-            self.line();
-        }
         let closed = match name {
             "caption" | "colgroup" | "table" | "tbody" | "td" | "tr" => self.close(name, table),
             // Nothing inside keeps these open.
@@ -737,7 +762,7 @@ impl Page {
             _ => self.close(name, |e| e.special),
         };
         if !closed {
-            self.surround(name);
+            self.surround(name, false);
         }
     }
 
@@ -832,9 +857,10 @@ impl Page {
         }
         self.hidden -= usize::from(e.hidden);
         self.pre -= usize::from(e.pre);
+        self.preserve_lines -= usize::from(e.preserve_lines);
         self.foreign -= usize::from(e.foreign);
         if !e.hidden {
-            self.surround(&e.name);
+            self.surround(&e.name, e.own_line);
         }
         let ended = |link: &Link| self.open.len() < link.depth;
         if self.link.as_ref().is_some_and(ended) {
@@ -863,7 +889,7 @@ impl Page {
         self.body.text.len()
             + match self.gap {
                 Gap::None => 0,
-                Gap::Space | Gap::Line => 1,
+                Gap::Space | Gap::SoftLine | Gap::Line => 1,
                 Gap::Blank => 2,
             }
     }
@@ -957,7 +983,7 @@ impl Page {
         let start = self.body.text.len();
         for c in text.chars() {
             match c {
-                '\n' if self.pre > 0 => self.line(),
+                '\n' if self.preserve_lines != 0 => self.line(),
                 ' ' | '\t' if self.pre > 0 => self.write(c),
                 _ if c.is_whitespace() => self.space(Gap::Space),
                 // Joiners shape the letters around them and mean nothing alone.
@@ -989,7 +1015,7 @@ impl Page {
                 }
                 Gap::None => {}
                 Gap::Space => out.push(' '),
-                Gap::Line => out.push('\n'),
+                Gap::SoftLine | Gap::Line => out.push('\n'),
                 Gap::Blank => out.push_str("\n\n"),
             }
         }
@@ -1011,12 +1037,19 @@ impl Page {
     }
 
     /// Separates blocks and form controls from what is around them.
-    fn surround(&mut self, name: &str) {
+    fn surround(&mut self, name: &str, own_line: bool) {
         if self.hidden > 0 {
             return;
         }
-        if block(name) {
-            self.space(Gap::Line);
+        if own_line || block(name) {
+            self.space(if own_line { Gap::SoftLine } else { Gap::Line });
+            // Even a stripped block can divide two visible labels.
+            if !self.in_head
+                && !self.open.last().is_some_and(|parent| parent.omit)
+                && let Some(fragment) = &mut self.fragment
+            {
+                fragment.boundary();
+            }
         } else if matches!(name, "button" | "input" | "select" | "textarea") {
             self.space(Gap::Space);
         }
@@ -1129,26 +1162,38 @@ fn table(e: &Element) -> bool {
     matches!(e.name.as_str(), "table" | "template")
 }
 
+#[derive(PartialEq, Eq)]
+enum Display {
+    Hidden,
+    Block,
+    Normal,
+}
+
 /// Reads inline styles only. The last rule wins unless an earlier one is important.
-fn conceals(style: &str) -> bool {
+fn inline_display(style: &str) -> Display {
     let (mut display, mut visibility) = ((false, false), (false, false));
+    let mut own_line = false;
     for rule in style.split(';') {
         let Some((name, value)) = rule.split_once(':') else {
             continue;
         };
         let (value, flag) = value.split_once('!').unwrap_or((value, ""));
         let is = |s: &str| value.trim().eq_ignore_ascii_case(s);
-        let (rule, hides) = match name.trim().to_ascii_lowercase().as_str() {
-            "display" => (&mut display, is("none")),
-            "visibility" => (&mut visibility, is("hidden") || is("collapse")),
-            _ => continue,
-        };
         let important = flag.trim().eq_ignore_ascii_case("important");
-        if important || !rule.0 {
-            *rule = (important, hides);
+        if name.trim().eq_ignore_ascii_case("display") && (important || !display.0) {
+            display = (important, is("none"));
+            own_line = is("block");
+        } else if name.trim().eq_ignore_ascii_case("visibility") && (important || !visibility.0) {
+            visibility = (important, is("hidden") || is("collapse"));
         }
     }
-    display.1 || visibility.1
+    if display.1 || visibility.1 {
+        Display::Hidden
+    } else if own_line {
+        Display::Block
+    } else {
+        Display::Normal
+    }
 }
 
 /// Returns a link only if it works outside the message and shows where it leads.

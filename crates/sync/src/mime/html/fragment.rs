@@ -114,6 +114,14 @@ fn font_size(value: &str) -> Option<&str> {
 
 impl Page {
     pub(super) fn visible_text(&mut self, text: &str) {
+        self.fragment_text(text, false);
+    }
+
+    pub(super) fn visible_caption(&mut self, alt: &str) {
+        self.fragment_text(alt, true);
+    }
+
+    fn fragment_text(&mut self, text: &str, caption: bool) {
         if self.in_head
             || self.hidden != 0
             || self.open.last().is_some_and(|e| e.omit || e.tiny_text)
@@ -123,6 +131,7 @@ impl Page {
         let Some(fragment) = &mut self.fragment else {
             return;
         };
+        let mut last = None;
         for c in text.chars() {
             if fragment.html.len() > MAX_BYTES {
                 self.fragment = None;
@@ -138,10 +147,29 @@ impl Page {
             {
                 continue;
             }
-            if !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}') {
+            // Only the first retained character can touch the previous run.
+            if let Line::Word { end, caption: prev } = fragment.line {
+                if (prev || caption) && self.preserve_lines == 0 && c.is_alphanumeric() {
+                    fragment.insert_separator(end, " ");
+                }
+                fragment.line = Line::Content;
+            }
+            last = Some(c);
+            if self.preserve_lines != 0 && c == '\n' {
+                fragment.line = Line::Empty;
+            } else if (!matches!(fragment.line, Line::Content) || fragment.pending_link.is_some())
+                && !c.is_whitespace()
+                && !matches!(c, '\u{200c}' | '\u{200d}')
+            {
                 fragment.mark_visible();
             }
             escape_char(&mut fragment.html, c);
+        }
+        if self.preserve_lines == 0 && last.is_some_and(char::is_alphanumeric) {
+            fragment.line = Line::Word {
+                end: fragment.html.len(),
+                caption,
+            };
         }
     }
 }
@@ -150,8 +178,23 @@ impl Page {
 pub(super) struct Fragment {
     html: String,
     visible: bool,
+    line: Line,
     targets: Vec<String>,
     pending_link: Option<PendingLink>,
+}
+
+// The next visible run may start with a link or a picture. Defer the break
+// until then so an intervening paragraph, cell or <br> does not add a blank row.
+#[derive(Default)]
+enum Line {
+    #[default]
+    Empty,
+    Content,
+    Word {
+        end: usize,
+        caption: bool,
+    },
+    Break(usize),
 }
 
 struct PendingLink {
@@ -161,6 +204,27 @@ struct PendingLink {
 }
 
 impl Fragment {
+    pub(super) fn boundary(&mut self) {
+        if matches!(self.line, Line::Content | Line::Word { .. }) {
+            self.line = Line::Break(self.html.len());
+        }
+    }
+
+    fn insert_separator(&mut self, mut at: usize, separator: &str) {
+        if let Some(link) = &mut self.pending_link {
+            at = at.min(link.start);
+            link.start += separator.len();
+        }
+        self.html.insert_str(at, separator);
+    }
+
+    // Only a block that actually reaches the reader supplies its own break.
+    fn emitted(&mut self, name: &str) {
+        if name == "br" || super::block(super::category(name)) {
+            self.line = Line::Empty;
+        }
+    }
+
     pub(super) fn finish(self) -> Option<(String, Vec<String>)> {
         (self.visible && self.html.len() <= MAX_BYTES).then_some((self.html, self.targets))
     }
@@ -187,6 +251,10 @@ impl Fragment {
     // any child formatting, and before recording the first child image offset.
     fn mark_visible(&mut self) {
         self.visible = true;
+        let line = std::mem::replace(&mut self.line, Line::Content);
+        if let Line::Break(at) = line {
+            self.insert_separator(at, "<br>");
+        }
         if let Some(link) = self.pending_link.take() {
             if let Some(target) = link.new_target {
                 self.targets.push(target);
@@ -200,6 +268,7 @@ impl Fragment {
 
     pub(super) fn separator(&mut self, name: &str) {
         if self.html.len() <= MAX_BYTES {
+            self.emitted(name);
             match name {
                 "br" => self.html.push_str("<br>"),
                 "hr" => self.html.push_str("<hr>"),
@@ -212,6 +281,7 @@ impl Fragment {
         if self.html.len() > MAX_BYTES {
             return;
         }
+        self.emitted(name);
         let out = &mut self.html;
         let _ = write!(out, "<{name}");
         if matches!(name, "td" | "th") {
@@ -236,11 +306,16 @@ impl Fragment {
         }
         if self.html.len() <= MAX_BYTES {
             let _ = write!(self.html, "</{name}>");
+            self.emitted(name);
+            if let Line::Break(at) | Line::Word { end: at, .. } = &mut self.line {
+                *at = self.html.len();
+            }
         }
     }
 
     pub(super) fn reopen(&mut self, name: &'static str) {
         if self.html.len() <= MAX_BYTES {
+            self.emitted(name);
             let _ = write!(self.html, "<{name}>");
         }
     }
@@ -313,6 +388,13 @@ fn declarations(style: &str) -> impl Iterator<Item = (&str, &str)> {
         let (key, value) = rule.split_once(':')?;
         let (value, _) = value.split_once('!').unwrap_or((value, ""));
         (key.len() <= 40 && value.len() <= 64).then_some((key.trim(), value.trim()))
+    })
+}
+
+pub(super) fn preserves_lines(style: &str) -> bool {
+    declarations(style).any(|(key, value)| {
+        key.eq_ignore_ascii_case("white-space")
+            && (value.eq_ignore_ascii_case("pre-line") || value.eq_ignore_ascii_case("pre-wrap"))
     })
 }
 

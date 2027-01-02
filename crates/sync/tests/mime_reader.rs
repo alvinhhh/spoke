@@ -173,6 +173,185 @@ fn receipt_rows_count_toward_depth_and_output_limits() {
 }
 
 #[test]
+fn block_styled_labels_keep_their_lines_in_both_copies_of_a_receipt() {
+    let receipt = parse(&html(concat!(
+        "<table><tr><td>",
+        "<a href='https://shop.example/p/1' style='display:block'>Linen Shirt</a>",
+        "<span style='Display: BLOCK !important;display:inline'>Size M, Qty 1</span>",
+        "<span style='display:/**/block'><b>$48.00</b></span>",
+        "</td><td>Refunded</td></tr></table>",
+    )));
+    assert_eq!(
+        receipt.body,
+        "Linen Shirt <https://shop.example/p/1>\nSize M, Qty 1\n$48.00\nRefunded"
+    );
+    assert_eq!(receipt.html_targets, ["https://shop.example/p/1"]);
+    assert_eq!(
+        receipt.reader_html.unwrap(),
+        concat!(
+            r#"<table><tr><td><a data-spoke-link="0">Linen Shirt</a><br>"#,
+            "<span>Size M, Qty 1</span><br><span><b>$48.00</b></span>",
+            "</td><td>Refunded</td></tr></table>",
+        )
+    );
+}
+
+#[test]
+fn block_styled_text_keeps_explicit_breaks_without_extra_blank_lines() {
+    let receipt = parse(&html("Price</br>$48</br style='display:none'>Paid"));
+    assert_eq!(receipt.body, "Price\n$48\nPaid");
+    assert_eq!(receipt.reader_html.as_deref(), Some("Price<br>$48<br>Paid"));
+    let receipt = parse(&html(concat!(
+        "<span style='display:block'>Receipt</span><br>",
+        "<span style='display:block'>Notebook</span><br><br>",
+        "<span style='display:block'>Total</span>$48.00",
+    )));
+    assert_eq!(receipt.body, "Receipt\nNotebook\n\nTotal\n$48.00");
+    assert_eq!(
+        receipt.reader_html.unwrap(),
+        "<span>Receipt</span><br><span>Notebook</span><br><br><span>Total</span><br>$48.00"
+    );
+}
+
+#[test]
+fn block_styled_labels_keep_boundaries_when_a_wrapper_is_stripped() {
+    for tag in ["form", "aside", "body", "td"] {
+        let plain = parse(&html(&format!("Notebook<{tag}>$48</{tag}>Paid")));
+        assert_eq!(plain.body, "Notebook\n$48\nPaid", "{tag}");
+        assert_eq!(
+            plain.reader_html.as_deref(),
+            Some("Notebook<br>$48<br>Paid"),
+            "{tag}"
+        );
+        let receipt = parse(&html(&format!(
+            "<span style='display:block'>Notebook</span><{tag}><span style='display:block'>$48</span></{tag}>Paid"
+        )));
+        assert_eq!(receipt.body, "Notebook\n$48\nPaid", "{tag}");
+        assert_eq!(
+            receipt.reader_html.as_deref(),
+            Some("<span>Notebook</span><br><span>$48</span><br>Paid"),
+            "{tag}",
+        );
+    }
+    let receipt = parse(&html(concat!(
+        "<button><span style='display:block'>Track</span>",
+        "<span style='display:block'>Order 51</span></button>",
+        "<p>Arrives<span style='display:none'>Never</span> today</p>",
+    )));
+    assert_eq!(receipt.body, "Track\nOrder 51\nArrives today");
+    assert_eq!(receipt.reader_html.as_deref(), Some("<p>Arrives today</p>"));
+}
+
+#[test]
+fn block_styled_prices_and_thin_dividers_separate_visible_text() {
+    let receipt = parse(&html(concat!(
+        "Price<del style='display:block'>$60</del>$48",
+        "<div style='height:1px;background:#ddd'></div>",
+        "Paid<time style='display:block'>Tuesday</time>Card",
+        "<span style='display:none'><div>Hidden</div></span> ending in 1234",
+    )));
+    assert_eq!(
+        receipt.body,
+        "Price\n$60\n$48\nPaid\nTuesday\nCard ending in 1234"
+    );
+    assert_eq!(
+        receipt.reader_html.as_deref(),
+        Some("Price<br><del>$60</del><br>$48<br>Paid<br>Tuesday<br>Card ending in 1234"),
+    );
+}
+
+#[test]
+fn block_styled_picture_keeps_its_caption_on_the_next_line() {
+    let receipt = parse(&html(concat!(
+        "Linen Shirt<img src='https://cdn.example.org/shirt.jpg' alt='Shirt' width=120 style='display:block'>",
+        "$48<img src='https://cdn.example.org/t.gif' width=1 height=1 style='display:block'>.00",
+    )));
+    assert_eq!(receipt.body, "Linen Shirt\n$48.00");
+    assert_eq!(receipt.body_images.len(), 1);
+    assert_eq!(receipt.body_images[0].offset, 12);
+    assert_eq!(
+        receipt.reader_html.as_deref(),
+        Some(
+            r#"Linen Shirt<br><img src="spoke-image://local/0" alt="Shirt" width="120"><br>$48.00"#
+        )
+    );
+}
+
+#[test]
+fn block_styled_labels_after_a_link_do_not_rely_on_removed_whitespace_rules() {
+    let receipt = parse(&html(
+        "<a href='https://shop.example/o' style='white-space:pre-line'>Order 51\n</a><span style='display:block'>Shipped</span>",
+    ));
+    assert_eq!(
+        receipt.reader_html.as_deref(),
+        Some("<a data-spoke-link=\"0\">Order 51\n</a><br><span>Shipped</span>")
+    );
+    assert_eq!(receipt.body, "Order 51 <https://shop.example/o>\nShipped");
+}
+
+#[test]
+fn block_styled_lines_respect_preserved_newlines_and_reopened_paragraphs() {
+    for (start, end) in [
+        ("<pre>", "</pre>"),
+        ("<div style='white-space:pre-line'>", "</div>"),
+        ("<div style='white-space:pre-wrap'>", "</div>"),
+    ] {
+        let receipt = parse(&html(&format!(
+            "{start}Items:\n<span style='display:block'>Hat</span>\n<span style='display:block'>Scarf</span>\nPaid\nToday<span style='display:block'>Total</span>{end}"
+        )));
+        assert_eq!(receipt.body, "Items:\nHat\nScarf\nPaid\nToday\nTotal");
+        let shown = receipt.reader_html.unwrap();
+        assert!(
+            shown.contains(
+                "Items:\n<span>Hat</span>\n<span>Scarf</span>\nPaid\nToday<br><span>Total</span>"
+            ),
+            "{shown}"
+        );
+    }
+    let receipt = parse(&html(
+        "<a href='https://shop.example/o' style='display:block'>Order<div>51</a> shipped</div>",
+    ));
+    assert_eq!(
+        receipt.reader_html.as_deref(),
+        Some(r#"<a data-spoke-link="0">Order<div>51</div></a><div> shipped</div>"#)
+    );
+    let receipt = parse(&html(
+        "<b><p>A<span style='display:block'>B</span></b>C</p>",
+    ));
+    assert_eq!(
+        receipt.reader_html.as_deref(),
+        Some("<b><p>A<br><span>B</span></p></b><p>C</p>")
+    );
+}
+
+#[test]
+fn block_styled_links_preserve_picture_slots_and_respect_existing_breaks() {
+    let receipt = parse(&html(concat!(
+        "<div><span style='display:block'>Receipt</span><br>",
+        "<span style='display:inline-block'>Order</span>",
+        "<span style='display:block;display:inline'> 51</span>",
+        "<a href='https://shop.example/cover'><b style='display:block'>",
+        "<img src='https://cdn.example.org/cover.jpg' alt='Cover' width=120></b></a>",
+        "<span style='display:block'><a href='https://shop.example/order'>Details</a></span>",
+        "<span style='display:none!important;display:block'>Hidden</span></div>",
+        "<p>Thank you</p>",
+    )));
+    assert_eq!(
+        receipt.html_targets,
+        ["https://shop.example/cover", "https://shop.example/order"]
+    );
+    assert_eq!(receipt.body_images.len(), 1);
+    assert_eq!(
+        receipt.reader_html.unwrap(),
+        concat!(
+            "<div><span>Receipt</span><br><span>Order</span><span> 51</span><br>",
+            r#"<a data-spoke-link="0"><b><img src="spoke-image://local/0" alt="Cover" width="120"></b></a><br>"#,
+            r#"<span><a data-spoke-link="1">Details</a></span></div><p>Thank you</p>"#,
+        )
+    );
+}
+
+#[test]
 fn formatting_survives_without_images_and_links_stay_native() {
     let page = html(concat!(
         "<h3>Notes</h3><p>A <strong>bold</strong> <em>word</em><br>",
@@ -465,6 +644,63 @@ fn visible_form_text_and_flexible_receipt_rows_survive_without_controls() {
     for absent in ["secret", "Submit", "<form", "preview", "hidden", "https:"] {
         assert!(!fragment.contains(absent), "{fragment}");
     }
+}
+
+#[test]
+fn local_receipt_caption_separates_words_without_padding_cells() {
+    let receipt = parse(&html(concat!(
+        "<table role='presentation' aria-hidden='true'><tr><td>",
+        "<img src='https://cdn.example.org/store.png' width=120 height=32 alt='Northwind'>",
+        "Order 41</td><td>$18.00</td></tr></table>",
+    )));
+    assert!(receipt.body_images.is_empty());
+    assert_eq!(
+        receipt.reader_html.unwrap(),
+        "<table><tr><td>Northwind Order 41</td><td>$18.00</td></tr></table>"
+    );
+}
+
+#[test]
+fn blocked_caption_spaces_stay_outside_adjacent_links_and_emphasis() {
+    let receipt = parse(&html(concat!(
+        "<em>From</em><a href='https://shop.example/store'><b>",
+        "<img src='http://cdn.example.org/store.png' alt='Northwind'>",
+        "</b></a><strong>Order</strong> 41<br>",
+        "View<img src='http://cdn.example.org/store.png' alt='Northwind'>",
+        "<a href='https://shop.example/order'><em>details</em></a>.",
+    )));
+    assert!(receipt.body_images.is_empty());
+    assert_eq!(
+        receipt.html_targets,
+        ["https://shop.example/store", "https://shop.example/order"]
+    );
+    assert_eq!(
+        receipt.reader_html.unwrap(),
+        concat!(
+            r#"<em>From</em> <a data-spoke-link="0"><b>Northwind</b></a> <strong>Order</strong> 41<br>"#,
+            r#"View Northwind <a data-spoke-link="1"><em>details</em></a>."#
+        )
+    );
+}
+
+#[test]
+fn blocked_caption_respects_existing_spacing_breaks_and_picture_slots() {
+    let receipt = parse(&html(concat!(
+        "From <img src='http://cdn.example.org/store.png' alt='Northwind'>, ",
+        "Or<img hidden src='http://cdn.example.org/store.png' alt='Secret'><b>der</b>",
+        "<img src='http://cdn.example.org/store.png' alt='Northwind' style='display:block'>",
+        "Item<img src='https://cdn.example.org/cover.jpg' width=120 alt='Cover'>41",
+        "<pre>A<img src='http://cdn.example.org/store.png' alt='Northwind'>B  C</pre>",
+    )));
+    assert_eq!(receipt.body_images.len(), 1);
+    assert_eq!(
+        receipt.reader_html.unwrap(),
+        concat!(
+            "From Northwind, Or<b>der</b><br>Northwind<br>",
+            r#"Item<img src="spoke-image://local/0" alt="Cover" width="120">41"#,
+            "<pre>ANorthwindB  C</pre>"
+        )
+    );
 }
 
 #[test]

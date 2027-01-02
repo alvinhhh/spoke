@@ -57,6 +57,8 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
     public MessagePictures? Pictures { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting), JsonConverter(typeof(ReaderHtmlConverter))]
     public string? ReaderHtml { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting), JsonConverter(typeof(HtmlVersionConverter))]
+    public int? HtmlVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
     public bool NeedsHtmlRefresh { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]

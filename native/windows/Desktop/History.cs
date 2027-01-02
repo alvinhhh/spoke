@@ -17,6 +17,7 @@ internal sealed partial class Workspace
     {
         public Message Message { get; set; } = message;
         public Disclosure? Fold { get; } = fold;
+        public bool DetailsExpanded { get; set; }
         public ReplyControls? Actions { get; set; }
         // Selectable text, inline pictures or a formatted layout.
         public FrameworkElement? Body { get; set; }
@@ -197,6 +198,16 @@ internal sealed partial class Workspace
             while (face.Children.Count > 1) face.Children.RemoveAt(1);
             Place(face, label, 0, 1);
             AutomationProperties.SetName(this, spoken);
+        }
+
+        public void ShowIconOnly(string label)
+        {
+            face.ColumnSpacing = 0;
+            Margin = new(0);
+            Padding = new(8, 0, 8, 0);
+            Width = MinHeight = 28;
+            VerticalAlignment = VerticalAlignment.Top;
+            Workspace.Name(this, label, "");
         }
 
         protected override AutomationPeer OnCreateAutomationPeer() => new Peer(this);

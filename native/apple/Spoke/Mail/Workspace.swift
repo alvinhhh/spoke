@@ -2429,7 +2429,8 @@ final class Workspace {
             // Flag changes can invalidate a queued request. A real provider
             // failure still needs a manual retry for the same content.
             let conflict = (error as? MailFailure)?.code == "conflict"
-            revision = target.automaticFormatting && contentVersion != nil && !conflict ? nil : target.revision
+            let sameContent = (target.automaticFormatting || target.manualLayoutRefresh) && contentVersion != nil
+            revision = sameContent && !conflict ? nil : target.revision
             issue = error.map(MessageLoad.failure)
         }
     }
@@ -2443,6 +2444,12 @@ final class Workspace {
 
     func messageLoadIssue(for target: MessageLoad) -> String? {
         messageAttempt(for: target)?.issue
+    }
+
+    func formattingAction(for target: MessageLoad) -> String {
+        if loadingMessage == target { return "Loading original…" }
+        if target.manualLayoutRefresh, messageAttempt(for: target) != nil { return "Retry formatting" }
+        return target.hasSavedLayout ? "Refresh formatting" : "Check for formatted email"
     }
 
     func canRefreshFormatting(_ target: MessageLoad) -> Bool {
@@ -2470,7 +2477,7 @@ final class Workspace {
         guard !Task.isCancelled, selection == scope.key, scope == imageScope(for: scope.key),
               readerImagesVisible, threadFailure == nil,
               let updated = messages.first(where: { $0.id == record.id && $0.contentVersion == version }),
-              updated.canLoadFormatting, let target = messageLoad(for: updated) else { return }
+              let target = messageLoad(for: updated), target.loadForSender else { return }
         loadMessage(target)
     }
 
@@ -2505,7 +2512,9 @@ final class Workspace {
             return messageLoad(for: record) == target
         }
         guard current() else { return nil }
-        messageAttempts[target.messageId] = nil
+        // A read flag can change the revision while authorization is pending.
+        // Retain the tap for this body without replaying the obsolete request.
+        messageAttempts[target.messageId] = target.manualLayoutRefresh ? MessageAttempt(target) : nil
         loadingMessage = target
         // Join the selected account's network queue after its current page.
         // Keep this request separate from a refresh spanning many mailboxes.

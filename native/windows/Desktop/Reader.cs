@@ -935,7 +935,8 @@ internal sealed partial class Workspace
                         letter.Message = message;
                         if (TimeChanged(message)) letter.Children[0] = Head(message, Soon(message.At));
                     }
-                    else letter = MessagePanel(message, prepared?.BodyAt(i));
+                    else letter = MessagePanel(message, prepared?.BodyAt(i),
+                        letter is { DetailsExpanded: true } && letter.Message.ContentVersion == message.ContentVersion);
                 }
                 // A previous latest message can still be open in full after
                 // a sync. Its lack of a disclosure says nothing about its date.
@@ -1184,9 +1185,9 @@ internal sealed partial class Workspace
         return header;
     }
 
-    private Letter MessagePanel(Message message, ReaderBody? body = null)
+    private Letter MessagePanel(Message message, ReaderBody? body = null, bool detailsExpanded = false)
     {
-        var panel = new Letter(message) { Spacing = 4 };
+        var panel = new Letter(message) { Spacing = 4, DetailsExpanded = detailsExpanded };
         panel.Children.Add(Head(message, Soon(message.At)));
         foreach (var part in Details(panel, body)) panel.Children.Add(part);
         return panel;
@@ -1222,17 +1223,33 @@ internal sealed partial class Workspace
         return block;
     }
 
-    private static FrameworkElement ReaderRecipients(Message message)
+    private static FrameworkElement ReaderRecipients(Letter letter, StackPanel? formatting)
     {
+        var message = letter.Message;
         var to = ReaderMetadata("To " + string.Join(", ", message.To));
         var details = message.TrackingDetails();
-        if (details.Length == 0) return to;
+        if (details.Length == 0 && formatting == null) return to;
 
         var row = new Grid { ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new());
         row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         to.VerticalAlignment = VerticalAlignment.Center;
         Place(row, to, 0);
+        if (formatting != null)
+        {
+            var toggle = new Disclosure { Expanded = letter.DetailsExpanded };
+            toggle.ShowIconOnly("Message details");
+            AutomationProperties.SetAutomationId(toggle, "MessageDetails");
+            if (details.Length > 0) formatting.Children.Insert(0, ReaderMetadata(details));
+            formatting.Visibility = Shown(toggle.Expanded);
+            toggle.Click += (_, _) =>
+            {
+                letter.DetailsExpanded = toggle.Expanded = !toggle.Expanded;
+                formatting.Visibility = Shown(toggle.Expanded);
+            };
+            Place(row, toggle, 0, 1);
+            return row;
+        }
         var info = IconButton("\uE946", "Image privacy details");
         info.Width = info.Height = 28;
         info.VerticalAlignment = VerticalAlignment.Top;
@@ -1247,10 +1264,15 @@ internal sealed partial class Workspace
     private IEnumerable<UIElement> Details(Letter row, ReaderBody? body = null)
     {
         var message = row.Message;
-        yield return ReaderRecipients(message);
+        var key = composer == null && !sample ? shown?.Thread : null;
+        var owner = key == null ? null : Scope.FirstOrDefault(a => a.Id == key.AccountId);
+        var refresh = owner != null && key != null && message.ReaderHtml != null && !message.NeedsHtmlRefresh &&
+            Mail.CanRefreshHtml(owner, key, message) ? LoadMessageAction(row, key, LoadPart.Formatting) : null;
+        yield return ReaderRecipients(row, refresh);
         if (message.Cc.Length > 0) yield return ReaderMetadata("Cc " + string.Join(", ", message.Cc));
         if (message.Bcc is { Length: > 0 } hidden) yield return ReaderMetadata("Bcc " + string.Join(", ", hidden));
         foreach (var note in message.SourceNotes()) yield return ReaderMetadata(note);
+        if (refresh != null) yield return refresh;
         var set = row.Pictures = composer == null && message.ReaderPictures() is { } layout ? new LetterPictures(layout) : null;
         var notice = message.PrivacyNotice();
         if (notice.Length > 0)
@@ -1289,10 +1311,10 @@ internal sealed partial class Workspace
         }
         UpdateHighlight(row);
         yield return row.Body;
-        if (composer == null && !sample && shown?.Thread is ThreadKey key && Scope.FirstOrDefault(a => a.Id == key.AccountId) is Account owner)
+        if (owner != null && key != null)
         {
             if (Mail.CanLoadMessage(owner, key, message)) yield return LoadMessageAction(row, key);
-            else if (Mail.CanRefreshHtml(owner, key, message)) yield return LoadMessageAction(row, key, LoadPart.Formatting);
+            else if (refresh == null && Mail.CanRefreshHtml(owner, key, message)) yield return LoadMessageAction(row, key, LoadPart.Formatting);
             else if (Mail.CanFindImages(owner, key, message)) yield return LoadMessageAction(row, key, LoadPart.Images);
             if (Mail.FormattingAddress(key, message) is string address) yield return FormatSenderButton(row, key, address);
         }

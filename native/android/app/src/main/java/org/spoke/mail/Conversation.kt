@@ -756,7 +756,8 @@ private class ReaderParse(val document: ReaderDocument?)
     val canLoad = expanded && visit != null && vm.canLoadMessage(visit, message)
     val manualFormat = canFormat && canLoad && !refreshing && message.wantsReaderHtml() &&
         (visit?.canAutoRefresh(message) == false || load?.problem != null)
-    val requestInDetails = manualFormat && !message.needsHtmlRefresh && issue == null && !message.needsImageRefresh()
+    val requestInDetails = manualFormat && !message.needsHtmlRefresh &&
+        (html != null || issue == null && !message.needsImageRefresh())
     val displayDetails = requestInDetails || (parsed?.document != null && hit == null) || message.suspectedTrackers > 0
     var showDetails by rememberSaveable(message.id, message.at) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(bottom = if (expanded) 12.dp else 0.dp)) {
@@ -833,9 +834,10 @@ private class ReaderParse(val document: ReaderDocument?)
                     })
                 }
             }
-            if (partial || canLoad && !refreshing && (issue != null || message.needsImageRefresh() ||
-                    manualFormat && (!requestInDetails || showDetails))) {
-                LoadMessage(vm, visit, message, partial, issue, manualFormat, reading)
+            val offerFormat = manualFormat && (!requestInDetails || showDetails)
+            val visibleIssue = issue.takeUnless { requestInDetails && !showDetails }
+            if (partial || canLoad && !refreshing && (visibleIssue != null || message.needsImageRefresh() || offerFormat)) {
+                LoadMessage(vm, visit, message, partial, visibleIssue, offerFormat, reading)
             }
             val sender = message.formattingOffer()
             if (sender != null && body != null && images != null && !images.owner.sample && !folded) {
@@ -917,6 +919,7 @@ private class ReaderParse(val document: ReaderDocument?)
                     busy && target != null -> "Loading message…"
                     partial -> "Load message"
                     issue != null || manualFormat && visit.triedHtml(message) -> "Retry formatting"
+                    manualFormat && message.readerHtml != null -> "Refresh formatting"
                     manualFormat -> "Load formatted email"
                     else -> "Refresh message for images"
                 })

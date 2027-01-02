@@ -123,7 +123,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val readerHtml: String? = null, val needsHtmlRefresh: Boolean = false,
     val formattedLinks: List<FormattedLink> = emptyList(),
     val htmlRefreshIssue: String? = null, val formatSender: String? = null,
-    val canRequestHtml: Boolean = false,
+    val canRequestHtml: Boolean = false, val htmlVersion: Int? = null,
 ) {
     override fun toString() = "Message(<redacted>)"
     /** Only the app reported by this message's own headers. Unknown values have no display name. */

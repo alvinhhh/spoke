@@ -36,6 +36,7 @@ final class ReaderImagesTests: XCTestCase {
         let manual = try XCTUnwrap(MessageLoad(old, account: owner))
         XCTAssertTrue(manual.refreshFormatting)
         XCTAssertFalse(manual.automaticFormatting)
+        XCTAssertTrue(manual.loadForSender)
         old.formatSender = "shop@example.com"
         XCTAssertNil(MessageLoad(old, account: owner))
         old.formatSender = nil
@@ -48,7 +49,24 @@ final class ReaderImagesTests: XCTestCase {
         XCTAssertNil(MessageLoad(partial, account: owner))
         partial.canRequestHtml = true
         XCTAssertTrue(try XCTUnwrap(MessageLoad(partial, account: owner)).automaticFormatting)
+        XCTAssertTrue(try XCTUnwrap(MessageLoad(partial, account: owner)).loadForSender)
         partial.needsHtmlRefresh = nil
+        XCTAssertNil(MessageLoad(partial, account: owner))
+        for version in [0, 1, 2, 3] {
+            partial.htmlVersion = version
+            let decoded = try JSONDecoder().decode(MailMessage.self, from: JSONEncoder().encode(partial))
+            let request = MessageLoad(decoded, account: owner)
+            if version == 1 {
+                let action = try XCTUnwrap(request)
+                XCTAssertTrue(action.hasSavedLayout && action.refreshFormatting)
+                XCTAssertFalse(action.automaticFormatting)
+                XCTAssertFalse(action.loadForSender)
+            } else {
+                XCTAssertNil(request)
+            }
+        }
+        partial.htmlVersion = 1
+        partial.canRequestHtml = nil
         XCTAssertNil(MessageLoad(partial, account: owner))
         let result = try JSONDecoder().decode(ProviderResult.self,
             from: Data(#"{"changed":1,"more":false,"readerImageVersion":"new"}"#.utf8))

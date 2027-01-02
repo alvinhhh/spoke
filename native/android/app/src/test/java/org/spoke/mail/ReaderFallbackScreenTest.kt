@@ -16,6 +16,7 @@ import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -668,12 +669,13 @@ class ReaderFallbackScreenTest {
     }
 
     @Test fun ordinaryToggleAndTrackerNoticeAreInSenderDetails() {
-        open { copy(readerHtml = "<p>Formatted text</p>", remoteImages = 1, suspectedTrackers = 1) }
+        open { copy(readerHtml = "<p>Formatted text</p>", remoteImages = 1, suspectedTrackers = 1, canRequestHtml = true) }
         awaitText("Formatted text")
         rule.onNodeWithText("Show plain text").assertDoesNotExist()
         rule.onNodeWithText("Possible tracking image blocked").assertDoesNotExist()
         rule.onNodeWithText("Remote images blocked").assertDoesNotExist()
         rule.onNodeWithContentDescription("Show message details").performClick()
+        rule.onNodeWithText("Refresh formatting").assertDoesNotExist()
         rule.onNodeWithText("Possible tracking image blocked").assertExists()
         rule.onNodeWithText("Show plain text").performClick()
         rule.onNodeWithText("Saved text").assertExists()
@@ -689,6 +691,81 @@ class ReaderFallbackScreenTest {
         rule.onNodeWithText("Load formatted email").performClick()
         rule.waitForIdle()
         assertEquals(JsonPrimitive(saved.id), fake.operations("loadMessage").single()["messageId"])
+    }
+
+    @Test fun manualRefreshStaysInDetailsAndKeepsTheLayoutThroughFailureAndRetry() {
+        val saved = open { copy(readerHtml = "<p>Tea receipt</p>", htmlVersion = 1, canRequestHtml = true) }
+        awaitText("Tea receipt")
+        rule.onNodeWithText("Refresh formatting").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Show message details").performClick()
+        rule.onNodeWithText("Show plain text").assertExists()
+        rule.onNodeWithText("Load formatted email").assertDoesNotExist()
+        assertTrue(fake.operations("loadMessage").isEmpty())
+
+        val gate = CompletableDeferred<Unit>()
+        host.google.beforeSilent = { gate.await() }
+        fake.failures["loadMessage"] = "rateLimited"
+        try {
+            rule.onNodeWithText("Refresh formatting").performClick()
+            awaitText("Loading message…")
+            rule.onNodeWithText("Loading message…").assertIsNotEnabled()
+            rule.onNodeWithText("Tea receipt").assertExists()
+        } finally {
+            gate.complete(Unit)
+        }
+        awaitText("Retry formatting")
+        rule.onNodeWithText("Provider limit reached. Try again later.").assertExists()
+        rule.onNodeWithContentDescription("Hide message details").performClick()
+        rule.onNodeWithText("Retry formatting").assertDoesNotExist()
+        rule.onNodeWithText("Provider limit reached. Try again later.").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Show message details").performClick()
+        rule.onNodeWithText("Tea receipt").assertExists()
+        assertEquals(JsonPrimitive(saved.revision), fake.operations("loadMessage").single()["messageRevision"])
+
+        fake.failures.remove("loadMessage")
+        host.google.beforeSilent = {
+            fake.deliver(saved.copy(revision = "v2", htmlVersion = 2, canRequestHtml = false,
+                readerHtml = "<p>Updated tea receipt</p>"))
+        }
+        rule.onNodeWithText("Retry formatting").performClick()
+        awaitText("Updated tea receipt")
+        rule.onNodeWithText("Retry formatting").assertDoesNotExist()
+        rule.onNodeWithText("Refresh formatting").assertDoesNotExist()
+        assertEquals(2, fake.operations("loadMessage").size)
+    }
+
+    @Test fun imageRefreshDoesNotExposeManualFormattingOutsideDetails() {
+        open { copy(readerHtml = "<p>Tea receipt</p>", htmlVersion = 1, canRequestHtml = true,
+            imagesScanned = false, remoteImages = 1, pictures = null) }
+        awaitText("Tea receipt")
+        rule.onNodeWithText("Refresh message for images").assertExists()
+        rule.onNodeWithText("Refresh formatting").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Show message details").performClick()
+        rule.onNodeWithText("Refresh formatting").assertIsEnabled()
+        rule.onNodeWithText("Refresh message for images").assertDoesNotExist()
+        assertTrue(fake.operations("loadMessage").isEmpty())
+    }
+
+    @Test fun savedFormattingIssueKeepsTheLayoutAndOffersOnlyRetry() {
+        open { copy(readerHtml = "<p>Tea receipt</p>", htmlVersion = 1, canRequestHtml = true,
+            htmlRefreshIssue = "tooLarge") }
+        awaitText("Tea receipt")
+        rule.onNodeWithText("This message is too large to refresh.").assertDoesNotExist()
+        rule.onNodeWithText("Retry formatting").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Show message details").performClick()
+        rule.onNodeWithText("This message is too large to refresh.").assertExists()
+        rule.onNodeWithText("Refresh formatting").assertDoesNotExist()
+        rule.onNodeWithText("Retry formatting").assertIsEnabled()
+        assertTrue(fake.operations("loadMessage").isEmpty())
+    }
+
+    @Test fun savedLayoutInJunkOffersRefreshWithoutRequestingTheOriginal() {
+        open { copy(readerHtml = "<p>Tea receipt</p>", htmlVersion = 1, canRequestHtml = true,
+            needsHtmlRefresh = true, folder = "junk") }
+        awaitText("Tea receipt")
+        rule.onNodeWithText("Refresh formatting").assertIsEnabled()
+        rule.onNodeWithText("Load formatted email").assertDoesNotExist()
+        assertTrue(fake.operations("loadMessage").isEmpty())
     }
 
     @Test fun unchangedAutomaticLoadLeavesOneManualRetry() {

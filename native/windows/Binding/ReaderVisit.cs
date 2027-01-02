@@ -98,7 +98,7 @@ public sealed class ReaderVisit
     public bool HasPendingHtml => pendingHtml.Count > 0;
 
     private static bool NeedsDownload(Message message, MessageLoadReason reason) =>
-        Mail.OffersHtmlRefresh(message) && !message.IsUnsent() && !message.Labels.Contains("spoke:body-unavailable") &&
+        Mail.OffersHtmlRefresh(message, queued: true) && !message.IsUnsent() && !message.Labels.Contains("spoke:body-unavailable") &&
         (reason == MessageLoadReason.Automatic
             ? message.NeedsHtmlRefresh && message.HtmlRefreshIssue == null
             : reason == MessageLoadReason.SenderRule);
@@ -131,7 +131,8 @@ public sealed class ReaderVisit
 
     public HtmlAttempt? BeginHtml(ConversationVisit? now, Message message, MessageLoadReason reason)
     {
-        if (now == null || !Matches(now, message) || reason != MessageLoadReason.Manual && PendingHtml(now, message) != reason)
+        if (now == null || !Matches(now, message) ||
+            (reason == MessageLoadReason.Manual ? !Mail.OffersHtmlRefresh(message) : PendingHtml(now, message) != reason))
             return null;
         pendingHtml.Remove(message.Id);
         return requestedHtml[message.Id] = new(now, message, reason);
@@ -207,7 +208,7 @@ public sealed class ReaderVisit
             foreach (var message in messages)
             {
                 if (pendingHtml.TryGetValue(message.Id, out var pending) &&
-                    (Content(message) != pending.Content || message.ReaderHtml != null && !Mail.OffersHtmlRefresh(message)))
+                    (Content(message) != pending.Content || message.ReaderHtml != null && !Mail.OffersHtmlRefresh(message, queued: true)))
                     pendingHtml.Remove(message.Id);
                 if (message.AccountId == key.AccountId && message.ThreadId == key.ThreadId && message.Pictures is { } layout)
                     current.Add((message.Id, layout.Version));

@@ -74,8 +74,8 @@ class ReaderDisplayTest {
     @Test fun changingFormatRereadsTheCoveredThreadAndPreservesImageChoices() = runTest {
         val host = testHost()
         host.fake.accounts += owner
-        val formatted = hydrated.copy(contentVersion = "cached")
-        val plain = formatted.copy(readerHtml = null)
+        val formatted = hydrated.copy(contentVersion = "cached", htmlVersion = 1, canRequestHtml = true)
+        val plain = formatted.copy(readerHtml = null, canRequestHtml = false, formatSender = old.from)
         host.fake.deliver(formatted)
         val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(owner)) {}
         vm.open(key)
@@ -114,6 +114,11 @@ class ReaderDisplayTest {
         assertEquals(formatted.readerHtml, vm.messages.single().readerHtml)
         assertTrue(visit.openedWith(vm.messages.single()))
         assertNotSame(original, visit.openBody(formatted))
+        vm.back()
+        val restored = vm.messages.single()
+        assertTrue(vm.canLoadMessage(visit, restored))
+        assertFalse(visit.canAutoRefresh(restored))
+        vm.refreshReaderHtml(visit, restored) { true }
         assertTrue(host.fake.operations("loadMessage").isEmpty())
     }
 
@@ -980,6 +985,57 @@ class ReaderDisplayTest {
         for (folder in listOf("spam", "junk", "trash")) assertFalse(receipt.copy(folder = folder).autoRefreshHtml())
     }
 
+    @Test fun onlyVersionOneAllowsManualRepairOfAnUnflaggedLayout() {
+        val receipt = hydrated.copy(htmlVersion = 1, canRequestHtml = true)
+        assertTrue(receipt.canLoad(owner))
+        assertFalse(receipt.autoRefreshHtml())
+        assertTrue(receipt.copy(needsHtmlRefresh = true).autoRefreshHtml())
+        for (version in listOf(null, 0, 2, 3)) {
+            val other = receipt.copy(htmlVersion = version)
+            assertFalse(other.canLoad(owner))
+            assertNull(other.copy(htmlRefreshIssue = "notFound").formattingProblem())
+            assertTrue(other.copy(needsHtmlRefresh = true).autoRefreshHtml())
+        }
+        for (blocked in listOf(receipt.copy(canRequestHtml = false),
+            receipt.copy(canRequestHtml = false, needsHtmlRefresh = true),
+            receipt.copy(formatSender = old.from), receipt.copy(id = "smtp-copy:local"),
+            receipt.copy(folder = "drafts"), receipt.copy(folder = "outbox"),
+            receipt.copy(labels = listOf("spoke:body-unavailable")))) {
+            assertFalse(blocked.wantsReaderHtml())
+        }
+    }
+
+    @Test fun manualReceiptRequiresATapAndTheCurrentRevisionAndLayoutReceipt() = runTest {
+        val cached = old.copy(readerHtml = "<p>Tea</p>", htmlVersion = 1, needsHtmlRefresh = false,
+            canRequestHtml = true, pictures = layout.copy(version = "layout-1"))
+        for (version in listOf(layout.version, "unrelated")) {
+            val host = testHost()
+            val vm = reader(host, cached)
+            val visit = requireNotNull(vm.visit)
+            val shown = vm.messages.single()
+            assertEquals(1, shown.htmlVersion)
+            assertTrue(vm.canLoadMessage(visit, shown))
+            assertFalse(visit.claimHtmlRefresh(shown))
+            vm.refreshReaderHtml(visit, shown) { true }
+            vm.loadMessage(visit, shown.copy(revision = "stale")) { true }
+            runCurrent()
+            assertFalse(visit.triedHtml(shown))
+            assertTrue(host.fake.operations("loadMessage").isEmpty())
+
+            val repaired = hydrated.copy(htmlVersion = 2, readerHtml = "<p>Tea</p><p>View order</p>")
+            host.fake.answers["loadMessage"] = Json.parseToJsonElement(
+                """{"more":false,"changed":1,"readerImageVersion":"$version"}""")
+            host.fake.deliver(repaired)
+            vm.loadMessage(visit, shown) { true }
+            runCurrent()
+            assertEquals(JsonPrimitive(shown.revision), host.fake.operations("loadMessage").single()["messageRevision"])
+            val saved = vm.messages.single()
+            assertEquals(repaired.readerContent(), saved.readerContent())
+            assertEquals(version == layout.version, visit.openedWith(saved))
+            assertFalse(saved.wantsReaderHtml())
+        }
+    }
+
     @Test fun cachedReceiptKeepsItsLayoutUntilVisibleRefreshReturnsTheExactVersion() = runTest {
         val host = testHost()
         val cached = old.copy(readerHtml = "<p>Tea</p>", canRequestHtml = true,
@@ -1239,10 +1295,15 @@ class ReaderDisplayTest {
         host.fake.answers["readerImages"] = withException
         vm.allowFormattedSender(prefs, shown.copy(formatSender = "other@example.org"))
         assertTrue(host.fake.operations("readerImages").isEmpty())
-        host.fake.deliver(plain.copy(readerHtml = "<p>Tea</p>", formatSender = null))
+        host.fake.deliver(plain.copy(readerHtml = "<p>Tea</p>", formatSender = null, htmlVersion = 1, canRequestHtml = true))
         vm.allowFormattedSender(prefs, shown)
         runCurrent()
-        assertNotNull(vm.messages.single().readerHtml)
+        val restored = vm.messages.single()
+        assertNotNull(restored.readerHtml)
+        assertTrue(vm.canLoadMessage(visit, restored))
+        assertFalse(visit.canAutoRefresh(restored))
+        vm.refreshReaderHtml(visit, restored) { true }
+        assertTrue(host.fake.operations("loadMessage").isEmpty())
         assertTrue(visit.openedWith(vm.messages.single()))
         assertNull(visit.openBody(shown))
         assertNull(prefs.policy(vm.messages.single()))

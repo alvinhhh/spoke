@@ -1520,6 +1520,7 @@ struct MessageCard: View {
                     }
                     if reviewsLinks, let loadTarget, loadTarget.refreshFormatting {
                         FormattingRequest(target: loadTarget)
+                        if loadTarget.manualLayoutRefresh { FormattingRetry(target: loadTarget) }
                     }
                     if reviewsLinks, record.readerHtml?.isEmpty == false, searchHit == nil {
                         Button(plainText ? "Show formatted email" : "Show plain text") {
@@ -1543,7 +1544,7 @@ struct MessageCard: View {
                 }
             }
             if let loadTarget, loadTarget.refreshFormatting {
-                FormattingRetry(target: loadTarget)
+                if !loadTarget.manualLayoutRefresh { FormattingRetry(target: loadTarget) }
             } else if record.needsImageRefresh, !record.labels.contains("spoke:body-unavailable"), let loadTarget {
                 MessageLoadControl(target: loadTarget, hasText: false, refreshImages: true)
             }
@@ -1641,7 +1642,7 @@ private struct FormattingRequest: View {
 
     var body: some View {
         if target.formattingIssue == nil, model.messageLoadIssue(for: target) == nil {
-            Button(model.loadingMessage == target ? "Loading original…" : "Check for formatted email") {
+            Button(model.formattingAction(for: target)) {
                 model.loadMessage(target)
             }
             .disabled(model.loadingMessage != nil)

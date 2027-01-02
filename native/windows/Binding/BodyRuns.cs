@@ -20,6 +20,19 @@ internal sealed class ReaderHtmlConverter : JsonConverter<string>
     public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options) => throw new NotSupportedException();
 }
 
+// Unknown or malformed versions must leave the saved receipt readable.
+internal sealed class HtmlVersionConverter : JsonConverter<int?>
+{
+    public override int? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int version)) return version;
+        reader.Skip();
+        return null;
+    }
+
+    public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options) => throw new NotSupportedException();
+}
+
 // Offsets count UTF-16 code units in Message.Body, including all whitespace.
 public readonly record struct BodyRun([property: JsonRequired] int Start, [property: JsonRequired] int Length, [property: JsonRequired] int Style)
 {

@@ -860,6 +860,69 @@ final class ReaderActionFlowTests: XCTestCase {
         await finish()
     }
 
+    private func savedLayout(_ sample: MailMessage, revision: String, content: String = "original") -> MailMessage {
+        var message = legacyMessage(sample, revision: revision, content: content)
+        message.readerHtml = "<h2>Order 41</h2>"
+        message.htmlVersion = 1
+        message.canRequestHtml = true
+        message.needsHtmlRefresh = nil
+        return message
+    }
+
+    func testSavedLayoutRequiresAnExplicitRefreshAndKeepsItsContentOnFailure() async throws {
+        try await withInbox { mail, _ in
+            _ = try openLegacyMessage(in: mail)
+            let saved = savedLayout(try XCTUnwrap(mail.messages.last), revision: "1")
+            mail.messages = [saved]
+            let request = try XCTUnwrap(mail.messageLoad(for: saved))
+            XCTAssertFalse(mail.canRefreshFormatting(request))
+            XCTAssertFalse(request.loadForSender)
+            mail.refreshFormattingIfNeeded(request)
+            XCTAssertNil(mail.loadingMessage)
+            let first = try XCTUnwrap(mail.loadMessage(request, using: { current in
+                XCTAssertTrue(current())
+                throw MailFailure(code: "offline")
+            }))
+            await first.value
+            XCTAssertNotNil(mail.messageLoadIssue(for: request))
+            XCTAssertEqual(mail.messages.last?.readerHtml, saved.readerHtml)
+            XCTAssertFalse(mail.canRefreshFormatting(request))
+            var replaced = saved
+            replaced.contentVersion = "replacement"
+            mail.messages = [replaced]
+            XCTAssertNil(mail.loadMessage(request, using: { _ in
+                XCTFail("A stale action must not fetch the replacement")
+                throw MailFailure(code: "offline")
+            }))
+            let next = try XCTUnwrap(mail.messageLoad(for: replaced))
+            XCTAssertNil(mail.messageLoadIssue(for: next))
+            XCTAssertFalse(mail.canRefreshFormatting(next))
+        }
+    }
+
+    func testSavedLayoutRetainsManualRetryAcrossAFlagChangeOnly() async throws {
+        try await withInbox { mail, _ in
+            _ = try openLegacyMessage(in: mail)
+            let original = savedLayout(try XCTUnwrap(mail.messages.last), revision: "1")
+            mail.messages = [original]
+            let first = try XCTUnwrap(mail.messageLoad(for: original))
+            XCTAssertEqual(mail.formattingAction(for: first), "Refresh formatting")
+            let flagged = savedLayout(original, revision: "2")
+            try await withPausedLoad(first, in: mail, currentOnResume: false) { _, _ in
+                XCTAssertEqual(mail.formattingAction(for: first), "Loading original…")
+                mail.messages = [flagged]
+            }
+            let retry = try XCTUnwrap(mail.messageLoad(for: flagged))
+            XCTAssertEqual(mail.formattingAction(for: retry), "Retry formatting")
+            XCTAssertNil(mail.messageLoadIssue(for: retry))
+            XCTAssertFalse(mail.canRefreshFormatting(retry))
+            let replacement = savedLayout(original, revision: "2", content: "replacement")
+            mail.messages = [replacement]
+            let fresh = try XCTUnwrap(mail.messageLoad(for: replacement))
+            XCTAssertEqual(mail.formattingAction(for: fresh), "Refresh formatting")
+        }
+    }
+
     func testFormattingRetriesChangedRevisionOnlyForOpenedContent() async throws {
         try await withInbox { mail, _ in
             let first = try openLegacyMessage(in: mail)

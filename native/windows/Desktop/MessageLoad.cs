@@ -43,20 +43,21 @@ internal sealed partial class Workspace
     {
         bool images = part == LoadPart.Images, formatted = part == LoadPart.Formatting, busy = false;
         bool updating = formatted && row.Message.ReaderHtml != null;
+        bool manualLayout = updating && !row.Message.NeedsHtmlRefresh;
         var problem = Theme.Text("", Theme.Secondary);
         problem.TextWrapping = TextWrapping.Wrap;
         AutomationProperties.SetLiveSetting(problem, AutomationLiveSetting.Polite);
         string issue = formatted ? Mail.HtmlRefreshReason(row.Message.HtmlRefreshIssue) : "";
         SetNote(problem, issue);
         if (formatted) AutomationProperties.SetAutomationId(problem, "FormattedEmailStatus");
-        string label = issue.Length > 0 ? "Retry formatting" : updating ? "Update layout" :
+        string label = issue.Length > 0 ? "Retry formatting" : manualLayout ? "Refresh formatting" : updating ? "Update layout" :
             formatted ? "Load formatted email" : images ? "Find images" : "Load message";
         bool Needed(Account owner, Message message) => formatted ? Mail.CanRefreshHtml(owner, key, message) :
             images ? Mail.CanFindImages(owner, key, message) : Mail.CanLoadMessage(owner, key, message);
         var panel = Column(4);
         Button button = null!;
         button = Action(label, () => FetchBody(MessageLoadReason.Manual), quiet: true);
-        if (formatted)
+        if (formatted && !manualLayout)
         {
             row.RefreshHtml = FetchBody;
             button.Loaded += (_, _) => ResumeHtml();

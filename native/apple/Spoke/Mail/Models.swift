@@ -274,13 +274,15 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
 
     var bodyRuns: [BodyRun]? = nil
     var readerHtml: String? = nil
+    var htmlVersion: Int? = nil
     var needsHtmlRefresh: Bool? = nil
     var canRequestHtml: Bool? = nil
     var canLoadFormatting: Bool {
         guard !isUnsent, !id.hasPrefix("smtp-copy:"), !labels.contains("spoke:body-unavailable"),
               formatSender == nil else { return false }
-        // A layout can be missing an action that survived in its plain text.
-        if readerHtml != nil { return needsHtmlRefresh == true && canRequestHtml == true }
+        // The first layout format could omit an action. When there is no
+        // evidence in the text, only the reader can ask to refresh it.
+        if readerHtml != nil { return canRequestHtml == true && (needsHtmlRefresh == true || htmlVersion == 1) }
         return needsHtmlRefresh == true || canRequestHtml == true
     }
     var htmlRefreshIssue: String? = nil
@@ -323,7 +325,11 @@ struct MessageLoad: Equatable, Sendable {
     let contentVersion: String?
     let refreshFormatting: Bool
     let automaticFormatting: Bool
+    let hasSavedLayout: Bool
     let formattingIssue: String?
+
+    var manualLayoutRefresh: Bool { refreshFormatting && hasSavedLayout && !automaticFormatting }
+    var loadForSender: Bool { refreshFormatting && !manualLayoutRefresh }
 
     init?(_ message: MailMessage, account: MailAccount) {
         guard !account.sample, message.accountId == account.id, message.folder != "drafts",
@@ -340,6 +346,7 @@ struct MessageLoad: Equatable, Sendable {
         contentVersion = message.contentVersion
         refreshFormatting = message.canLoadFormatting
         automaticFormatting = refreshFormatting && message.needsHtmlRefresh == true
+        hasSavedLayout = message.readerHtml != nil
         switch message.htmlRefreshIssue {
         case nil: formattingIssue = nil
         case "notFound": formattingIssue = "The original message is no longer on the server."

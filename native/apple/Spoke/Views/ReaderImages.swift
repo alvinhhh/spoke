@@ -43,7 +43,7 @@ private struct ImageResponse: Decodable, Sendable {
 /// pixels before decoding and return the unused part to the next pictures.
 enum ReaderPictureBatch {
     enum Outcome: Sendable {
-        case ready(CGImage), unsupported, failed
+        case ready(CGImage, PictureBackdrop?), unsupported, failed
     }
 
     @MainActor
@@ -76,7 +76,7 @@ enum ReaderPictureBatch {
                             guard let image = ReaderPicture.decode(bytes, maxPixels: share) else {
                                 return (index, share, .unsupported)
                             }
-                            return (index, share - image.width * image.height, .ready(image))
+                            return (index, share - image.width * image.height, .ready(image, PictureBackdrop(image)))
                         } catch {
                             return (index, share, .failed)
                         }
@@ -93,14 +93,73 @@ enum ReaderPictureBatch {
     }
 }
 
+/// A transparent logo or ticket may rely on the sender's paper color.
+/// Sample once during decoding, leaving photos and mixed artwork alone.
+enum PictureBackdrop: String, Sendable {
+    case light, dark
+
+    init?(_ image: CGImage) {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return nil
+        default: break
+        }
+        let width = min(64, image.width), height = min(64, image.height)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        let sampled = rgba.withUnsafeMutableBytes { bytes in
+            guard let ctx = CGContext(data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 4 * width, space: space,
+                                      bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.interpolationQuality = .none
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard sampled else { return nil }
+        var clear = 0, ink = 0, dark = 0, light = 0
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            let alpha = Int(rgba[i + 3])
+            if alpha < 16 { clear += 1; continue }
+            // RGB is premultiplied. Give faint edges less weight than solid strokes.
+            let luma = 54 * Int(rgba[i]) + 183 * Int(rgba[i + 1]) + 19 * Int(rgba[i + 2])
+            ink += alpha
+            if luma * 255 <= 96 * 256 * alpha { dark += alpha }
+            if luma * 255 >= 160 * 256 * alpha { light += alpha }
+        }
+        // A full circular photo leaves about 21% clear. Allow midtone accents
+        // beside lettering without backing a mixed dark and light design.
+        guard clear * 4 >= width * height, ink > 0 else { return nil }
+        if dark * 2 >= ink && dark >= light * 3 { self = .light }
+        else if light * 2 >= ink && light >= dark * 3 { self = .dark }
+        else { return nil }
+    }
+
+    #if os(macOS)
+    var color: NSColor {
+        NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return dark == (self == .light) ? NSColor(white: dark ? 0.96 : 0.13, alpha: 1) : .clear
+        }
+    }
+    #else
+    var color: UIColor {
+        UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            return dark == (self == .light) ? UIColor(white: dark ? 0.96 : 0.13, alpha: 1) : .clear
+        }
+    }
+    #endif
+}
+
 /// Decoded first frames only. Never hand an email URL or an animated file to the text view.
 struct ReaderPicture: Equatable, Sendable {
     let index: Int
     let item: PictureLayout.Item
     let bitmap: CGImage
+    let backdrop: PictureBackdrop?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.index == rhs.index && lhs.item == rhs.item && lhs.bitmap === rhs.bitmap
+        lhs.index == rhs.index && lhs.item == rhs.item && lhs.bitmap === rhs.bitmap && lhs.backdrop == rhs.backdrop
     }
 
     static func decode(_ bytes: Data, maxPixels: Int) -> CGImage? {
@@ -164,6 +223,9 @@ struct ReaderPicture: Equatable, Sendable {
             attachment.bounds = CGRect(origin: .zero, size: size)
             #endif
             let placed = NSMutableAttributedString(attachment: attachment)
+            if let backdrop = picture.backdrop {
+                placed.addAttribute(.backgroundColor, value: backdrop.color, range: NSRange(location: 0, length: 1))
+            }
             if size.height > 34 {
                 let body = original as NSString
                 if at > 0, body.character(at: at - 1) != 10 {
@@ -406,8 +468,8 @@ struct MessagePictures: View {
             return response.data
         }) { index, outcome in
             switch outcome {
-            case .ready(let bitmap):
-                let picture = ReaderPicture(index: index, item: layout.items[index], bitmap: bitmap)
+            case .ready(let bitmap, let backdrop):
+                let picture = ReaderPicture(index: index, item: layout.items[index], bitmap: bitmap, backdrop: backdrop)
                 pictures.insert(picture, at: pictures.firstIndex { $0.index > index } ?? pictures.count)
             case .unsupported: skippedImages.insert(index)
             case .failed: failedImages.insert(index)

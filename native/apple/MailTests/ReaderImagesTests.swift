@@ -81,6 +81,58 @@ final class ReaderImagesTests: XCTestCase {
         return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
     }
 
+    func testOnlyTransparentArtworkWithConsistentInkGetsABackdrop() throws {
+        func ticket(_ left: CGFloat, _ right: CGFloat, alpha: CGFloat = 1, full: Bool = false) throws -> CGImage {
+            let context = try XCTUnwrap(CGContext(data: nil, width: 320, height: 96, bitsPerComponent: 8,
+                bytesPerRow: 4 * 320, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            for (x, tone) in [(0, left), (160, right)] {
+                context.setFillColor(red: tone, green: tone, blue: tone, alpha: alpha)
+                context.fill(CGRect(x: x, y: 0, width: 160, height: full ? 96 : 48))
+            }
+            return try XCTUnwrap(context.makeImage())
+        }
+        XCTAssertNil(PictureBackdrop(try ticket(0, 0, alpha: 0)))
+        XCTAssertNil(PictureBackdrop(try ticket(0, 0, full: true)))
+        XCTAssertNil(PictureBackdrop(try ticket(1, 0)))
+        XCTAssertNil(PictureBackdrop(try ticket(0.5, 0.5)))
+        XCTAssertEqual(PictureBackdrop(try ticket(0, 0.5)), .light)
+        XCTAssertEqual(PictureBackdrop(try ticket(1, 0.5)), .dark)
+        XCTAssertEqual(PictureBackdrop(try ticket(1, 1, alpha: 0.3)), .dark)
+        XCTAssertEqual(PictureBackdrop(try ticket(0.1, 0.2)), .light)
+    }
+
+    func testRoundPhotosKeepTransparentCorners() throws {
+        for tone in [CGFloat(0.05), CGFloat(0.95)] {
+            let context = try XCTUnwrap(CGContext(data: nil, width: 128, height: 128, bitsPerComponent: 8,
+                bytesPerRow: 4 * 128, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.setFillColor(red: tone, green: tone, blue: tone, alpha: 1)
+            context.fillEllipse(in: CGRect(x: 0, y: 0, width: 128, height: 128))
+            XCTAssertNil(PictureBackdrop(try XCTUnwrap(context.makeImage())))
+        }
+    }
+
+    @MainActor
+    func testPlainTextBackdropResolvesWithAppearanceAndOnlyCoversTheAttachment() throws {
+        let image = try XCTUnwrap(ReaderPicture.decode(try raster(width: 72, height: 48), maxPixels: 4096))
+        let text = NSMutableAttributedString(string: "AB")
+        let picture = ReaderPicture(index: 0, item: .init(offset: 1, alt: "Ticket", remote: false),
+                                    bitmap: image, backdrop: .light)
+        ReaderPicture.insert([picture], into: text, width: 320)
+        let slot = (text.string as NSString).range(of: "\u{fffc}")
+        guard slot.location != NSNotFound else { return XCTFail("Missing inline picture") }
+        var range = NSRange()
+        let color = try XCTUnwrap(text.attribute(.backgroundColor, at: slot.location, effectiveRange: &range) as? NSColor)
+        XCTAssertEqual(range, slot)
+        for (name, visible) in [(NSAppearance.Name.aqua, false), (.darkAqua, true)] {
+            let appearance = try XCTUnwrap(NSAppearance(named: name))
+            appearance.performAsCurrentDrawingAppearance {
+                XCTAssertEqual(color.alphaComponent > 0, visible)
+            }
+        }
+    }
+
     func testDecoderRejectsSinglePixelsAndScalesToBudget() throws {
         XCTAssertNil(ReaderPicture.decode(Data("<svg/>".utf8), maxPixels: 100))
         XCTAssertNil(ReaderPicture.decode(try raster(width: 1, height: 1), maxPixels: 100))
@@ -112,7 +164,7 @@ final class ReaderImagesTests: XCTestCase {
             if index == 0 { for await _ in waiting {} }
             return bytes
         }) { index, result in
-            guard case .ready(let image) = result else { return XCTFail("Expected the picture to decode") }
+            guard case .ready(let image, _) = result else { return XCTFail("Expected the picture to decode") }
             shown.append(index)
             decoded += image.width * image.height
             if index == 3 { release.finish() }
@@ -132,7 +184,7 @@ final class ReaderImagesTests: XCTestCase {
         let limited = await ReaderPictureBatch.load(Array(0..<40), pixels: 6_000_000, isCurrent: { true }, fetch: { index in
             index == 1 ? photo : icon
         }) { index, result in
-            guard case .ready(let image) = result else { return XCTFail("Expected a readable image") }
+            guard case .ready(let image, _) = result else { return XCTFail("Expected a readable image") }
             widths[index] = image.width
             decoded += image.width * image.height
         }
@@ -171,7 +223,7 @@ final class ReaderImagesTests: XCTestCase {
         let text = NSMutableAttributedString(string: body)
         text.addAttribute(.reviewedLink, value: "check", range: (body as NSString).range(of: link))
         let images = [1, 2, 9, Int.max, -1].enumerated().map { index, offset in
-            ReaderPicture(index: index, item: .init(offset: offset, alt: "Box", remote: false), bitmap: bitmap)
+            ReaderPicture(index: index, item: .init(offset: offset, alt: "Box", remote: false), bitmap: bitmap, backdrop: nil)
         }
         ReaderPicture.insert(images, into: text, width: 360)
         XCTAssertEqual(text.length, body.utf16.count + 1)

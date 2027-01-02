@@ -1,6 +1,7 @@
 package org.spoke.mail
 
 import android.graphics.Bitmap
+import android.graphics.Color
 import androidx.activity.compose.setContent
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.platform.InspectableValue
@@ -181,16 +182,77 @@ class ReaderFallbackScreenTest {
         assertFalse(fake.operations("readerImages").any { it["action"] == JsonPrimitive("load") })
     }
 
-    private fun providePicture(width: Int, height: Int) {
+    private fun providePicture(width: Int, height: Int, paint: Bitmap.() -> Unit = { eraseColor(Color.BLUE) }) {
         val bytes = ByteArrayOutputStream()
         Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
-            eraseColor(android.graphics.Color.BLUE)
+            paint()
             assertTrue(compress(Bitmap.CompressFormat.PNG, 100, bytes))
             recycle()
         }
         val png = Base64.getEncoder().encodeToString(bytes.toByteArray())
         fake.answers["readerImages"] = Json.parseToJsonElement(
             """{"allowed":false,"onceOnly":false,"always":false,"senders":[],"formatted":true,"data":"$png"}""")
+    }
+
+    @Test fun transparentTicketsKeepTheirPixelsWhenTheReaderThemeChanges() = runBlocking {
+        fake.install(sample = false)
+        val owner = fake.accounts.first { it.id == "work" }
+        val prefs = ImagePreferences(Engine(fake, 1), owner) { true }
+        val message = fake.thread(ThreadKey(owner.id, "quote")).last().copy(body = "Tickets", imagesScanned = true,
+            pictures = ReaderPictures("tickets", items = listOf(
+                ReaderPicture(0, "Morning", remote = false), ReaderPicture(0, "Evening", remote = false))))
+        val light = LightPalette.colors.surface
+        val dark = DarkPalette.colors.surface
+        for ((index, color) in listOf(Color.BLACK, Color.WHITE).withIndex()) {
+            providePicture(128, 80) {
+                eraseColor(color)
+                for (y in 0 until height) for (x in 0 until 32) setPixel(x, y, Color.TRANSPARENT)
+            }
+            val ticket = requireNotNull(prefs.load(message, index, ImageAccess.Normal) { true })
+            val matching = if (color == Color.BLACK) dark else light
+            val contrasting = if (color == Color.BLACK) light else dark
+            assertEquals(contrasting, ticket.backdrop(matching))
+            assertNull(ticket.backdrop(contrasting))
+            assertEquals(contrasting, ticket.backdrop(matching))
+            assertEquals(Color.TRANSPARENT, ticket.bitmap.getPixel(0, 0))
+            assertEquals(color, ticket.bitmap.getPixel(64, 40))
+            prefs.release(ticket)
+        }
+        assertEquals(2, pictureLoads().size)
+    }
+
+    @Test fun transparentInkNeedsClearSpaceAndDominantAlphaWeightedColor() {
+        fun ink(vararg pixels: Int): PictureInk? {
+            val bitmap = Bitmap.createBitmap(pixels, pixels.size, 1, Bitmap.Config.ARGB_8888)
+            return try { ReaderBitmap(bitmap, pixels.size, 1).ink } finally { bitmap.recycle() }
+        }
+        val clear = Color.TRANSPARENT
+        val black = Color.BLACK
+        val white = Color.WHITE
+        assertNull(ink(black, black))
+        assertNull(ink(clear, clear))
+        assertNull(ink(clear, black, black, black, black, black, black, black, black))
+        assertNull(ink(clear, black, white))
+        val accent = Color.rgb(232, 119, 34)
+        assertEquals(PictureInk.Light, ink(clear, white, white, accent))
+        assertEquals(PictureInk.Dark, ink(clear, black, black, accent))
+        assertNull(ink(clear, black, accent, accent))
+        for (color in listOf(black, white)) {
+            val portrait = IntArray(64 * 64) { index ->
+                val x = 2 * (index % 64) - 63
+                val y = 2 * (index / 64) - 63
+                if (x * x + y * y <= 64 * 64) color else clear
+            }
+            val bitmap = Bitmap.createBitmap(portrait, 64, 64, Bitmap.Config.ARGB_8888)
+            try { assertNull(ReaderBitmap(bitmap, 64, 64).ink) } finally { bitmap.recycle() }
+        }
+        assertNull(ink(Color.argb(16, 0, 0, 0), black))
+        assertEquals(PictureInk.Dark, ink(Color.argb(15, 0, 0, 0), Color.rgb(96, 96, 96)))
+        assertEquals(PictureInk.Light, ink(clear, Color.rgb(160, 160, 160)))
+        // Straight white remains light even when stored with low alpha.
+        assertEquals(PictureInk.Light, ink(clear, Color.argb(48, 255, 255, 255), Color.argb(16, 0, 0, 0)))
+        assertNull(ink(clear, Color.argb(47, 255, 255, 255), Color.argb(16, 0, 0, 0)))
+        assertEquals(PictureInk.Dark, ink(clear, clear, black, black, black, white))
     }
 
     @Test fun stoppingDuringPolicyAndQueuedPicturesResumesOnlyUnfinishedRequests() {

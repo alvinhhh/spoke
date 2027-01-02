@@ -94,7 +94,8 @@ final class FormattedMailTests: XCTestCase {
         let bitmap = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
             bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
-        return ReaderPicture(index: index, item: .init(offset: 0, alt: "Notebook", remote: true), bitmap: bitmap)
+        return ReaderPicture(index: index, item: .init(offset: 0, alt: "Notebook", remote: true),
+                             bitmap: bitmap, backdrop: nil)
     }
 
     @MainActor
@@ -344,6 +345,81 @@ final class FormattedMailTests: XCTestCase {
                 """)
             XCTAssertTrue(readable)
         }
+        XCTAssertEqual(page.failures, 0)
+    }
+
+    @MainActor
+    func testTransparentLetteringStaysVisibleAcrossAppearanceChangesWithoutReloading() async throws {
+        let page = Page(#"""
+            <h2>Ticket</h2>
+            <div><img src="spoke-image://local/0" width="200" height="200" alt="Bookshop"></div>
+            <div><img src="spoke-image://local/1" width="200" height="200" alt="Pickup"></div>
+            <div><img src="spoke-image://local/2" width="80" alt="Stamp"></div>
+            """#)
+        defer { page.close() }
+        try await page.loaded()
+        page.controller.update(pictures: [], dark: true, pointSize: 16)
+        try await page.wait { try await page.check("return document.documentElement.classList.contains('dark')") }
+        let blocked = try await page.check("""
+            getSelection().selectAllChildren(document.querySelector('h2'));
+            return !document.images.length && document.body.innerText.includes('Bookshop');
+            """)
+        XCTAssertTrue(blocked)
+        XCTAssertEqual(page.controller.imageRequestCount, 0)
+
+        func label(_ width: Int, _ height: Int, tone: CGFloat) throws -> Data {
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.setFillColor(red: tone, green: tone, blue: tone, alpha: 1)
+            ctx.fill(CGRect(x: width / 5, y: height / 4, width: width * 3 / 5, height: height / 2))
+            return try XCTUnwrap(NSBitmapImageRep(cgImage: XCTUnwrap(ctx.makeImage())).representation(using: .png, properties: [:]))
+        }
+        let bytes = try [label(400, 100, tone: 0), label(100, 400, tone: 1), label(160, 48, tone: 0)]
+        var pictures = [ReaderPicture]()
+        _ = await ReaderPictureBatch.load([0, 1, 2], pixels: 120_000, isCurrent: { true }, fetch: { bytes[$0] }) { i, result in
+            guard case .ready(let image, let backdrop) = result else { return XCTFail("Expected a decoded label") }
+            pictures.append(ReaderPicture(index: i, item: .init(offset: 0, alt: "Ticket", remote: true),
+                                          bitmap: image, backdrop: backdrop))
+        }
+        page.controller.update(pictures: pictures, dark: true, pointSize: 16)
+        try await page.wait {
+            try await page.check("""
+                if (document.images.length !== 3 || [...document.images].some(i => !i.naturalWidth || i.hidden)) return false;
+                window.labels = [...document.images].map(img => ({img, src:img.src}));
+                return true;
+                """)
+        }
+        for (width, dark) in [(285, true), (160, false), (160, true), (285, false)] {
+            page.window.setContentSize(NSSize(width: CGFloat(width), height: 64))
+            page.controller.update(pictures: pictures, dark: dark, pointSize: 16)
+            try await page.wait {
+                try await page.check("""
+                    return innerWidth === \(width) && document.documentElement.classList.contains('dark') === \(dark);
+                    """)
+            }
+            let fitted = try await page.check("""
+                const side = Math.min(innerWidth, 200);
+                const sizes = ['100% 25%', '25% 100%', '100% 100%'];
+                const dark = \(dark);
+                const ink = dark ? 'rgb(244, 244, 245)' : 'rgb(32, 33, 37)';
+                return getSelection().toString() === 'Ticket' && window.labels.every(({img, src}, i) => {
+                    const style = getComputedStyle(img);
+                    if (document.images[i] !== img || img.src !== src || img.hidden ||
+                        img.offsetWidth !== (i === 2 ? 80 : side) || img.offsetHeight !== (i === 2 ? 24 : side) ||
+                        style.objectFit !== 'contain' || style.backgroundColor !== 'rgba(0, 0, 0, 0)') return false;
+                    const needsBackdrop = i === 1 ? !dark : dark;
+                    if (!needsBackdrop) return style.backgroundImage === 'none';
+                    return style.backgroundImage.startsWith('linear-gradient(') && style.backgroundImage.includes(ink) &&
+                        style.backgroundSize === sizes[i] && style.backgroundPosition === '50% 50%' &&
+                        style.backgroundRepeat === 'no-repeat';
+                });
+                """)
+            XCTAssertTrue(fitted, "width \(width), dark \(dark)")
+            XCTAssertEqual(page.controller.imageRequestCount, 3)
+        }
+        page.controller.update(pictures: [], dark: false, pointSize: 16)
+        try await page.wait { try await page.check("return !document.images.length && document.body.innerText.includes('Bookshop')") }
+        XCTAssertEqual(page.controller.imageRequestCount, 3)
         XCTAssertEqual(page.failures, 0)
     }
 

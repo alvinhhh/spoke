@@ -14,6 +14,7 @@ internal static class PictureTests
         ("picture descriptions already in the text", Descriptions),
         ("image notices after loading", Notices),
         ("picture sizes and shared memory", Sizes),
+        ("transparent picture contrast in both reader themes", Contrast),
         ("reader image requests", Requests),
         ("reader image policy for one message", Policy),
         ("unusable reader image policies", PolicyRefused),
@@ -166,6 +167,53 @@ internal static class PictureTests
         That(memory.TryTake(60) && !memory.TryTake(41) && memory.TryTake(40) && !memory.TryTake(1), "Decoded pictures share one limit");
         memory.Return(60);
         That(memory.TryTake(60) && !memory.TryTake(long.MaxValue) && !memory.TryTake(-1), "What is freed can be used again");
+        return Task.CompletedTask;
+    }
+
+    private static Task Contrast()
+    {
+        static PictureTone Ink(params ReadOnlySpan<uint> pixels)
+        {
+            var sample = new PictureSample();
+            foreach (var pixel in pixels) sample.Add(pixel);
+            return sample.Ink;
+        }
+
+        // Little-endian premultiplied BGRA, written as 0xAARRGGBB.
+        const uint black = 0xff000000, white = 0xffffffff, gray = 0xff808080;
+        That(Ink() == PictureTone.None && Ink(0, 0x0f000000) == PictureTone.None, "No visible ink");
+        That(Ink(black, black) == PictureTone.None && Ink(white) == PictureTone.None, "Opaque graphics stay unchanged");
+        That(Ink(0, black, black, black, black) == PictureTone.None, "Less than one quarter transparent");
+        That(Ink(0x0f000000, white, white, white) == PictureTone.Light,
+            "Alpha 15 counts as clear at the one quarter boundary");
+        That(Ink(0, 0, 0, 0, 0, 0, 0, 0x10000000) == PictureTone.Dark, "Sparse dark text with alpha 16");
+        That(Ink(0, 0x40404040) == PictureTone.Light, "Faint premultiplied white is light");
+        That(Ink(0, black, white) == PictureTone.None && Ink(0, gray) == PictureTone.None,
+            "Mixed and midtone designs need no backing");
+        That(Ink(0, 0xff606060) == PictureTone.Dark && Ink(0, 0xffa0a0a0) == PictureTone.Light &&
+            Ink(0, 0xff616161) == PictureTone.None && Ink(0, 0xff9f9f9f) == PictureTone.None, "Inclusive luma thresholds");
+        That(Ink(0, 0xff00ff00) == PictureTone.Light && Ink(0, 0xffff5000) == PictureTone.None &&
+            Ink(0, 0xff0050ff) == PictureTone.Dark, "Read the red, green and blue channels in BGRA order");
+        That(Ink(0, black, 0x55555555) == PictureTone.Dark && Ink(0, black, 0x56565656) == PictureTone.None &&
+            Ink(0, white, 0x55000000) == PictureTone.Light, "Three quarters of ink by alpha weight");
+        const uint accent = 0xffe87722;
+        That(Ink(0, white, white, accent) == PictureTone.Light && Ink(0, black, black, accent) == PictureTone.Dark &&
+            Ink(0, black, accent, accent) == PictureTone.None, "Colored marks beside dark or light lettering");
+        foreach (uint color in new[] { black, white })
+        {
+            var portrait = new PictureSample();
+            for (int y = -63; y <= 63; y += 2)
+                for (int x = -63; x <= 63; x += 2)
+                    portrait.Add(x * x + y * y <= 64 * 64 ? color : 0);
+            That(portrait.Ink == PictureTone.None, "Round photos retain transparent corners");
+        }
+
+        That(PictureSample.Backdrop(PictureTone.Dark, true) == PictureTone.Light &&
+            PictureSample.Backdrop(PictureTone.Light, false) == PictureTone.Dark, "Back lettering that blends into the reader");
+        That(PictureSample.Backdrop(PictureTone.Light, true) == PictureTone.None &&
+            PictureSample.Backdrop(PictureTone.Dark, false) == PictureTone.None &&
+            PictureSample.Backdrop(PictureTone.None, true) == PictureTone.None &&
+            PictureSample.Backdrop(PictureTone.None, false) == PictureTone.None, "Keep readable graphics transparent");
         return Task.CompletedTask;
     }
 

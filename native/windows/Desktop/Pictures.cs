@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
@@ -58,6 +59,7 @@ internal sealed partial class Workspace
         private Image? image;
         private SoftwareBitmapSource? source;
         private PictureFit fit;
+        private PictureTone ink;
         private double room = double.PositiveInfinity;
 
         public PictureSlot(MessagePicture item)
@@ -91,7 +93,7 @@ internal sealed partial class Workspace
             label.Visibility = Workspace.Shown(text.Length > 0);
         }
 
-        public void Show(SoftwareBitmapSource next, PictureFit size)
+        public void Show(SoftwareBitmapSource next, PictureFit size, PictureTone tone)
         {
             (source, fit) = (next, size);
             image = new Image { Source = next, Stretch = Stretch.Uniform, MaxHeight = size.Height, HorizontalAlignment = HorizontalAlignment.Left };
@@ -99,7 +101,22 @@ internal sealed partial class Workspace
             label.Visibility = Visibility.Collapsed;
             Host.Children.Add(image);
             Fit(room);
+            if (tone != PictureTone.None)
+            {
+                ink = tone;
+                Host.ActualThemeChanged += UpdateBackdrop;
+                UpdateBackdrop(Host, null);
+            }
         }
+
+        // The slot is inline or aligned to the picture inside the formatted reader.
+        private void UpdateBackdrop(FrameworkElement sender, object? args) =>
+            Host.Background = PictureSample.Backdrop(ink, Host.ActualTheme == ElementTheme.Dark) switch
+            {
+                PictureTone.Light => new SolidColorBrush(Microsoft.UI.Colors.White),
+                PictureTone.Dark => new SolidColorBrush(Windows.UI.Color.FromArgb(255, 32, 33, 36)),
+                _ => null
+            };
 
         // Text gives what is inside it no width of its own.
         public void Fit(double width)
@@ -112,6 +129,12 @@ internal sealed partial class Workspace
         public void Clear(PictureBudget memory)
         {
             if (image == null) return;
+            if (ink != PictureTone.None)
+            {
+                Host.ActualThemeChanged -= UpdateBackdrop;
+                Host.Background = null;
+                ink = PictureTone.None;
+            }
             Host.Children.Remove(image);
             image.Source = null;
             image = null;
@@ -347,14 +370,14 @@ internal sealed partial class Workspace
                     }
                     var data = await store.LoadReaderImage(row.Message, index, once, ct);
                     if (!Current()) return;
-                    var (bitmap, fit) = await DecodePicture(data, root.XamlRoot?.RasterizationScale ?? 1, slot.DeclaredSize, ct);
+                    var (bitmap, fit, ink) = await DecodePicture(data, root.XamlRoot?.RasterizationScale ?? 1, slot.DeclaredSize, ct);
                     var next = new SoftwareBitmapSource();
                     bool kept = false;
                     try
                     {
                         using (bitmap) await next.SetBitmapAsync(bitmap);
                         if (!Current()) return;
-                        slot.Show(next, fit);
+                        slot.Show(next, fit, ink);
                         kept = true;
                     }
                     finally
@@ -380,7 +403,7 @@ internal sealed partial class Workspace
     }
 
     // Shows the first frame only. The header is checked before anything is decoded.
-    private async Task<(SoftwareBitmap Bitmap, PictureFit Fit)> DecodePicture(byte[] data, double scale,
+    private async Task<(SoftwareBitmap Bitmap, PictureFit Fit, PictureTone Ink)> DecodePicture(byte[] data, double scale,
         (int Width, int? Height) declared, CancellationToken ct)
     {
         await pictureDecodes.WaitAsync(ct);
@@ -407,8 +430,9 @@ internal sealed partial class Workspace
                             ScaledHeight = (uint)(turned ? fit.PixelWidth : fit.PixelHeight),
                             InterpolationMode = BitmapInterpolationMode.Fant
                         };
-                        return (await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, transform,
-                            ExifOrientationMode.RespectExifOrientation, ColorManagementMode.ColorManageToSRgb).AsTask(ct), fit);
+                        var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, transform,
+                            ExifOrientationMode.RespectExifOrientation, ColorManagementMode.ColorManageToSRgb).AsTask(ct);
+                        return (bitmap, fit, SampleInk(bitmap));
                     }
                     catch
                     {
@@ -420,6 +444,36 @@ internal sealed partial class Workspace
             }, ct);
         }
         finally { pictureDecodes.Release(); }
+    }
+
+    private static PictureTone SampleInk(SoftwareBitmap bitmap)
+    {
+        try
+        {
+            using var buffer = bitmap.LockBuffer(BitmapBufferAccessMode.Read);
+            var plane = buffer.GetPlaneDescription(0);
+            using var reference = buffer.CreateReference();
+            if (!WindowsRuntimeMarshal.TryGetDataUnsafe(reference, out var data, out var capacity) || data == IntPtr.Zero)
+                return PictureTone.None;
+
+            // Only read while the buffer is locked. Sample the center of each grid cell.
+            var sample = new PictureSample();
+            int columns = Math.Min(64, plane.Width), rows = Math.Min(64, plane.Height);
+            for (int row = 0; row < rows; row++)
+            {
+                long y = (2L * row + 1) * plane.Height / (2 * rows);
+                long start = plane.StartIndex + y * plane.Stride;
+                for (int column = 0; column < columns; column++)
+                {
+                    long x = (2L * column + 1) * plane.Width / (2 * columns);
+                    long offset = start + 4 * x;
+                    if (offset < 0 || offset > int.MaxValue || offset + 4 > capacity) return PictureTone.None;
+                    sample.Add(unchecked((uint)Marshal.ReadInt32(data, (int)offset)));
+                }
+            }
+            return sample.Ink;
+        }
+        catch (Exception) { return PictureTone.None; }
     }
 
     private StackPanel OfferImages(Letter row, LetterPictures set)

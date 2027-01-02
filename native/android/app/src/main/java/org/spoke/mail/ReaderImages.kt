@@ -1,6 +1,7 @@
 package org.spoke.mail
 
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import androidx.compose.runtime.getValue
@@ -458,7 +459,55 @@ internal fun imageSpace(used: Int, inMessage: Int) =
 
 private fun portrait(width: Int, height: Int) = height > 192 && 2 * height >= 3 * width
 
-internal class ReaderBitmap(val bitmap: Bitmap, val sourceWidth: Int, val sourceHeight: Int)
+internal class ReaderBitmap(val bitmap: Bitmap, val sourceWidth: Int, val sourceHeight: Int) {
+    // Sample once on the decode worker. A failed contrast check can still display the original.
+    val ink = try { bitmap.transparentInk() }
+        catch (_: RuntimeException) { null }
+        catch (_: OutOfMemoryError) { null }
+}
+
+internal enum class PictureInk { Dark, Light }
+
+private fun Bitmap.transparentInk(): PictureInk? {
+    if (!hasAlpha()) return null
+    val w = width
+    val h = height
+    val columns = minOf(w, 64)
+    val rows = minOf(h, 64)
+    // Read one scanline per sampled row instead of crossing into native
+    // code for each pixel. getPixels returns straight sRGB.
+    val pixels = IntArray(w)
+    var clear = 0
+    var ink = 0
+    var dark = 0
+    var light = 0
+    for (row in 0 until rows) {
+        val y = (2 * row + 1) * h / (2 * rows)
+        getPixels(pixels, 0, w, 0, y, w, 1)
+        for (column in 0 until columns) {
+            val x = (2 * column + 1) * w / (2 * columns)
+            val pixel = pixels[x]
+            val alpha = Color.alpha(pixel)
+            if (alpha < 16) {
+                clear++
+                continue
+            }
+            ink += alpha
+            val luma = 54 * Color.red(pixel) + 183 * Color.green(pixel) + 19 * Color.blue(pixel)
+            if (luma <= 96 * 256) dark += alpha
+            if (luma >= 160 * 256) light += alpha
+        }
+    }
+    // Full circular photos have about 21% clear space. Allow a colored mark
+    // beside the lettering, but leave designs with mixed dark and light ink alone.
+    if (clear * 4 < columns * rows || ink == 0) return null
+    return when {
+        dark * 2 >= ink && dark >= light * 3 -> PictureInk.Dark
+        light * 2 >= ink && light >= dark * 3 -> PictureInk.Light
+        else -> null
+    }
+}
+
 internal data class ImagePlan(val width: Int, val height: Int)
 
 internal fun imageByteLimit(remaining: Int, available: Int): Int {

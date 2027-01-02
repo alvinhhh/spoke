@@ -12,12 +12,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -33,6 +39,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -419,6 +426,25 @@ internal fun pictureSize(available: Float, hint: ReaderBlock.Picture?, pixelsWid
     return PictureSize(width.coerceAtLeast(1f), (width / ratio).coerceAtLeast(1f))
 }
 
+internal fun ReaderBitmap.backdrop(surface: Color): Color? = when (ink) {
+    PictureInk.Dark -> LightPalette.colors.surface.takeIf { surface.luminance() < 0.5f }
+    PictureInk.Light -> DarkPalette.colors.surface.takeIf { surface.luminance() >= 0.5f }
+    null -> null
+}
+
+private fun Modifier.pictureBackdrop(picture: ReaderBitmap, surface: Color): Modifier {
+    val color = picture.backdrop(surface) ?: return this
+    val source = Size(picture.bitmap.width.toFloat(), picture.bitmap.height.toFloat())
+    return drawBehind {
+        // Match the painter's pixel rounding and alignment when the decoded aspect ratio differs.
+        val fitted = source * ContentScale.Fit.computeScaleFactor(source, size).scaleX
+        val pixels = IntSize(fitted.width.roundToInt(), fitted.height.roundToInt())
+        val bounds = IntSize(size.width.roundToInt(), size.height.roundToInt())
+        val origin = Alignment.Center.align(pixels, bounds, layoutDirection)
+        drawRect(color, Offset(origin.x.toFloat(), origin.y.toFloat()), Size(pixels.width.toFloat(), pixels.height.toFloat()))
+    }
+}
+
 @Composable private fun InlinePicture(
     prefs: ImagePreferences, message: Message, index: Int, image: ReaderPicture, access: ImageAccess,
     permission: Int, active: Boolean, reading: () -> Boolean, hint: ReaderBlock.Picture?, layout: PictureLayout,
@@ -468,7 +494,8 @@ internal fun pictureSize(available: Float, hint: ReaderBlock.Picture?, pixelsWid
         val size = pictureSize(maxWidth.value, hint, shown?.sourceWidth, shown?.sourceHeight, layout.pictureCount, layout.thumbnailCount)
         if (shown != null && size != null) {
             Image(shown.bitmap.asImageBitmap(), alt.ifEmpty { "Message image" },
-                Modifier.size(size.width.dp, size.height.dp), contentScale = ContentScale.Fit)
+                Modifier.size(size.width.dp, size.height.dp).pictureBackdrop(shown, MaterialTheme.colorScheme.surface),
+                contentScale = ContentScale.Fit)
         } else {
             val label = alt.ifEmpty { when {
                 blocked -> "Remote image blocked"

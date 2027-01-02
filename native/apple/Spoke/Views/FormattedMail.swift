@@ -275,10 +275,12 @@ final class LetterController: NSObject, WKNavigationDelegate, WKScriptMessageHan
     // A fresh URL for each decoded bitmap keeps a reused ordinal out of WebKit's resource cache.
     private struct Source {
         let bitmap: CGImage
+        let backdrop: PictureBackdrop?
         let url = "spoke-image://local/" + UUID().uuidString
     }
     private var sources: [Int: Source] = [:]
     private var jobs: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private(set) var imageRequestCount = 0
 
     func update(pictures: [ReaderPicture], dark: Bool, pointSize: CGFloat) {
         guard !stopped else { return }
@@ -291,7 +293,7 @@ final class LetterController: NSObject, WKNavigationDelegate, WKScriptMessageHan
                   image.width * image.height <= budget else { continue }
             budget -= image.width * image.height
             if let old = sources[picture.index], old.bitmap === image { next[picture.index] = old }
-            else { next[picture.index] = Source(bitmap: image) }
+            else { next[picture.index] = Source(bitmap: image, backdrop: picture.backdrop) }
         }
         guard dark != self.dark || pointSize != self.pointSize ||
               next.mapValues(\.url) != sources.mapValues(\.url) else { return }
@@ -303,7 +305,8 @@ final class LetterController: NSObject, WKNavigationDelegate, WKScriptMessageHan
 
     private func render(initial: Bool) {
         let images = Dictionary(uniqueKeysWithValues: sources.map { index, source in
-            (String(index), ["url": source.url, "width": source.bitmap.width, "height": source.bitmap.height] as [String: Any])
+            (String(index), ["url": source.url, "width": source.bitmap.width, "height": source.bitmap.height,
+                             "backdrop": source.backdrop?.rawValue ?? ""] as [String: Any])
         })
         let arguments: [String: Any] = ["fragment": initial ? fragment : "", "links": Array(linkSlots), "images": images,
                                         "dark": dark, "size": pointSize]
@@ -315,6 +318,7 @@ final class LetterController: NSObject, WKNavigationDelegate, WKScriptMessageHan
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        imageRequestCount += 1
         guard let url = urlSchemeTask.request.url,
               let source = sources.values.first(where: { $0.url == url.absoluteString }) else {
             urlSchemeTask.didFailWithError(URLError(.resourceUnavailable))
@@ -427,6 +431,10 @@ private extension LetterController {
                     padding:.22em .48em; align-content:center; border-radius:.3em; text-align:center }
     img { display:block; width:100%; height:auto; max-height:4096px; object-fit:contain;
           -webkit-user-drag:none; -webkit-touch-callout:none; pointer-events:none }
+    :root.dark img[data-backdrop="light"], :root:not(.dark) img[data-backdrop="dark"] {
+      background-image:linear-gradient(var(--ink), var(--ink));
+      background-position:center; background-repeat:no-repeat
+    }
     [hidden] { display:none!important }
     </style></head><body><main aria-label="Message" dir="auto"></main></body></html>
     """#
@@ -623,9 +631,17 @@ private extension LetterController {
         img.hidden = true;
         img.onload = () => {
           if (img.parentNode !== slot) return;
-          const ratio = width && height ? width / height : data.width / data.height;
+          const artwork = data.width / data.height;
+          const ratio = width && height ? width / height : artwork;
           slot.style.setProperty('--limit', Math.min(width || (height ? height * ratio : data.width), 4096*ratio) + 'px');
           img.style.aspectRatio = String(ratio);
+          if (data.backdrop) {
+            // Match object-fit:contain as the slot scales, leaving the margins clear.
+            img.dataset.backdrop = data.backdrop;
+            img.style.backgroundSize = artwork > ratio
+              ? '100% ' + (100 * ratio / artwork) + '%'
+              : (100 * artwork / ratio) + '% 100%';
+          }
           slot.hidden = false;
           label.hidden = true;
           img.hidden = false;

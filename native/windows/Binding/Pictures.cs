@@ -150,6 +150,46 @@ public readonly record struct PictureFit(int Width, int Height, int PixelWidth, 
     }
 }
 
+public enum PictureTone { None, Dark, Light }
+
+// Accumulate a grid of at most 64 by 64 premultiplied BGRA pixels.
+public struct PictureSample
+{
+    private int total, clear, weight, dark, light;
+
+    public void Add(uint bgra)
+    {
+        total++;
+        int alpha = (int)(bgra >> 24);
+        if (alpha < 16)
+        {
+            clear++;
+            return;
+        }
+
+        // Compare straight sRGB luma without rounding the unpremultiplied channels.
+        int r = (byte)(bgra >> 16), g = (byte)(bgra >> 8), b = (byte)bgra;
+        int luma = (54 * r + 183 * g + 19 * b) * 255;
+        weight += alpha;
+        if (luma <= 96 * 256 * alpha) dark += alpha;
+        else if (luma >= 160 * 256 * alpha) light += alpha;
+    }
+
+    // A full circular photo leaves about 21% clear. Allow midtone accents
+    // beside lettering without backing a mixed dark and light design.
+    public readonly PictureTone Ink =>
+        weight == 0 || clear * 4 < total ? PictureTone.None :
+        dark * 2 >= weight && dark >= light * 3 ? PictureTone.Dark :
+        light * 2 >= weight && light >= dark * 3 ? PictureTone.Light : PictureTone.None;
+
+    public static PictureTone Backdrop(PictureTone ink, bool darkReader) => (ink, darkReader) switch
+    {
+        (PictureTone.Dark, true) => PictureTone.Light,
+        (PictureTone.Light, false) => PictureTone.Dark,
+        _ => PictureTone.None
+    };
+}
+
 // All decoded pictures share this, however many messages are open.
 public sealed class PictureBudget(long limit)
 {

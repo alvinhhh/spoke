@@ -20,7 +20,8 @@ internal sealed interface ReaderBlock {
         override fun toString() = "Picture(index=$index)"
     }
     data class Cells(val columns: List<List<ReaderBlock>>, val header: Boolean = false,
-                     val labels: List<String> = emptyList(), val pairedPhotos: Boolean = false) : ReaderBlock {
+                     val labels: List<String> = emptyList(), val pairedPhotos: Boolean = false,
+                     val summaryLabel: Int? = null, val footer: Boolean = false) : ReaderBlock {
         override fun toString() = "Cells(count=${columns.size})"
     }
     data object Rule : ReaderBlock
@@ -172,6 +173,58 @@ private fun ReaderBlock.Line.linksName(slot: Int, name: String): Boolean = range
     title.any(Char::isLetter) && title in name
 }
 
+private val totalLabels = setOf("subtotal", "total", "grand total")
+private val summaryLabels = totalLabels + setOf("shipping", "handling", "tax", "sales tax")
+private val quantity = Regex("""\d+(?:[.,]\d+)?""")
+
+private fun List<ReaderBlock>.isBillValue(): Boolean {
+    val value = singleLine()?.text?.text?.captionText() ?: return false
+    return value.priceStart() == 0 || value.equals("Free", ignoreCase = true)
+}
+
+// An explicit footer can name its own amount in any language. Keep the
+// original columns for measurement, including blanks on either side.
+private fun footerLabel(cells: List<List<ReaderBlock>>): Int? {
+    val filled = cells.indices.filter { cells[it].isNotEmpty() }
+    if (filled.size != 2 || !cells[filled.last()].isBillValue()) return null
+    val label = cells[filled.first()].singleLine()?.text?.text?.trim() ?: return null
+    return filled.first().takeIf {
+        label.length in 1..24 && label.any(Char::isLetter) && (label.none(Char::isDigit) || label.endsWith('%')) &&
+            '\n' !in label && '\r' !in label
+    }
+}
+
+// A receipt may put its totals under a numeric column instead of spanning
+// the item columns. Keep the grid intact for widths where it still fits.
+private class ReceiptHeading(val names: List<String>) {
+    private val numeric = BooleanArray(names.size)
+    private val commonAmounts = BooleanArray(names.size) { true }
+
+    fun summaryLabel(cells: List<List<ReaderBlock>>, footer: Boolean): Int? {
+        if (footer) {
+            val index = footerLabel(cells) ?: return null
+            return index.takeIf { commonAmounts[cells.indexOfLast { it.isNotEmpty() }] }
+        }
+        val amounts = cells.map { it.isBillValue() }
+        if (!amounts.contains(true)) return null
+        // Do not drop Debit or Credit from totals when different entries
+        // post to different columns, even with a numeric reference.
+        for (i in cells.indices) if (!amounts[i]) commonAmounts[i] = false
+        if (!commonAmounts.last()) return null
+        val index = (0 until cells.lastIndex).singleOrNull { cells[it].isNotEmpty() }
+        if (index != null) {
+            val label = cells[index].singleLine()?.text?.text?.captionText()?.removeSuffix(":")?.trimEnd()?.lowercase()
+            if (index == 0 && numeric.contains(true) && label in totalLabels) return index
+            if (numeric[index] && label in summaryLabels) return index
+        }
+        if (cells.first().isNotEmpty()) for (i in 1 until cells.lastIndex) {
+            val value = cells[i].singleLine()?.text?.text?.captionText() ?: continue
+            if (amounts[i] || value.matches(quantity)) numeric[i] = true
+        }
+        return null
+    }
+}
+
 // Decide which columns are gutters across rows of the same shape. A blank tax or
 // quantity on one item must never move its price under the preceding heading.
 private class ReceiptTable(val parent: MutableList<ReaderBlock>) {
@@ -244,7 +297,7 @@ private class ReceiptTable(val parent: MutableList<ReaderBlock>) {
                 return
             }
         }
-        val labels = mutableMapOf<Int, List<String>>()
+        val headings = mutableMapOf<Int, ReceiptHeading>()
         for (block in blocks) {
             if (block !is ReaderBlock.Cells) {
                 parent.add(block)
@@ -261,19 +314,23 @@ private class ReceiptTable(val parent: MutableList<ReaderBlock>) {
             // Many receipts use td even for the heading. Infer only short text
             // headings followed by numeric values, and never copy link actions.
             val group = rows.getValue(size)
-            val candidate = cells.size in 3..6 && (block.header || block === group.first())
+            val candidate = !block.footer && cells.size in 3..6 && (block.header || block === group.first())
             val names = if (candidate) cells.map { it.singleLine()?.text?.text.orEmpty().trim() } else emptyList()
             val heading = names.isNotEmpty() && names.drop(1).all { it.length in 1..24 && it.none(Char::isDigit) } &&
                 (block.header || group.getOrNull(1)?.let { next ->
                     indices.drop(1).count { next.columns[it].singleLine()?.text?.text?.any(Char::isDigit) == true } >= 2
                 } == true)
-            if (heading) labels[size] = names
-            else if (block.header) labels.remove(size)
+            if (heading) headings[size] = ReceiptHeading(names)
+            else if (block.header) headings.remove(size)
             if (!heading && !block.header && cells.size in 2..4 && cells.first().firstOrNull() is ReaderBlock.Picture &&
                 cells.last().singleLine()?.text?.text?.captionText()?.priceStart() == 0) {
                 cells[0] = cells.first().withProductTitle(if (cells.size > 2) cells[1] else null)
             }
-            parent.add(ReaderBlock.Cells(cells, heading || block.header, if (heading) emptyList() else labels[size].orEmpty()))
+            val fields = if (heading) null else headings[size]
+            val summary = if (fields != null) fields.summaryLabel(cells, block.footer)
+                else if (block.footer) footerLabel(cells) else null
+            parent.add(block.copy(columns = cells, header = heading || block.header,
+                labels = fields?.names.orEmpty(), summaryLabel = summary))
         }
     }
 }
@@ -371,7 +428,9 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
                     if (cells.size in 2..6) {
                         simpleCells += cells.drop(1).count { it.singleLine() != null }
                     }
-                    target.add(ReaderBlock.Cells(cells, row.allHeadings || stack.last().tag == "thead"))
+                    val section = stack.last().tag
+                    val header = section == "thead" || (row.allHeadings && section != "tfoot")
+                    target.add(ReaderBlock.Cells(cells, header, footer = section == "tfoot"))
                     count++
                 } else tables.last().canPairPhotos = false
             } else if (tag == "table") {

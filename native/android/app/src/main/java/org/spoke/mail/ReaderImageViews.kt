@@ -291,9 +291,9 @@ internal suspend fun Lifecycle.readerRequest(visible: () -> Boolean, request: su
                 is ReaderBlock.Cells -> {
                     val cells = block.columns
                     val available = width - 8.dp * (cells.size - 1) / LocalDensity.current.fontScale
-                    val first = cells.first().singleLine()
-                    val last = cells.last().singleLine()
+                    val compact = available < 104.dp * cells.size
                     val measured = widths[row]
+                    val bill = if (measured == null) block.billLine(compact) else null
                     if (measured != null) {
                         HStack(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             cells.forEachIndexed { i, cell ->
@@ -304,9 +304,9 @@ internal suspend fun Lifecycle.readerRequest(visible: () -> Boolean, request: su
                                 }
                             }
                         }
-                    } else if (cells.size == 2 && first != null && last != null) {
-                        BillLine(first, last)
-                    } else if (available < 104.dp * cells.size) {
+                    } else if (bill != null) {
+                        BillLine(bill.first, bill.second)
+                    } else if (compact) {
                         val fields = remember(block) { block.compactFields() }
                         if (fields != null) {
                             Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
@@ -386,6 +386,15 @@ internal fun receiptColumns(
     }
 }
 
+internal fun ReaderBlock.Cells.billLine(compact: Boolean): Pair<ReaderBlock.Line, ReaderBlock.Line>? {
+    val labelIndex = if (columns.size == 2) 0 else summaryLabel?.takeIf { compact } ?: return null
+    val label = columns[labelIndex].singleLine() ?: return null
+    val valueIndex = columns.indexOfLast { it.isNotEmpty() }
+    if (valueIndex <= labelIndex) return null
+    val value = columns[valueIndex].singleLine() ?: return null
+    return label to value
+}
+
 // Measure the actual strings at the current type size. A long amount gets the
 // entire next line before it ever has to wrap inside the number.
 @Composable private fun BillLine(label: ReaderBlock.Line, value: ReaderBlock.Line) {
@@ -411,7 +420,7 @@ internal fun receiptColumns(
 // Preserve the original annotations on values. Labels copied from the heading
 // are display text only, and an empty field never shifts another value's label.
 internal fun ReaderBlock.Cells.compactFields(): List<AnnotatedString>? {
-    if (pairedPhotos || columns.size !in 3..6) return null
+    if (pairedPhotos || summaryLabel != null || columns.size !in 3..6) return null
     val start = if (header) 0 else 1
     val fields = mutableListOf<AnnotatedString>()
     for (i in start..columns.lastIndex) {

@@ -252,6 +252,131 @@ class ReaderHtmlTest {
         }
     }
 
+    @Test fun paddedRefundSummariesKeepOriginalLinesWhenColumnsDoNotFit() {
+        val rows = blocks("""<table><tr><th>Item</th><th>Quantity</th><th>Refund</th></tr>
+            <tr><td>Notebook</td><td>2</td><td>$60</td></tr>
+            <tr><td>&nbsp;</td><td><a data-spoke-link="3">Tax</a></td><td>$4</td></tr>
+            <tr><td></td><td><b>Total</b></td><td><b>$64</b></td></tr>
+            <tfoot><tr><th colspan="2">Shipping</th><td>Free</td></tr></tfoot></table>""")
+            .map { it as ReaderBlock.Cells }
+        assertTrue(receiptColumns(rows, 200, 8, 112) { it.length * 8 }.isEmpty())
+        assertEquals(setOf(0, 1, 2, 3), receiptColumns(rows, 400, 8, 112) { it.length * 8 }.keys)
+        assertEquals(listOf("Quantity\u00a02", "Refund\u00a0$60"), rows[1].compactFields()?.map { it.text })
+        for (row in rows.slice(2..3)) {
+            assertNull(row.compactFields())
+            assertNull(row.billLine(compact = false))
+            val (label, value) = requireNotNull(row.billLine(compact = true))
+            assertSame(row.columns[1].singleLine(), label)
+            assertSame(row.columns[2].singleLine(), value)
+        }
+        val tax = requireNotNull(rows[2].billLine(compact = true))
+        assertEquals("Tax" to "$4", tax.first.text.text to tax.second.text.text)
+        assertEquals(3, tax.first.ranges.single().slot)
+        val total = requireNotNull(rows[3].billLine(compact = true))
+        assertEquals("Total" to "$64", total.first.text.text to total.second.text.text)
+        assertEquals(FontWeight.Bold, total.first.text.spanStyles.single().item.fontWeight)
+        assertEquals(FontWeight.Bold, total.second.text.spanStyles.single().item.fontWeight)
+        for (compact in listOf(true, false)) {
+            val footer = requireNotNull(rows.last().billLine(compact))
+            assertEquals("Shipping" to "Free", footer.first.text.text to footer.second.text.text)
+        }
+    }
+
+    @Test fun compactFooterUsesItsOwnLabelAndKeepsWideColumns() {
+        val rows = blocks("""<table><tr><th>Item</th><th>Qty</th><th></th><th>Price</th><th>Total</th></tr>
+            ${row("Tea", "2", "", "4,50 €", "9,00 €")}
+            <tfoot>
+            <tr><td></td><th>Livraison</th><td>&nbsp;</td><td></td><td>Free</td></tr>
+            ${row("Total TTC", "", "", "", "9,00 €")}
+            <tr><th></th><th></th><th></th><th>Remise</th><th>−1,00 €</th></tr>
+            </tfoot></table>""").map { it as ReaderBlock.Cells }
+        assertTrue(receiptColumns(rows, 200, 8, 112) { it.length * 8 }.isEmpty())
+        val widths = receiptColumns(rows, 400, 8, 112) { it.length * 8 }
+        assertEquals(rows.indices.toSet(), widths.keys)
+        assertEquals(72, widths.getValue(1)[1])
+        for ((index, column) in listOf(2 to 1, 3 to 0, 4 to 2)) {
+            val row = rows[index]
+            assertEquals(4, row.columns.size)
+            assertNull(row.compactFields())
+            assertNull(row.billLine(compact = false))
+            val (label, value) = requireNotNull(row.billLine(compact = true))
+            assertSame(row.columns[column].singleLine(), label)
+            assertSame(row.columns.last().singleLine(), value)
+        }
+        assertEquals(FontWeight.Bold, rows[2].columns[1].singleLine()?.text?.spanStyles?.single()?.item?.fontWeight)
+    }
+
+    @Test fun footerRequiresOnlyOneShortLabelAndOnePrice() {
+        val rows = blocks("""<table><tr><th>Item</th><th>Qty</th><th>Price</th><th>Total</th></tr>
+            ${row("Tea", "2", "$4", "$8")}
+            <tfoot>
+            ${row("", "Livraison", "$3", "")}
+            ${row("", "Livraison", "$3", "$11")}
+            ${row("", "2", "", "$8")}
+            ${row("", "Order 123", "", "$8")}
+            ${row("", "Total", "", "Pending")}
+            ${row("", "Tax", "", "123")}
+            ${row("", "Tax<br>Local", "", "$1")}
+            ${row("", "Estimated delivery after the holiday", "", "$3")}
+            </tfoot></table>""").map { it as ReaderBlock.Cells }
+        val (label, value) = requireNotNull(rows[2].billLine(compact = true))
+        assertEquals("Livraison" to "$3", label.text.text to value.text.text)
+        for (row in rows.drop(3)) assertNull(row.billLine(compact = true))
+    }
+
+    @Test fun sparseStatementTotalsAndNumericReferencesKeepDebitAndCredit() {
+        val rows = blocks("""<table><tr><th>Date</th><th>Ref</th><th>Debit</th><th>Credit</th></tr>
+            <tr><td>Jan 4</td><td>1042</td><td>$8</td><td></td></tr>
+            <tr><td>Jan 5</td><td>1043</td><td></td><td>$4</td></tr>
+            <tr><td></td><td>Tax</td><td></td><td>$2</td></tr>
+            <tfoot><tr><td>Total</td><td></td><td>$8</td><td></td></tr>
+            <tr><td>Total</td><td></td><td></td><td>$6</td></tr></tfoot></table>""")
+            .map { it as ReaderBlock.Cells }
+        assertEquals(listOf("Ref\u00a0Tax", "Credit\u00a0$2"), rows[3].compactFields()?.map { it.text })
+        assertEquals("Debit\u00a0$8", rows[4].compactFields()?.single()?.text)
+        assertEquals("Credit\u00a0$6", rows[5].compactFields()?.single()?.text)
+    }
+
+    @Test fun fractionalHoursAndTaxPercentagesKeepTheirValue() {
+        val rows = blocks("""<table><tr><th>Service</th><th>Hours</th><th>Amount</th></tr>
+            <tr><td>Design</td><td>1,5</td><td>$150</td></tr>
+            <tr><td></td><td>Subtotal</td><td>$150</td></tr>
+            <tfoot><tr><td></td><td>VAT 20%</td><td>$30</td></tr>
+            <tr><td>Total</td><td></td><td>$180</td></tr></tfoot></table>""")
+            .map { it as ReaderBlock.Cells }
+        assertEquals(listOf("Subtotal", "VAT 20%", "Total"), rows.drop(2).map {
+            it.billLine(compact = true)?.first?.text?.text
+        })
+    }
+
+    @Test fun separateDebitAndCreditEntriesKeepTheirColumnLabels() {
+        val rows = blocks("""<table><tr><th>Entry</th><th>Debit</th><th>Credit</th></tr>
+            ${row("Tea", "$8", "")}
+            ${row("Return", "", "$4")}
+            ${row("", "Tax", "$1")}</table>""").map { it as ReaderBlock.Cells }
+        assertEquals("Debit\u00a0$8", rows[1].compactFields()?.single()?.text)
+        assertEquals("Credit\u00a0$4", rows[2].compactFields()?.single()?.text)
+        assertNull(rows[3].billLine(compact = true))
+        assertEquals(listOf("Debit\u00a0Tax", "Credit\u00a0$1"), rows[3].compactFields()?.map { it.text })
+    }
+
+    @Test fun paddedShippingKeepsBlankRecordsAndRepeatedHeadingsSeparate() {
+        val rows = blocks("""<table><tr><th>Item</th><th>Qty</th><th>Price</th><th>Total</th></tr>
+            ${row("Journal", "2", "$12", "$24")}
+            ${row("", "1", "", "$12")}
+            ${row("", "", "Pending", "$5")}
+            ${row("", "", "Shipping", "Free")}
+            <tr><th>Order</th><th>Region</th><th>Category</th><th>Amount</th></tr>
+            ${row("A", "West", "Supplies", "$24")}
+            ${row("", "", "Tax", "$2")}</table>""").map { it as ReaderBlock.Cells }
+        assertEquals(listOf("Qty\u00a01", "Total\u00a0$12"), rows[2].compactFields()?.map { it.text })
+        assertEquals(listOf("Price\u00a0Pending", "Total\u00a0$5"), rows[3].compactFields()?.map { it.text })
+        val shipping = requireNotNull(rows[4].billLine(compact = true))
+        assertEquals("Shipping" to "Free", shipping.first.text.text to shipping.second.text.text)
+        assertNull(rows.last().billLine(compact = true))
+        assertEquals(listOf("Category\u00a0Tax", "Amount\u00a0$2"), rows.last().compactFields()?.map { it.text })
+    }
+
     @Test fun nestedLayoutGuttersDoNotShrinkOrRelabelTheInnerTable() {
         val html = """<table style="text-align:center;"><tr><td>&nbsp;</td><td>
             <table><tr><td>Book</td><td>1</td><td>39.00</td></tr>

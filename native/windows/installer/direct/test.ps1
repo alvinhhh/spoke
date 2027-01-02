@@ -97,7 +97,11 @@ try {
             finally { $writer.Dispose() }
         }
     } finally { $zip.Dispose() }
-    if ((Expand-DirectArchive $fixture $stage) -ne 1) { throw 'Wrong installed size.' }
+    # PowerShell's location can differ from the process working directory.
+    Push-Location -LiteralPath $dir
+    try {
+        if ((Expand-DirectArchive './Spoke-win-x64.zip' './stage') -ne 1) { throw 'Wrong installed size.' }
+    } finally { Pop-Location }
     $inventory = Get-Content -LiteralPath (Join-Path $dir 'payload.ini')
     if (($inventory -join ',') -cne '[Spoke.x64.v1],Managed=1,[Files],fr\=1,fr\one.dll=1,fr\two.dll=1,SpokeMail.deps.json=1') {
         throw 'Wrong removal inventory.'
@@ -121,6 +125,11 @@ try {
         & $pack @argsForBuild | Out-Null
         $verify = Join-Path $PSScriptRoot 'verify.ps1'
         & $verify -Archive $Archive -Output $argsForBuild.Output -SevenZip $SevenZip
+        $extractor = (Get-Command $SevenZip -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        Push-Location -LiteralPath $dir
+        try {
+            & $verify -Archive './Spoke-win-x64.zip' -Output './test output' -SevenZip $extractor
+        } finally { Pop-Location }
         $portable = Join-Path $argsForBuild.Output 'Spoke-win-x64.zip'
         if ($Install) {
             $launchOptions = @{}

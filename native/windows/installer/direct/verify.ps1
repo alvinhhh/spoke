@@ -27,6 +27,9 @@ function Assert-SetupResources([string] $Path, [string] $Version) {
     } finally { $stream.Dispose() }
 }
 
+# Resolve once so PowerShell, 7-Zip and .NET all inspect the same files after Set-Location.
+$Archive = (Resolve-Path -LiteralPath $Archive).ProviderPath
+$Output = (Resolve-Path -LiteralPath $Output).ProviderPath
 $original = (Get-FileHash -LiteralPath $Archive).Hash
 $portable = Join-Path $Output 'Spoke-win-x64.zip'
 if ((Get-FileHash -LiteralPath $portable).Hash -ne $original) { throw 'The portable ZIP changed.' }

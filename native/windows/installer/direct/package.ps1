@@ -9,6 +9,8 @@ function Assert-DirectVersion([string] $Version) {
 }
 
 function Expand-DirectArchive([string] $Archive, [string] $Folder) {
+    $Archive = (Resolve-Path -LiteralPath $Archive).ProviderPath
+    $Folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Folder)
     # Only literal Windows paths that also work as INI keys. Exclude NTFS
     # aliases, device names, links and mixed-case directory collisions.
     $zip = [IO.Compression.ZipFile]::OpenRead($Archive)

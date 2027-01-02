@@ -599,6 +599,7 @@ struct MailStatus: Decodable, Sendable {
     /// An expired checkpoint can require a new pass over existing mail.
     var historyChecked: Int?
     var historyStalled: Bool?
+    var historyRetryAfter: Int64?
     let deviceModel: Bool?
     let pending, failed: Int
     var lostEdits: Int?
@@ -615,6 +616,7 @@ struct MailStatus: Decodable, Sendable {
         let messages: Int?
         let rechecked: Int?
         let stalled: Bool
+        let historyRetryAfter: Int64?
         let offline: Bool
         let retryAfter: Int64?
         let outgoingIssue: String?
@@ -623,6 +625,7 @@ struct MailStatus: Decodable, Sendable {
             guard status.incomplete || status.historyPending == true || status.historyStalled == true else { return nil }
             historyPending = status.historyPending == true
             stalled = status.historyStalled == true
+            historyRetryAfter = stalled ? status.historyRetryAfter : nil
             rechecked = status.historyChecked.flatMap { $0 >= 0 ? $0 : nil }
             messages = historyPending ? status.historyMessages.flatMap { $0 >= 0 ? $0 : nil } : nil
             offline = status.offline

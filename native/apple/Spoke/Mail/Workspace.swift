@@ -365,17 +365,25 @@ final class Workspace {
         enum State { case pending, refreshing, paused, stalled }
         let state: State
         let stalled: Bool
+        let retryAt: Date?
+        var retryTime: String? { retryAt?.formatted(date: .omitted, time: .shortened) }
         let messages: Int?
         let rechecked: Int?
 
         init?(coverage: MailStatus.Coverage, blocked: Bool, refreshing: Bool, at now: Date) {
             guard coverage.historyPending || coverage.stalled else { return nil }
-            stalled = coverage.stalled
+            // A listing can wait independently of the rest of the mailbox.
+            let retry = coverage.historyRetryAfter.flatMap { seconds -> Date? in
+                guard seconds > 0, TimeInterval(seconds) <= now.timeIntervalSince1970 + 86400 else { return nil }
+                return Date(timeIntervalSince1970: TimeInterval(seconds))
+            }
+            stalled = retry.map { $0 > now } ?? coverage.stalled
+            retryAt = stalled ? retry : nil
             messages = coverage.messages
             rechecked = coverage.rechecked
             if blocked || coverage.offline || TimeInterval(coverage.retryAfter ?? 0) > now.timeIntervalSince1970 {
                 state = .paused
-            } else if coverage.stalled && !coverage.historyPending {
+            } else if stalled && !coverage.historyPending {
                 state = .stalled
             } else {
                 state = refreshing ? .refreshing : .pending
@@ -396,8 +404,13 @@ final class Workspace {
             case .pending: rechecked == nil ? "Older mail pending" : "Mail recheck pending"
             case .refreshing: rechecked == nil ? "Refreshing mailbox" : "Rechecking mail"
             case .paused: rechecked == nil ? "Older mail paused" : "Mail recheck paused"
-            case .stalled: "Some folders couldn’t update"
+            case .stalled: folderNote
             }
+        }
+
+        var folderNote: String {
+            guard let retryTime else { return "Some folders couldn’t update" }
+            return state == .stalled ? "Older mail paused until \(retryTime)" : "Some folders paused until \(retryTime)"
         }
 
         // A short wait between pages shouldn't change the inbox caption.
@@ -410,8 +423,9 @@ final class Workspace {
         }
 
         var note: String {
-            let issue = stalled && state != .stalled ? "Some folders couldn’t update" : nil
-            return [title, count, issue].compactMap { $0 }.joined(separator: " · ")
+            let summary = [title, count].compactMap { $0 }.joined(separator: " · ")
+            guard stalled, state != .stalled, state != .paused || retryAt == nil else { return summary }
+            return "\(summary) · \(folderNote)"
         }
     }
 
@@ -426,9 +440,15 @@ final class Workspace {
     }
 
     func coverageNote(_ account: MailAccount) -> String? {
-        if let progress = historyProgress(account) { return progress.note }
+        coverageSummary(account, at: .now)?.note
+    }
+
+    func coverageSummary(_ account: MailAccount, at now: Date) -> (note: String, retryAt: Date?)? {
+        if let progress = historyProgress(account, at: now) {
+            return (progress.note, progress.state == .paused ? nil : progress.retryAt)
+        }
         guard mailboxCoverage[account.id] != nil, isCurrent(account) else { return nil }
-        return "Some mail may be missing on this device."
+        return ("Some mail may be missing on this device.", nil)
     }
 
     private func historyItems(at now: Date) -> [(account: MailAccount, progress: HistoryProgress)] {
@@ -445,21 +465,27 @@ final class Workspace {
         let name: String?
         let needsAttention: Bool
         let accounts: [MailAccount]
+        let retryAt: Date?
 
         var destination: String? { accounts.count == 1 ? accounts.first?.id : nil }
     }
 
     // Inbox status and its destination always describe the same mailboxes.
     // Keep changing counts and per-folder details on the account page.
-    var historyNotice: HistoryNotice? {
-        let visible = historyItems(at: .now)
+    var historyNotice: HistoryNotice? { historyNotice(at: .now) }
+
+    func historyNotice(at now: Date) -> HistoryNotice? {
+        let visible = historyItems(at: now)
         let stalled = visible.filter { $0.progress.stalled }
-        let targets = stalled.isEmpty ? visible : stalled
+        let issues = stalled.filter { $0.progress.retryAt == nil }
+        let targets = issues.isEmpty ? (stalled.isEmpty ? visible : stalled) : issues
         guard let first = targets.first else { return nil }
         let count = targets.count
         let title: String
-        if !stalled.isEmpty {
-            title = count == 1 ? "Some folders couldn’t update" : "Folder sync issues in \(count) accounts"
+        if !issues.isEmpty {
+            title = count == 1 ? first.progress.folderNote : "Folder sync issues in \(count) accounts"
+        } else if !stalled.isEmpty {
+            title = count == 1 ? first.progress.folderNote : "Folders paused in \(count) accounts"
         } else if count == 1 {
             title = first.progress.inboxTitle
         } else if targets.allSatisfy({ $0.progress.rechecked != nil }) {
@@ -470,11 +496,12 @@ final class Workspace {
             title = "Mail history in \(count) accounts"
         }
         let name = count == 1 && accountId == nil && accounts.count > 1 ? first.account.shortName : nil
-        return HistoryNotice(title: title, name: name, needsAttention: !stalled.isEmpty, accounts: targets.map(\.account))
+        return HistoryNotice(title: title, name: name, needsAttention: !issues.isEmpty,
+                             accounts: targets.map(\.account), retryAt: targets.compactMap { $0.progress.retryAt }.min())
     }
 
-    func openHistorySettings(_ notice: HistoryNotice) {
-        guard sheet == nil, historyNotice == notice else { return }
+    func openHistorySettings(_ notice: HistoryNotice, at now: Date = .now) {
+        guard sheet == nil, historyNotice(at: now) == notice else { return }
         syncSettingsAccount = notice.destination
         sheet = .accounts
     }

@@ -815,6 +815,7 @@ pub(super) struct MailboxProgress {
     pub messages: Option<i64>,
     pub rechecked: Option<u64>,
     pub stalled: bool,
+    pub retry_after: Option<i64>,
 }
 
 /// History pages, deltas and individual repairs can all set `incomplete`.
@@ -855,15 +856,19 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
     let Some(check) = m.get::<Check>("sync")? else {
         return Ok(MailboxProgress::default());
     };
-    let (checked, listing, rechecked, stalled) = if m.account.provider.is_standard() {
+    let (checked, listing, rechecked, failed, retry) = if m.account.provider.is_standard() {
         let verifying = check.change_started.is_some() || check.rechecked.is_some();
-        let stalled = check.anchor.is_none() && (check.failures >= 2 || check.retry_after > clock);
-        let listing = !stalled && check.anchor.is_none() && (check.next.is_some() || verifying);
+        let importing = check.anchor.is_none();
+        let failed = importing && check.failures >= 2;
+        let retry = (importing && check.retry_after > clock).then_some(check.retry_after);
+        let listing =
+            importing && !failed && retry.is_none() && (check.next.is_some() || verifying);
         (
             None,
             listing,
             (listing && verifying).then_some(check.rechecked.unwrap_or_default()),
-            stalled,
+            failed,
+            retry,
         )
     } else {
         let active = |s: &Feed| s.cursor.is_none() && s.failures < 2 && s.retry_after <= clock;
@@ -883,17 +888,24 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
             check.discovery_failures >= 2
                 || check.streams.iter().any(|s| {
                     // Give a transient failure one turn to recover.
-                    s.retry_after > clock
-                        || (s.failures >= 2
-                            && (s.cursor.is_none() || m.account.provider == Provider::Graph))
+                    s.failures >= 2 && (s.cursor.is_none() || m.account.provider == Provider::Graph)
                 }),
+            check
+                .streams
+                .iter()
+                .map(|s| s.retry_after)
+                .filter(|&at| at > clock)
+                .min(),
         )
     };
     Ok(MailboxProgress {
         inbox_checked_at: checked,
         messages: listing.then(|| m.count()).transpose()?,
         rechecked,
-        stalled,
+        stalled: failed || retry.is_some(),
+        // A timer for one listing cannot explain an unrelated folder failure.
+        // Never apply this deadline to new mail or queued sends.
+        retry_after: retry.filter(|_| !failed),
     })
 }
 

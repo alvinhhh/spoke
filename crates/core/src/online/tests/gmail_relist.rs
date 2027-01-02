@@ -61,6 +61,8 @@ fn repeated_expiration_pauses_the_listing_without_counting_page_one_again() {
     f.restart();
     let current = status(&f);
     assert_eq!(current["historyStalled"], true);
+    assert!(current["historyRetryAfter"].as_i64().unwrap_or(0) >= before + 60);
+    assert!(current["retryAfter"].is_null());
     assert_eq!(current["historyPending"], false);
     assert!(current["historyChecked"].is_null());
     let mut arrival = raw("new", "Receipt");
@@ -83,10 +85,12 @@ fn repeated_expiration_pauses_the_listing_without_counting_page_one_again() {
         let mut sync = m.get::<SyncState>("sync").unwrap().unwrap();
         assert_eq!(sync.streams[0].expirations, 2);
         assert!(sync.streams[0].retry_after >= before + 60);
+        assert_eq!(current["historyRetryAfter"], sync.streams[0].retry_after);
         sync.streams[0].retry_after = now() - 1;
         m.set("sync", &sync).unwrap();
     }
     assert_eq!(status(&f)["historyChecked"], 0);
+    assert!(status(&f)["historyRetryAfter"].is_null());
     f.wire.expect([
         get("profile", json!({"historyId":"53"})),
         get("messages", json!({"messages":[{"id":"same"}]})),

@@ -3782,6 +3782,8 @@ fn a_stale_archive_does_not_restart_other_folders_or_count_their_first_import() 
     let while_importing = f.status();
     assert_eq!(while_importing["historyPending"], true);
     assert_eq!(while_importing["historyStalled"], true);
+    assert!(while_importing["historyRetryAfter"].as_i64().unwrap_or(0) > now());
+    assert!(while_importing["retryAfter"].is_null());
     assert!(while_importing["historyChecked"].is_null());
     f.settle();
     f.done();
@@ -3789,6 +3791,10 @@ fn a_stale_archive_does_not_restart_other_folders_or_count_their_first_import() 
     assert_eq!(f.status()["historyPending"], false);
     f.tune(|sync| {
         assert_eq!(sync.streams[1].rechecked, Some(0));
+        assert_eq!(
+            while_importing["historyRetryAfter"],
+            sync.streams[1].retry_after
+        );
         sync.streams[1].retry_after = now() - 1;
     });
     f.expect([get(listing(ARCHIVE), complete(&[], delta(ARCHIVE, "3")))]);
@@ -3799,6 +3805,30 @@ fn a_stale_archive_does_not_restart_other_folders_or_count_their_first_import() 
         assert_eq!(sync.streams[1].expirations, 0);
         assert_eq!(sync.streams[1].rechecked, None);
     });
+}
+
+#[test]
+fn history_retry_time_describes_only_scheduled_folder_pauses() {
+    let f = parallel_listings();
+    let first = now() + 300;
+    f.tune(|sync| {
+        sync.streams[0].retry_after = first + 60;
+        sync.streams[1].retry_after = first;
+    });
+    assert_eq!(f.status()["historyRetryAfter"], first);
+    f.tune(|sync| sync.discovery_failures = 2);
+    assert_eq!(f.status()["historyStalled"], true);
+    assert!(f.status()["historyRetryAfter"].is_null());
+    f.tune(|sync| {
+        sync.discovery_failures = 0;
+        sync.streams[2].failures = 2;
+    });
+    assert!(f.status()["historyRetryAfter"].is_null());
+    f.tune(|sync| {
+        sync.streams[2].failures = 0;
+        sync.streams[1].retry_after = now() - 1;
+    });
+    assert_eq!(f.status()["historyRetryAfter"], first + 60);
 }
 
 #[test]

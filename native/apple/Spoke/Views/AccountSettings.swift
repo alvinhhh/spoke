@@ -143,6 +143,19 @@ struct AttentionText: View {
     }
 }
 
+private struct AccountCoverageNote: View {
+    @Environment(Workspace.self) private var model
+    @State private var lastWake = Date.distantPast
+    let account: MailAccount
+
+    var body: some View {
+        if let summary = model.coverageSummary(account, at: max(.now, lastWake)) {
+            Text(verbatim: summary.note).foregroundStyle(MailColor.secondary)
+                .redrawHistory(at: summary.retryAt, lastWake: $lastWake)
+        }
+    }
+}
+
 struct AccountSummary: View {
     @Environment(Workspace.self) private var model
     let account: MailAccount
@@ -154,9 +167,7 @@ struct AccountSummary: View {
                 Text(verbatim: account.shortName).mailAddressLayout().fontWeight(.medium).foregroundStyle(MailColor.ink)
                 Text(verbatim: account.sample ? "Sample · \(account.email)" : account.provider.title)
                     .mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
-                if let note = model.coverageNote(account) {
-                    Text(verbatim: note).font(.caption).foregroundStyle(MailColor.secondary)
-                }
+                AccountCoverageNote(account: account).font(.caption)
                 if let message = AccountAttention.summary(for: account, offer: model.addressChanges[account.id],
                                                           issue: model.syncIssues[account.id],
                                                           status: model.mailFailures[account.id]) {
@@ -288,9 +299,7 @@ struct AccountSettings: View {
                 if let note = model.lastSyncNote(account) {
                     Text(verbatim: note).font(.footnote).foregroundStyle(MailColor.secondary)
                 }
-                if let note = model.coverageNote(account) {
-                    Text(verbatim: note).font(.footnote).foregroundStyle(MailColor.secondary)
-                }
+                AccountCoverageNote(account: account).font(.footnote)
             }.fixedSize(horizontal: false, vertical: true)
             if let offer = model.addressChanges[account.id], offer.matches(account) {
                 AttentionText("This account’s address changed.")

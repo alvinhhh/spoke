@@ -416,7 +416,7 @@ internal class HeldPlace(private val list: LazyListState) {
                     })
             }
         }
-        end(vm, recovery != null)
+        end(vm, recovery != null, clock)
     }
 }
 
@@ -432,7 +432,7 @@ internal fun Mailbox.shorterSearch(source: Page): Item? {
     return Item("Try “$words”") { if (current()) search(words, 0) }
 }
 
-private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
+private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock) {
     val page = vm.page
     val problem = vm.listProblem
     if (problem != null) item("problem") {
@@ -482,7 +482,7 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
             vm.providerLimited -> "Some mail couldn’t be searched online."
             vm.providerPending || (page.rows.isEmpty() && vm.incompleteSearch) -> null
             page.incomplete && !page.offline && vm.terms.isEmpty() ->
-                incompleteMailNote(vm.accounts, vm.folderAccount, vm.sync.health, vm.now(), page.offlineAccounts)
+                incompleteMailNote(vm.accounts, vm.folderAccount, vm.sync.health, vm.now(), clock, page.offlineAccounts)
             vm.terms.isNotEmpty() && page.offlineAccounts.isNotEmpty() -> "Search results may be incomplete."
             page.incomplete || vm.incompleteSearch -> "Some mail has not been downloaded yet."
             else -> null
@@ -725,7 +725,7 @@ private fun Account.switcherProvider(name: String): String? {
         else -> "Couldn’t refresh Inbox"
     }
     val refreshing = account.id in vm.sync.refreshingAccounts || account.id in vm.sync.checkingOnOpen
-    val history = if (warning == null) health?.status?.historyNote(vm.now()) else null
+    val history = if (warning == null) health?.status?.historyNote(vm.now(), clock) else null
     if (provider == null && stamp == null && warning == null && !refreshing && history == null) return
     val style = MaterialTheme.typography.bodySmall
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -53,10 +53,23 @@ internal data class Health(val refreshProblem: String? = null, val status: Statu
     val problem get() = refreshProblem ?: status?.outgoingError
 }
 
+// Only the older listing is waiting. Mailbox scheduling still uses retryAfter.
+private fun Status.historyDeadline(now: Long) = historyRetryAfter?.takeIf {
+    historyStalled && it in 1L..253_402_300_799L && it - 86_400 <= now
+}
+
+private fun Status.folderNote(now: Long, clock: Clock): String? {
+    if (!historyStalled) return null
+    val until = historyDeadline(now) ?: return "Some folders couldn’t update"
+    if (until <= now || (retryAfter ?: 0) > now) return null
+    val title = if (historyPending) "Some folders paused until" else "Older mail paused until"
+    return "$title ${clock.sent(until, now)}"
+}
+
 /** Missing individual messages do not mean a mailbox is importing history. */
-internal fun Status.historyNote(now: Long): String? {
-    val pending = if (historyPending) listingNote(now) else null
-    val stalled = if (historyStalled) "Some folders couldn’t update" else null
+internal fun Status.historyNote(now: Long, clock: Clock): String? {
+    val stalled = folderNote(now, clock)
+    val pending = if (historyPending || historyStalled && stalled == null) listingNote(now) else null
     return listOfNotNull(pending, stalled).joinToString(" · ").ifEmpty { null }
 }
 
@@ -69,6 +82,7 @@ private fun Status.listingNote(now: Long): String {
         paused -> "Older mail paused"
         else -> "Older mail pending"
     }
+    if (!historyPending) return title
     val count = (if (verifying) historyChecked else historyMessages)?.takeIf { it >= 0 } ?: return title
     val unit = if (count == 1L) "message" else "messages"
     val detail = if (verifying) "checked" else "on device"
@@ -97,7 +111,7 @@ internal fun offlineNotice(accounts: List<Account>, scope: String?, health: Map<
 
 // The account chooser keeps the per-mailbox counts. Avoid adding together
 // cached messages and rechecks, or changing the caption with every page.
-internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long,
+internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long, clock: Clock,
                            offlineAccounts: Set<String> = emptySet()): String? {
     val visible = accounts.filter { !it.sample && (scope == null || scope == it.id) }
     val progress = visible.mapNotNull { account ->
@@ -108,20 +122,18 @@ internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<
         account to status
     }
     if (progress.isEmpty()) return null
-    val stalled = progress.filter { it.second.historyStalled }
-    val targets = stalled.ifEmpty { progress }
+    val issues = progress.filter { it.second.historyStalled && it.second.historyDeadline(now) == null }
+    val paused = progress.filter { (it.second.historyDeadline(now) ?: 0) > now }
+    val targets = issues.ifEmpty { paused.ifEmpty { progress } }
     if (targets.size == 1) {
         val (account, status) = targets.first()
-        val title = when {
-            status.historyStalled -> "Some folders couldn’t update"
-            (status.historyChecked ?: -1) >= 0 -> "Mail recheck"
-            else -> "Older mail"
-        }
+        val title = status.folderNote(now, clock) ?: if ((status.historyChecked ?: -1) >= 0) "Mail recheck" else "Older mail"
         return if (visible.size == 1) title else "${account.email} · $title"
     }
     val checking = targets.count { (it.second.historyChecked ?: -1) >= 0 }
     val title = when {
-        stalled.isNotEmpty() -> "Folder sync issues"
+        issues.isNotEmpty() -> "Folder sync issues"
+        paused.isNotEmpty() -> "Folders paused"
         checking == targets.size -> "Mail recheck"
         checking > 0 -> "Mail history"
         else -> "Older mail"
@@ -132,9 +144,9 @@ internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<
 // Old engines and saved pages can report an incomplete list without an
 // account status. Once we know the cause, never turn a single missing body
 // or a separately displayed refresh error into a perpetual import notice.
-internal fun incompleteMailNote(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long,
+internal fun incompleteMailNote(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long, clock: Clock,
                                 offlineAccounts: Set<String> = emptySet()): String? {
-    historyNotice(accounts, scope, health, now, offlineAccounts)?.let { return it }
+    historyNotice(accounts, scope, health, now, clock, offlineAccounts)?.let { return it }
     if (offlineAccounts.isNotEmpty()) return null
     val visible = accounts.filter { scope == null || scope == it.id }
     return if (visible.any { account ->

@@ -151,31 +151,7 @@ struct CoverageNotice: View {
             .font(.callout).foregroundStyle(MailColor.secondary)
             .padding(.horizontal, 22).padding(.vertical, 9)
         }
-        if let history = model.historyNotice {
-            Button { model.openHistorySettings(history) } label: {
-                HStack(spacing: 5) {
-                    if history.needsAttention {
-                        Image(systemName: "exclamationmark.triangle")
-                            .accessibilityHidden(true)
-                    }
-                    Text(verbatim: history.title).layoutPriority(1)
-                    if let name = history.name {
-                        Text("·")
-                        Text(verbatim: name).truncationMode(.middle).layoutPriority(1)
-                    }
-                    Image(systemName: "chevron.right").accessibilityHidden(true)
-                }
-                .font(.caption).foregroundStyle(MailColor.secondary).lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 22).padding(.vertical, 6)
-                #if os(iOS)
-                .frame(minHeight: 44)
-                #endif
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint("Show account status")
-        }
+        HistoryButton()
         let controls = model.onlineControls
         if model.providerSearch == .searching || !controls.isEmpty {
             HStack(spacing: 16) {
@@ -202,6 +178,53 @@ struct CoverageNotice: View {
             #else
             .frame(minHeight: 44)
             #endif
+        }
+    }
+}
+
+// Only the label needs to wake when a folder pause ends, even if the pull is still queued.
+extension View {
+    func redrawHistory(at deadline: Date?, lastWake: Binding<Date>) -> some View {
+        task(id: deadline) {
+            guard let deadline else { return }
+            do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            lastWake.wrappedValue = deadline
+        }
+    }
+}
+
+private struct HistoryButton: View {
+    @Environment(Workspace.self) private var model
+    @State private var lastWake = Date.distantPast
+
+    var body: some View {
+        if let history = model.historyNotice(at: max(.now, lastWake)) {
+            Button { model.openHistorySettings(history) } label: {
+                HStack(spacing: 5) {
+                    if history.needsAttention {
+                        Image(systemName: "exclamationmark.triangle")
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: history.title).layoutPriority(1)
+                    if let name = history.name {
+                        Text("·")
+                        Text(verbatim: name).truncationMode(.middle).layoutPriority(1)
+                    }
+                    Image(systemName: "chevron.right").accessibilityHidden(true)
+                }
+                .font(.caption).foregroundStyle(MailColor.secondary).lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 22).padding(.vertical, 6)
+                #if os(iOS)
+                .frame(minHeight: 44)
+                #endif
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Show account status")
+            .redrawHistory(at: history.retryAt, lastWake: $lastWake)
         }
     }
 }

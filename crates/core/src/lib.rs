@@ -1362,6 +1362,7 @@ impl Engine {
                     "inboxCheckedAt":progress.inbox_checked_at,
                     "historyPending":progress.messages.is_some(),"historyMessages":progress.messages,
                     "historyChecked":progress.rechecked,"historyStalled":progress.stalled,
+                    "historyRetryAfter":progress.retry_after,
                     "nextSendAt":online::next_send_at(m)?
                 }));
             }

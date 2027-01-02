@@ -1,6 +1,7 @@
 //! Deterministic provider exchanges over the actual scheduler, store and adapter.
 //! Unlisted requests fail the test. The transport has no network fallback.
 mod address;
+mod gmail_catch_up;
 mod gmail_page_cycle;
 mod gmail_relist;
 mod graph;

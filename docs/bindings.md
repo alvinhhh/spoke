@@ -129,6 +129,8 @@ A quiet foreground response can include `historyReady: true` when Outlook has a 
 
 ## Gmail import pauses
 
+When a full listing page has to wait, `status.historyResumeAt` gives the earliest time the current read allowance can fit it, in Unix seconds. Spoke omits this estimate during a running sync because the page may use less than it reserved. Show the time only for a pending listing and only while it is ahead of the clock. This local wait does not indicate a folder failure or prevent a smaller check for new mail. A check can save part of a change record and resume with the remaining arrivals after a restart.
+
 When the next page would exceed the mailbox’s local read budget, the engine returns `more: false`, `incomplete: true` and `resumeAt` in Unix seconds. Keep the inbox marked incomplete. Schedule the next read for that mailbox at or after that time. Other accounts can continue. A background call can include changes from pages it finished before the pause.
 
 The encrypted mailbox retains a rolling minute of page costs across restarts. The budget leaves room for sending, edits and search. A [provider rate limit](https://developers.google.com/workspace/gmail/api/reference/quota) can still arrive separately. Honor the provider’s retry time.

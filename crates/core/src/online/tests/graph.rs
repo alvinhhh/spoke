@@ -537,7 +537,7 @@ impl Fixture {
         let (generation, failures) = self.mailbox(|m| {
             (
                 m.generation.clone(),
-                content_failures(m, Poll::Foreground(now())).unwrap(),
+                plan_page(m, Poll::Foreground(now())).unwrap().failures,
             )
         });
         let wire = Wire(self.server.clone());

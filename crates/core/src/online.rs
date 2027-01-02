@@ -102,6 +102,8 @@ impl Stream {
 }
 
 const GMAIL_LIST_PAGES: u8 = 3;
+const LISTING_LIMIT: u16 = 12;
+const CHANGE_LIMIT: u16 = 16;
 
 // While Gmail lists old messages, the main stream owns the opaque list
 // continuation. History has its own anchor, page token and retry count.
@@ -679,25 +681,40 @@ fn identity(p: Provider, subject: &str) -> String {
     };
     format!("{scheme}-{:x}", Sha256::digest(subject.as_bytes()))
 }
-// A failing folder must not block a healthy inbox or cause a
-// lower-fidelity import from a different folder.
-fn content_failures(m: &Mailbox, poll: Poll) -> Result<u8> {
+// Choose the stream and its retry tier together. A local write can outlast
+// the listing pause, but it must not change which stream we prepared for.
+struct PagePlan {
+    poll: Poll,
+    reading_history: bool,
+    failures: u8,
+}
+
+fn plan_page(m: &Mailbox, poll: Poll) -> Result<PagePlan> {
     let cursor = m.get::<SyncState>("sync")?.unwrap_or_default();
-    if cursor.check_head(poll) {
-        return Ok(cursor.inbox_failures(poll));
-    }
-    if let Some(history) = cursor
-        .gmail_history
-        .as_ref()
-        .filter(|_| cursor.reading_history(poll))
-    {
-        return Ok(history.feed.failures);
-    }
-    let index = cursor.index(poll, m)?.index;
-    Ok(cursor
-        .streams
-        .get(index)
-        .map_or(0, |stream| stream.failures))
+    // If a listing has to wait, a foreground refresh can take the same
+    // Inbox turn a wake would get. Each feed keeps its own failures.
+    let reading_history = cursor.reading_history(poll)
+        || (poll.foreground()
+            && cursor.reading_history(Poll::Wake)
+            && gmail_budget::Reads::load(m, now())?
+                .resume_at(LISTING_LIMIT)
+                .is_some());
+    let failures = if cursor.check_head(poll) {
+        cursor.inbox_failures(poll)
+    } else if let Some(history) = cursor.gmail_history.as_ref().filter(|_| reading_history) {
+        history.feed.failures
+    } else {
+        let index = cursor.index(poll, m)?.index;
+        cursor
+            .streams
+            .get(index)
+            .map_or(0, |stream| stream.failures)
+    };
+    Ok(PagePlan {
+        poll,
+        reading_history,
+        failures,
+    })
 }
 fn temporary(e: Remote) -> bool {
     matches!(
@@ -854,6 +871,7 @@ pub(super) struct MailboxProgress {
     pub rechecked: Option<u64>,
     pub stalled: bool,
     pub retry_after: Option<i64>,
+    pub resume_at: Option<i64>,
 }
 
 /// History pages, deltas and individual repairs can all set `incomplete`.
@@ -944,6 +962,13 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
         // A timer for one listing cannot explain an unrelated folder failure.
         // Never apply this deadline to new mail or queued sends.
         retry_after: retry.filter(|_| !failed),
+        // A local page wait can coexist with a successful check for arrivals.
+        // Derive it from the same rolling window, even after a restart.
+        resume_at: if listing && m.account.provider == Provider::Gmail {
+            gmail_budget::Reads::load(m, clock)?.resume_at(LISTING_LIMIT)
+        } else {
+            None
+        },
     })
 }
 
@@ -1281,7 +1306,7 @@ impl Engine {
             if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(500) {
                 break;
             }
-            let (poll, failures) = if result["more"] == true {
+            let plan = if result["more"] == true {
                 let poll = match (page, mode) {
                     (_, SyncMode::ReceiveOnly) => Poll::ReceiveOnly(Slot::of(page)),
                     // A reconnect can resume a requested Inbox check while the app
@@ -1292,8 +1317,7 @@ impl Engine {
                     (0, _) => Poll::Wake,
                     _ => Poll::Continue(Slot::of(page)),
                 };
-                let failures = content_failures(self.lock()?.store.mailbox(&a.id)?, poll)?;
-                (poll, failures)
+                plan_page(self.lock()?.store.mailbox(&a.id)?, poll)?
             } else {
                 if a.provider != Provider::Graph
                     || !self
@@ -1307,10 +1331,14 @@ impl Engine {
                 {
                     break;
                 }
-                (Poll::ReceiveOnly(Slot::Spare), 0)
+                PagePlan {
+                    poll: Poll::ReceiveOnly(Slot::Spare),
+                    reading_history: false,
+                    failures: 0,
+                }
             };
-            client.set_import_attempt(failures);
-            result = match self.pull_page(a, client, None, cancel, poll) {
+            client.set_import_attempt(plan.failures);
+            result = match self.fetch_page(a, client, cancel, plan) {
                 Err(Error::Cancelled) if !cancel.load(Ordering::Acquire) => break,
                 other => other?,
             };
@@ -1328,21 +1356,17 @@ impl Engine {
         cancel: &Cancel,
         mode: SyncMode,
     ) -> Result<Value> {
-        // Use the same slot for retries and the actual request even if pushing
-        // local changes takes us past the priority threshold.
-        let poll = if mode == SyncMode::InboxFirst
-            && account.provider == Provider::Graph
-            && query.is_none()
-        {
+        if let Some(query) = query {
+            return search::pull(self, account, client, query, cancel);
+        }
+        let poll = if mode == SyncMode::InboxFirst && account.provider == Provider::Graph {
             Poll::InboxFirst { background: false }
         } else {
             Poll::Foreground(now())
         };
-        if query.is_none() {
-            let failures = content_failures(self.lock()?.store.mailbox(&account.id)?, poll)?;
-            client.set_import_attempt(failures);
-        }
-        self.pull_page(account, client, query, cancel, poll)
+        let plan = plan_page(self.lock()?.store.mailbox(&account.id)?, poll)?;
+        client.set_import_attempt(plan.failures);
+        self.fetch_page(account, client, cancel, plan)
     }
 
     #[cfg(test)]
@@ -1356,6 +1380,7 @@ impl Engine {
         self.pull_page(a, client, query, cancel, Poll::Foreground(now()))
     }
 
+    #[cfg(test)]
     fn pull_page<T: Transport>(
         &self,
         a: &Account,
@@ -1364,11 +1389,27 @@ impl Engine {
         cancel: &Cancel,
         poll: Poll,
     ) -> Result<Value> {
-        let id = &a.id;
-        let graph = a.provider == Provider::Graph;
         if let Some(q) = query {
             return search::pull(self, a, client, q, cancel);
         }
+        let plan = plan_page(self.lock()?.store.mailbox(&a.id)?, poll)?;
+        self.fetch_page(a, client, cancel, plan)
+    }
+
+    fn fetch_page<T: Transport>(
+        &self,
+        a: &Account,
+        client: &Client<T>,
+        cancel: &Cancel,
+        plan: PagePlan,
+    ) -> Result<Value> {
+        let PagePlan {
+            poll,
+            reading_history,
+            ..
+        } = plan;
+        let id = &a.id;
+        let graph = a.provider == Provider::Graph;
         check(cancel)?;
         let (mut cursor, sent_yielded) = {
             let state = self.lock()?;
@@ -1677,14 +1718,13 @@ impl Engine {
             // slot for a listing that was interrupted on an earlier wake.
             cursor.interrupted = interrupted.filter(|&last| !recovery && i == 0 && last != 0);
         }
-        let reading_history = cursor.reading_history(poll);
         if !reading_history && !graph && cursor.streams[i].next.is_none() {
             cursor.gmail_history = None;
         }
-        let limit = if reading_history || cursor.streams[i].cursor.is_some() {
-            16
+        let mut limit = if reading_history || cursor.streams[i].cursor.is_some() {
+            CHANGE_LIMIT
         } else {
-            12
+            LISTING_LIMIT
         };
         // The read budget is independent of the provider's Retry-After.
         // Writes above, local search and other accounts can still proceed.
@@ -1693,11 +1733,14 @@ impl Engine {
             let clock = now();
             let mailbox = state.store.mailbox(id)?;
             let reads = gmail_budget::Reads::load(mailbox, clock)?;
+            if reading_history || cursor.streams[i].cursor.is_some() {
+                limit = reads.change_limit(CHANGE_LIMIT);
+            }
             if let Some(at) = reads.resume_at(limit) {
                 state.mark_incomplete(id)?;
                 return Ok(json!({"changed":0,"more":false,"incomplete":true,"resumeAt":at}));
             }
-            reads.reserve(mailbox, limit, clock)?;
+            let reservation = reads.reserve_page(self, mailbox, limit, clock)?;
             if let Some(history) = &mut cursor.gmail_history {
                 if reading_history {
                     history.listed = 0;
@@ -1714,7 +1757,7 @@ impl Engine {
                     }
                 }
             }
-            Some(reads)
+            Some((reads, reservation))
         } else {
             None
         };
@@ -1754,7 +1797,7 @@ impl Engine {
         } else {
             client.backfill(&stream.folder, stream.next.as_deref(), limit)
         };
-        if let Some(reads) = budget {
+        if let Some((reads, _reservation)) = budget {
             reads.record(self.lock()?.store.mailbox(id)?, limit, &fetched, now())?;
         }
         // Even a cancelled request consumes quota. Persist the server's pause

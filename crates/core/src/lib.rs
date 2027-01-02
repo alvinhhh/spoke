@@ -360,6 +360,9 @@ pub struct Engine {
     version: Arc<AtomicU64>,
     local: Arc<Mutex<State>>,
     busy: Mutex<HashSet<String>>,
+    // Only a sync page makes the saved Gmail cost provisional. Search,
+    // message opens and other mailbox leases leave that cost unchanged.
+    gmail_reservations: Mutex<HashSet<String>>,
     // Each claimed message holds a read guard until its outcome is durable.
     delivery_stopped: RwLock<bool>,
     oauth: oauth::Sessions,
@@ -407,6 +410,7 @@ impl Engine {
                 arrivals,
             })),
             busy: Mutex::default(),
+            gmail_reservations: Mutex::default(),
             delivery_stopped: RwLock::default(),
             oauth: Default::default(),
             device_model: Default::default(),
@@ -1352,7 +1356,18 @@ impl Engine {
                 let m = state.store.mailbox(&account_id)?;
                 let (part, offline) = m.status()?;
                 let (pending, failed) = m.pending_counts()?;
-                let progress = online::mailbox_progress(m, clock)?;
+                let mut progress = online::mailbox_progress(m, clock)?;
+                // Active reads reserve the worst-case cost before network I/O.
+                // Only announce a pause once that estimate has settled.
+                if progress.resume_at.is_some()
+                    && self
+                        .gmail_reservations
+                        .lock()
+                        .map_err(|_| Error::Internal)?
+                        .contains(&account_id)
+                {
+                    progress.resume_at = None;
+                }
                 return Ok(json!({
                     "addressChange":online::address_offer(m)?,"incomplete":part,"offline":offline,
                     "pending":pending,"failed":failed,"lostEdits":m.lost_edits()?,"conflicts":m.conflicts()?,
@@ -1362,7 +1377,7 @@ impl Engine {
                     "inboxCheckedAt":progress.inbox_checked_at,
                     "historyPending":progress.messages.is_some(),"historyMessages":progress.messages,
                     "historyChecked":progress.rechecked,"historyStalled":progress.stalled,
-                    "historyRetryAfter":progress.retry_after,
+                    "historyRetryAfter":progress.retry_after,"historyResumeAt":progress.resume_at,
                     "nextSendAt":online::next_send_at(m)?
                 }));
             }

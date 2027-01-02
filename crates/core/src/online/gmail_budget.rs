@@ -26,6 +26,16 @@ impl Reads {
         Ok(reads)
     }
 
+    /// Changes can be saved partway through a single history record. Use the
+    /// remaining allowance for arrivals without borrowing from other actions.
+    /// The caller still checks the deadline for a one-message read if full.
+    pub(super) fn change_limit(&self, limit: u16) -> u16 {
+        let left = self.0.iter().fold(ALLOWANCE - PAGE, |left, &(_, cost)| {
+            left.saturating_sub(cost)
+        });
+        limit.min((left / (RAW + METADATA)).max(1) as u16)
+    }
+
     /// Wait until a whole page can finish even if every raw read needs a
     /// metadata fallback. An early retry must not extend the pause.
     pub(super) fn resume_at(&self, limit: u16) -> Option<i64> {
@@ -44,6 +54,29 @@ impl Reads {
     pub(super) fn reserve(&self, mailbox: &Mailbox, limit: u16, clock: i64) -> Result<()> {
         self.clone()
             .save(mailbox, clock, PAGE + (RAW + METADATA) * usize::from(limit))
+    }
+
+    /// Hold until the actual cost is recorded. Cancellation drops the
+    /// marker but leaves the conservative charge intact across restarts.
+    pub(super) fn reserve_page<'a>(
+        &self,
+        engine: &'a Engine,
+        mailbox: &Mailbox,
+        limit: u16,
+        clock: i64,
+    ) -> Result<Lease<'a>> {
+        let pending = &engine.gmail_reservations;
+        let id = &mailbox.account.id;
+        if !pending
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(id.clone())
+        {
+            return Err(Error::Conflict);
+        }
+        let reservation = Lease(pending, id.clone());
+        self.reserve(mailbox, limit, clock)?;
+        Ok(reservation)
     }
 
     pub(super) fn record(
@@ -92,6 +125,19 @@ impl Reads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_pages_always_reserve_a_body_and_its_possible_fallback() {
+        assert_eq!(Reads::default().change_limit(16), 16);
+        for used in 0..=ALLOWANCE {
+            let reads = Reads(vec![(1, used / 2), (7, used - used / 2)]);
+            let limit = reads.change_limit(16);
+            assert!((1..=16).contains(&limit));
+            let wait = reads.resume_at(limit);
+            assert_eq!(wait.is_some(), reads.resume_at(1).is_some());
+            assert!(limit == 16 || reads.resume_at(limit + 1).is_some());
+        }
+    }
 
     #[test]
     fn allow_exactly_the_budget_and_free_only_as_many_old_pages_as_needed() {

@@ -220,17 +220,20 @@ fn a_read_budget_survives_restart_without_moving_the_cursor_or_pausing_sends() {
     f.sync(None).unwrap();
     let cursor = saved::<Value>(&f, "sync").unwrap();
     let at = now();
-    spent(&f, at, 4320);
+    // One unit short of the smallest history read, even on a wake.
+    spent(&f, at, 4713);
     let waiting = json!({"changed":0,"incomplete":true,"more":false,"resumeAt":at + 60});
     assert_eq!(f.sync(None).unwrap(), waiting);
     f.restart();
+    assert_eq!(f.wake_page().unwrap(), waiting);
+    spent(&f, at, 4800);
     assert_eq!(f.wake_page().unwrap(), waiting);
     assert_eq!(saved::<Value>(&f, "sync").unwrap(), cursor);
     assert_eq!(saved::<i64>(&f, "retryAfter"), None);
     assert_commands(&f, Error::Unauthorized);
     f.wire.done();
 
-    spent(&f, now() - 60, 4320);
+    spent(&f, now() - 60, 4800);
     f.wire.expect([
         get("messages?pageToken=older", json!({"messages":[{"id":"m"}]})),
         get("messages/m", raw("m", "First page after restart")),
@@ -242,6 +245,202 @@ fn a_read_budget_survives_restart_without_moving_the_cursor_or_pausing_sends() {
     assert_eq!(reads.len(), 1);
     assert_eq!(reads[0].1, 68);
     f.wire.done();
+}
+
+#[test]
+fn a_borrowed_foreground_turn_retries_only_its_own_arrivals() {
+    for (listing_failures, feed_failures) in [(0, 2), (4, 0)] {
+        let mut f = Fixture::gmail();
+        f.wire.expect([
+            get("profile", json!({"historyId":"20"})),
+            get("messages", json!({"nextPageToken":"older"})),
+        ]);
+        assert_eq!(f.sync(None).unwrap()["more"], true);
+        let mut sync = saved::<SyncState>(&f, "sync").unwrap();
+        sync.streams[0].failures = listing_failures;
+        sync.gmail_history.as_mut().unwrap().feed.failures = feed_failures;
+        f.engine
+            .lock()
+            .unwrap()
+            .store
+            .mailbox(&f.account.id)
+            .unwrap()
+            .set("sync", &sync)
+            .unwrap();
+        spent(&f, now(), 3872);
+        f.wire.expect([
+            get(
+                "history?startHistoryId=20",
+                json!({"historyId":"21","history":[{"id":"21","messagesAdded":[
+                    {"message":{"id":"arrival"}}
+                ]}]}),
+            ),
+            reply(Method::GET, "messages/arrival", 500, json!({})),
+        ]);
+        if feed_failures == 2 {
+            f.wire.expect([get(
+                "messages/arrival?format=metadata",
+                gmail_relist::metadata("arrival"),
+            )]);
+        }
+        let page = f.engine.foreground_page(
+            &f.account,
+            &mut f.client,
+            None,
+            &Cancel::default(),
+            SyncMode::Foreground,
+        );
+        let saved = saved::<SyncState>(&f, "sync").unwrap();
+        assert_eq!(saved.streams[0].next, sync.streams[0].next);
+        assert_eq!(saved.streams[0].failures, listing_failures);
+        let feed = saved.gmail_history.unwrap().feed;
+        if feed_failures == 2 {
+            assert_eq!(page.unwrap()["changed"], 1);
+            assert_eq!(feed.cursor.as_deref(), Some("21"));
+            assert_eq!(feed.failures, 0);
+        } else {
+            assert!(page.is_err());
+            assert_eq!(feed.cursor.as_deref(), Some("20"));
+            assert_eq!(feed.failures, 1);
+        }
+        f.wire.done();
+    }
+}
+
+#[test]
+fn a_listing_reservation_is_not_a_confirmed_pause() {
+    let f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"nextPageToken":"older"})),
+    ]);
+    f.sync(None).unwrap();
+    let status = || {
+        f.engine
+            .execute(Request::Status {
+                account_id: f.account.id.clone(),
+            })
+            .unwrap()
+    };
+    let clock = now();
+    spent(&f, clock, 2900);
+    assert!(status()["historyResumeAt"].is_null());
+    {
+        let state = f.engine.lock().unwrap();
+        let m = state.store.mailbox(&f.account.id).unwrap();
+        let _page = gmail_budget::Reads::load(m, clock)
+            .unwrap()
+            .reserve_page(&f.engine, m, LISTING_LIMIT, clock)
+            .unwrap();
+        drop(state);
+        assert!(status()["historyResumeAt"].is_null());
+    }
+    // After interruption the reservation must count until it ages out.
+    assert_eq!(status()["historyResumeAt"], clock + 60);
+    // A separate message open must not hide a real wait.
+    f.engine.busy.lock().unwrap().insert(f.account.id.clone());
+    let _open = Lease(&f.engine.busy, f.account.id.clone());
+    assert_eq!(status()["historyResumeAt"], clock + 60);
+    f.wire.done();
+}
+
+#[test]
+fn a_partial_change_page_keeps_arrivals_and_the_older_listing_across_restart() {
+    for (affordable, wake) in [(1_usize, true), (2, false)] {
+        let mut f = Fixture::gmail();
+        f.wire.expect([
+            get("profile", json!({"historyId":"20"})),
+            get("messages", json!({"nextPageToken":"older"})),
+        ]);
+        assert_eq!(f.sync(None).unwrap()["more"], true);
+        let initial = saved::<SyncState>(&f, "sync").unwrap();
+        let listing = initial.streams[0].next.as_deref().unwrap();
+        let at = now();
+        let used = 4800 - (8 + 80 * affordable);
+        spent(&f, at, used);
+        let waiting = json!({"changed":0,"incomplete":true,"more":false,"resumeAt":at + 60});
+        let status = |f: &Fixture| {
+            f.engine
+                .execute(Request::Status {
+                    account_id: f.account.id.clone(),
+                })
+                .unwrap()
+        };
+        assert_eq!(status(&f)["historyResumeAt"], at + 60);
+        assert_eq!(status(&f)["historyStalled"], false);
+
+        let mut arrivals = [
+            get("messages/first", raw("first", "First arrival")),
+            get("messages/second", raw("second", "Second arrival")),
+            get("messages/third", raw("third", "Third arrival")),
+        ]
+        .into_iter();
+        f.wire.expect([get(
+            "history?startHistoryId=20",
+            json!({"historyId":"21","history":[{"id":"21","messagesAdded":[
+                {"message":{"id":"first"}},
+                {"message":{"id":"second"}},
+                {"message":{"id":"third"}}
+            ]}]}),
+        )]);
+        f.wire.expect(arrivals.by_ref().take(affordable));
+        let page = if wake { f.wake_page() } else { f.sync(None) }.unwrap();
+        assert_eq!(page["changed"], affordable);
+        assert_eq!(page["more"], true);
+        assert_eq!(page["incomplete"], true);
+        assert_eq!(count(&f), affordable as i64);
+        let reads = saved::<Vec<(i64, usize)>>(&f, "gmailReads").unwrap();
+        let charged: usize = reads.iter().map(|&(_, units)| units).sum();
+        assert_eq!(charged, used + 8 + 60 * affordable);
+        f.wire.done();
+
+        let partial = saved::<Value>(&f, "sync").unwrap();
+        f.restart();
+        assert_eq!(status(&f)["historyResumeAt"], at + 60);
+        let resumed = saved::<SyncState>(&f, "sync").unwrap();
+        assert_eq!(resumed.streams[0].next.as_deref(), Some(listing));
+        let feed = resumed.gmail_history.unwrap().feed;
+        assert_eq!(feed.cursor.as_deref(), Some("20"));
+        assert!(feed.next.as_deref().unwrap().starts_with(char::is_control));
+        assert_eq!(f.sync(None).unwrap(), waiting);
+        assert_eq!(saved::<Value>(&f, "sync").unwrap(), partial);
+        f.wire.done();
+
+        // The listing finishes first. Its original anchor must not replace
+        // the saved history page or cause another request for the same IDs.
+        spent(&f, now() - 60, used);
+        assert!(status(&f)["historyResumeAt"].is_null());
+        f.wire.expect([
+            get(
+                "messages?pageToken=older",
+                json!({"messages":[{"id":"old"}]}),
+            ),
+            get("messages/old", raw("old", "Older letter")),
+        ]);
+        let older = f.sync(None).unwrap();
+        assert_eq!(older["changed"], 1);
+        assert_eq!(older["more"], true);
+        f.wire.done();
+        f.restart();
+        f.wire.expect(arrivals);
+        let last = f.sync(None).unwrap();
+        assert_eq!(last["changed"], 3 - affordable);
+        assert_eq!(last["more"], false);
+        assert_eq!(last["incomplete"], false);
+        assert!(status(&f)["historyResumeAt"].is_null());
+        f.wire.done();
+
+        f.wire
+            .expect([get("history?startHistoryId=21", json!({"historyId":"22"}))]);
+        assert_eq!(f.sync(None).unwrap()["changed"], 0);
+        assert_eq!(count(&f), 4);
+        let state = f.engine.lock().unwrap();
+        let mailbox = state.store.mailbox(&f.account.id).unwrap();
+        for id in ["first", "second", "third", "old"] {
+            assert_eq!(mailbox.message(id).unwrap().id, id);
+        }
+        f.wire.done();
+    }
 }
 
 #[test]

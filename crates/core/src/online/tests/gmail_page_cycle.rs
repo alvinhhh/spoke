@@ -212,9 +212,20 @@ fn live_history_replays_a_broken_continuation_from_the_last_complete_anchor() {
         }
         for attempt in 0..5 {
             f.restart();
-            if single && attempt == 3 {
-                // Self-links are refused before Gmail can return a page. Three
-                // failed requests consume this minute's conservative budget.
+            if single && attempt == 4 {
+                // The fourth attempt fits a smaller change page. After that
+                // even a one-message reservation must wait for the next minute.
+                let reads = f
+                    .engine
+                    .lock()
+                    .unwrap()
+                    .store
+                    .mailbox(&f.account.id)
+                    .unwrap()
+                    .get::<Vec<(i64, usize)>>("gmailReads")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reads.iter().map(|&(_, cost)| cost).sum::<usize>(), 4_768);
                 let paused = refresh(&mut f).unwrap();
                 assert!(paused["resumeAt"].is_number(), "{paused}");
                 assert_eq!(paused["changed"], 0);

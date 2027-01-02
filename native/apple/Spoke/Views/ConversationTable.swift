@@ -97,12 +97,9 @@ struct CoverageNotice: View {
     var body: some View {
         let issues = model.visibleSyncIssues
         let warning = issues.first
-        let visible = model.visibleHistory
-        let importing = visible.filter { model.historyProgress($0)?.state != .stalled }
-        let history = importing.isEmpty ? visible : importing
-        if let message = warning?.message ?? model.coverageMessage {
+        if let message = warning?.displayMessage ?? model.coverageMessage {
             HStack(spacing: 8) {
-                Image(systemName: model.offline ? "wifi.slash" : "arrow.triangle.2.circlepath")
+                Image(systemName: warning?.symbol ?? (model.offline ? "wifi.slash" : "info.circle"))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     if let warning, model.accountId == nil && model.accounts.count > 1 {
@@ -110,7 +107,9 @@ struct CoverageNotice: View {
                             .fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                     }
                     Text(verbatim: message)
-                    if let warning, let checked = model.lastSyncNote(warning.account) {
+                    if let warning, !warning.isProviderPause, let pause = warning.pauseLabel {
+                        Text(verbatim: pause).font(.caption)
+                    } else if let warning, let checked = model.lastSyncNote(warning.account) {
                         Text(verbatim: checked).font(.caption)
                     }
                 }
@@ -120,7 +119,7 @@ struct CoverageNotice: View {
                         ForEach(issues, id: \.account.id) { issue in
                             Button { model.openSyncSettings(issue) } label: {
                                 Text(verbatim: issue.account.shortName)
-                                Text(verbatim: issue.message)
+                                Text(verbatim: issue.displayMessage)
                             }
                         }
                     } label: {
@@ -128,7 +127,7 @@ struct CoverageNotice: View {
                     }
                     .fixedSize()
                     .accessibilityLabel("Accounts needing attention, \(issues.count)")
-                } else if let warning {
+                } else if let warning, !warning.isProviderPause {
                     let action = model.inboxRecovery(for: warning)
                     Button { model.recoverInbox(warning, with: action) } label: {
                         Text(verbatim: action.rawValue).padding(.horizontal, 6).padding(.vertical, 4)
@@ -152,35 +151,17 @@ struct CoverageNotice: View {
             .font(.callout).foregroundStyle(MailColor.secondary)
             .padding(.horizontal, 22).padding(.vertical, 9)
         }
-        if let first = history.first, let progress = model.historyProgress(first) {
-            let count = history.count == 1 ? progress.count :
-                Workspace.HistoryProgress.combinedCount(history.compactMap { model.historyProgress($0) })
-            Button { model.openHistorySettings() } label: {
+        if let history = model.historyNotice {
+            Button { model.openHistorySettings(history) } label: {
                 HStack(spacing: 5) {
-                    if !importing.isEmpty, visible.contains(where: { model.historyProgress($0)?.stalled == true }) {
+                    if history.needsAttention {
                         Image(systemName: "exclamationmark.triangle")
-                            .accessibilityLabel("Some folders couldn’t update")
-                            .help("Some folders couldn’t update. Show account status.")
+                            .accessibilityHidden(true)
                     }
-                    if history.count > 1 {
-                        if progress.state == .stalled {
-                            Text("Folder sync issues in \(history.count) accounts")
-                        } else {
-                            Text("Older mail in \(history.count) accounts").layoutPriority(1)
-                        }
-                    } else {
-                        Text(verbatim: progress.inboxTitle).layoutPriority(1)
-                        if model.accountId == nil && model.accounts.count > 1 {
-                            Text("·")
-                            Text(verbatim: first.shortName).truncationMode(.middle).layoutPriority(1)
-                        }
-                    }
-                    if let count {
-                        ViewThatFits(in: .horizontal) {
-                            Text(verbatim: "· \(count)").monospacedDigit().fixedSize()
-                            Color.clear.frame(width: 0, height: 0)
-                        }
-                        .layoutPriority(-1)
+                    Text(verbatim: history.title).layoutPriority(1)
+                    if let name = history.name {
+                        Text("·")
+                        Text(verbatim: name).truncationMode(.middle).layoutPriority(1)
                     }
                     Image(systemName: "chevron.right").accessibilityHidden(true)
                 }
@@ -365,7 +346,7 @@ struct ConversationTable: View {
     var body: some View {
         VStack(spacing: 0) {
             CoverageNotice()
-            if model.rows.isEmpty && !model.fetching {
+            if model.rows.isEmpty && !model.showsPageProgress {
                 EmptyMailbox()
             } else {
                 InboxViewport(model: model, compact: compact, locale: locale, now: now)

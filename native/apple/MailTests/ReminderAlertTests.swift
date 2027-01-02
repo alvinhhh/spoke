@@ -1160,6 +1160,61 @@ final class SyncRecoveryTests: XCTestCase {
         XCTAssertEqual(recovery.due([new], at: at(4), background: true, returning: false), ["work"])
     }
 
+    func testAlertCheckPublishesTheProviderPauseAndClearsItOnRecovery() throws {
+        let work = account("work")
+        var held = status(epoch(1200))
+        held.historyPending = true
+        mail.incomplete = true
+        mail.repliesCheckFailed(work, limited, status: held, now: start)
+        let issue = try XCTUnwrap(mail.syncIssuesInScope(at: at(5)).first)
+        XCTAssertEqual(issue.account, work)
+        XCTAssertEqual(issue.symbol, "clock")
+        XCTAssertEqual(issue.pause, at(1200))
+        XCTAssertTrue(issue.displayMessage.hasPrefix("Refresh paused until "))
+        XCTAssertEqual(mail.historyProgress(work, at: at(10))?.state, .paused)
+        XCTAssertTrue(mail.syncIssuesInScope(at: at(1199)).first?.isProviderPause == true)
+        XCTAssertNil(mail.syncIssuesInScope(at: at(1200)).first?.pause)
+        XCTAssertEqual(mail.dueForRecovery(at: at(1200)), ["work"])
+        mail.repliesChecked(work, page(), status: status(), now: at(1201))
+        XCTAssertTrue(mail.syncIssuesInScope(at: at(1201)).isEmpty)
+        XCTAssertNil(mail.historyProgress(work, at: at(1201)))
+    }
+
+    func testSuccessfulAlertDuringProviderHoldAllowsPendingChangesToResume() {
+        let work = account("work")
+        mail.repliesCheckFailed(work, limited, status: status(epoch(1200)), now: start)
+        XCTAssertEqual(mail.pausedByProvider(at: at(599)), ["work"])
+        mail.repliesChecked(work, page(), status: status(), now: at(600))
+        XCTAssertTrue(mail.pausedByProvider(at: at(600)).isEmpty)
+        XCTAssertTrue(mail.syncIssuesInScope(at: at(600)).isEmpty)
+        XCTAssertEqual(mail.dueForRecovery(at: at(600)), ["work"])
+    }
+
+    func testAnExpiredPauseDoesNotDisableTheAccountsActionForASendingError() throws {
+        let work = account("work")
+        mail.repliesCheckFailed(work, limited, status: status(epoch(600), outgoing: "smtpLogin"), now: start)
+        let shown = try XCTUnwrap(mail.syncIssuesInScope(at: at(1)).first)
+        XCTAssertNotNil(shown.pause)
+        mail.repliesChecked(work, page(), status: status(nil, outgoing: "smtpLogin"), now: at(2))
+        XCTAssertNil(mail.visibleSyncIssue?.pause)
+        mail.recoverInbox(shown, with: .settings)
+        XCTAssertEqual(mail.syncSettingsAccount, work.id)
+    }
+
+    func testAlertProviderHoldKeepsTheSendingIssueAndIgnoresReplacedMailboxes() throws {
+        let work = account("work")
+        mail.repliesCheckFailed(work, limited, status: status(epoch(600), outgoing: "smtpLogin"), now: start)
+        let issue = try XCTUnwrap(mail.syncIssuesInScope(at: at(1)).first)
+        XCTAssertEqual(issue.displayMessage, text("smtpLogin"))
+        XCTAssertEqual(issue.pause, at(600))
+        XCTAssertNotNil(issue.pauseLabel)
+        XCTAssertFalse(issue.isProviderPause)
+        mail.accounts = [account("work", email: "new@example.test")]
+        mail.repliesCheckFailed(work, limited, status: status(epoch(900)), now: at(2))
+        XCTAssertTrue(mail.syncIssuesInScope(at: at(3)).isEmpty)
+        XCTAssertTrue(mail.pausedByProvider(at: at(3)).isEmpty)
+    }
+
     func testProviderDeadlineIsTakenOnceAndLeavesTheOtherMailboxAlone() {
         mail.syncFailed(account("work"), limited, status: status(epoch(20)), now: start)
         XCTAssertEqual(mail.syncIssues["work"], text("rateLimited"))

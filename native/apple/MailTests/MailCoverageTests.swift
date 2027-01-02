@@ -27,7 +27,7 @@ final class MailCoverageTests: XCTestCase {
         for gap in [legacy, status(false, messages: 22)] {
             mail.noteLastCheck(gap, for: home)
             XCTAssertNil(mail.coverageMessage)
-            XCTAssertTrue(mail.visibleHistory.isEmpty)
+            XCTAssertNil(mail.historyNotice)
             XCTAssertEqual(mail.coverageNote(home), "Some mail may be missing on this device.")
             XCTAssertFalse(mail.canVerifyInboxClear)
             XCTAssertTrue(mail.searchCoverageIncomplete)
@@ -43,50 +43,101 @@ final class MailCoverageTests: XCTestCase {
         let json = #"{"incomplete":true,"offline":false,"localAI":false,"pending":0,"failed":0,"conflicts":[],"historyPending":true,"historyMessages":31}"#
         mail.noteLastCheck(try JSONDecoder().decode(MailStatus.self, from: Data(json.utf8)), for: work)
         mail.noteLastCheck(status(true), for: other)
-        XCTAssertEqual(mail.visibleHistory, [work, other])
+        XCTAssertEqual(mail.historyNotice?.accounts, [work, other])
         XCTAssertEqual(mail.coverageNote(work), "Older mail pending · 31 messages on device")
         XCTAssertEqual(mail.coverageNote(other), "Older mail pending")
-        mail.openHistorySettings()
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
         XCTAssertEqual(mail.sheet, .accounts)
         XCTAssertNil(mail.syncSettingsAccount)
         mail.sheet = nil
         mail.accountId = home.id
-        XCTAssertTrue(mail.visibleHistory.isEmpty)
+        XCTAssertNil(mail.historyNotice)
         mail.accountId = other.id
-        XCTAssertEqual(mail.visibleHistory, [other])
-        mail.openHistorySettings()
+        XCTAssertEqual(mail.historyNotice?.accounts, [other])
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
         XCTAssertEqual(mail.syncSettingsAccount, other.id)
     }
 
-    func testCombinedCountNeverAddsVerifiedMessagesToStoredMessages() {
+    func testCombinedNoticeSeparatesRechecksFromImportsAndKeepsCountsInSettings() throws {
         let mail = Workspace()
         let work = account("work"), home = account("home")
         mail.accounts = [work, home]
         mail.incomplete = true
-        func count() -> String? {
-            Workspace.HistoryProgress.combinedCount(mail.visibleHistory.compactMap { mail.historyProgress($0) })
-        }
         var a = status(true, messages: 31)
         var b = status(true, messages: 52)
         mail.noteLastCheck(a, for: work)
-        mail.noteLastCheck(status(true), for: home)
-        XCTAssertNil(count())
         mail.noteLastCheck(b, for: home)
-        XCTAssertEqual(count(), "83 on device")
+        XCTAssertEqual(mail.historyNotice?.title, "Older mail in 2 accounts")
+        XCTAssertNil(mail.historyNotice?.name)
         a.historyChecked = 10
         mail.noteLastCheck(a, for: work)
-        XCTAssertEqual(count(), "83 on device")
+        XCTAssertEqual(mail.historyNotice?.title, "Mail history in 2 accounts")
+        XCTAssertEqual(mail.coverageNote(work), "Mail recheck pending · 10 messages checked")
         b.historyChecked = 3
         mail.noteLastCheck(b, for: home)
-        XCTAssertEqual(count(), "13 checked")
+        let notice = try XCTUnwrap(mail.historyNotice)
+        XCTAssertEqual(notice.title, "Mail recheck in 2 accounts")
+        XCTAssertNil(notice.destination)
         b.historyChecked = Int.max
         mail.noteLastCheck(b, for: home)
-        XCTAssertNil(count())
+        XCTAssertEqual(mail.historyNotice, notice)
         mail.noteLastCheck(status(false, incomplete: false), for: home)
-        XCTAssertNil(count())
+        XCTAssertEqual(mail.historyNotice?.title, "Mail recheck")
+        XCTAssertEqual(mail.historyNotice?.destination, work.id)
+        mail.noteLastCheck(status(false, incomplete: false), for: work)
+        XCTAssertNil(mail.historyNotice)
     }
 
-    func testOneFailedFolderLeadsToItsAccountWhileOtherMailKeepsArriving() {
+    func testAllAccountsSeparatesDisconnectionFromSignInAndHealthyHistory() throws {
+        let mail = Workspace()
+        let work = account("work"), home = account("home")
+        mail.accounts = [work, home]
+        let json = #"{"rows":[],"version":3,"more":false,"incomplete":true,"offline":false,"offlineAccounts":["work"]}"#
+        mail.applyCoverage(try JSONDecoder().decode(MailPage.self, from: Data(json.utf8)))
+        mail.noteLastCheck(status(true), for: work)
+        mail.noteLastCheck(status(true), for: home)
+        XCTAssertEqual(mail.historyNotice?.name, home.shortName)
+        XCTAssertNil(mail.coverageMessage)
+        XCTAssertTrue(mail.searchCoverageIncomplete)
+        XCTAssertEqual(mail.visibleSyncIssue?.account, work)
+        XCTAssertEqual(mail.visibleSyncIssue?.symbol, "wifi.slash")
+        mail.syncFailed(work, MailFailure(code: "unauthorized"))
+        XCTAssertEqual(mail.visibleSyncIssue?.symbol, "exclamationmark.triangle")
+        XCTAssertEqual(mail.historyNotice?.destination, home.id)
+        mail.syncSucceeded(work, ProviderResult(more: true, changed: 0, incomplete: true))
+        // Sync finishes before the coalesced list read comes back.
+        XCTAssertFalse(mail.offlineAccounts.contains(work.id))
+        XCTAssertNil(mail.visibleSyncIssue)
+        XCTAssertEqual(mail.historyNotice?.accounts, [work, home])
+        mail.applyCoverage(MailPage(rows: [], more: false, incomplete: true, offline: false, version: 4))
+        XCTAssertNil(mail.visibleSyncIssue)
+        XCTAssertEqual(mail.historyNotice?.accounts, [work, home])
+    }
+
+    func testMultipleStallsDoNotTargetAnUnrelatedImporter() throws {
+        let mail = Workspace()
+        let work = account("work"), home = account("home"), other = account("other")
+        mail.accounts = [home, work, other]
+        mail.incomplete = true
+        var stalled = status(true)
+        stalled.historyStalled = true
+        mail.noteLastCheck(status(true), for: home)
+        mail.noteLastCheck(stalled, for: work)
+        mail.noteLastCheck(stalled, for: other)
+        let notice = try XCTUnwrap(mail.historyNotice)
+        XCTAssertEqual(notice.title, "Folder sync issues in 2 accounts")
+        XCTAssertEqual(notice.accounts, [work, other])
+        XCTAssertNil(notice.name)
+        XCTAssertNil(notice.destination)
+        mail.accountId = other.id
+        mail.openHistorySettings(notice)
+        XCTAssertNil(mail.sheet)
+        XCTAssertNil(mail.historyNotice?.name)
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
+        XCTAssertEqual(mail.syncSettingsAccount, other.id)
+    }
+
+    func testOneFailedFolderLeadsToItsAccountWhileOtherMailKeepsArriving() throws {
         let mail = Workspace()
         let home = account("home"), work = account("work")
         mail.accounts = [home, work]
@@ -95,16 +146,26 @@ final class MailCoverageTests: XCTestCase {
         stalled.historyStalled = true
         mail.noteLastCheck(stalled, for: work)
         mail.noteLastCheck(status(true, messages: 20), for: home)
-        XCTAssertEqual(mail.visibleHistory, [home, work])
+        let notice = try XCTUnwrap(mail.historyNotice)
+        XCTAssertEqual(notice.accounts, [work])
+        XCTAssertEqual(notice.title, "Some folders couldn’t update")
+        XCTAssertEqual(notice.name, work.shortName)
+        XCTAssertTrue(notice.needsAttention)
         XCTAssertEqual(mail.historyProgress(home)?.count, "20 messages on device")
         XCTAssertEqual(mail.coverageNote(work), "Some folders couldn’t update")
-        mail.openHistorySettings()
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
         XCTAssertEqual(mail.syncSettingsAccount, work.id)
+        mail.sheet = nil
         mail.noteLastCheck(status(false, incomplete: false), for: work)
-        XCTAssertEqual(mail.visibleHistory, [home])
+        XCTAssertEqual(mail.historyNotice?.accounts, [home])
+        XCTAssertEqual(mail.historyNotice?.name, home.shortName)
+        mail.openHistorySettings(notice)
+        XCTAssertNil(mail.sheet)
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
+        XCTAssertEqual(mail.syncSettingsAccount, home.id)
     }
 
-    func testAStalledFolderDoesNotHideImportProgressInTheSameAccount() {
+    func testAStalledFolderTakesPriorityAndSettingsKeepTheImportProgress() {
         let mail = Workspace()
         let work = account("work")
         mail.accounts = [work]
@@ -112,7 +173,8 @@ final class MailCoverageTests: XCTestCase {
         var listing = status(true, messages: 34)
         listing.historyStalled = true
         mail.noteLastCheck(listing, for: work)
-        XCTAssertEqual(mail.visibleHistory, [work])
+        XCTAssertEqual(mail.historyNotice?.accounts, [work])
+        XCTAssertEqual(mail.historyNotice?.title, "Some folders couldn’t update")
         XCTAssertEqual(mail.historyProgress(work)?.inboxTitle, "Older mail")
         XCTAssertEqual(mail.coverageNote(work), "Older mail pending · 34 messages on device · Some folders couldn’t update")
     }
@@ -141,7 +203,7 @@ final class MailCoverageTests: XCTestCase {
             XCTAssertEqual(mail.historyProgress(home)?.state, .pending)
         }
         mail.noteLastCheck(status(false), for: home)
-        XCTAssertTrue(mail.visibleHistory.isEmpty)
+        XCTAssertNil(mail.historyNotice)
         XCTAssertNotNil(mail.coverageNote(home))
         mail.noteLastCheck(status(false, incomplete: false), for: home)
         XCTAssertNil(mail.coverageNote(home))
@@ -161,7 +223,7 @@ final class MailCoverageTests: XCTestCase {
         XCTAssertEqual(mail.visibleSyncIssue?.account, work)
         XCTAssertEqual(mail.coverageNote(work), "Older mail paused · 1 message on device")
         XCTAssertEqual(mail.historyProgress(home)?.state, .pending)
-        XCTAssertEqual(mail.visibleHistory, [home])
+        XCTAssertEqual(mail.historyNotice?.accounts, [home])
         mail.syncSucceeded(work, ProviderResult(more: true, changed: 0, incomplete: true))
         XCTAssertEqual(mail.historyProgress(work)?.state, .pending)
         let now = Date(timeIntervalSince1970: 100)
@@ -192,7 +254,7 @@ final class MailCoverageTests: XCTestCase {
         XCTAssertEqual(mail.historyProgress(work)?.state, .pending)
         mail.syncFailed(work, MailFailure(code: "rateLimited"), status: status)
         XCTAssertEqual(mail.historyProgress(work)?.state, .paused)
-        XCTAssertTrue(mail.visibleHistory.isEmpty)
+        XCTAssertNil(mail.historyNotice)
     }
 
     func testSearchAndOfflineWarningsTakePrecedence() {
@@ -202,16 +264,16 @@ final class MailCoverageTests: XCTestCase {
         mail.incomplete = true
         mail.noteLastCheck(status(true), for: home)
         mail.query = "receipt"
-        XCTAssertTrue(mail.visibleHistory.isEmpty)
+        XCTAssertNil(mail.historyNotice)
         XCTAssertEqual(mail.coverageMessage, "Results may be incomplete.")
         XCTAssertTrue(mail.searchCoverageIncomplete)
         mail.offline = true
         XCTAssertEqual(mail.coverageMessage, "Offline. Showing cached mail.")
         mail.query = ""
-        XCTAssertTrue(mail.visibleHistory.isEmpty)
+        XCTAssertNil(mail.historyNotice)
         XCTAssertEqual(mail.coverageMessage, "Offline. Showing cached mail.")
         mail.offline = false
-        XCTAssertEqual(mail.visibleHistory, [home])
+        XCTAssertEqual(mail.historyNotice?.accounts, [home])
     }
 
     func testReusedIdentifierAndLateStatusCannotReviveOldProgress() {
@@ -225,6 +287,6 @@ final class MailCoverageTests: XCTestCase {
         mail.accounts = [replacement]
         mail.noteLastCheck(status(true, messages: 456), for: old)
         XCTAssertNil(mail.coverageNote(replacement))
-        XCTAssertTrue(mail.visibleHistory.isEmpty)
+        XCTAssertNil(mail.historyNotice)
     }
 }

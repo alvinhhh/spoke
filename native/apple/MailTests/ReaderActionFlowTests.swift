@@ -734,6 +734,14 @@ final class ReaderActionFlowTests: XCTestCase {
                                          name: "Test", aliases: [], signature: "", sample: false)]
             XCTAssertTrue(mail.canRefreshFormatting(try XCTUnwrap(mail.messageLoad(for: latest))))
             XCTAssertFalse(mail.canRefreshFormatting(try XCTUnwrap(mail.messageLoad(for: inserted))))
+            mail.applyCoverage(MailPage(rows: [], more: false, incomplete: true, offline: false, version: 1,
+                                        offlineAccounts: ["personal"]))
+            XCTAssertTrue(mail.canRefreshFormatting(try XCTUnwrap(mail.messageLoad(for: latest))))
+            mail.applyCoverage(MailPage(rows: [], more: false, incomplete: true, offline: false, version: 2,
+                                        offlineAccounts: [key.accountId]))
+            XCTAssertFalse(mail.canRefreshFormatting(try XCTUnwrap(mail.messageLoad(for: latest))))
+            mail.applyCoverage(MailPage(rows: [], more: false, incomplete: false, offline: false, version: 3))
+            XCTAssertTrue(mail.canRefreshFormatting(try XCTUnwrap(mail.messageLoad(for: latest))))
             latest.contentVersion = "replaced"
             mail.messages = [latest]
             XCTAssertFalse(mail.canRefreshFormatting(try XCTUnwrap(mail.messageLoad(for: latest))))

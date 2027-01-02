@@ -133,7 +133,7 @@ struct InboxActivity: View {
     @Environment(Workspace.self) private var model
     var body: some View {
         ZStack {
-            if model.showsRefreshProgress || model.fetching { MailProgress() }
+            if model.showsRefreshProgress || model.showsPageProgress { MailProgress() }
         }
         .frame(width: 16, height: 16)
     }
@@ -207,7 +207,7 @@ struct MailList: View {
             MobileInboxHeader(search: $search, searchOpen: $searchOpen)
             #endif
             CoverageNotice()
-            if model.rows.isEmpty && !model.fetching {
+            if model.rows.isEmpty && !model.showsPageProgress {
                 EmptyMailbox()
             } else {
                 #if os(iOS)

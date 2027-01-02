@@ -367,6 +367,7 @@ struct MailPage: Decodable, Sendable {
     let rows: [MailRow]
     let more, incomplete, offline: Bool
     let version: UInt64
+    var offlineAccounts: Set<String>? = nil
     var canTryRelated: Bool? = nil
     var shorterQuery: String? = nil
 }
@@ -767,6 +768,12 @@ struct SyncRecovery {
     /// The usual refresh leaves these alone. A refresh the user asks for doesn't.
     func paused(at now: Date) -> Set<String> {
         Set(waits.filter { $0.value.reason == .provider && $0.value.at > now }.keys)
+    }
+
+    func providerPause(_ account: MailAccount, at now: Date) -> Date? {
+        guard let wait = waits[account.id], wait.email == account.email,
+              wait.reason == .provider, wait.at > now else { return nil }
+        return wait.at
     }
 
     /// Each deadline is returned once. An attempt that gets interrupted has another one later.

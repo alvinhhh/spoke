@@ -64,7 +64,8 @@ struct MailWindow: Sendable {
             guard dueOnly else { return page }
             let due = page.rows.prefix { $0.accountId == accountId && $0.followUp?.isDue(at: now) == true }
             guard due.count < page.rows.count else { return page }
-            return MailPage(rows: Array(due), more: false, incomplete: page.incomplete, offline: page.offline, version: page.version)
+            return MailPage(rows: Array(due), more: false, incomplete: page.incomplete, offline: page.offline,
+                            version: page.version, offlineAccounts: page.offlineAccounts)
         }
         let first = try await fetchPage(request)
         guard first.more, first.rows.count < count || needsOlderRows(first.rows) else { return first }
@@ -74,6 +75,7 @@ struct MailWindow: Sendable {
         var more = true
         var incomplete = first.incomplete
         var offline = first.offline
+        var offlineAccounts = first.offlineAccounts ?? []
         var consumed = first.rows.count
         guard consumed > 0 else { throw MailFailure(code: "invalid") }
         while more && (consumed < count || needsOlderRows(rows, seen: seen)) {
@@ -92,8 +94,10 @@ struct MailWindow: Sendable {
             more = page.more
             incomplete = incomplete || page.incomplete
             offline = offline || page.offline
+            if let disconnected = page.offlineAccounts { offlineAccounts.formUnion(disconnected) }
         }
-        return MailPage(rows: rows, more: more, incomplete: incomplete, offline: offline, version: first.version)
+        return MailPage(rows: rows, more: more, incomplete: incomplete, offline: offline, version: first.version,
+                        offlineAccounts: offline || offlineAccounts.isEmpty ? nil : offlineAccounts)
     }
 
     // A reply can move the oldest selected thread to the top while new

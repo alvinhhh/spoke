@@ -1,4 +1,5 @@
 #if os(macOS)
+import Observation
 import XCTest
 @testable import Spoke
 
@@ -6,7 +7,7 @@ import XCTest
 final class ForegroundCatchUpTests: XCTestCase {
     // Keep local status, change tracking and delivery scheduling real. Only
     // the network pages and the timer's clocks come from the test.
-    private func combined() async throws -> Workspace {
+    private func combined(provider: MailProvider = .graph) async throws -> Workspace {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let engine = try await MailEngine.open(directory: directory, key: Data(repeating: 42, count: 32).base64EncodedString())
         addTeardownBlock {
@@ -17,7 +18,7 @@ final class ForegroundCatchUpTests: XCTestCase {
         let mail = Workspace()
         mail.engine = engine
         mail.accounts = sample.map {
-            MailAccount(id: $0.id, provider: .graph, email: $0.email, name: $0.name,
+            MailAccount(id: $0.id, provider: provider, email: $0.email, name: $0.name,
                         aliases: [], signature: "", sample: false)
         }
         mail.connected = true
@@ -229,6 +230,126 @@ final class ForegroundCatchUpTests: XCTestCase {
         XCTAssertFalse(mail.showsRefreshProgress)
     }
 
+    func testBackgroundSnapshotKeepsTheInboxVisibleUntilNavigationTakesOver() async throws {
+        let mail = try await combined()
+        let change = MailChange(keys: [], version: 1, reset: true)
+        mail.refreshInbox(after: change)
+        XCTAssertTrue(mail.fetching)
+        XCTAssertFalse(mail.showsPageProgress)
+        mail.reload()
+        XCTAssertTrue(mail.showsPageProgress)
+        mail.refreshInbox(after: change)
+        XCTAssertTrue(mail.showsPageProgress)
+        let reread = expectation(description: "The first result stays visible during the queued snapshot")
+        withObservationTracking {
+            _ = mail.rows
+        } onChange: {
+            // The first result and the start of the second read share a main-actor turn.
+            Task { @MainActor in
+                XCTAssertFalse(mail.rows.isEmpty)
+                XCTAssertTrue(mail.fetching)
+                XCTAssertFalse(mail.showsPageProgress)
+                reread.fulfill()
+            }
+        }
+        await fulfillment(of: [reread], timeout: 5)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while mail.fetching, ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertFalse(mail.fetching)
+        XCTAssertFalse(mail.showsPageProgress)
+        XCTAssertFalse(mail.rows.isEmpty)
+    }
+
+    func testManualRefreshWaitsForBothInboxesThenImportsQuietly() async throws {
+        try await checkRefreshProgress(.manual, waitsForPersonal: true)
+        try await checkRefreshProgress(.manual, waitsForPersonal: true, provider: .gmail)
+        try await checkRefreshProgress(.manual, waitsForPersonal: true, provider: .imap)
+    }
+
+    func testExplicitInboxFinishesWhileAnotherMailboxIsStillChecking() async throws {
+        try await checkRefreshProgress(.inboxes(["work"]), waitsForPersonal: false)
+    }
+
+    private func checkRefreshProgress(_ intent: Workspace.RefreshIntent, waitsForPersonal: Bool,
+                                      provider: MailProvider = .graph) async throws {
+        let mail = try await combined(provider: provider)
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        var pages = [String: [Workspace.PageMode]]()
+        mail.refresh(intent: intent) { _, account, mode, _ in
+            pages[account.id, default: []].append(mode)
+            XCTAssertTrue(mail.syncing)
+            XCTAssertTrue(mail.checkingInbox(account))
+            XCTAssertFalse(mail.canRefresh(account))
+            if account.id == "personal" {
+                // Hold this check until the other result has been applied.
+                let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while mail.checkingInbox(work), ContinuousClock.now < deadline { await Task.yield() }
+                XCTAssertTrue(mail.canRefresh(work))
+                XCTAssertEqual(mail.showsRefreshProgress, waitsForPersonal)
+                mail.accountId = "work"
+                XCTAssertFalse(mail.showsRefreshProgress)
+                mail.accountId = "personal"
+                XCTAssertEqual(mail.showsRefreshProgress, waitsForPersonal)
+                mail.accountId = nil
+            } else if pages[account.id]?.count == 1 {
+                XCTAssertTrue(mail.showsRefreshProgress)
+                return self.progress
+            } else {
+                XCTAssertFalse(mail.showsRefreshProgress)
+            }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        XCTAssertTrue(mail.showsRefreshProgress)
+        await mail.waitForRefresh()
+        let first: Workspace.PageMode = provider == .graph ? .inboxFirst : .foreground
+        XCTAssertEqual(pages["work"], [first, .foreground])
+        XCTAssertEqual(pages["personal"], [waitsForPersonal ? first : .foreground])
+        XCTAssertFalse(mail.showsRefreshProgress)
+        XCTAssertTrue(mail.canRefresh(work))
+    }
+
+    func testManualRefreshDuringAutomaticImportShowsOnlyTheJoinedCheck() async throws {
+        let mail = try await combined()
+        mail.accounts.removeAll { $0.id != "work" }
+        var pages = [Workspace.PageMode]()
+        mail.refresh(intent: .automatic) { _, _, mode, _ in
+            pages.append(mode)
+            XCTAssertTrue(mail.syncing)
+            XCTAssertEqual(mail.showsRefreshProgress, pages.count == 3)
+            if pages.count == 2 {
+                mail.refresh()
+                mail.checkForMail(background: false)
+                XCTAssertTrue(mail.showsRefreshProgress)
+            }
+            if pages.count < 4 { return self.progress }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        await mail.waitForRefresh()
+        XCTAssertEqual(pages, [.foreground, .foreground, .inboxFirst, .foreground])
+        XCTAssertFalse(mail.showsRefreshProgress)
+    }
+
+    func testManualRefreshSharesAnActiveGoogleOrStandardPageWithoutExtendingTheSpinner() async throws {
+        for provider: MailProvider in [.gmail, .imap, .pop3] {
+            let mail = try await combined(provider: provider)
+            mail.accounts.removeAll { $0.id != "work" }
+            var pages = [Workspace.PageMode]()
+            mail.refresh(intent: .automatic) { _, _, mode, _ in
+                pages.append(mode)
+                XCTAssertFalse(mail.showsRefreshProgress)
+                if pages.count == 1 {
+                    mail.refresh()
+                    XCTAssertTrue(mail.showsRefreshProgress)
+                    return self.progress
+                }
+                return ProviderResult(more: false, changed: 0, incomplete: false)
+            }
+            await mail.waitForRefresh()
+            XCTAssertEqual(pages, [.foreground, .foreground])
+            XCTAssertFalse(mail.showsRefreshProgress)
+        }
+    }
+
     func testCancellationDoesNotLaunchAnotherPage() async throws {
         let mail = try await combined()
         mail.accounts.removeAll { $0.id != "work" }
@@ -244,8 +365,11 @@ final class ForegroundCatchUpTests: XCTestCase {
         }
         guard mail.syncing else { return XCTFail("Expected the foreground check to start") }
         for await _ in started {}
+        mail.refresh(only: ["work"])
+        XCTAssertTrue(mail.showsRefreshProgress)
         await mail.stopAccountWork()
         XCTAssertEqual(pages, 1)
+        XCTAssertFalse(mail.showsRefreshProgress)
         XCTAssertFalse(mail.syncing)
     }
 }

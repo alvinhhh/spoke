@@ -312,7 +312,7 @@ struct DesktopMail: View {
             let contact = contacts.binding(for: mode)
             // Switching mailboxes clears the rows before the first page arrives.
             // Keep the reader divider and contact column in place during that gap.
-            let empty = model.rows.isEmpty && !model.fetching && model.selectedRow == nil && model.query.isEmpty
+            let empty = model.rows.isEmpty && !model.showsPageProgress && model.selectedRow == nil && model.query.isEmpty
                 && !activatingSearch && !replying && !model.selecting && model.marked.isEmpty
             let showReader = split && !empty
             let hideContact = empty && !activity.visible(in: model.openActivityScope(

@@ -112,6 +112,7 @@ final class Workspace {
                 invalidateSavedSearches()
                 lastChecks.removeAll()
                 mailboxCoverage.removeAll()
+                savedProviderPauses.removeAll()
                 timedRateLimits.removeAll()
                 offlineAccounts.removeAll()
                 activePulls.removeAll()
@@ -181,6 +182,7 @@ final class Workspace {
                 }) {
                     lastChecks.removeValue(forKey: previous.id)
                     mailboxCoverage.removeValue(forKey: previous.id)
+                    savedProviderPauses.removeValue(forKey: previous.id)
                     offlineAccounts.remove(previous.id)
                     activePulls.removeValue(forKey: previous.id)
                     visibleRefreshes.removeValue(forKey: previous.id)
@@ -365,6 +367,8 @@ final class Workspace {
     var mailFailures = [String: MailStatus]()
     private var lastChecks = [String: MailStatus.Check]()
     private var mailboxCoverage = [String: MailStatus.Coverage]()
+    // A provider can pause reads even when the mailbox is complete.
+    private var savedProviderPauses = [String: Date]()
     // The refresh queue also includes mailboxes waiting for an available slot.
     private var activePulls = [String: RefreshTarget]()
 
@@ -651,6 +655,9 @@ final class Workspace {
 
     func noteLastCheck(_ status: MailStatus, for account: MailAccount, at now: Date = .now) {
         guard isCurrent(account), !account.sample else { return }
+        let pause = status.retryAfter.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+            .flatMap { $0 > now && $0 <= .distantFuture ? $0 : nil }
+        if savedProviderPauses[account.id] != pause { savedProviderPauses[account.id] = pause }
         // A mailbox may have coverage information before its first Inbox check.
         let coverage = MailStatus.Coverage(status, provider: account.provider)
         if mailboxCoverage[account.id] != coverage { mailboxCoverage[account.id] = coverage }
@@ -2527,6 +2534,8 @@ final class Workspace {
     // A conversation can have several visible receipts. Keep a failure on
     // the body that produced it, even while the next receipt is loading.
     private struct MessageAttempt {
+        enum Retry: Equatable { case afterSync(RefreshTarget, since: Date), ready }
+        var retry: Retry?
         let contentVersion: String?
         let revision: String?
         let issue: String?
@@ -2551,7 +2560,8 @@ final class Workspace {
     }
 
     func messageLoadIssue(for target: MessageLoad) -> String? {
-        messageAttempt(for: target)?.issue
+        guard let attempt = messageAttempt(for: target), attempt.retry != .ready else { return nil }
+        return attempt.issue
     }
 
     func formattingAction(for target: MessageLoad) -> String {
@@ -2560,21 +2570,49 @@ final class Workspace {
         return target.hasSavedLayout ? "Refresh formatting" : "Check for formatted email"
     }
 
-    func canRefreshFormatting(_ target: MessageLoad) -> Bool {
-        guard target.automaticFormatting, target.formattingIssue == nil, !offline, !offlineAccounts.contains(target.account.id),
+    enum FormattingDelay: Equatable {
+        case offline, providerRetry
+    }
+
+    private func formattingCandidate(_ target: MessageLoad) -> MailMessage? {
+        guard target.automaticFormatting, target.formattingIssue == nil,
               !removingAccount, !changingAddress,
               loadingMessage == nil, readerImagesVisible, selection == target.key, imageVisit == target.key,
               let version = target.contentVersion, openedForFormatting[target.messageId] == version,
-              messageAttempt(for: target) == nil,
-              !pausedByProvider().contains(target.account.id),
               let mail = messages.first(where: { $0.id == target.messageId }),
-              messageLoad(for: mail) == target else { return false }
-        return true
+              messageLoad(for: mail) == target else { return nil }
+        if let attempt = messageAttempt(for: target), attempt.retry != .ready { return nil }
+        return mail
+    }
+
+    func formattingResumeDate(for target: MessageLoad, at now: Date = .now) -> Date? {
+        // The scheduler itself isn't observable. Its provider holds are
+        // published alongside the mailbox issue, even during a send error.
+        access(keyPath: \.syncIssues)
+        let deadline = max(syncRecovery.providerPause(target.account, at: now) ?? .distantPast,
+                           savedProviderPauses[target.account.id] ?? .distantPast)
+        return deadline > now ? deadline : nil
+    }
+
+    func formattingDelay(for target: MessageLoad, at now: Date = .now) -> FormattingDelay? {
+        guard !target.hasSavedLayout, let mail = formattingCandidate(target), !mail.body.isEmpty else { return nil }
+        if offline || offlineAccounts.contains(target.account.id) {
+            // The saved offline bit can also mean the sign-in has expired.
+            guard !accountChoiceStatus(target.account, at: now).needsSignIn,
+                  addressChanges[target.account.id]?.matches(target.account, at: now) != true else { return nil }
+            return .offline
+        }
+        return formattingResumeDate(for: target, at: now) == nil ? nil : .providerRetry
+    }
+
+    func canRefreshFormatting(_ target: MessageLoad) -> Bool {
+        !offline && !offlineAccounts.contains(target.account.id) && formattingCandidate(target) != nil &&
+            formattingResumeDate(for: target) == nil && !pausedByProvider().contains(target.account.id)
     }
 
     func refreshFormattingIfNeeded(_ target: MessageLoad) {
         guard canRefreshFormatting(target) else { return }
-        loadMessage(target)
+        loadMessage(target, automatic: true)
     }
 
     func showSenderFormatting(_ record: MailMessage, in scope: ImageScope) async {
@@ -2596,15 +2634,15 @@ final class Workspace {
         if !messageAttempts.isEmpty { messageAttempts.removeAll() }
     }
 
-    func loadMessage(_ target: MessageLoad) {
+    func loadMessage(_ target: MessageLoad, automatic: Bool = false) {
         guard let engine else { return }
-        loadMessage(target) { current in
+        loadMessage(target, automatic: automatic) { current in
             try await self.access.loadMessage(target, engine: engine, isCurrent: current)
         }
     }
 
     @discardableResult
-    func loadMessage(_ target: MessageLoad,
+    func loadMessage(_ target: MessageLoad, automatic: Bool = false,
                      using fetch: @escaping @MainActor (_ isCurrent: @MainActor () -> Bool) async throws -> ProviderResult)
         -> Task<Void, Never>? {
         guard let engine, loadingMessage == nil, !removingAccount, !changingAddress else { return nil }
@@ -2620,6 +2658,9 @@ final class Workspace {
             return messageLoad(for: record) == target
         }
         guard current() else { return nil }
+        // A receipt opened just before a disconnect can be the first request
+        // to discover it. Allow one more automatic attempt after a good sync.
+        let resumeOnSync = automatic && target.automaticFormatting && messageAttempt(for: target)?.retry != .ready
         // A read flag can change the revision while authorization is pending.
         // Retain the tap for this body without replaying the obsolete request.
         messageAttempts[target.messageId] = target.manualLayoutRefresh ? MessageAttempt(target) : nil
@@ -2652,7 +2693,12 @@ final class Workspace {
                 await threadTask?.value
             } catch {
                 guard current(), !(error is CancellationError) else { return }
-                messageAttempts[target.messageId] = MessageAttempt(target, error: error)
+                var attempt = MessageAttempt(target, error: error)
+                if resumeOnSync, let failure = error as? MailFailure,
+                   failure.code == "offline" || failure.code == "rateLimited" {
+                    attempt.retry = .afterSync(RefreshTarget(target.account), since: .now)
+                }
+                messageAttempts[target.messageId] = attempt
                 if target.refreshFormatting, let failure = error as? MailFailure,
                    failure.code == "unavailable" || failure.code == "conflict" {
                     // Pick up a newer revision or the provider's persistent reason.
@@ -3997,7 +4043,7 @@ extension Workspace {
         }
     }
 
-    func syncSucceeded(_ account: MailAccount, _ data: ProviderResult, now: Date = .now) {
+    func syncSucceeded(_ account: MailAccount, _ data: ProviderResult, started: Date = .now, now: Date = .now) {
         guard isCurrent(account) else { return }
         // The list can wait for another batch of changes. Don't keep showing
         // a disconnected warning or suppress pictures until that snapshot.
@@ -4006,6 +4052,16 @@ extension Workspace {
         syncIssues[account.id] = data.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
         syncRecovery.succeeded(account, more: data.more, resumeAt: data.resumeAt, at: now,
                                advancing: Self.importAdvanced(data))
+        // An older check or a deferred Gmail page cannot confirm that reads have resumed.
+        if data.partial != true, data.resumeAt == nil, selection?.accountId == account.id {
+            for (id, attempt) in messageAttempts {
+                guard case .afterSync(let owner, let since) = attempt.retry,
+                      owner == RefreshTarget(account), started >= since else { continue }
+                // The reader still checks visibility, permission and the exact
+                // opened version before it starts a new request.
+                messageAttempts[id]?.retry = .ready
+            }
+        }
     }
 
     func syncFailed(_ account: MailAccount, _ error: Error, status: MailStatus? = nil, now: Date = .now,
@@ -4571,7 +4627,7 @@ extension Workspace {
                               participants.contains(where: { $0.id == account.id }) {
                         more.insert(account.id)
                     } else { more.remove(account.id); alertSync.finished(account.id) }
-                    syncSucceeded(account, data)
+                    syncSucceeded(account, data, started: started)
                     await refreshQueuedSignIn(account, engine: engine, required: data.outgoingError == "smtpLogin")
                     let requestedPage = try await applyChanges()
                     if !requestedPage && (!data.more || data.changed == 0) { refreshVisiblePage() }

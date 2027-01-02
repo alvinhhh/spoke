@@ -819,17 +819,190 @@ final class ReaderActionFlowTests: XCTestCase {
                     contentVersion: content, folder: "inbox")
     }
 
-    private func openLegacyMessage(in mail: Workspace) throws -> MessageLoad {
+    private func selectLegacyMessage(in mail: Workspace) throws -> MessageLoad {
         mail.showsSplitReader = true
         mail.markReadOnOpen = false
         let message = legacyMessage(try XCTUnwrap(mail.messages.last), revision: "1")
         mail.accounts = [MailAccount(id: message.accountId, provider: .imap, email: "test@example.test",
                                      name: "Test", aliases: [], signature: "", sample: false)]
         mail.messages = [message]
+        return try XCTUnwrap(mail.messageLoad(for: message))
+    }
+
+    private func openLegacyMessage(in mail: Workspace) throws -> MessageLoad {
+        let target = try selectLegacyMessage(in: mail)
         mail.readSelection()
-        let target = try XCTUnwrap(mail.messageLoad(for: message))
         XCTAssertTrue(mail.canRefreshFormatting(target))
         return target
+    }
+
+    func testOfflineFormattingDelayFollowsOnlyTheOpenedBodyAndAccount() async throws {
+        try await withInbox { mail, _ in
+            let target = try selectLegacyMessage(in: mail)
+            mail.offline = true
+            XCTAssertNil(mail.formattingDelay(for: target))
+            mail.readSelection()
+            XCTAssertEqual(mail.formattingDelay(for: target), .offline)
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+
+            mail.applyCoverage(MailPage(rows: [], more: false, incomplete: true, offline: false, version: 1,
+                                        offlineAccounts: [target.account.id]))
+            XCTAssertEqual(mail.formattingDelay(for: target), .offline)
+            mail.applyCoverage(MailPage(rows: [], more: false, incomplete: true, offline: false, version: 2,
+                                        offlineAccounts: ["another-account"]))
+            XCTAssertNil(mail.formattingDelay(for: target))
+            XCTAssertTrue(mail.canRefreshFormatting(target))
+            XCTAssertNil(mail.loadingMessage)
+
+            mail.offline = true
+            let replacement = legacyMessage(try XCTUnwrap(mail.messages.last), revision: "2", content: "new")
+            mail.messages = [replacement]
+            XCTAssertNil(mail.formattingDelay(for: target))
+            XCTAssertNil(mail.formattingDelay(for: try XCTUnwrap(mail.messageLoad(for: replacement))))
+        }
+    }
+
+    func testProviderFormattingDelayClearsOnRecoveryOrExpiry() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            let busy = MailFailure(code: "rateLimited")
+            mail.syncFailed(target.account, busy)
+            XCTAssertEqual(mail.formattingDelay(for: target), .providerRetry)
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+            mail.syncSucceeded(target.account, ProviderResult(more: false, changed: 0, incomplete: nil))
+            XCTAssertNil(mail.formattingDelay(for: target))
+            XCTAssertTrue(mail.canRefreshFormatting(target))
+
+            mail.syncFailed(target.account, busy, now: .now.addingTimeInterval(-SyncRecovery.fallback - 1))
+            XCTAssertNil(mail.formattingDelay(for: target))
+            XCTAssertTrue(mail.canRefreshFormatting(target))
+            XCTAssertNil(mail.loadingMessage)
+        }
+    }
+
+    func testSavedProviderPauseAppliesEvenWhenOlderMailIsComplete() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            let deadline = Int64(Date.now.timeIntervalSince1970) + 600
+            mail.noteLastCheck(MailStatus(incomplete: false, offline: false, localAI: false,
+                                          deviceModel: nil, pending: 0, failed: 0, conflicts: [],
+                                          retryAfter: deadline), for: target.account)
+            XCTAssertNil(mail.coverageNote(target.account))
+            XCTAssertEqual(mail.formattingDelay(for: target), .providerRetry)
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+            mail.syncFailed(target.account, MailFailure(code: "rateLimited"))
+            let expiry = Date(timeIntervalSince1970: TimeInterval(deadline))
+            XCTAssertEqual(mail.formattingResumeDate(for: target), expiry)
+            XCTAssertNil(mail.formattingDelay(for: target, at: expiry))
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+            mail.noteLastCheck(MailStatus(incomplete: false, offline: false, localAI: false,
+                                          deviceModel: nil, pending: 0, failed: 0, conflicts: [],
+                                          retryAfter: nil), for: target.account)
+            mail.syncSucceeded(target.account, ProviderResult(more: false, changed: 0, incomplete: false))
+            XCTAssertTrue(mail.canRefreshFormatting(target))
+        }
+    }
+
+    func testExpiredSignInDoesNotLookLikeAnOfflineReceipt() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            mail.offline = true
+            mail.syncFailed(target.account, MailFailure(code: "unauthorized"))
+            XCTAssertNil(mail.formattingDelay(for: target))
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+        }
+    }
+
+    func testFailedAutomaticFormattingGetsOnlyOneRetryAfterTheRightMailboxRecovers() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            let other = MailAccount(id: "spare", provider: .imap, email: "other@example.test",
+                                    name: "", aliases: [], signature: "", sample: false)
+            mail.accounts.append(other)
+            let good = ProviderResult(more: false, changed: 0, incomplete: false)
+            let load = try XCTUnwrap(mail.loadMessage(target, automatic: true) { _ in throw MailFailure(code: "offline") })
+            await load.value
+            XCTAssertNotNil(mail.messageLoadIssue(for: target))
+            mail.syncSucceeded(other, good)
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+            mail.syncSucceeded(target.account, good, started: .now.addingTimeInterval(-60))
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+            let deferred = ProviderResult(more: false, changed: 0, incomplete: true,
+                                          resumeAt: Int64(Date.now.timeIntervalSince1970) + 10)
+            mail.syncSucceeded(target.account, deferred)
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+            // Outlook can verify the login while folder reads are still failing.
+            let partial = try JSONDecoder().decode(ProviderResult.self, from: Data(
+                #"{"more":true,"changed":0,"incomplete":true,"partial":true}"#.utf8
+            ))
+            mail.syncSucceeded(target.account, partial)
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+            XCTAssertNotNil(mail.messageLoadIssue(for: target))
+            mail.sheet = .accounts
+            mail.syncSucceeded(target.account, ProviderResult(more: true, changed: 1, incomplete: true))
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+            XCTAssertNil(mail.loadingMessage)
+            mail.sheet = nil
+            XCTAssertNil(mail.messageLoadIssue(for: target))
+            XCTAssertTrue(mail.canRefreshFormatting(target))
+            let retry = try XCTUnwrap(mail.loadMessage(target, automatic: true) { _ in throw MailFailure(code: "offline") })
+            await retry.value
+            mail.syncSucceeded(target.account, good)
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+            XCTAssertNotNil(mail.messageLoadIssue(for: target))
+        }
+    }
+
+    func testFormattingRecoveryNeverRetriesAReplacementBodyOrAnExplicitRequest() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            let first = try XCTUnwrap(mail.loadMessage(target, automatic: true) { _ in throw MailFailure(code: "rateLimited") })
+            await first.value
+            let replacement = legacyMessage(try XCTUnwrap(mail.messages.last), revision: "2", content: "different")
+            mail.messages = [replacement]
+            let next = try XCTUnwrap(mail.messageLoad(for: replacement))
+            let good = ProviderResult(more: false, changed: 0, incomplete: false)
+            mail.syncSucceeded(target.account, good)
+            XCTAssertFalse(mail.canRefreshFormatting(target))
+            XCTAssertFalse(mail.canRefreshFormatting(next))
+            mail.readSelection()
+            XCTAssertTrue(mail.canRefreshFormatting(next))
+            let requested = try XCTUnwrap(mail.loadMessage(next) { _ in throw MailFailure(code: "offline") })
+            await requested.value
+            mail.syncSucceeded(target.account, good)
+            XCTAssertFalse(mail.canRefreshFormatting(next))
+            XCTAssertNotNil(mail.messageLoadIssue(for: next))
+        }
+    }
+
+    func testFormattingDelaySkipsManualChecksSavedLayoutsAndFailures() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            let original = try XCTUnwrap(mail.messages.last)
+            mail.offline = true
+            var plain = original
+            plain.needsHtmlRefresh = nil
+            XCTAssertNil(mail.messageLoad(for: plain))
+            plain.canRequestHtml = true
+            var saved = savedLayout(original, revision: "1")
+            saved.needsHtmlRefresh = true
+            var unavailable = original
+            unavailable.htmlRefreshIssue = "notFound"
+            for message in [plain, saved, unavailable] {
+                mail.messages = [message]
+                let request = try XCTUnwrap(mail.messageLoad(for: message))
+                XCTAssertNil(mail.formattingDelay(for: request))
+            }
+
+            mail.messages = [original]
+            mail.offline = false
+            try await withPausedLoad(target, in: mail, currentOnResume: true) { _, _ in
+                mail.offline = true
+                XCTAssertNil(mail.formattingDelay(for: target))
+            }
+            XCTAssertNotNil(mail.messageLoadIssue(for: target))
+            XCTAssertNil(mail.formattingDelay(for: target))
+        }
     }
 
     private func withPausedLoad(

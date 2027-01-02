@@ -1520,7 +1520,7 @@ struct MessageCard: View {
                     }
                     if reviewsLinks, let loadTarget, loadTarget.refreshFormatting {
                         FormattingRequest(target: loadTarget)
-                        if loadTarget.manualLayoutRefresh { FormattingRetry(target: loadTarget) }
+                        if loadTarget.manualLayoutRefresh { FormattingStatus(target: loadTarget) }
                     }
                     if reviewsLinks, record.readerHtml?.isEmpty == false, searchHit == nil {
                         Button(plainText ? "Show formatted email" : "Show plain text") {
@@ -1544,7 +1544,7 @@ struct MessageCard: View {
                 }
             }
             if let loadTarget, loadTarget.refreshFormatting {
-                if !loadTarget.manualLayoutRefresh { FormattingRetry(target: loadTarget) }
+                if !loadTarget.manualLayoutRefresh { FormattingStatus(target: loadTarget) }
             } else if record.needsImageRefresh, !record.labels.contains("spoke:body-unavailable"), let loadTarget {
                 MessageLoadControl(target: loadTarget, hasText: false, refreshImages: true)
             }
@@ -1614,6 +1614,7 @@ private struct FormattingRefresh: View {
     #endif
     let target: MessageLoad
     @State private var visible = false
+    @State private var lastWake = Date.distantPast
 
     var body: some View {
         #if os(macOS)
@@ -1621,9 +1622,11 @@ private struct FormattingRefresh: View {
         #else
         let active = phase == .active
         #endif
+        let resume = visible && active ? model.formattingResumeDate(for: target, at: max(.now, lastWake)) : nil
         let ready = visible && active && model.canRefreshFormatting(target)
         Color.clear
             .allowsHitTesting(false)
+            .redrawHistory(at: resume, lastWake: $lastWake)
             .onGeometryChange(for: Bool.self) { area in
                 ReaderImagePolicy.onScreen(size: area.size, viewport: area.bounds(of: .scrollView))
             } action: { visible = $0 }
@@ -1652,9 +1655,10 @@ private struct FormattingRequest: View {
     }
 }
 
-private struct FormattingRetry: View {
+private struct FormattingStatus: View {
     @Environment(Workspace.self) private var model
     let target: MessageLoad
+    @State private var lastWake = Date.distantPast
 
     var body: some View {
         if let issue = model.messageLoadIssue(for: target) ?? target.formattingIssue {
@@ -1664,6 +1668,13 @@ private struct FormattingRetry: View {
                     .buttonStyle(.plain).foregroundStyle(ComposerStyle.accent)
                     .disabled(model.loadingMessage != nil)
             }.font(.callout)
+        } else if let delay = model.formattingDelay(for: target, at: max(.now, lastWake)) {
+            Text(delay == .offline ? "Showing saved text until mail updates." : "Showing saved text while updates are paused.")
+                .font(.callout).foregroundStyle(MailColor.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("reader.format.delay")
+                .redrawHistory(at: delay == .providerRetry ? model.formattingResumeDate(for: target) : nil,
+                               lastWake: $lastWake)
         }
     }
 }

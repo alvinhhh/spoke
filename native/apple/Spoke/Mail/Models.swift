@@ -733,6 +733,8 @@ struct ProviderResult: Decodable, Sendable {
     let more: Bool
     let changed: Int
     let incomplete: Bool?
+    /// A folder read failed, even though the account check returned a result.
+    var partial: Bool?
     var limited: Bool?
     var outgoingError: String?
     /// Earliest time to request the next page, in Unix seconds.

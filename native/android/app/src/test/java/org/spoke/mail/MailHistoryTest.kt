@@ -114,6 +114,21 @@ class MailHistoryTest {
             note(listing.copy(historyStalled = true, historyRetryAfter = 600, historyChecked = 1)))
     }
 
+    @Test fun outlookFolderChecksNeverBecomeOlderMailWhenThePauseEnds() {
+        val waiting = Json.decodeFromString<Status>(
+            """{"failed":0,"localAI":false,"historyStalled":true,"historyRetryAfter":600,"folderListPaused":true}""")
+        val mixed = mapOf(work.id to Health(status = waiting), home.id to Health(status = listing))
+        assertEquals("Folder list paused until 00:10", waiting.historyNote(100, clock))
+        assertNull(waiting.historyNote(600, clock))
+        assertNull(waiting.copy(retryAfter = 700).historyNote(100, clock))
+        assertEquals("work@example.test · Folder list paused until 00:10",
+            historyNotice(accounts, null, mixed, 100, clock)?.text)
+        assertEquals(listOf(home.id), historyNotice(accounts, null, mixed, 600, clock)?.historyAccounts)
+        assertNull(incompleteMailNote(accounts, work.id, mixed, 600, clock))
+        assertEquals("Older mail pending", waiting.copy(historyPending = true).historyNote(600, clock))
+        assertEquals("Some folders couldn’t update", waiting.copy(historyRetryAfter = null).historyNote(100, clock))
+    }
+
     @Test fun timedPausesLeaveTheOtherFoldersAndAccountsRunning() {
         val waiting = Json.decodeFromString<Status>(
             """{"failed":0,"localAI":false,"historyStalled":true,"historyRetryAfter":600}""")

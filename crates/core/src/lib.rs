@@ -1379,6 +1379,7 @@ impl Engine {
                     "historyTotal":progress.total,
                     "historyChecked":progress.rechecked,"historyStalled":progress.stalled,
                     "historyRetryAfter":progress.retry_after,"historyResumeAt":progress.resume_at,
+                    "folderListPaused":progress.folder_list_paused,
                     "nextSendAt":online::next_send_at(m)?
                 }));
             }

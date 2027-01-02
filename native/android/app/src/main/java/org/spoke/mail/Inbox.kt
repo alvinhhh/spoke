@@ -349,6 +349,12 @@ internal class HeldPlace(private val list: LazyListState) {
     val rows = page?.rows.orEmpty()
     val now = vm.minute
     val sections = remember(rows, clock, now) { clock.inboxSections(rows, now) }
+    val historyAt = if (page?.incomplete == true && !page.offline && !page.more && vm.terms.isEmpty()) {
+        historyTime(vm) { at ->
+            vm.accounts.asSequence().filter { vm.folderAccount == null || vm.folderAccount == it.id }
+                .mapNotNull { vm.sync.health[it.id]?.historyStatus(at)?.nextFolderCheck(at) }.minOrNull()
+        }
+    } else vm.now()
     val inbox = vm.folder == Folder.inbox && !vm.searching
     val items = remember(sections, inbox) { MailItems(sections, inbox) }
     val notes = vm.notes(recovery)
@@ -425,7 +431,7 @@ internal class HeldPlace(private val list: LazyListState) {
                     })
             }
         }
-        end(vm, recovery != null, clock, showAccounts)
+        end(vm, recovery != null, clock, historyAt, showAccounts)
     }
 }
 
@@ -441,7 +447,8 @@ internal fun Mailbox.shorterSearch(source: Page): Item? {
     return Item("Try “$words”") { if (current()) search(words, 0) }
 }
 
-private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock, showAccounts: ((List<String>) -> Unit)?) {
+private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock, historyAt: Long,
+                              showAccounts: ((List<String>) -> Unit)?) {
     val page = vm.page
     val problem = vm.listProblem
     if (problem != null) item("problem") {
@@ -491,7 +498,7 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock, s
             vm.providerLimited -> MailNote("Some mail couldn’t be searched online.")
             vm.providerPending || (page.rows.isEmpty() && vm.incompleteSearch) -> null
             page.incomplete && !page.offline && vm.terms.isEmpty() ->
-                incompleteMailNote(vm.accounts, vm.folderAccount, vm.sync.health, vm.now(), clock, page.offlineAccounts)
+                incompleteMailNote(vm.accounts, vm.folderAccount, vm.sync.health, historyAt, clock, page.offlineAccounts)
             vm.terms.isNotEmpty() && page.offlineAccounts.isNotEmpty() -> MailNote("Search results may be incomplete.")
             page.incomplete || vm.incompleteSearch -> MailNote("Some mail has not been downloaded yet.")
             else -> null
@@ -764,16 +771,23 @@ private fun Mailbox.canRetryFolders(account: Account): Boolean {
     }
 }
 
-// A budget pause can end between minute ticks while the account sheet or Settings stays open.
-@Composable internal fun Status.historyDetail(vm: Mailbox, clock: Clock): String? {
-    val now = vm.now()
-    val deadline = historyResumeDeadline(now) ?: return historyNote(now, clock)
-    var elapsed by remember(deadline) { mutableStateOf(false) }
-    LaunchedEffect(deadline) {
+// Redraw at the next visible deadline, even when a check brings in no new rows.
+@Composable private fun historyTime(vm: Mailbox, next: (Long) -> Long?): Long {
+    var reached by remember(vm, vm.minute) { mutableLongStateOf(0L) }
+    val now = maxOf(vm.now(), reached)
+    val deadline = next(now)
+    if (deadline != null) LaunchedEffect(deadline) {
         delay((deadline - now) * 1_000L)
-        elapsed = true
+        reached = deadline
     }
-    return historyNote(if (elapsed) deadline else now, clock)
+    return now
+}
+
+@Composable internal fun Status.historyDetail(vm: Mailbox, clock: Clock): String? {
+    val now = historyTime(vm) { at ->
+        listOfNotNull(historyResumeDeadline(at), nextFolderCheck(at)).minOrNull()
+    }
+    return historyNote(now, clock)
 }
 
 @Composable private fun AccountInboxStatus(vm: Mailbox, account: Account, clock: Clock, provider: String?) {

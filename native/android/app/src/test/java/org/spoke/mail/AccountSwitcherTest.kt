@@ -55,6 +55,36 @@ class AccountSwitcherTest {
         host.microsoft.kept += "test-work"
     }
 
+    @Test fun folderListWaitEndsOnScreenEvenIfThereIsNoNewMessage() {
+        val work = "alex@northwind.example"
+        val personal = "alex@harbor.example"
+        connect(work, personal)
+        val fake = host.fake
+        fake.messages.removeAll { it.threadId != "quote" }
+        fake.incomplete = true
+        fake.answers["status"] = Json.encodeToJsonElement(Status(0, false, historyPending = true, historyMessages = 5))
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity { vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!! }
+            fake.answers["status"] = Json.encodeToJsonElement(Status(0, false,
+                historyStalled = true, historyRetryAfter = NOW + 6, folderListPaused = true))
+            runBlocking { vm.sync.reread("work") }
+            rule.onNodeWithText("$work · Folder list paused until", substring = true).performClick()
+            row(work).assert(hasText("Folder list paused until", substring = true))
+            rule.onNodeWithContentDescription("Refresh Northwind").assertDoesNotExist()
+            rule.mainClock.advanceTimeBy(6500)
+            row(work).assert(hasText("Folder list paused until", substring = true).not())
+            row(work).assert(hasText("Older mail", substring = true).not())
+            row("All accounts").assertIsSelected()
+            rule.onNode(sheet and SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+                .performSemanticsAction(SemanticsActions.Dismiss)
+            rule.onNodeWithText("$personal · Older mail").assertIsDisplayed()
+            rule.onNodeWithText("Folder list paused until", substring = true).assertDoesNotExist()
+            assertNull(vm.filter)
+        }
+    }
+
     @Test fun historyCaptionShowsLiveAccountStatusWithoutChangingTheInbox() {
         val work = "alex@northwind.example"
         val personal = "alex@harbor.example"

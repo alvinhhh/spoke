@@ -59,6 +59,8 @@ private fun Status.historyDeadline(now: Long) = historyRetryAfter?.takeIf {
     historyStalled && it in 1L..253_402_300_799L && it - 86_400 <= now
 }
 
+internal fun Status.nextFolderCheck(now: Long) = historyDeadline(now)?.takeIf { it > now }
+
 // A timed hold, even one that has just elapsed, is not a failed folder.
 internal fun Status.hasFolderFailure(now: Long) = historyStalled && historyDeadline(now) == null
 
@@ -66,7 +68,11 @@ private fun Status.folderNote(now: Long, clock: Clock): String? {
     if (!historyStalled) return null
     val until = historyDeadline(now) ?: return "Some folders couldn’t update"
     if (until <= now || (retryAfter ?: 0) > now) return null
-    val title = if (historyPending) "Some folders paused until" else "Older mail paused until"
+    val title = when {
+        folderListPaused -> "Folder list paused until"
+        historyPending -> "Some folders paused until"
+        else -> "Older mail paused until"
+    }
     return "$title ${clock.sent(until, now)}"
 }
 
@@ -77,7 +83,7 @@ internal fun Status.historyResumeDeadline(now: Long) = historyResumeAt?.takeIf {
 /** Missing individual messages do not mean a mailbox is importing history. */
 internal fun Status.historyNote(now: Long, clock: Clock): String? {
     val stalled = folderNote(now, clock)
-    if (!historyPending && (!historyStalled || stalled != null)) return stalled
+    if (!historyPending && (!historyStalled || folderListPaused || stalled != null)) return stalled
     val title = if (rechecking) "Mail recheck" else "Older mail"
     val resume = historyResumeDeadline(now)
     val pending = when {
@@ -175,7 +181,8 @@ private fun historyProgress(mailboxes: List<Pair<Account, Status>>, targets: Lis
 }
 
 internal fun Health.historyStatus(now: Long): Status? = status?.takeIf {
-    refreshProblem == null && (it.retryAfter ?: 0) <= now && (it.historyPending || it.historyStalled)
+    val walkEnded = it.folderListPaused && it.historyDeadline(now)?.let { at -> at <= now } == true
+    refreshProblem == null && (it.retryAfter ?: 0) <= now && (it.historyPending || it.historyStalled && !walkEnded)
 }
 
 // Keep the caption stable as each new page changes the progress description.

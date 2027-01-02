@@ -507,6 +507,47 @@ final class MailCoverageTests: XCTestCase {
         XCTAssertNil(mail.syncSettingsAccount)
     }
 
+    func testFolderDiscoveryWaitDoesNotTurnIntoAnOlderMailImport() throws {
+        let mail = Workspace()
+        let work = account("work", provider: .graph), home = account("home")
+        mail.accounts = [work, home]
+        mail.incomplete = true
+        let seconds = Int64(Date.now.timeIntervalSince1970) + 300
+        let retry = Date(timeIntervalSince1970: TimeInterval(seconds))
+        let json = #"{"incomplete":true,"offline":false,"localAI":false,"pending":0,"failed":0,"conflicts":[],"historyStalled":true,"historyRetryAfter":\#(seconds),"folderListPaused":true}"#
+        var check = try JSONDecoder().decode(MailStatus.self, from: Data(json.utf8))
+        mail.noteLastCheck(check, for: work)
+        mail.noteLastCheck(status(true, messages: 9), for: home)
+        let display = mail.historyDisplay(at: retry.addingTimeInterval(-10))
+        let title = "Folder list paused until \(retry.formatted(date: .omitted, time: .shortened))"
+        XCTAssertEqual(display.rows.map(\.notice.accounts), [[work], [home]])
+        XCTAssertEqual(display.rows.first?.notice.title, title)
+        XCTAssertEqual(display.rows.first?.notice.needsAttention, false)
+        XCTAssertEqual(display.refreshAt, retry)
+        XCTAssertNil(mail.historyProgress(work, at: retry))
+        XCTAssertEqual(mail.historyRows(at: retry).map(\.notice.accounts), [[home]])
+
+        var held = status(false, retryAfter: seconds - 240)
+        held.historyStalled = true
+        held.folderListPaused = true
+        held.historyRetryAfter = seconds
+        mail.noteLastCheck(held, for: work)
+        let earlier = retry.addingTimeInterval(-255)
+        let released = retry.addingTimeInterval(-240)
+        XCTAssertNil(mail.coverageSummary(work, at: earlier)?.note)
+        XCTAssertEqual(mail.historyDisplay(at: earlier).refreshAt, released)
+        XCTAssertEqual(mail.historyNotice(at: released)?.title, title)
+        XCTAssertEqual(mail.historyDisplay(at: released).refreshAt, retry)
+
+        check.historyPending = true
+        mail.noteLastCheck(check, for: work)
+        XCTAssertEqual(mail.historyProgress(work, at: retry.addingTimeInterval(-10))?.note, "Older mail pending · \(title)")
+        XCTAssertEqual(mail.historyProgress(work, at: retry)?.note, "Older mail pending")
+        check.historyRetryAfter = nil
+        mail.noteLastCheck(check, for: work)
+        XCTAssertEqual(mail.historyProgress(work, at: retry)?.folderIssue, "Some folders couldn’t update")
+    }
+
     func testHistoryPauseDoesNotBlockLiveFoldersOrRequireAttention() throws {
         let mail = Workspace()
         let work = account("work"), home = account("home")

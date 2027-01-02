@@ -898,6 +898,7 @@ pub(super) struct MailboxProgress {
     pub rechecked: Option<u64>,
     pub stalled: bool,
     pub retry_after: Option<i64>,
+    pub folder_list_paused: bool,
     pub resume_at: Option<i64>,
 }
 
@@ -927,6 +928,8 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
         #[serde(default)]
         discovery_failures: u8,
         #[serde(default)]
+        retry_discovery: i64,
+        #[serde(default)]
         streams: Vec<Feed>,
         anchor: Option<IgnoredAny>,
         next: Option<IgnoredAny>,
@@ -940,6 +943,11 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
     let Some(check) = m.get::<Check>("sync")? else {
         return Ok(MailboxProgress::default());
     };
+    // A failed Outlook folder walk has its own backoff. Refreshing the
+    // Inbox during that wait cannot make the folder list retry sooner.
+    let missing_folders = m.account.provider == Provider::Graph && check.discovery_failures >= 2;
+    let folder_retry =
+        (missing_folders && check.retry_discovery > clock).then_some(check.retry_discovery);
     let (checked, listing, rechecked, failed, retry) = if m.account.provider.is_standard() {
         let verifying = check.change_started.is_some() || check.rechecked.is_some();
         let importing = check.anchor.is_none();
@@ -969,7 +977,9 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
             check.inbox_checked_at.filter(|at| *at > 0 && *at <= clock),
             check.streams.iter().any(active),
             rechecked,
-            check.discovery_failures >= 2
+            // A due check may be waiting for the Inbox page to finish.
+            // Only an unscheduled failure needs manual attention.
+            (missing_folders && check.retry_discovery <= 0)
                 || check.streams.iter().any(|s| {
                     // Give a transient failure one turn to recover.
                     s.failures >= 2 && (s.cursor.is_none() || m.account.provider == Provider::Graph)
@@ -979,6 +989,7 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
                 .iter()
                 .map(|s| s.retry_after)
                 .filter(|&at| at > clock)
+                .chain(folder_retry)
                 .min(),
         )
     };
@@ -1000,6 +1011,7 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
         // A timer for one listing cannot explain an unrelated folder failure.
         // Never apply this deadline to new mail or queued sends.
         retry_after: retry.filter(|_| !failed),
+        folder_list_paused: !failed && folder_retry.is_some() && retry == folder_retry,
         // A local page wait can coexist with a successful check for arrivals.
         // Derive it from the same rolling window, even after a restart.
         resume_at: if listing && m.account.provider == Provider::Gmail {

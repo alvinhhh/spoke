@@ -624,6 +624,7 @@ struct MailStatus: Decodable, Sendable {
     var historyChecked: Int?
     var historyStalled: Bool?
     var historyRetryAfter: Int64?
+    var folderListPaused: Bool?
     var historyResumeAt: Int64?
     let deviceModel: Bool?
     let pending, failed: Int
@@ -643,6 +644,7 @@ struct MailStatus: Decodable, Sendable {
         let gmailTotal: Int?
         let stalled: Bool
         let historyRetryAfter: Int64?
+        let folderListPaused: Bool
         let historyResumeAt: Int64?
         let offline: Bool
         let retryAfter: Int64?
@@ -653,6 +655,7 @@ struct MailStatus: Decodable, Sendable {
             historyPending = status.historyPending == true
             stalled = status.historyStalled == true
             historyRetryAfter = stalled ? status.historyRetryAfter : nil
+            folderListPaused = historyRetryAfter != nil && status.folderListPaused == true
             historyResumeAt = historyPending ? status.historyResumeAt : nil
             rechecked = status.historyChecked.flatMap { $0 >= 0 ? $0 : nil }
             messages = historyPending ? status.historyMessages.flatMap { $0 >= 0 ? $0 : nil } : nil

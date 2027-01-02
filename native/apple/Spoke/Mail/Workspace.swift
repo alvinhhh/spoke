@@ -369,6 +369,7 @@ final class Workspace {
         let state: State
         let stalled: Bool
         let hasListing: Bool
+        let folderListPaused: Bool
         let retryAt: Date?
         let resumeAt: Date?
         let heldUntil: Date?
@@ -388,6 +389,7 @@ final class Workspace {
             stalled = retry.map { $0 > now } ?? coverage.stalled
             retryAt = stalled ? retry : nil
             hasListing = coverage.historyPending
+            folderListPaused = coverage.folderListPaused && retry != nil
             messages = coverage.messages
             rechecked = hasListing ? coverage.rechecked : nil
             gmailTotal = coverage.gmailTotal
@@ -401,6 +403,8 @@ final class Workspace {
             } else {
                 state = refreshing ? .refreshing : .pending
             }
+            // A folder walk can expire while the Inbox is already up to date.
+            if folderListPaused && !hasListing && retryAt == nil { return nil }
             // Local pacing applies to the next listing page only. A provider
             // hold or a failed folder has its own, more important explanation.
             if state == .pending, !stalled, let seconds = coverage.historyResumeAt,
@@ -436,6 +440,7 @@ final class Workspace {
 
         var folderNote: String {
             guard let retryTime else { return "Some folders couldn’t update" }
+            if folderListPaused { return "Folder list paused until \(retryTime)" }
             return state == .stalled ? "Older mail paused until \(retryTime)" : "Some folders paused until \(retryTime)"
         }
 
@@ -454,6 +459,7 @@ final class Workspace {
 
         // Settings shows the warning separately, beside the recovery action.
         var progressNote: String? {
+            if state == .paused && folderListPaused && !hasListing { return nil }
             if state == .stalled && folderIssue != nil { return nil }
             let summary = [title, count].compactMap { $0 }.joined(separator: " · ")
             guard retryAt != nil, state != .stalled, state != .paused else { return summary }

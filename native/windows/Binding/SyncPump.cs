@@ -252,7 +252,8 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 pauses++;
                 if (!status.HistoryPending) continue;
             }
-            if (!status.HistoryPending && !status.HistoryStalled) continue;
+            // An expired folder walk says nothing about a message import.
+            if (!status.HistoryPending && (!status.HistoryStalled || status.FolderListPaused)) continue;
             pending = account;
             count++;
             // A pause expiring changes the caption immediately. Counts have

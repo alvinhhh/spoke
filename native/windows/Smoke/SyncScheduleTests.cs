@@ -974,6 +974,17 @@ internal static class SyncScheduleTests
         That(await Combined(waiting) == (older, $"{gmail.Email} · {single}") &&
             await Combined(waiting with { HistoryMessages = 900 }) == (older, $"{gmail.Email} · {single}"),
             "An expired pause cannot hide another account's count or contribute an idle mailbox's cache.");
+        var discovery = waiting with { FolderListPaused = true, HistoryRetryAfter = clock.Now + 600 };
+        var resume = DateTimeOffset.FromUnixTimeSeconds(clock.Now + 600).LocalDateTime;
+        That(await Combined(discovery) ==
+                ($"{outlook.Email} · Folder list paused until {resume:t}.\n{gmail.Email} · Older mail", single) &&
+            pump.InboxNotice(accounts, _ => true) == ("", null) && pump.PausedUntil(outlook.Id) == null,
+            "An Outlook folder walk waits independently of Gmail and the Inbox");
+        That(await Combined(discovery) == ($"{gmail.Email} · Older mail", single) &&
+            pump.HistoryNote([outlook]) == null && discovery.HistoryNote(clock.Now, culture) == null &&
+            (discovery with { HistoryPending = true }).HistoryNote(clock.Now, culture) == "Older mail pending" &&
+            (discovery with { HistoryRetryAfter = null }).HistoryNote(clock.Now, culture) == "Some folders couldn’t update",
+            "Expiry of a folder check cannot create a new import or hide a separate failure");
         checking = checking with { HistoryStalled = true };
         That(await Combined(checking) == (older, $"{17580:N0} on device") &&
             pump.InboxNotice(accounts, _ => true) == ("Folder sync issues in 2 accounts", null),

@@ -2123,17 +2123,26 @@ fn a_folder_list_that_keeps_failing_does_not_hold_up_the_inbox() {
             "after {code} in the folder list"
         );
         assert_eq!(f.status()["historyStalled"], false, "allow one failed walk");
+        assert!(f.status()["historyRetryAfter"].is_null());
         f.tune(|sync| sync.retry_discovery = 0);
         for _ in 0..4 {
             let _ = f.sync();
         }
-        assert_eq!(f.status()["historyStalled"], true);
+        let waiting = f.status();
+        assert_eq!(waiting["historyStalled"], true);
+        assert_eq!(waiting["historyPending"], false);
+        assert_eq!(waiting["folderListPaused"], true);
+        assert!(waiting["historyRetryAfter"].as_i64().unwrap_or(0) > now());
+        assert!(waiting["retryAfter"].is_null(), "Inbox is not on hold");
+        f.tune(|sync| assert_eq!(waiting["historyRetryAfter"], sync.retry_discovery));
         f.server().broken = None;
         f.tune(|sync| sync.retry_discovery = 0);
         for _ in 0..4 {
             f.sync().unwrap();
         }
         assert_eq!(f.status()["historyStalled"], false);
+        assert!(f.status()["historyRetryAfter"].is_null());
+        assert_eq!(f.status()["folderListPaused"], false);
         f.done();
     }
 }
@@ -2667,6 +2676,38 @@ fn discovery_survives_a_timeout_fetching_the_next_message_page() {
     f.settle();
     f.done();
     assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "1")));
+}
+
+#[test]
+fn an_overdue_folder_walk_stays_quiet_while_inbox_gets_its_turn() {
+    let f = Fixture::new(&[INBOX, FILINGS], &[]);
+    f.expect([holds(INBOX, &[]), holds(FILINGS, &[])]);
+    f.settle();
+    f.tune(|sync| {
+        sync.discovered -= 7200;
+        sync.last_inbox_check -= 7200;
+        sync.discovery_failures = 2;
+        sync.retry_discovery = now() - 1;
+    });
+    f.server().broken = Some(("childFolders", 500, "ErrorInternalServerError"));
+    let start = f.server().calls.len();
+    assert_eq!(f.sync().unwrap()["more"], true);
+    {
+        let server = f.server();
+        let calls = &server.calls[start..];
+        assert!(calls.iter().any(|c| c.target() == delta(INBOX, "1")));
+        assert!(!calls.iter().any(|c| c.path() == "mailFolders"));
+    }
+    let between = f.status();
+    assert_eq!(between["historyStalled"], false);
+    assert_eq!(between["historyPending"], false);
+    assert_eq!(between["folderListPaused"], false);
+    assert_eq!(between["incomplete"], true);
+    f.sync().unwrap();
+    let after = f.status();
+    assert_eq!(after["folderListPaused"], true);
+    assert!(after["historyRetryAfter"].as_i64().unwrap_or(0) > now());
+    f.done();
 }
 
 #[test]
@@ -4324,6 +4365,21 @@ fn history_retry_time_describes_only_scheduled_folder_pauses() {
     f.tune(|sync| sync.discovery_failures = 2);
     assert_eq!(f.status()["historyStalled"], true);
     assert!(f.status()["historyRetryAfter"].is_null());
+    f.tune(|sync| sync.retry_discovery = first + 120);
+    assert_eq!(f.status()["historyRetryAfter"], first);
+    assert_eq!(f.status()["folderListPaused"], false);
+    f.tune(|sync| sync.retry_discovery = first - 60);
+    assert_eq!(f.status()["historyRetryAfter"], first - 60);
+    assert_eq!(f.status()["folderListPaused"], true);
+    f.tune(|sync| sync.streams[2].failures = 2);
+    assert!(f.status()["historyRetryAfter"].is_null());
+    assert_eq!(f.status()["folderListPaused"], false);
+    f.tune(|sync| {
+        sync.streams[2].failures = 0;
+        sync.retry_discovery = now() - 1;
+    });
+    assert_eq!(f.status()["historyRetryAfter"], first);
+    assert_eq!(f.status()["folderListPaused"], false);
     f.tune(|sync| {
         sync.discovery_failures = 0;
         sync.streams[2].failures = 2;

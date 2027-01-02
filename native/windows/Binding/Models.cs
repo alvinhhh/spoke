@@ -334,7 +334,7 @@ public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool 
     AddressChange? AddressChange = null, long? LastSyncedAt = null, long? InboxCheckedAt = null,
     bool HistoryPending = false, long? HistoryMessages = null, long? HistoryChecked = null, bool HistoryStalled = false,
     long? HistoryRetryAfter = null, long? HistoryResumeAt = null,
-    [property: JsonConverter(typeof(HistoryTotalConverter))] long? HistoryTotal = null)
+    [property: JsonConverter(typeof(HistoryTotalConverter))] long? HistoryTotal = null, bool FolderListPaused = false)
 {
     // A listing delay never blocks a fresh Inbox check or a queued send.
     internal bool HistoryFailure(long now) => HistoryStalled &&
@@ -344,7 +344,8 @@ public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool 
     {
         if (!HistoryStalled || HistoryFailure(now) || HistoryRetryAfter is not long at || at <= now ||
             Timeline.Local(at, culture) is not DateTime local) return null;
-        var title = HistoryPending ? "Some folders paused until" : "Older mail paused until";
+        var title = FolderListPaused ? "Folder list paused until" :
+            HistoryPending ? "Some folders paused until" : "Older mail paused until";
         return $"{title} {local.ToString("t", culture)}";
     }
 
@@ -358,7 +359,7 @@ public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool 
         if (!HistoryPending && !HistoryStalled) return null;
         bool paused = Offline || providerPaused || RetryAfter > now;
         var issue = HistoryFailure(now) ? "Some folders couldn’t update" : paused ? null : HistoryPause(now, culture);
-        if (!HistoryPending && issue != null) return issue;
+        if (!HistoryPending && (FolderListPaused || issue != null)) return issue;
         bool checking = HistoryChecked >= 0;
         var title = checking ? "Mail recheck" : "Older mail";
         var note = paused ? $"{title} paused" : $"{title} pending";

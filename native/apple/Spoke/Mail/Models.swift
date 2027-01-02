@@ -732,8 +732,20 @@ struct SyncRecovery {
     private struct Wait {
         let email: String
         var at: Date
-        enum Reason { case provider, budget, retry }
+        enum Reason { case provider, budget, retry, nextPage }
         var reason: Reason
+
+        func isDue(at now: Date) -> Bool {
+            let remaining = at.timeIntervalSince(now)
+            if remaining <= 0 { return true }
+            // After a clock correction only local delays can become longer
+            // than their original interval. Allow a second of timer skew.
+            switch reason {
+            case .nextPage: return remaining > 5 + 1
+            case .retry: return remaining > SyncRecovery.fallback + 1
+            case .provider, .budget: return false
+            }
+        }
     }
     private var waits = [String: Wait]()
     private struct Check {
@@ -772,8 +784,10 @@ struct SyncRecovery {
             let retry: Bool
             if case .pending(let at) = check?.offlineRetry { retry = now >= at }
             else { retry = false }
-            if let wait = waits[id], wait.email == account.email, wait.at > now,
-               !(wait.reason == .retry && (resumed || retry)) { return nil }
+            if let wait = waits[id], wait.email == account.email, !wait.isDue(at: now),
+               !(wait.reason == .retry && (resumed || retry)) {
+                return nil
+            }
             guard let check, !resumed, !retry else { return id }
             let elapsed = now.timeIntervalSince(check.intervalStart)
             if elapsed < 0 { return id }
@@ -799,7 +813,7 @@ struct SyncRecovery {
 
     /// Each deadline is returned once. An attempt that gets interrupted has another one later.
     mutating func takeDue(at now: Date) -> Set<String> {
-        let due = Set(waits.filter { $0.value.at <= now }.keys)
+        let due = Set(waits.filter { $0.value.isDue(at: now) }.keys)
         for id in due { postpone(id, at: now) }
         return due
     }
@@ -812,7 +826,7 @@ struct SyncRecovery {
             // for the next tick after a productive burst, without spinning on
             // a quiet folder rotation or shortening an explicit provider wait.
             let pause: TimeInterval = advancing ? 2 : 5
-            waits[account.id] = Wait(email: account.email, at: now.addingTimeInterval(pause), reason: .budget)
+            waits[account.id] = Wait(email: account.email, at: now.addingTimeInterval(pause), reason: .nextPage)
         }
         else { waits[account.id] = nil }
     }
@@ -853,7 +867,7 @@ struct SyncRecovery {
         case "unauthorized", "addressChanged", "wrongAccount", "denied", "registration": waits[account.id] = nil
         // Being offline doesn't use up the attempt.
         default:
-            if let wait = waits[account.id], wait.at <= now || (offline && wait.reason == .retry) {
+            if let wait = waits[account.id], wait.isDue(at: now) || (offline && wait.reason == .retry) {
                 postpone(account.id, at: check.intervalStart)
             }
         }

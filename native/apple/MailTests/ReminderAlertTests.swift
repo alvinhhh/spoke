@@ -1137,6 +1137,51 @@ final class SyncRecoveryTests: XCTestCase {
         }
     }
 
+    func testLocalPageDelayDoesNotFreezeWhenTheClockMovesBack() {
+        let work = account("work"), home = account("home"), limited = account("limited")
+        var recovery = SyncRecovery()
+        recovery.succeeded(work, more: true, resumeAt: nil, at: at(600), advancing: true)
+        recovery.succeeded(home, more: true, resumeAt: epoch(630), at: at(600))
+        recovery.failed(limited, code: "rateLimited", retryAfter: epoch(690), at: at(600))
+        for returning in [false, true] {
+            XCTAssertEqual(recovery.due([work, home, limited], at: at(0),
+                                        background: false, returning: returning), ["work"])
+        }
+    }
+
+    func testLocalDelaysRestartAfterAFailedCheckFollowingAClockCorrection() {
+        let work = account("work")
+        for code in ["offline", "syncBusy"] {
+            for retrying in [false, true] {
+                var recovery = SyncRecovery()
+                recovery.succeeded(work, more: true, resumeAt: nil, at: at(600), advancing: true)
+                if retrying { XCTAssertEqual(recovery.takeDue(at: at(606)), ["work"]) }
+                XCTAssertEqual(recovery.due([work], at: at(0), background: false, returning: false), ["work"])
+                recovery.failed(work, code: code, retryAfter: nil, at: at(0))
+                XCTAssertEqual(recovery.due([work], at: at(1), background: false, returning: false), [])
+                XCTAssertEqual(recovery.due([work], at: at(1), background: false, returning: true),
+                               code == "offline" ? ["work"] : [])
+                XCTAssertEqual(recovery.takeDue(at: at(59)), [])
+                XCTAssertEqual(recovery.takeDue(at: at(60)), ["work"])
+            }
+        }
+    }
+
+    func testTimerClaimsAClockCorrectionOnlyOnceAndKeepsExternalDeadlines() {
+        let work = account("work"), home = account("home"), limited = account("limited")
+        var recovery = SyncRecovery()
+        recovery.succeeded(work, more: true, resumeAt: nil, at: at(600))
+        recovery.succeeded(home, more: true, resumeAt: epoch(630), at: at(600))
+        recovery.failed(limited, code: "rateLimited", retryAfter: epoch(690), at: at(600))
+        XCTAssertEqual(recovery.takeDue(at: at(0)), ["work"])
+        XCTAssertEqual(recovery.takeDue(at: at(1)), [])
+        recovery.succeeded(work, more: false, resumeAt: nil, at: at(2))
+        XCTAssertEqual(recovery.takeDue(at: at(629)), [])
+        XCTAssertEqual(recovery.takeDue(at: at(630)), ["home"])
+        recovery.succeeded(home, more: false, resumeAt: nil, at: at(630))
+        XCTAssertEqual(recovery.takeDue(at: at(690)), ["limited"])
+    }
+
     func testOnlyAdvancingHistoryShortensThePageWait() {
         let work = account("work"), home = account("home")
         let ready = ProviderResult(more: true, changed: 0, incomplete: true, historyReady: true)

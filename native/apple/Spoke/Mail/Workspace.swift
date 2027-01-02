@@ -4085,8 +4085,11 @@ extension Workspace {
     private static let concurrentPulls = 4
 
     private var canContinueImport: Bool {
+        // A check queued behind its own active pull cannot start any
+        // sooner by making other mailboxes wait.
         guard !syncsForAlerts, !removingAccount, !changingAddress, !signingIn, !working,
-              pendingRefresh == nil, requestedMailboxes.isEmpty, pendingInboxChecks.isEmpty else { return false }
+              pendingRefresh == nil, requestedMailboxes.isEmpty,
+              pendingInboxChecks.allSatisfy({ activePulls[$0.key] == $0.value }) else { return false }
         #if os(iOS)
         return UIApplication.shared.applicationState == .active
         #else
@@ -4196,7 +4199,8 @@ extension Workspace {
                 trimRefreshProgress()
             }
             if case .timer(let clock) = intent, !background {
-                await refreshTimer(initial, engine: engine, clock: clock, pull: pull)
+                _ = await refreshPages(initial, engine: engine, background: false,
+                                       continuation: .productive, clock: clock, pull: pull)
             } else {
                 var todo = initial
                 // Core already batches background reads. A targeted refresh
@@ -4221,41 +4225,6 @@ extension Workspace {
         }
     }
 
-    // Core picks the next Inbox or folder checkpoint. Give every due account
-    // its normal turn before admitting up to two more productive rounds.
-    private func refreshTimer(_ initial: [MailAccount], engine: MailEngine, clock: CatchUpClock,
-                              pull: @escaping MailPull) async {
-        let deadline = clock.instant().advanced(by: .seconds(2))
-        var todo = await refreshPages(initial, engine: engine, background: false, continuation: .productive, pull: pull)
-        for _ in 0..<2 {
-            guard !Task.isCancelled, self.engine === engine else { return }
-            // Only start a round that fits in the available slots. No mailbox
-            // should queue behind a slow extra page after the deadline.
-            guard !todo.isEmpty, todo.count <= Self.concurrentPulls, canContinueImport,
-                  clock.instant() < deadline else { break }
-
-            // The next send or Inbox check can belong to a mailbox outside
-            // the original batch. Give it a single pass and end the burst.
-            let now = clock.date()
-            guard var due = try? await dueForDelivery(at: now, duringRefresh: true) else { break }
-            guard !Task.isCancelled, self.engine === engine else { return }
-            if due.isEmpty {
-                due = syncRecovery.due(accounts, at: now, background: false, returning: false)
-                due.formUnion(syncRecovery.takeDue(at: now))
-            }
-            let priority = accounts.filter { !$0.sample && due.contains($0.id) }
-            if !priority.isEmpty {
-                for account in todo { alertSync.finished(account.id) }
-                _ = await refreshPages(priority, engine: engine, background: false, continuation: .stop, pull: pull)
-                return
-            }
-            guard canContinueImport, clock.instant() < deadline else { break }
-            todo = await refreshPages(todo, engine: engine, background: false, continuation: .productive, pull: pull)
-        }
-        guard !Task.isCancelled, self.engine === engine else { return }
-        for account in todo { alertSync.finished(account.id) }
-    }
-
     private enum RefreshTrigger {
         case tick(Date, background: Bool, returning: Bool)
         case request(Set<String>)
@@ -4274,6 +4243,7 @@ extension Workspace {
 
     private enum RefreshEvent: Sendable {
         case check
+        case advance
         case page(MailAccount, PageMode, Date, Result<ProviderResult, Error>)
     }
 
@@ -4281,7 +4251,7 @@ extension Workspace {
     // delivery queue and reminder checks see the same order of changes.
     private func refreshPages(
         _ batch: [MailAccount], engine: MailEngine, background: Bool, continuation: PageContinuation,
-        pull: @escaping MailPull
+        clock: CatchUpClock? = nil, pull: @escaping MailPull
     ) async -> [MailAccount] {
         let (events, sink) = AsyncStream<RefreshEvent>.makeStream()
         refreshEvents = sink
@@ -4293,7 +4263,11 @@ extension Workspace {
             var running = Set<String>()
             var reconnected = Set<String>()
             var dueWhileRunning = Set<String>()
+            var deadline = clock?.instant().advanced(by: .seconds(2))
+            var participants = batch
             var more = Set<String>()
+            var pages = [String: Int]()
+            var advanceQueued = false
             var interrupted = false
             defer { for id in running { alerts?.endChecking(id) } }
             var next = events.makeAsyncIterator()
@@ -4316,6 +4290,7 @@ extension Workspace {
                         mode = background ? .background : .foreground
                     }
                     running.insert(account.id)
+                    if clock != nil { pages[account.id, default: 0] += 1 }
                     activePulls[account.id] = RefreshTarget(account)
                     alerts?.beginChecking(account.id)
                     group.addTask { [access] in
@@ -4328,8 +4303,46 @@ extension Workspace {
                     }
                 }
                 trimRefreshProgress()
-                guard !running.isEmpty || pendingRefresh != nil || !requestedMailboxes.isEmpty,
+                // Give every due mailbox a first turn. Queue behind results
+                // already here, without waiting for a slow mailbox to finish.
+                if clock != nil, !interrupted, !advanceQueued, waiting.isEmpty, !more.isEmpty,
+                   running.count < Self.concurrentPulls {
+                    advanceQueued = true
+                    sink.yield(.advance)
+                }
+                guard advanceQueued || !running.isEmpty || pendingRefresh != nil || !requestedMailboxes.isEmpty,
                       let event = await next.next() else { break }
+                if case .advance = event {
+                    advanceQueued = false
+                    guard waiting.isEmpty, !more.isEmpty else { continue }
+                    guard !interrupted, let clock, let deadline, canContinueImport,
+                          clock.instant() < deadline else { interrupted = true; continue }
+                    let now = clock.date()
+                    guard var due = try? await dueForDelivery(at: now, duringRefresh: true),
+                          !Task.isCancelled, self.engine === engine else { interrupted = true; continue }
+                    // Even a mailbox outside the initial batch can have
+                    // a newly due send or Inbox check. Give it one pass.
+                    dueWhileRunning.formUnion(due.intersection(running))
+                    let idle = accounts.filter { !$0.sample && !running.contains($0.id) }
+                    if due.isEmpty {
+                        due = syncRecovery.due(idle, at: now, background: false, returning: false)
+                        due.formUnion(syncRecovery.takeDue(at: now))
+                    }
+                    if !due.isEmpty {
+                        waiting = idle.filter { due.contains($0.id) }
+                        interrupted = true
+                    } else {
+                        guard canContinueImport, clock.instant() < deadline else { interrupted = true; continue }
+                        // Admit only pages that can start immediately. If
+                        // there are fewer slots than accounts, rotate turns.
+                        let ready = participants.filter { more.contains($0.id) }
+                            .sorted { pages[$0.id, default: 0] < pages[$1.id, default: 0] }
+                        waiting = Array(ready.prefix(Self.concurrentPulls - running.count))
+                        more.subtract(waiting.map(\.id))
+                    }
+                    refreshingMailboxes.formUnion(waiting.map(\.id))
+                    continue
+                }
                 // A slow page or password prompt mustn't mask the next check of
                 // an account that already finished, including a newly due send.
                 guard case .page(let account, let mode, let started, let result) = event else {
@@ -4359,6 +4372,19 @@ extension Workspace {
                     waiting.removeAll { sends.contains($0.id) }
                     waiting.insert(contentsOf: idle.filter { sends.contains($0.id) }, at: 0)
                     waiting += idle.filter { due.contains($0.id) && !queued.contains($0.id) && !sends.contains($0.id) }
+                    // A slow connection can span several ticks. Only a new
+                    // foreground timer interval can renew the idle accounts'
+                    // allowance. Requests, reconnects and sends stay single-pass.
+                    if case .tick(_, false, false) = trigger, let clock, let previous = deadline,
+                       clock.instant() >= previous, requested.isEmpty, sends.isEmpty,
+                       queued.isEmpty, !waiting.isEmpty, canContinueImport {
+                        for id in more { alertSync.finished(id) }
+                        more.removeAll()
+                        participants = waiting
+                        pages.removeAll()
+                        deadline = clock.instant().advanced(by: .seconds(2))
+                        interrupted = false
+                    }
                     refreshingMailboxes.formUnion(waiting.map(\.id))
                     continue
                 }
@@ -4377,7 +4403,8 @@ extension Workspace {
                 guard !Task.isCancelled, self.engine === engine, isCurrent(account) else { continue }
                 do {
                     let data = try result.get()
-                    if continuation.accepts(data) && batch.contains(where: { $0.id == account.id }) {
+                    if continuation.accepts(data), pages[account.id, default: 0] < 3,
+                       participants.contains(where: { $0.id == account.id }) {
                         more.insert(account.id)
                     } else { more.remove(account.id); alertSync.finished(account.id) }
                     syncSucceeded(account, data)
@@ -4416,7 +4443,7 @@ extension Workspace {
                     Task { await alerts?.reconcile() }
                 }
             }
-            if interrupted && continuation == .productive {
+            if continuation == .productive {
                 for id in more { alertSync.finished(id) }
                 return []
             }

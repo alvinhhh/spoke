@@ -52,6 +52,129 @@ final class ForegroundCatchUpTests: XCTestCase {
         XCTAssertEqual(pages.count, 6)
     }
 
+    func testProductiveMailboxFinishesThreePagesWhileAnotherStallsPastTheDeadline() async throws {
+        try await checkStalledMailbox(requestInbox: false)
+    }
+
+    func testInboxRequestTakesTheNextImportTurnWhileAnotherMailboxIsStalled() async throws {
+        try await checkStalledMailbox(requestInbox: true)
+    }
+
+    func testNextTimerTickKeepsImportingWhileAnotherMailboxIsStillStalled() async throws {
+        try await checkStalledMailbox(requestInbox: false, anotherTick: true)
+    }
+
+    func testRefreshWaitingOnAStalledMailboxDoesNotSlowTheNextTickForOtherMail() async throws {
+        try await checkStalledMailbox(requestInbox: false, anotherTick: true, refreshWork: true)
+    }
+
+    func testTwoImportsShareTheRemainingSlotAfterEveryMailboxGetsItsFirstTurn() async throws {
+        let mail = try await combined()
+        let active = mail.accounts.map(\.id)
+        // Three connections stay open until cancellation. Neither real
+        // sample mailbox should have to wait for one of those to finish.
+        let waiting = (0..<3).map { number in
+            MailAccount(id: "slow\(number)", provider: .graph, email: "slow\(number)@example.org",
+                        name: "Slow \(number)", aliases: [], signature: "", sample: false)
+        }
+        mail.accounts.insert(contentsOf: waiting, at: 0)
+        let start = ContinuousClock.now
+        var running = Set<String>()
+        var pages = [String]()
+        mail.checkForMail(background: false, clock: .init(instant: { start })) { _, account, _, _ in
+            XCTAssertTrue(running.insert(account.id).inserted)
+            XCTAssertLessThanOrEqual(running.count, 4)
+            defer { running.remove(account.id) }
+            if !active.contains(account.id) {
+                try await Task.sleep(for: .seconds(30))
+                return self.progress
+            }
+            pages.append(account.id)
+            return self.progress
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while pages.count < 6, ContinuousClock.now < deadline { await Task.yield() }
+        await mail.stopAccountWork()
+        XCTAssertEqual(pages, active + active + active)
+        XCTAssertTrue(running.isEmpty)
+    }
+
+    private func checkStalledMailbox(requestInbox: Bool, anotherTick: Bool = false, refreshWork: Bool = false) async throws {
+        let mail = try await combined()
+        let personal = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        let now = Date.now
+        var instant = ContinuousClock.now
+        let clock = Workspace.CatchUpClock(instant: { instant }, date: { now })
+        let (held, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var workPages = 0
+        var workActive = false
+        var personalPages = [Workspace.PageMode]()
+        mail.checkForMail(background: false, now: now, clock: clock) { _, account, mode, _ in
+            if account.id == "work" {
+                workPages += 1
+                XCTAssertFalse(workActive, "Work started overlapping pulls")
+                guard workPages == 1 else {
+                    XCTAssertEqual(mode, .inboxFirst)
+                    return ProviderResult(more: false, changed: 0, incomplete: false)
+                }
+                XCTAssertEqual(mode, .foreground)
+                workActive = true
+                defer { workActive = false }
+                for await _ in held {}
+                try Task.checkCancellation()
+                return self.progress
+            }
+            if !personalPages.isEmpty { XCTAssertTrue(workActive) }
+            personalPages.append(mode)
+            guard personalPages.count <= (anotherTick ? 6 : 3) else {
+                return ProviderResult(more: false, changed: 0, incomplete: false)
+            }
+            if requestInbox && personalPages.count == 2 { mail.refresh(only: [personal.id]) }
+            return self.progress
+        }
+
+        // Let the third result settle with the full timer budget still available.
+        let timeout = ContinuousClock.now.advanced(by: .seconds(5))
+        while mail.syncing, personalPages.count < 3 || mail.checkingInbox(personal),
+              ContinuousClock.now < timeout {
+            await Task.yield()
+        }
+        var expected: [Workspace.PageMode] = [.foreground, .foreground, requestInbox ? .inboxFirst : .foreground]
+        XCTAssertEqual(personalPages, expected)
+        XCTAssertFalse(mail.checkingInbox(personal))
+        XCTAssertTrue(workActive)
+        XCTAssertEqual(workPages, 1)
+
+        if anotherTick {
+            if refreshWork {
+                mail.refresh(only: [work.id])
+                XCTAssertTrue(mail.checkingInbox(work))
+            }
+            instant = instant.advanced(by: .seconds(5))
+            mail.checkForMail(background: false, now: .now.addingTimeInterval(5), clock: clock)
+            let next = ContinuousClock.now.advanced(by: .seconds(5))
+            while mail.syncing, personalPages.count < 6 || mail.checkingInbox(personal),
+                  ContinuousClock.now < next { await Task.yield() }
+            expected += [.foreground, .foreground, .foreground]
+            XCTAssertEqual(personalPages, expected)
+            XCTAssertEqual(workPages, 1)
+        }
+        instant = instant.advanced(by: .seconds(3))
+        release.finish()
+        let cleanupTimeout = ContinuousClock.now.advanced(by: .seconds(5))
+        while mail.syncing, ContinuousClock.now < cleanupTimeout { await Task.yield() }
+        if mail.syncing {
+            XCTFail("Refresh did not finish after releasing Work")
+            await mail.stopAccountWork()
+        }
+        XCTAssertFalse(workActive)
+        XCTAssertEqual(workPages, refreshWork ? 2 : 1)
+        XCTAssertFalse(mail.checkingInbox(work))
+        XCTAssertEqual(personalPages, expected)
+    }
+
     func testVerifiedCachedMailAdvancesWhileAQuietMailboxWaits() async throws {
         let mail = try await combined()
         let start = ContinuousClock.now

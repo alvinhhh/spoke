@@ -1,5 +1,4 @@
-//! Reminders while an expired provider cursor is replaced by a new listing. The listing starts with
-//! the newest mail, so an answer may be on its first pages.
+//! Reminders while a provider replays changes or restarts a listing after a cursor expires.
 use super::super::{Fixture as Gmail, *};
 use spoke_model::{Message, Page};
 use spoke_store::SendOutcome;
@@ -131,6 +130,76 @@ fn expired_gmail_history_holds_an_alert_until_the_new_listing_finds_the_answer()
     f.sync(None).unwrap();
     f.wire.done();
     assert_eq!(f.alert_at(now()), (None, None, false));
+}
+
+/// Leave both the older mail listing and the live history feed mid-page sequence.
+fn paged_import_with_live_history() -> (Gmail, String) {
+    let (f, parent) = overdue();
+    f.stream(Stream::default());
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        page("a"),
+        get(
+            "history?startHistoryId=20",
+            json!({"historyId":"40","nextPageToken":"stale"}),
+        ),
+        get("messages?pageToken=a", json!({"nextPageToken":"b"})),
+    ]);
+    f.sync(None).unwrap();
+    assert!(f.notifies());
+    f.wake_page().unwrap();
+    f.sync(None).unwrap();
+    f.wire.done();
+    (f, parent)
+}
+
+#[test]
+fn expired_gmail_history_during_import_holds_the_alert_until_replay_finds_the_answer() {
+    let (mut f, parent) = paged_import_with_live_history();
+    let held = f.alert_at(now());
+    assert!(held.0.is_some() && !held.2);
+    f.wire
+        .expect([gone("history?startHistoryId=20&pageToken=stale")]);
+    assert_eq!(f.sync(None).unwrap()["recovering"], true);
+    f.wire.done();
+    assert_eq!(f.alert_at(now()), held);
+    f.restart();
+    assert_eq!(f.alert_at(now()), held);
+
+    f.wire.expect([
+        get(
+            "history?startHistoryId=20",
+            json!({"historyId":"40","history":[
+                {"id":"40","messagesAdded":[{"message":{"id":"answer"}}]}
+            ]}),
+        ),
+        get("messages/answer?format=raw", answer(&parent)),
+    ]);
+    let replay = f.sync(None).unwrap();
+    assert_eq!(replay["changed"], 1);
+    assert_eq!(replay["more"], true);
+    f.wire.done();
+    assert_eq!(f.alert_at(now()), (None, None, false));
+}
+
+#[test]
+fn expired_gmail_history_during_import_does_not_restart_the_alert_window() {
+    let (mut f, _) = paged_import_with_live_history();
+    // Make expiry measurably later than the first hold without sleeping.
+    let start = now() - 3;
+    f.mailbox(|m| {
+        let mut sync = m.get::<SyncState>("sync").unwrap().unwrap();
+        sync.gmail_history.as_mut().unwrap().feed.change_started = Some(start);
+        m.set("sync", &sync).unwrap();
+    });
+    assert!(!f.alert_at(start).2);
+    f.wire
+        .expect([gone("history?startHistoryId=20&pageToken=stale")]);
+    assert_eq!(f.sync(None).unwrap()["recovering"], true);
+    f.wire.done();
+    f.restart();
+    assert!(!f.alert_at(start + 44).2);
+    assert!(f.alert_at(start + 45).2);
 }
 
 #[test]

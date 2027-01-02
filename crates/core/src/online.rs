@@ -71,9 +71,14 @@ impl Stream {
         Ok(())
     }
 
+    // A lost continuation leaves a replay due from the committed anchor,
+    // even though there is no longer a next-page token to follow.
+    fn needs_page(&self) -> bool {
+        self.cursor.is_none() || self.next.is_some() || self.expirations != 0
+    }
+
     fn incomplete(&self) -> bool {
-        self.cursor.is_none()
-            || self.next.is_some()
+        self.needs_page()
             || self.failures != 0
             || (self.folder == "inbox" && self.pending_since.is_some())
     }
@@ -81,7 +86,7 @@ impl Stream {
     /// New mail is still arriving page by page. A first listing also has a
     /// continuation, but it leads to older mail. A failing feed waits its turn.
     fn live(&self) -> bool {
-        self.failures == 0 && self.cursor.is_some() && self.next.is_some()
+        self.failures == 0 && self.cursor.is_some() && self.needs_page()
     }
     fn listing_ready(&self, clock: i64) -> bool {
         self.cursor.is_none()
@@ -638,8 +643,7 @@ impl SyncState {
                 stream.retry_after <= clock
                     && (stream.pending_since.is_some()
                         || stream.listing_ready(clock)
-                        || (stream.failures == 0
-                            && (stream.cursor.is_none() || stream.next.is_some())))
+                        || (stream.failures == 0 && stream.needs_page()))
             })
             || self.turn != 0
     }
@@ -1793,13 +1797,14 @@ impl Engine {
                 stream.checkpoint = None;
                 stream.failures = 0;
                 stream.expirations = 1;
-                if !reading_history {
-                    // A reply may be on the missing page. Keep the normal,
-                    // bounded reminder hold until the replay gets a turn.
-                    let clock = now();
-                    stream.change_started = Some(clock);
-                    stream.pending_since = Some(clock);
-                } else if let Some(history) = &mut cursor.gmail_history {
+                // Keep the live feed eligible for the bounded reminder hold.
+                // A replay alone does not mean an Inbox check was interrupted.
+                stream.change_started = Some(now());
+                if graph && stream.folder == "inbox" {
+                    cursor.inbox_gap |=
+                        confirming || cursor.inbox_scan.is_some() || cursor.front_pending;
+                }
+                if reading_history && let Some(history) = &mut cursor.gmail_history {
                     history.listed = GMAIL_LIST_PAGES;
                 }
                 self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
@@ -2064,11 +2069,10 @@ impl Engine {
         let writes = pending > 0 && !matches!(poll, Poll::ReceiveOnly(_));
         let clock = now();
         let routine = graph
-            && !cursor.streams.iter().any(|s| {
-                s.failures == 0
-                    && s.retry_after <= clock
-                    && (s.cursor.is_none() || s.next.is_some())
-            });
+            && !cursor
+                .streams
+                .iter()
+                .any(|s| s.failures == 0 && s.retry_after <= clock && s.needs_page());
         let (repaired, remains) = if writes || (more && !routine) || cursor.listings_paused(clock) {
             (0, false)
         } else {

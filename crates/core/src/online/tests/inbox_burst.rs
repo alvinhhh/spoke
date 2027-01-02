@@ -2111,6 +2111,85 @@ fn explicit_inbox_refresh_preserves_gap_retries_across_restarts() {
     });
 }
 
+fn paged_inbox_delta() -> (Fixture, Mail, i64) {
+    let newest = mail("newest", DESK, "Latest", "Already here.");
+    let f = Fixture::new(&[INBOX], &[&newest]);
+    f.expect([holds(INBOX, &[&newest])]);
+    f.settle();
+    f.expect([get(delta(INBOX, "1"), partial(&[], skip(INBOX, "more")))]);
+    f.sync().unwrap();
+    let earlier = now() - 60;
+    f.tune(|s| s.inbox_checked_at = Some(earlier));
+    (f, newest, earlier)
+}
+
+fn expire_inbox_link(f: &mut Fixture, link: String) {
+    f.expect([step(Method::GET, link, error(410, "SyncStateNotFound"))]);
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    f.done();
+    f.restart();
+}
+
+#[test]
+fn relisting_after_an_expired_delta_page_and_anchor_checks_the_inbox_immediately() {
+    let (mut f, newest, earlier) = paged_inbox_delta();
+    expire_inbox_link(&mut f, skip(INBOX, "more"));
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+    expire_inbox_link(&mut f, delta(INBOX, "1"));
+    assert_eq!(f.cursor("inbox"), None);
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+
+    // The replay was only retrying a lost page. No front check was interrupted.
+    f.expect([get(
+        listing(INBOX),
+        partial(&[newest.state()], skip(INBOX, "old")),
+    )]);
+    let before = now();
+    f.sync().unwrap();
+    f.done();
+    assert!((before..=now()).contains(&f.status()["inboxCheckedAt"].as_i64().unwrap()));
+}
+
+#[test]
+fn an_interrupted_front_check_survives_expiry_of_the_replayed_delta_page() {
+    let (mut f, newest, earlier) = paged_inbox_delta();
+    let mut missed = mail("missing", DESK, "Earlier", "New to this device.");
+    missed.at = "2026-11-01T08:00:00Z";
+    f.know(&missed);
+    f.expect([step(Method::GET, listing(INBOX), Err(Remote::WindowClosed))]);
+    assert!(explicit_refresh(&f).is_err());
+    f.tune(|s| assert!(s.front_pending));
+
+    expire_inbox_link(&mut f, skip(INBOX, "more"));
+    f.expect([get(delta(INBOX, "1"), partial(&[], skip(INBOX, "replay")))]);
+    f.sync().unwrap();
+    expire_inbox_link(&mut f, skip(INBOX, "replay"));
+    assert_eq!(f.cursor("inbox"), None);
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+
+    f.expect([get(
+        listing(INBOX),
+        partial(&[newest.state()], skip(INBOX, "old")),
+    )]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    f.expect([
+        get(
+            skip(INBOX, "old"),
+            complete(&[missed.state()], delta(INBOX, "2")),
+        ),
+        get(missed.path(), missed.state()),
+    ]);
+    f.sync().unwrap();
+    assert_eq!(f.places("earlier"), ["inbox"]);
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    f.expect([news(INBOX, "2", &[], "3")]);
+    f.sync().unwrap();
+    f.done();
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > earlier);
+}
+
 #[test]
 fn relisting_an_expired_inbox_cannot_certify_a_gap_from_an_earlier_refresh() {
     let newest = mail("newest", DESK, "Latest", "Already here.");

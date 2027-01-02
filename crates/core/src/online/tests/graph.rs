@@ -4117,6 +4117,51 @@ fn an_expired_outlook_change_page_replays_the_folder_checkpoint_once() {
 }
 
 #[test]
+fn an_expired_archive_page_remains_a_live_feed_after_restart() {
+    for check_inbox_first in [true, false] {
+        let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT], &[]);
+        f.expect([INBOX, ARCHIVE, SENT].map(|folder| holds(folder, &[])));
+        f.settle();
+        f.tune(|s| {
+            s.turn = 1;
+            s.last_inbox_check = now();
+        });
+        let stale = skip(ARCHIVE, "lost");
+        f.expect([
+            get(delta(ARCHIVE, "1"), partial(&[], stale.clone())),
+            step(Method::GET, stale, error(410, "SyncStateNotFound")),
+        ]);
+        assert_eq!(f.sync().unwrap()["incomplete"], true);
+        assert_eq!(f.sync().unwrap()["recovering"], true);
+        f.done();
+        f.restart();
+        assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "1")));
+        if check_inbox_first {
+            // A successful Inbox check cannot make local search look complete.
+            f.tune(|s| s.last_inbox_check = 0);
+            f.expect([news(INBOX, "1", &[], "2")]);
+            let inbox = f.sync().unwrap();
+            assert_eq!(inbox["more"], true);
+            assert_eq!(inbox["incomplete"], true);
+            f.done();
+            f.restart();
+            assert_eq!(f.status()["incomplete"], true);
+            assert_eq!(f.find("Receipt")["incomplete"], true);
+            assert_eq!(f.status()["historyPending"], false);
+        }
+        // Archive still has an outstanding page, then Sent gets its turn.
+        let start = f.server().calls.len();
+        f.expect([news(ARCHIVE, "1", &[], "2"), news(SENT, "1", &[], "2")]);
+        f.settle();
+        assert_eq!(f.feeds(start), [delta(ARCHIVE, "1"), delta(SENT, "1")]);
+        f.done();
+        assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "2")));
+        assert_eq!(f.cursor("sent"), Some(delta(SENT, "2")));
+        assert_eq!(f.status()["incomplete"], false);
+    }
+}
+
+#[test]
 fn a_broken_archive_delta_replays_its_own_anchor_after_retries() {
     let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
     f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);

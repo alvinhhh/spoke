@@ -539,7 +539,7 @@ private val Account.access get() = when {
                 remember(clock, synced, checked, vm.minute) { clock.lastSync(synced, vm.now(), checked) }?.let {
                     Text(it, color = quiet, style = type.bodyMedium)
                 }
-                if (health?.refreshProblem == null) health?.status?.historyNote(vm.now(), clock)?.let {
+                if (health?.refreshProblem == null) health?.status?.historyDetail(vm, clock)?.let {
                     Text(it, color = quiet, style = type.bodyMedium)
                 }
             }

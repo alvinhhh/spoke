@@ -497,14 +497,15 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock, s
             val ink = MaterialTheme.colorScheme.onSurfaceVariant
             val style = MaterialTheme.typography.bodyMedium
             val inset = Modifier.padding(horizontal = Edge, vertical = 16.dp)
+            val detail = note.progress?.let { inset.semantics { stateDescription = it } } ?: inset
             if (note.history && showAccounts != null) {
                 HStack(Modifier.fillMaxWidth().clickable(onClickLabel = "Show account status", role = Role.Button,
-                    onClick = showAccounts).heightIn(min = 48.dp).then(inset),
+                    onClick = showAccounts).heightIn(min = 48.dp).then(detail),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(note.text, Modifier.weight(1f), color = ink, style = style)
                     Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(18.dp), ink)
                 }
-            } else Text(note.text, inset, color = ink, style = style)
+            } else Text(note.text, detail, color = ink, style = style)
         }
     }
 }
@@ -721,6 +722,18 @@ private fun Account.switcherProvider(name: String): String? {
     }
 }
 
+// A budget pause can end between minute ticks while the account sheet or Settings stays open.
+@Composable internal fun Status.historyDetail(vm: Mailbox, clock: Clock): String? {
+    val now = vm.now()
+    val deadline = historyResumeDeadline(now) ?: return historyNote(now, clock)
+    var elapsed by remember(deadline) { mutableStateOf(false) }
+    LaunchedEffect(deadline) {
+        delay((deadline - now) * 1_000L)
+        elapsed = true
+    }
+    return historyNote(if (elapsed) deadline else now, clock)
+}
+
 @Composable private fun AccountInboxStatus(vm: Mailbox, account: Account, clock: Clock, provider: String?) {
     if (account.sample) return
     val health = vm.sync.health[account.id]
@@ -740,7 +753,7 @@ private fun Account.switcherProvider(name: String): String? {
         else -> "Couldn’t refresh Inbox"
     }
     val refreshing = account.id in vm.sync.refreshingAccounts || account.id in vm.sync.checkingOnOpen
-    val history = if (warning == null) health?.status?.historyNote(vm.now(), clock) else null
+    val history = if (warning == null) health?.status?.historyDetail(vm, clock) else null
     if (provider == null && stamp == null && warning == null && !refreshing && history == null) return
     val style = MaterialTheme.typography.bodySmall
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

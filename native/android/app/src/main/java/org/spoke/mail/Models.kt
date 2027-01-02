@@ -266,6 +266,8 @@ enum class Group(val title: String) {
     val historyPending: Boolean = false, val historyMessages: Long? = null,
     val historyChecked: Long? = null, val historyStalled: Boolean = false,
     val historyRetryAfter: Long? = null,
+    /** Epoch seconds when the local Gmail history listing budget refills. */
+    val historyResumeAt: Long? = null,
 )
 @Serializable data class FollowUp(
     val draftId: String, val revision: String, val due: Long, val recipient: String? = null, val count: Int = 1,

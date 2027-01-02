@@ -20,6 +20,9 @@ internal class Clock(
 ) {
     private val year = DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT).withLocale(locale)
     private val time = localized(if (hours24) "Hm" else "hm", DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale))
+    private val preciseTime by lazy {
+        localized(if (hours24) "Hms" else "hms", DateTimeFormatter.ofPattern(if (hours24) "HH:mm:ss" else "h:mm:ss a", locale))
+    }
     private val weekday = DateTimeFormatter.ofPattern("EEE", locale)
     private val day = localized("MMMd", year)
     private val long = localized("EEEMMMdyyyy", year)
@@ -30,6 +33,7 @@ internal class Clock(
         try { DateTimeFormatter.ofPattern(pattern(skeleton), locale) } catch (_: IllegalArgumentException) { otherwise }
 
     fun at(seconds: Long): ZonedDateTime = Instant.ofEpochSecond(seconds).atZone(zone)
+    fun timeWithSeconds(seconds: Long): String = preciseTime.format(at(seconds))
     // A malformed server date must not keep the rest of the inbox from opening.
     fun mailDate(seconds: Long): ZonedDateTime? =
         if (seconds in -62_135_596_800L..253_402_300_799L) at(seconds).takeIf { it.year in 1..9999 } else null

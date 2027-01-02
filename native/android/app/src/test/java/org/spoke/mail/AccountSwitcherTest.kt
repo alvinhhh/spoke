@@ -74,14 +74,22 @@ class AccountSwitcherTest {
             caption.assertHeightIsAtLeast(48.dp).assertHasClickAction()
                 .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
             assertEquals("Show account status", caption.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+            fake.answers["status"] = Json.encodeToJsonElement(Status(0, false))
+            runBlocking { vm.sync.reread("work") }
+            rule.onNodeWithText("$personal · Older mail").assert(hasStateDescription("5 messages on device"))
+            fake.answers["status"] = Json.encodeToJsonElement(listing)
+            runBlocking { vm.sync.reread("work") }
             caption.performTouchInput { click() }
             row("All accounts").assertIsSelected()
             row(personal).assertIsDisplayed().assert(hasText("Older mail pending · 5 messages on device"))
+            fake.answers["status"] = Json.encodeToJsonElement(listing.copy(historyResumeAt = NOW + 45))
+            runBlocking { vm.sync.reread("personal") }
+            row(personal).assert(hasText("Older mail resumes after", substring = true))
             fake.answers["status"] = Json.encodeToJsonElement(listing.copy(historyMessages = 7,
                 historyStalled = true, historyRetryAfter = NOW + 600))
             runBlocking { vm.sync.reread("work") }
             row(work).assertIsDisplayed().assert(hasText("7 messages on device · Some folders paused until", substring = true))
-            row(personal).assert(hasText("Older mail pending · 5 messages on device"))
+            row(personal).assert(hasText("Older mail resumes after", substring = true))
 
             // Finishing the import removes the footer, but the same sheet must stay open.
             fake.answers["status"] = Json.encodeToJsonElement(Status(0, false))

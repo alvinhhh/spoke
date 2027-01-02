@@ -1742,20 +1742,14 @@ impl Engine {
             }
             let reservation = reads.reserve_page(self, mailbox, limit, clock)?;
             if let Some(history) = &mut cursor.gmail_history {
-                if reading_history {
-                    history.listed = 0;
-                    // Reserve the next listing attempt even if the operating
-                    // system interrupts this history read before it commits.
-                    mailbox.set("sync", &cursor)?;
+                // Count every reserved turn before dispatch. An interrupted
+                // page spends its turn without advancing either continuation.
+                history.listed = if reading_history {
+                    0
                 } else {
-                    history.listed = history.listed.saturating_add(1);
-                    if history.listed == 1 {
-                        // A slow listing can outlast every background window.
-                        // Let the next wake check new mail even after a crash.
-                        // Both committed continuations are unchanged.
-                        mailbox.set("sync", &cursor)?;
-                    }
-                }
+                    history.listed.saturating_add(1)
+                };
+                mailbox.set("sync", &cursor)?;
             }
             Some((reads, reservation))
         } else {

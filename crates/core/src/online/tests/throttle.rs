@@ -146,7 +146,8 @@ fn throttled_page_waits_and_resumes(cancelled: bool) {
     let client =
         Client::with_transport_bound(f.account.clone(), transport, "google-subject-1").unwrap();
     pull(&f, &client, &cancel).unwrap();
-    let cursor: Value = saved(&f, "sync").unwrap();
+    let mut cursor: Value = saved(&f, "sync").unwrap();
+    assert_eq!(cursor["gmail_history"]["listed"], 1);
 
     let before = now();
     let expected = if cancelled {
@@ -158,6 +159,8 @@ fn throttled_page_waits_and_resumes(cancelled: bool) {
     f.wire.done();
     let until: i64 = saved(&f, "retryAfter").expect("the pause was lost");
     assert!((before + PAUSE..=now() + PAUSE).contains(&until));
+    // Only the reserved listing turn changes, even if cancellation wins.
+    cursor["gmail_history"]["listed"] = json!(2);
     assert_eq!(saved::<Value>(&f, "sync").unwrap(), cursor);
     assert_eq!(count(&f), 0);
 
@@ -197,6 +200,61 @@ fn cancelling_as_a_throttle_arrives_still_keeps_the_pause() {
 #[test]
 fn a_throttled_message_pauses_the_mailbox_and_resumes_the_same_page() {
     throttled_page_waits_and_resumes(false);
+}
+
+#[test]
+fn interrupted_foreground_listings_yield_to_history_after_three_attempts() {
+    for throttled in [true, false] {
+        let mut f = Fixture::gmail();
+        f.wire.expect([
+            get("profile", json!({"historyId":"20"})),
+            get("messages", json!({"nextPageToken":"older"})),
+        ]);
+        f.sync(None).unwrap();
+        let mut cursor = saved::<Value>(&f, "sync").unwrap();
+        assert_eq!(cursor["gmail_history"]["listed"], 1);
+
+        for listed in [2, 3] {
+            let path = "messages?pageToken=older";
+            if throttled {
+                f.wire.expect([reply(Method::GET, path, 429, json!({}))]);
+                assert_eq!(f.sync(None), Err(Error::RateLimited));
+            } else {
+                f.wire.expect([Exchange {
+                    verb: Method::GET,
+                    suffix: path,
+                    reply: Err(Remote::WindowClosed),
+                }]);
+                assert_eq!(f.sync(None), Err(Error::Cancelled));
+            }
+            f.restart();
+            cursor["gmail_history"]["listed"] = json!(listed);
+            assert_eq!(saved::<Value>(&f, "sync").unwrap(), cursor);
+            if throttled {
+                assert_commands(&f, Error::RateLimited);
+                let state = f.engine.lock().unwrap();
+                let mailbox = state.store.mailbox(&f.account.id).unwrap();
+                mailbox.set("retryAfter", &(now() - 1)).unwrap();
+            }
+        }
+
+        f.wire.expect([
+            get(
+                "history?startHistoryId=20",
+                json!({"historyId":"21","history":[
+                    {"id":"21","messagesAdded":[{"message":{"id":"arrival"}}]}
+                ]}),
+            ),
+            get("messages/arrival", raw("arrival", "Fresh invoice")),
+            get("messages?pageToken=older", json!({})),
+        ]);
+        assert_eq!(f.sync(None).unwrap()["changed"], 1);
+        assert_eq!(f.page("fresh invoice")["rows"][0]["threadId"], "arrival");
+        let after_history = saved::<Value>(&f, "sync").unwrap();
+        assert_eq!(after_history["gmail_history"]["listed"], 0);
+        assert_eq!(f.sync(None).unwrap()["more"], false);
+        f.wire.done();
+    }
 }
 
 fn spent(f: &Fixture, at: i64, units: usize) {

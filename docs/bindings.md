@@ -182,6 +182,8 @@ Limit decoded dimensions and memory before display. Discard images after a selec
 
 For an older copy with `needsHtmlRefresh`, the visible reader may request the original once per explicit visit. A message that already has a layout needs both `needsHtmlRefresh` and `canRequestHtml` for automatic recovery. An earlier reader could omit a button while keeping the other links. Spoke checks the destinations in the text against the saved layout before requesting the original.
 
+If the automatic request fails with `offline` or `rateLimited`, allow one retry after the same mailbox starts and completes a successful read. A failed folder (`partial`) or a page deferred until `resumeAt` does not count. A healthy read can still have `incomplete` set while older mail is arriving. Before retrying, check the opened copy, visibility, provider pause and display permissions again. Never schedule a retry for a manual request.
+
 With only `canRequestHtml`, offer **Refresh formatting** in message details for a text copy or a saved layout with `htmlVersion` 1 through 3. A short text alternative may have no trace of a missing button. Versions 2 and 3 omitted some pictures encoded directly in HTML. A blank copy can request recovery through `needsHtmlRefresh`. Revealing a saved layout through a sender exception does not request this optional refresh.
 
 If `htmlRefreshIssue` is present (`notFound`, `tooLarge` or `unavailable`), keep the saved text or layout visible and offer a manual retry. Keep optional layout retries inside details. After a refresh, allow automatic image loading only for the same open request, account, conversation and message, with a matching returned `readerImageVersion` and a fresh policy check.

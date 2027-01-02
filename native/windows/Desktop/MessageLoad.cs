@@ -24,8 +24,9 @@ internal sealed partial class Workspace
         {
             if (!viewed.HasPendingHtml || !PicturesActive || !MailShown || composer != null || dialog != null) return;
             var here = ReaderLocation();
+            var owner = Scope.FirstOrDefault(a => a.Id == here?.Thread.AccountId);
             foreach (var row in Letters.ToArray())
-                if (row.RefreshHtml is { } fetch && viewed.PendingHtml(here, row.Message) is { } reason && VisibleLetter(row))
+                if (row.RefreshHtml is { } fetch && viewed.PendingHtml(here, row.Message, owner) is { } reason && VisibleLetter(row))
                     _ = Run(() => fetch(reason));
         });
     }
@@ -82,6 +83,7 @@ internal sealed partial class Workspace
             var visit = ReaderLocation();
             var hydration = formatted ? viewed.Hydrating(visit, message) : null;
             ReaderVisit.HtmlAttempt? attempt = null;
+            SyncPage? result = null;
             using var request = CancellationTokenSource.CreateLinkedTokenSource(work.Token);
             var ct = request.Token;
             void Left(object sender, RoutedEventArgs args) => request.Cancel();
@@ -117,8 +119,7 @@ internal sealed partial class Workspace
                 if (formatted && !string.IsNullOrWhiteSpace(message.ContentVersion) && message.ContentVersion == row.Message.ContentVersion)
                     message = row.Message;
                 if (!Current()) return;
-                if (formatted && (attempt = viewed.BeginHtml(visit, message, reason)) == null) return;
-                SyncPage result;
+                if (formatted && (attempt = viewed.BeginHtml(visit, message, reason, owner)) == null) return;
                 try { result = await store.LoadMessage(owner, key, message, secret, ct, attempt); }
                 catch (MailException e) when (e.Code == "conflict" && attempt != null && reason != MessageLoadReason.Manual)
                 {
@@ -159,7 +160,14 @@ internal sealed partial class Workspace
             }
             catch (Exception e)
             {
-                if (formatted && attempt == null && visit == ReaderLocation()) viewed.BeginHtml(visit, message, reason);
+                if (formatted && attempt == null && visit == ReaderLocation())
+                    attempt = viewed.BeginHtml(visit, message, reason, owner);
+                if (automatic && attempt != null && result == null && e is MailException failure &&
+                    SameReader() && !work.IsCancellationRequested)
+                {
+                    var latest = Letters.FirstOrDefault(letter => letter.Message.Id == message.Id)?.Message ?? message;
+                    viewed.WaitForHtmlRead(ReaderLocation(), attempt, latest, owner, pump, failure.Code);
+                }
                 if (Displayed()) SetNote(problem, e switch
                 {
                     MailException { Code: "conflict" } => "This message changed. Try again.",

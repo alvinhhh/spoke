@@ -27,6 +27,10 @@ internal static class FormattedBodyTests
         ("version 3 receipts refresh only on click without a refresh hint", () => ManualLayout(3)),
         ("receipt redrawn while waiting for sync", QueuedFormatting),
         ("receipt interrupted before the cache write", InterruptedFormatting),
+        ("receipt waits for a healthy mailbox read after offline", () => RecoverFormatting("offline", "rateLimited")),
+        ("receipt waits for a healthy mailbox read after rateLimited", () => RecoverFormatting("rateLimited", "offline")),
+        ("receipt recovery stays with the opened copy", RecoveryScope),
+        ("an earlier check or a deferred Gmail page cannot recover the reader", ReaderCheckOrder),
         ("receipt changed flags while waiting for sync", ChangedFormatting),
         ("completed receipt survives a canceled panel", CompletedFormatting),
         ("refreshed receipt images stay with the opened version", HydratedImages),
@@ -694,6 +698,179 @@ internal static class FormattedBodyTests
         await Canceled(mail.LoadMessage(owner, key, old, "synthetic", next.Token, retry));
         That(calls == 2 && !reader.RequeueHtml(here, retry, old) && !reader.HasPendingHtml,
             "Repeated redraws do not start a download loop");
+    }
+
+    private static async Task RecoverFormatting(string failure, string again)
+    {
+        var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        var other = owner with { Id = "b", Email = "other@example.org" };
+        var key = new ThreadKey("a", "t");
+        var old = Letter(null, true) with { ContentVersion = "body" };
+        var flagged = old with { Revision = "r2", Starred = true };
+        var clock = new Clock(1_800_000_000);
+        var status = new MailStatus(0, false, false, false, 0, null);
+        int calls = 0;
+        Func<object> page = () => new SyncPage(false, 1);
+        await using var mail = new Mail(new Script()
+            .On("sync", _ => page())
+            .On("status", _ => status)
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("loadMessage", request =>
+            {
+                That(request.GetProperty("messageRevision").GetString() == (++calls == 1 ? old.Revision : flagged.Revision),
+                    "Retry uses the latest flags of the same receipt");
+                throw new MailException(calls == 1 ? failure : again);
+            }));
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("synthetic"), clock);
+        var reader = new ReaderVisit();
+        reader.Start(key);
+        reader.Open(key);
+        reader.Loaded(key, [old]);
+        var here = ConversationVisit.Of(mail, key, new SearchSession(), reader)!;
+        That(reader.RequestHtml(here, old), "The original receipt is open");
+        reader.Take(key);
+        var first = reader.BeginHtml(here, old, MessageLoadReason.Automatic, owner)!;
+        async Task Redraw()
+        {
+            // This read reached the engine before the failure. Its status arrives afterwards.
+            if (calls != 0) return;
+            await Fails(failure, () => mail.LoadMessage(owner, key, old, "synthetic", attempt: first));
+            That(reader.WaitForHtmlRead(here, first, old, owner, pump, failure), "No offline status is needed");
+            reader.Loaded(key, [flagged]);
+        }
+        Task Check(Account account)
+        {
+            pump.RequestRefresh([account]);
+            return pump.Run([account], Redraw, default);
+        }
+        int ready = 0;
+        pump.MailboxChecked += id =>
+        {
+            if (id == owner.Id && reader.PendingHtml(here, flagged, owner) == MessageLoadReason.Automatic) ready++;
+        };
+        await Check(owner);
+        page = () => new SyncPage(false, 0);
+        await Check(other);
+        That(reader.PendingHtml(here, flagged, owner) == null, "A different mailbox cannot release the request");
+        await Check(owner with { Email = "replacement@example.org" });
+        page = () => throw new MailException("offline");
+        await Check(owner);
+        page = () => new { more = false, changed = 0, partial = true };
+        await Check(owner);
+        page = () => new SyncPage(false, 0);
+        status = status with { Offline = true };
+        await Check(owner);
+        page = () => new SyncPage(false, 0, Incomplete: true);
+        status = status with { Offline = false, RetryAfter = clock.Now + 30 };
+        await Check(owner);
+        That(pump.PausedUntil(owner.Id) != null && ready == 0 && calls == 1 &&
+            !reader.RequestHtml(here, flagged, expanded: true) &&
+            reader.BeginHtml(here, flagged, MessageLoadReason.Automatic, owner) == null,
+            "A stale, unrelated, failed, partial, offline or paused read cannot retry");
+        clock.Now += 30;
+        That(reader.PendingHtml(here, flagged, owner) == null, "Expiry alone does not prove recovery");
+        status = status with { RetryAfter = null, Incomplete = true, HistoryPending = true };
+        await Check(owner);
+        That(ready == 1 && reader.PendingHtml(here, flagged, other) == null &&
+            reader.PendingHtml(here, flagged, owner with { Email = "replacement@example.org" }) == null &&
+            reader.PendingHtml(here with { Selection = 12 }, flagged, owner) == null,
+            "A healthy import releases only the original mailbox and visit");
+        var retry = reader.BeginHtml(here, flagged, MessageLoadReason.Automatic, owner)!;
+        await Fails(again, () => mail.LoadMessage(owner, key, flagged, "synthetic", attempt: retry));
+        That(!reader.WaitForHtmlRead(here, retry, flagged, owner, pump, again), "Both errors share one retry");
+        await Check(owner);
+        That(ready == 1 && calls == 2 && !reader.HasPendingHtml, "Further reads cannot loop");
+    }
+
+    private static async Task ReaderCheckOrder()
+    {
+        var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        var clock = new Clock(1_800_000_000);
+        var page = new SyncPage(false, 0);
+        ReminderAlert[] mailboxes = [new(owner.Id, true, new string('a', 32), new string('1', 32), true)];
+        bool offline = false;
+        await using var mail = new Mail(new Script()
+            .On("accounts", _ => new[] { owner })
+            .On("reminderAlerts", _ => new { mailboxes })
+            .On("checkReplies", _ => { offline = true; throw new MailException("offline"); })
+            .On("sync", _ => page)
+            .On("status", _ => new MailStatus(0, false, false, offline, 0, null))
+            .On("deliverySchedule", _ => new Dictionary<string, long>()));
+        Func<Account, bool>? ready = null;
+        SyncPump pump = null!;
+        pump = new SyncPump(mail, (_, _) =>
+        {
+            // The receipt can hit an outage while a prior check is still getting its token.
+            ready ??= pump.AfterHealthyRead(owner);
+            return Task.FromResult("synthetic");
+        }, clock) { Interval = TimeSpan.FromMinutes(5) };
+        Task Check()
+        {
+            pump.RequestRefresh([owner]);
+            return pump.Run([owner], () => Task.CompletedTask, default);
+        }
+        await Check();
+        That(ready != null && !ready(owner), "The check began before the reader failed");
+        page = new SyncPage(false, 0, Incomplete: true, ResumeAt: clock.Now + 12);
+        await Check();
+        clock.Now += 12;
+        That(!ready!(owner), "A budget deadline alone does not demonstrate recovery");
+        page = new SyncPage(false, 0, Incomplete: true);
+        await Check();
+        That(ready(owner), "The next healthy read can release the receipt");
+        // A covered window can miss its chance to load before going offline again.
+        clock.Now += 90;
+        pump.AwaitReplies([owner.Id]);
+        await pump.Run([owner], () => Task.CompletedTask, default);
+        That(offline, "The follow-up check actually ran");
+        That(!ready(owner), "The newer failed reply check supersedes the earlier successful read");
+        offline = false;
+        await Check();
+        That(ready(owner), "The next healthy read still releases the unspent request");
+    }
+
+    private static async Task RecoveryScope()
+    {
+        var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        var key = new ThreadKey("a", "t");
+        var old = Letter(null, true) with { ContentVersion = "body" };
+        await using var mail = new Mail(new Script());
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("synthetic"));
+        var reader = new ReaderVisit();
+        foreach (var changed in new[] { old with { NeedsHtmlRefresh = false }, old with { ContentVersion = "replacement" },
+            old with { ContentVersion = null, Revision = "body" },
+            old with { HtmlRefreshIssue = "tooLarge" }, old with { ReaderHtml = "<p>Cached</p>" } })
+        {
+            reader.Start(key);
+            reader.Loaded(key, [old]);
+            var here = ConversationVisit.Of(mail, key, new SearchSession(), reader)!;
+            That(!reader.RequestHtml(here, old), "Selection alone does not queue formatting");
+            reader.Open(key);
+            That(reader.RequestHtml(here, old), "Open queues the receipt");
+            reader.Take(key);
+            var attempt = reader.BeginHtml(here, old, MessageLoadReason.Automatic)!;
+            That(!reader.WaitForHtmlRead(here, attempt, old, owner, pump, "unauthorized") &&
+                !reader.WaitForHtmlRead(here, attempt, changed, owner, pump, "rateLimited") &&
+                reader.WaitForHtmlRead(here, attempt, old, owner, pump, "rateLimited"), "Only the eligible copy can wait");
+            reader.Loaded(key, [changed]);
+            reader.Loaded(key, [old]);
+            That(!reader.HasPendingHtml, "Restoring a removed permission or replaced copy cannot resurrect a retry");
+            reader.Cancel();
+            That(!reader.WaitForHtmlRead(here, attempt, old, owner, pump, "offline"), "The old visit has ended");
+        }
+        reader.Start(key);
+        reader.Loaded(key, [old]);
+        var current = ConversationVisit.Of(mail, key, new SearchSession(), reader)!;
+        That(reader.RequestHtml(current, old, expanded: true), "Explicit disclosure also qualifies");
+        var expanded = reader.BeginHtml(current, old, MessageLoadReason.Automatic)!;
+        That(reader.WaitForHtmlRead(current, expanded, old, owner, pump, "offline"), "The disclosed letter can wait");
+        reader.Start(key);
+        reader.Loaded(key, [old]);
+        current = ConversationVisit.Of(mail, key, new SearchSession(), reader)!;
+        That(!reader.HasPendingHtml, "Returning to the same thread starts a fresh visit");
+        var manual = reader.BeginHtml(current, old, MessageLoadReason.Manual)!;
+        That(!reader.WaitForHtmlRead(current, manual, old, owner, pump, "offline") && !reader.HasPendingHtml,
+            "Manual attempts stay manual");
     }
 
     private static async Task ChangedFormatting()

@@ -297,7 +297,7 @@ public sealed record Snippet(string Id, string AccountId, long Revision, string 
 public sealed record Reminder(string DraftId, string ThreadId, long Due, string State);
 public sealed record ParsedSearch(string? From, string? To, string? Subject, string? Text, bool HasAttachment, bool Unread, bool Starred);
 public sealed record SyncPage(bool More, int Changed, string? OutgoingError = null, bool Incomplete = false, bool Limited = false,
-    long? ResumeAt = null)
+    long? ResumeAt = null, bool Partial = false)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
     public string? ReaderImageVersion { get; init; }

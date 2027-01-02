@@ -572,6 +572,7 @@ internal sealed partial class Workspace : Window
             if (!Current()) return;
             if (Visible(accountId))
             {
+                if (shown?.Thread?.AccountId == accountId) ResumeHtml();
                 UpdateMailboxCaption();
                 // A slow second mailbox must not leave the previous Retry on screen.
                 ShowSync();

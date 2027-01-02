@@ -22,7 +22,8 @@ public sealed class ReaderVisit
     private bool settled;
     private readonly Dictionary<string, HtmlAttempt> requestedHtml = [];
     private readonly HashSet<(string Id, Dispatch Result)> retriedHtml = [];
-    private readonly Dictionary<string, (ConversationVisit Visit, string Content, MessageLoadReason Reason)> pendingHtml = [];
+    private readonly Dictionary<string, Func<Account, bool>> htmlRecovery = [];
+    private readonly Dictionary<string, (ConversationVisit Visit, HtmlContent Content, MessageLoadReason Reason)> pendingHtml = [];
     private readonly Dictionary<string, (HtmlRequest Request, string Version)> hydrated = [];
     private (ThreadKey Key, long List)? kept;
     // A replacement can keep the message ID while changing every image URL.
@@ -40,6 +41,7 @@ public sealed class ReaderVisit
         opened = read = null;
         requestedHtml.Clear();
         retriedHtml.Clear();
+        htmlRecovery.Clear();
         pendingHtml.Clear();
         hydrated.Clear();
     }
@@ -74,8 +76,9 @@ public sealed class ReaderVisit
 
     // Take consumes the open before layout can settle. Keep only that letter
     // eligible until it is visible and a download can actually start.
-    private static string Content(Message message) =>
-        string.IsNullOrWhiteSpace(message.ContentVersion) ? message.Revision : message.ContentVersion;
+    internal readonly record struct HtmlContent(string? Version, string? Revision);
+    private static HtmlContent Content(Message message) =>
+        new(message.ContentVersion, string.IsNullOrWhiteSpace(message.ContentVersion) ? message.Revision : null);
 
     private bool Matches(ConversationVisit? origin, Message message) =>
         origin != null && origin.Reader == visit && origin.Thread == thread &&
@@ -90,7 +93,7 @@ public sealed class ReaderVisit
             if (Mail.FormattingAddress(origin.Thread, message) == null) return false;
         }
         else if (!(expanded || opened == thread && loaded != null) || !NeedsDownload(message, MessageLoadReason.Automatic) ||
-            requestedHtml.ContainsKey(message.Id)) return false;
+            requestedHtml.ContainsKey(message.Id) || htmlRecovery.ContainsKey(message.Id)) return false;
         var reason = senderRule ? MessageLoadReason.SenderRule : MessageLoadReason.Automatic;
         return pendingHtml.TryAdd(message.Id, (origin, Content(message), reason));
     }
@@ -103,10 +106,12 @@ public sealed class ReaderVisit
             ? message.NeedsHtmlRefresh && message.HtmlRefreshIssue == null
             : reason == MessageLoadReason.SenderRule);
 
-    public MessageLoadReason? PendingHtml(ConversationVisit? now, Message message)
+    public MessageLoadReason? PendingHtml(ConversationVisit? now, Message message, Account? owner = null)
     {
         if (!Matches(now, message) || !pendingHtml.TryGetValue(message.Id, out var pending) ||
             pending.Visit != now || pending.Content != Content(message) || !NeedsDownload(message, pending.Reason)) return null;
+        if (pending.Reason == MessageLoadReason.Automatic && htmlRecovery.TryGetValue(message.Id, out var ready) &&
+            (owner == null || !ready(owner))) return null;
         return pending.Reason;
     }
 
@@ -115,10 +120,10 @@ public sealed class ReaderVisit
     public sealed class HtmlAttempt
     {
         internal HtmlAttempt(ConversationVisit visit, Message message, MessageLoadReason reason) =>
-            (Visit, MessageId, Version, Revision, Reason) = (visit, message.Id, message.ContentVersion, message.Revision, reason);
+            (Visit, MessageId, Copy, Revision, Reason) = (visit, message.Id, Content(message), message.Revision, reason);
         internal ConversationVisit Visit { get; }
         internal string MessageId { get; }
-        internal string? Version { get; }
+        internal HtmlContent Copy { get; }
         internal string Revision { get; }
         internal MessageLoadReason Reason { get; }
         internal Dispatch Result { get; private set; }
@@ -129,21 +134,34 @@ public sealed class ReaderVisit
         }
     }
 
-    public HtmlAttempt? BeginHtml(ConversationVisit? now, Message message, MessageLoadReason reason)
+    public HtmlAttempt? BeginHtml(ConversationVisit? now, Message message, MessageLoadReason reason, Account? owner = null)
     {
         if (now == null || !Matches(now, message) ||
-            (reason == MessageLoadReason.Manual ? !Mail.OffersHtmlRefresh(message) : PendingHtml(now, message) != reason))
+            (reason == MessageLoadReason.Manual ? !Mail.OffersHtmlRefresh(message) : PendingHtml(now, message, owner) != reason))
             return null;
         pendingHtml.Remove(message.Id);
         return requestedHtml[message.Id] = new(now, message, reason);
     }
 
+    private bool SameRequest(ConversationVisit? now, HtmlAttempt attempt, Message message) =>
+        now == attempt.Visit && Matches(now, message) && message.Id == attempt.MessageId &&
+        ReferenceEquals(requestedHtml.GetValueOrDefault(message.Id), attempt) &&
+        NeedsDownload(message, attempt.Reason) && attempt.Copy == Content(message);
+
+    // The failure may precede the first offline status. Keep the attempt spent
+    // across redraws and expansions, and share one retry between both errors.
+    public bool WaitForHtmlRead(ConversationVisit? now, HtmlAttempt attempt, Message message, Account owner, SyncPump pump, string code)
+    {
+        if (attempt.Reason != MessageLoadReason.Automatic || code is not ("offline" or "rateLimited") ||
+            !SameRequest(now, attempt, message) || !Mail.CanRefreshHtml(owner, attempt.Visit.Thread, message) ||
+            pendingHtml.ContainsKey(message.Id) || !htmlRecovery.TryAdd(message.Id, pump.AfterHealthyRead(owner))) return false;
+        pendingHtml.Add(message.Id, (attempt.Visit, Content(message), attempt.Reason));
+        return true;
+    }
+
     public bool RequeueHtml(ConversationVisit? now, HtmlAttempt attempt, Message message)
     {
-        if (now != attempt.Visit || !Matches(now, message) || message.Id != attempt.MessageId ||
-            !ReferenceEquals(requestedHtml.GetValueOrDefault(message.Id), attempt) ||
-            !NeedsDownload(message, attempt.Reason) || attempt.Version != message.ContentVersion ||
-            (string.IsNullOrWhiteSpace(attempt.Version) && attempt.Revision != message.Revision)) return false;
+        if (!SameRequest(now, attempt, message)) return false;
         // A redraw before dispatch costs nothing. After dispatch, allow one recovery
         // per cause, and only follow a flag edit with the same proven content.
         if (attempt.Result == Dispatch.Sent ||
@@ -192,6 +210,7 @@ public sealed class ReaderVisit
         if (!rebuilt) included = null;
         requestedHtml.Clear();
         retriedHtml.Clear();
+        htmlRecovery.Clear();
         pendingHtml.Clear();
         hydrated.Clear();
         if (opened != key) opened = null;
@@ -205,6 +224,10 @@ public sealed class ReaderVisit
         {
             if (!settled) loaded = messages;
             current = [];
+            foreach (var id in htmlRecovery.Keys)
+                if (pendingHtml.TryGetValue(id, out var retry) && retry.Reason == MessageLoadReason.Automatic &&
+                    !messages.Any(m => m.Id == id && Matches(retry.Visit, m) && NeedsDownload(m, retry.Reason)))
+                    pendingHtml.Remove(id);
             foreach (var message in messages)
             {
                 if (pendingHtml.TryGetValue(message.Id, out var pending) &&

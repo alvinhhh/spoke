@@ -18,6 +18,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         public MailStatus? LastStatus;
         public long StatusRevision;
         public long Completed;
+        public long HealthyRead;
         public int Failures;
         public string? Problem;
 
@@ -74,7 +75,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private readonly TimeProvider clock = time ?? TimeProvider.System;
     private readonly Dictionary<string, Lane> lanes = [];
 
-    private long revision;
+    private long revision, readVersion;
     private DateTimeOffset? lastRunEnded;
     private bool windowTimer;
     private HashSet<string> awaited = [];
@@ -410,6 +411,15 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     public DateTimeOffset? PausedUntil(string accountId) =>
         lanes.TryGetValue(accountId, out var lane) && lane.Blocked > clock.GetUtcNow() ? lane.Blocked : null;
 
+    // MailboxChecked also fires for failures and reply checks. Only a later
+    // folder read can release an automatic download, even if it changed no rows.
+    internal Func<Account, bool> AfterHealthyRead(Account owner)
+    {
+        long before = readVersion;
+        return account => ReferenceEquals(account, owner) && CurrentLane(account) is { } lane &&
+            lane.HealthyRead > before && PausedUntil(account.Id) == null;
+    }
+
     // The mailboxes whose new follow-up alert waits for a recent attempt. Each call replaces the one before.
     // The next Run may look for replies there, at most once between two syncs.
     public void AwaitReplies(IEnumerable<string> accountIds) => awaited = [.. accountIds];
@@ -725,6 +735,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             lane.Requested = false;
                             lane.Pulling = true;
                             lane.Completed = 0;
+                            lane.HealthyRead = 0;
                             lane.StatusKnown = false;
                             Started?.Invoke(account.Id);
                             bool firstPull = afterWake != null && afterWake.Remove(account.Id, out var original) && lane.Matches(original);
@@ -816,6 +827,8 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 // A failure or the time limit counts as an attempt. An ended pump does not.
                 catch (Exception e) when (e is not ObjectDisposedException && !(e is OperationCanceledException && ct.IsCancellationRequested))
                 {
+                    // The reader may still be waiting for the window to become visible.
+                    lane.HealthyRead = 0;
                     limited = e is MailException { Code: "rateLimited" };
                     // The engine holds an IMAP or POP3 mailbox after one refused app password, so this lasts until a new sign-in.
                     // Failing to read the password proves nothing, and a reconnect meanwhile has the next sync report for itself.
@@ -867,7 +880,8 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         string? problem = null;
         string? outgoing = null;
         long? resumeAt = null;
-        bool more = true;
+        bool more = true, partial = false;
+        long read = 0;
         bool probe = lane.ProbeDue(clock.GetUtcNow());
         lane.ProbeAt = null;
         bool readingCredential = false, offline = false;
@@ -897,11 +911,14 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             }
             try
             {
+                // A receipt can fail while this check is awaiting its credential.
+                read = ++readVersion;
                 var result = account.Standard
                     ? await StandardPage(account, Credential, ct)
                     : await mail.Sync(account.Id, token ??= await Credential(), ct, inboxFirst: inboxFirst);
                 inboxFirst = false;
                 more = result.More;
+                partial |= result.Partial;
                 // A successful page supersedes an earlier offline attempt now,
                 // even if the next history page takes minutes to arrive.
                 outgoing = result.OutgoingError ?? outgoing;
@@ -946,6 +963,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         }
         await Pause(account.Id, lane, problem == "rateLimited", now);
         if (lane.StatusKnown) lane.Problem ??= lane.LastStatus?.OutgoingError;
+        // The current page can succeed while the rest of the import is incomplete.
+        // A budget delay returns a deadline without reading any messages.
+        if (ReferenceEquals(account, lane.Mailbox))
+            lane.HealthyRead = problem == null && !partial && resumeAt == null && lane.StatusKnown &&
+                lane.LastStatus is { Offline: false } && lane.Blocked <= now && !ct.IsCancellationRequested ? read : 0;
         // Selection checks Blocked separately, even if the probe's provider
         // pause ends before the original retry.
         if (failedProbe) return;

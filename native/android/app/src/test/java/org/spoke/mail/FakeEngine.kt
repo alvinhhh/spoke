@@ -61,6 +61,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val lastSyncedAt = mutableMapOf<String, Long>()
     val inboxCheckedAt = mutableMapOf<String, Long>()
     var incomplete = false
+    var offlineAccounts = emptySet<String>()
     val tracking = FakeTracking(this)
     val openActivity = FakeOpenActivity(this)
 
@@ -618,7 +619,10 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
                 } else null)
         }
         val ordered = if (view == "followUps") rows.sortedBy { it.followUp!!.due } else rows.sortedByDescending { it.at }
-        return json(Page(ordered.drop(offset).take(limit), rows.size > offset + limit, incomplete, offline = false, version = history.size + 1L))
+        val scope = request.maybe("accountId")?.let { setOf(it) } ?: accounts.mapTo(mutableSetOf()) { it.id }
+        val offline = scope.isNotEmpty() && offlineAccounts.containsAll(scope)
+        return json(Page(ordered.drop(offset).take(limit), rows.size > offset + limit, incomplete, offline,
+            version = history.size + 1L, offlineAccounts = if (offline) emptySet() else offlineAccounts.intersect(scope)))
     }
 
     fun mutate(requested: List<ThreadKey>, action: JsonObject, changedLimit: Int? = null): JsonElement {

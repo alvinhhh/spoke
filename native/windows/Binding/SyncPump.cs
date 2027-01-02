@@ -297,11 +297,22 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             ? signIn(account) : Task.CompletedTask;
     }
 
-    // A single button belongs to the whole notice. Never pick one of several warnings.
-    public (string Text, InboxAction? Action) InboxNotice(Account[] accounts, Func<Provider, bool> configured)
+    public sealed record FolderIssue(Account Mailbox, InboxAction? Retry, string? Detail)
+    {
+        public string Email => Mailbox.Email;
+    }
+
+    public (string Text, InboxAction? Action) InboxNotice(Account[] accounts, Func<Provider, bool> configured) =>
+        InboxNotice(accounts, configured, out _);
+
+    // A single button belongs to the whole notice. Keep folder retries scoped
+    // to their own menu when another warning is also visible.
+    public (string Text, InboxAction? Action) InboxNotice(Account[] accounts, Func<Provider, bool> configured,
+        out FolderIssue[] folders)
     {
         var lines = new List<string>();
-        int stalledCount = 0, stalledIndex = -1;
+        var failures = new List<(Account Account, string? Detail)>();
+        int stalledIndex = -1;
         InboxAction? action = null;
         foreach (var account in accounts.Where(a => !a.Sample))
         {
@@ -315,12 +326,15 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             {
                 if (lane.LastStatus is not { Offline: false } stalled ||
                     !stalled.HistoryFailure(clock.GetUtcNow().ToUnixTimeSeconds())) continue;
-                if (++stalledCount > 1) continue;
+                string? detail = stalled.AddressChange?.Fits(account, clock.GetUtcNow().ToUnixTimeSeconds()) == true
+                    ? "Review address in Settings"
+                    : account.Kind is not Provider kind || !account.Standard && !configured(kind)
+                        ? "Provider unavailable" : CheckingMailbox(account) ? "Checking…" : null;
+                failures.Add((account, detail));
+                if (failures.Count > 1) continue;
                 stalledIndex = lines.Count;
                 lines.Add($"{account.Email} · Some folders couldn’t update");
-                if (lines.Count == 1 && !CheckingMailbox(account) && account.Kind is Provider kind &&
-                    (account.Standard || configured(kind)) &&
-                    stalled.AddressChange?.Fits(account, clock.GetUtcNow().ToUnixTimeSeconds()) != true)
+                if (lines.Count == 1 && detail == null)
                     action = new(this, account, false, configured);
                 continue;
             }
@@ -331,28 +345,40 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             bool signIn = NeedsSignIn(account, code);
             if (code == "offline" || signIn) action = new(this, account, signIn, configured);
         }
-        if (stalledCount > 1)
+        folders = [];
+        if (failures.Count > 1 || failures.Count == 1 && lines.Count > 1)
         {
-            lines[stalledIndex] = $"Folder sync issues in {stalledCount} accounts";
+            if (failures.Count > 1) lines[stalledIndex] = $"Folder sync issues in {failures.Count} accounts";
+            var scope = accounts.ToArray();
+            folders = failures.Select(f => new FolderIssue(f.Account,
+                f.Detail == null ? new InboxAction(this, f.Account, false, configured, scope) : null, f.Detail)).ToArray();
             action = null;
         }
         return (string.Join("\n", lines), lines.Count == 1 ? action : null);
     }
 
-    public sealed class InboxAction(SyncPump owner, Account target, bool signIn, Func<Provider, bool> configured)
+    public sealed class InboxAction(SyncPump owner, Account target, bool signIn, Func<Provider, bool> configured,
+        Account[]? folderScope = null)
     {
+        // A menu can stay open through recovery and a second failure of the same mailbox.
+        private readonly long? attempt = folderScope == null ? null : owner.lanes[target.Id].Completed;
         private SyncPump Owner => owner;
         private Account Target => target;
         private bool SignIn => signIn;
+        private readonly Account[]? scope = folderScope;
         public string Label => signIn ? "Sign in" : "Retry";
         public string Name => signIn ? $"Sign in to {target.Email}" : $"Retry sync for {target.Email}";
 
         public bool Matches(InboxAction? other) => other != null && other.Owner == owner &&
-            ReferenceEquals(other.Target, target) && other.SignIn == signIn;
+            ReferenceEquals(other.Target, target) && other.SignIn == signIn && other.attempt == attempt &&
+            (scope == null || (other.scope != null && scope.SequenceEqual(other.scope, ReferenceEqualityComparer.Instance)));
 
         public Task Run(SyncPump current, Account[] accounts, Func<Task> sync, Func<Account, Task> reconnect)
         {
-            if (current != owner || !Matches(current.InboxNotice(accounts, configured).Action)) return Task.CompletedTask;
+            if (current != owner) return Task.CompletedTask;
+            var notice = current.InboxNotice(accounts, configured, out var folders);
+            if (scope == null ? !Matches(notice.Action) : !folders.Any(f => Matches(f.Retry)))
+                return Task.CompletedTask;
             if (signIn) return reconnect(target);
             return owner.RequestMailbox(target) ? sync() : Task.CompletedTask;
         }

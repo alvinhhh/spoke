@@ -59,6 +59,9 @@ private fun Status.historyDeadline(now: Long) = historyRetryAfter?.takeIf {
     historyStalled && it in 1L..253_402_300_799L && it - 86_400 <= now
 }
 
+// A timed hold, even one that has just elapsed, is not a failed folder.
+internal fun Status.hasFolderFailure(now: Long) = historyStalled && historyDeadline(now) == null
+
 private fun Status.folderNote(now: Long, clock: Clock): String? {
     if (!historyStalled) return null
     val until = historyDeadline(now) ?: return "Some folders couldn’t update"
@@ -171,28 +174,31 @@ private fun historyProgress(mailboxes: List<Pair<Account, Status>>, targets: Lis
     }
 }
 
+internal fun Health.historyStatus(now: Long): Status? = status?.takeIf {
+    refreshProblem == null && (it.retryAfter ?: 0) <= now && (it.historyPending || it.historyStalled)
+}
+
 // Keep the caption stable as each new page changes the progress description.
 internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long, clock: Clock,
                            offlineAccounts: Set<String> = emptySet()): MailNote? {
     val visible = accounts.filter { !it.sample && (scope == null || scope == it.id) }
     val progress = visible.mapNotNull { account ->
-        val state = health[account.id] ?: return@mapNotNull null
-        val status = state.status ?: return@mapNotNull null
-        if (state.refreshProblem != null || account.id in offlineAccounts || (status.retryAfter ?: 0) > now ||
-            !status.historyPending && !status.historyStalled) return@mapNotNull null
+        if (account.id in offlineAccounts) return@mapNotNull null
+        val status = health[account.id]?.historyStatus(now) ?: return@mapNotNull null
         account to status.forAccount(account)
     }
     if (progress.isEmpty()) return null
-    val issues = progress.filter { it.second.historyStalled && it.second.historyDeadline(now) == null }
+    val issues = progress.filter { it.second.hasFolderFailure(now) }
     val paused = progress.filter { (it.second.historyDeadline(now) ?: 0) > now }
     val targets = issues.ifEmpty { paused.ifEmpty { progress } }
+    val ids = targets.map { it.first.id }
     val detail = historyProgress(progress, targets)
     if (targets.size == 1) {
         val (account, status) = targets.first()
         val warning = status.folderNote(now, clock)
         val title = warning ?: if (status.rechecking) "Mail recheck" else "Older mail"
         val caption = if (visible.size == 1) title else "${account.email} · $title"
-        return MailNote(caption, history = true, progress = detail)
+        return MailNote(caption, historyAccounts = ids, progress = detail)
     }
     val checking = targets.count { it.second.rechecking }
     val title = when {
@@ -202,10 +208,10 @@ internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<
         checking > 0 -> "Mail history"
         else -> "Older mail"
     }
-    return MailNote("$title in ${targets.size} accounts", history = true, progress = detail)
+    return MailNote("$title in ${targets.size} accounts", historyAccounts = ids, progress = detail)
 }
 
-internal data class MailNote(val text: String, val history: Boolean = false, val progress: String? = null)
+internal data class MailNote(val text: String, val historyAccounts: List<String> = emptyList(), val progress: String? = null)
 
 // Old engines and saved pages can report an incomplete list without an
 // account status. Once we know the cause, never turn a single missing body

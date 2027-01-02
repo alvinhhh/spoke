@@ -620,22 +620,88 @@ internal sealed partial class Workspace : Window
     private void ShowSync()
     {
         ShowHistoryProgress();
-        var (text, action) = pump.InboxNotice(Scope.ToArray(), Accounts.Configured);
+        var (text, action) = pump.InboxNotice(Scope.ToArray(), Accounts.Configured, out var folders);
         if (syncNote.Text != text) SetNote(syncNote, text);
         if (syncRow.Children.Count > 1 && syncRow.Children[1] is Button previous)
         {
             if (action?.Matches(previous.Tag as SyncPump.InboxAction) == true) return;
-            if (HasFocus(previous)) Enter(searching ? search : menu);
+            if (previous is DropDownButton dropdown && folders.Length > 0)
+            {
+                ShowFolderIssues(dropdown, folders);
+                return;
+            }
+            bool open = previous.Flyout?.IsOpen == true;
+            bool focused = open || HasFocus(previous);
+            if (open) previous.Flyout!.Hide();
+            if (focused && MailShown && listPane.Visibility == Visibility.Visible) Enter(searching ? search : menu);
             syncRow.Children.Remove(previous);
         }
         syncRow.Visibility = Shown(text.Length > 0);
+        if (folders.Length > 0)
+        {
+            var dropdown = new DropDownButton { Content = "Folder issues" };
+            AutomationProperties.SetName(dropdown, "Accounts with folder sync issues");
+            ShowFolderIssues(dropdown, folders);
+            syncRow.Children.Add(dropdown);
+            return;
+        }
         if (action == null) return;
-        var button = Action(action.Label, action.Name, () =>
-            MailShown && listPane.Visibility == Visibility.Visible && dialog == null && CanConnect(mail)
-                ? action.Run(pump, Scope.ToArray(), Sync, target => FindAddress(() => SignInAgain(target)))
-                : Task.CompletedTask);
+        var button = Action(action.Label, action.Name, () => RunInboxAction(action));
         button.Tag = action;
         syncRow.Children.Add(button);
+    }
+
+    private Task RunInboxAction(SyncPump.InboxAction action)
+    {
+        if (!MailShown || listPane.Visibility != Visibility.Visible || dialog != null || !CanConnect(mail))
+            return Task.CompletedTask;
+        return action.Run(pump, Scope.ToArray(), () =>
+        {
+            // A worker may still be checking another account.
+            UpdateMailboxCaption();
+            ShowSync();
+            return Sync();
+        }, target => FindAddress(() => SignInAgain(target)));
+    }
+
+    private void ShowFolderIssues(DropDownButton button, SyncPump.FolderIssue[] folders)
+    {
+        // A routine poll invalidates the old action twice, on start and finish.
+        // Keep the same menu items and keyboard focus throughout the check.
+        if (button.Flyout is not MenuFlyout flyout || button.Tag is not SyncPump.FolderIssue[] previous ||
+            previous.Length != folders.Length ||
+            !previous.Zip(folders).All(pair => ReferenceEquals(pair.First.Mailbox, pair.Second.Mailbox)))
+        {
+            bool open = button.Flyout?.IsOpen == true;
+            if (open) button.Flyout!.Hide();
+            flyout = new MenuFlyout();
+            foreach (var _ in folders)
+            {
+                var item = new MenuFlyoutItem { Height = double.NaN, AllowFocusWhenDisabled = true };
+                item.Click += async (_, _) =>
+                {
+                    if (button.IsLoaded && button.Flyout == flyout && item.Tag is SyncPump.InboxAction retry)
+                        await Run(() => RunInboxAction(retry));
+                };
+                flyout.Items.Add(item);
+            }
+            button.Flyout = flyout;
+            if (open && MailShown && listPane.Visibility == Visibility.Visible) Enter(button);
+        }
+        for (int i = 0; i < folders.Length; i++)
+        {
+            var folder = folders[i];
+            var item = (MenuFlyoutItem)flyout.Items[i];
+            item.Tag = folder.Retry;
+            item.IsEnabled = folder.Retry != null;
+            string label = $"{folder.Email}\n{folder.Detail ?? "Retry"}";
+            if (item.Text == label) continue;
+            item.Text = label;
+            AutomationProperties.SetName(item, folder.Retry?.Name ?? folder.Email);
+            AutomationProperties.SetHelpText(item, folder.Detail ?? "");
+            ToolTipService.SetToolTip(item, item.Text);
+        }
+        button.Tag = folders;
     }
 
     private static void SetNote(TextBlock note, string text)

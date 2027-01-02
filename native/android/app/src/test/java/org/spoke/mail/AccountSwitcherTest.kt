@@ -114,6 +114,255 @@ class AccountSwitcherTest {
         }
     }
 
+    @Test fun folderWarningBringsOnlyTheFailedMailboxForwardAndRefreshesItInPlace() {
+        val work = "alex@northwind.example"
+        val personal = "alex@harbor.example"
+        connect(work, personal)
+        val fake = host.fake
+        val gmail = fake.accounts.single { it.id == "personal" }
+        val others = List(16) { gmail.copy(id = "other$it", email = "alex@office$it.example") }
+        fake.accounts.addAll(0, others)
+        fake.messages.removeAll { it.threadId != "quote" }
+        fake.incomplete = true
+        val pulls = mutableListOf<String>()
+        fake.sync = { id -> pulls += id; SyncResult(false, 0) }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity { vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!! }
+            fun status(id: String, value: Status) {
+                fake.answers["status"] = Json.encodeToJsonElement(value)
+                runBlocking { vm.sync.reread(id) }
+            }
+            val failed = Status(0, false, historyStalled = true)
+            status("personal", failed.copy(historyRetryAfter = NOW + 600))
+            status("work", failed)
+            val refresh = rule.onNodeWithContentDescription("Refresh Northwind")
+            fun dismiss() {
+                rule.onNode(sheet and SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+                    .performSemanticsAction(SemanticsActions.Dismiss)
+                row("All accounts").assertDoesNotExist()
+            }
+            switcher.performClick()
+            row(others.first().email).assertIsDisplayed()
+            row(work).assertIsNotDisplayed()
+            refresh.assertDoesNotExist()
+            dismiss()
+
+            rule.onNodeWithText("$work · Some folders couldn’t update").assertIsDisplayed().performClick()
+            row("All accounts").assertIsSelected()
+            row(work).assertIsDisplayed().assertIsNotSelected()
+            row(personal).assertIsNotDisplayed()
+            rule.onNodeWithContentDescription("Refresh Harbor").assertDoesNotExist()
+            rule.onNodeWithContentDescription("Refresh Office0").assertDoesNotExist()
+            val gate = CompletableDeferred<Unit>()
+            host.microsoft.beforeSilent = { gate.await() }
+            pulls.clear()
+            fake.answers["status"] = Json.encodeToJsonElement(Status(0, false))
+            refresh.assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+                .performTouchInput { click() }
+            rule.onNodeWithContentDescription("Refreshing Northwind").assertIsNotEnabled()
+            activity.onActivity { gate.complete(Unit) }
+            refresh.assertDoesNotExist()
+            row(work).assertIsDisplayed().assert(hasText("Some folders couldn’t update").not())
+            row(personal).assertIsNotDisplayed()
+            row("All accounts").assertIsSelected()
+            assertNull(vm.filter)
+            assertEquals(listOf("work"), pulls)
+            dismiss()
+
+            // A new opening follows the new notice. A provider hold has no manual retry.
+            rule.onNodeWithText("$personal · Older mail paused until", substring = true).performClick()
+            row(personal).assertIsDisplayed()
+            row(work).assertIsNotDisplayed()
+            rule.onNodeWithContentDescription("Refresh Harbor").assertDoesNotExist()
+            row("All accounts").assertIsSelected()
+            dismiss()
+
+            status("personal", Status(0, false, historyPending = true))
+            rule.onNodeWithText("$personal · Older mail").performClick()
+            row(personal).assertIsDisplayed()
+            rule.onNodeWithContentDescription("Refresh Harbor").assertDoesNotExist()
+            row("All accounts").assertIsSelected()
+        }
+    }
+
+    @Test fun scopedHistoryKeepsTheSelectedMailboxAndIgnoresOtherFolderFailures() {
+        val work = "alex@northwind.example"
+        connect(work, "alex@harbor.example")
+        val fake = host.fake
+        fake.incomplete = true
+        fake.answers["status"] = Json.encodeToJsonElement(Status(0, false, historyStalled = true))
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                vm.choose("work", Folder.sent)
+            }
+            rule.onNodeWithText("Some folders couldn’t update").performClick()
+            row(work).assertIsSelected()
+            row("All accounts").assertIsNotSelected()
+            rule.onNodeWithContentDescription("Refresh Harbor").assertDoesNotExist()
+            rule.onNodeWithContentDescription("Refresh Northwind").assertIsEnabled().performClick()
+            row(work).assertIsSelected()
+            assertEquals("work", vm.folderAccount)
+            assertEquals(Folder.sent, vm.folder)
+            fake.answers["status"] = Json.encodeToJsonElement(Status(0, false, historyStalled = true, retryAfter = NOW + 600))
+            runBlocking { vm.sync.reread("work") }
+            rule.onNodeWithContentDescription("Refresh Northwind").assertDoesNotExist()
+            row(work).assertIsSelected()
+        }
+    }
+
+    @Test fun folderRetrySurvivesConnectionFailuresUntilTheSelectedMailboxRecovers() {
+        val work = "alex@northwind.example"
+        connect(work, "alex@harbor.example")
+        val fake = host.fake
+        fake.incomplete = true
+        fake.answers["status"] = Json.encodeToJsonElement(Status(0, false, historyStalled = true))
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                vm.choose("work", Folder.sent)
+            }
+            rule.onNodeWithText("Some folders couldn’t update").performClick()
+            val refresh = rule.onNode(sheet and hasContentDescription("Refresh Northwind"))
+            val pulls = mutableListOf<String>()
+            // The failed pull no longer has a saved folder warning to display.
+            fake.answers.remove("status")
+            fake.sync = { id ->
+                pulls += id
+                when (pulls.size) {
+                    1 -> {
+                        fake.offlineAccounts = setOf(id)
+                        throw MailError("offline")
+                    }
+                    2 -> throw MailError("unavailable")
+                    3 -> throw MailError("cancelled")
+                    else -> {
+                        fake.offlineAccounts = emptySet()
+                        SyncResult(false, 0)
+                    }
+                }
+            }
+            for (warning in listOf("Offline", "Couldn’t refresh Inbox", "Couldn’t refresh Inbox")) {
+                refresh.assertIsDisplayed().assertIsEnabled().performClick()
+                ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+                row(work).assertIsSelected().assert(hasText(warning))
+                assertTrue(vm.page!!.offline)
+                rule.onNode(sheet and hasContentDescription("Refresh Harbor")).assertDoesNotExist()
+            }
+            refresh.assertIsEnabled().performClick()
+            row(work).assertIsSelected().assert(hasText("Couldn’t refresh Inbox").not())
+            refresh.assertDoesNotExist()
+            assertEquals(List(4) { "work" }, pulls)
+            assertEquals("work" to Folder.sent, vm.folderAccount to vm.folder)
+        }
+    }
+
+    @Test fun twoPromotedMailboxesRetryIndependentlyWithoutLeavingAllAccounts() {
+        val work = "alex@northwind.example"
+        val personal = "alex@harbor.example"
+        connect(work, personal)
+        val fake = host.fake
+        fake.incomplete = true
+        fake.messages.removeAll { it.threadId != "quote" }
+        val other = fake.accounts.single { it.id == "personal" }.copy(id = "other", email = "alex@office.example")
+        fake.accounts.add(0, other)
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity { vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!! }
+            fake.answers["status"] = Json.encodeToJsonElement(Status(0, false, historyStalled = true))
+            runBlocking { vm.sync.reread("work"); vm.sync.reread("personal") }
+            rule.onNodeWithText("Folder sync issues in 2 accounts").performClick()
+            val northwind = rule.onNode(sheet and hasContentDescription("Refresh Northwind"))
+            val harbor = rule.onNode(sheet and hasContentDescription("Refresh Harbor"))
+            val officeTop = row(other.email).getUnclippedBoundsInRoot().top
+            for (address in listOf(work, personal)) {
+                assertTrue(row(address).getUnclippedBoundsInRoot().top < officeTop)
+            }
+            rule.onNode(sheet and hasContentDescription("Refresh Office")).assertDoesNotExist()
+            val pulls = mutableListOf<String>()
+            fake.answers.remove("status")
+            fake.sync = { id ->
+                pulls += id
+                if (pulls.size == 1) {
+                    fake.offlineAccounts = setOf(id)
+                    throw MailError("offline")
+                }
+                fake.offlineAccounts -= id
+                SyncResult(false, 0)
+            }
+            northwind.assertIsEnabled().performClick()
+            ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            row(work).assert(hasText("Offline"))
+            assertEquals(setOf("work"), vm.page!!.offlineAccounts)
+            northwind.assertIsEnabled()
+            harbor.assertIsEnabled().performClick()
+            harbor.assertDoesNotExist()
+            row(personal).assertIsNotSelected().assert(hasText("Some folders couldn’t update").not())
+            northwind.assertIsEnabled().performClick()
+            northwind.assertDoesNotExist()
+            row("All accounts").assertIsSelected()
+            assertNull(vm.folderAccount)
+            assertEquals(listOf("work", "personal", "work"), pulls)
+        }
+    }
+
+    @Test fun folderRetriesRespectProviderPausesSignInAndIdentityErrors() {
+        val work = "alex@northwind.example"
+        val personal = "alex@harbor.example"
+        connect(work, personal)
+        val fake = host.fake
+        fake.incomplete = true
+        fake.messages.removeAll { it.threadId != "quote" }
+        val failed = Status(0, false, historyStalled = true)
+        fake.answers["status"] = Json.encodeToJsonElement(failed)
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.onNodeWithText("Folder sync issues in 2 accounts").performClick()
+            lateinit var vm: Mailbox
+            activity.onActivity { vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!! }
+            val northwind = rule.onNode(sheet and hasContentDescription("Refresh Northwind"))
+            val harbor = rule.onNode(sheet and hasContentDescription("Refresh Harbor"))
+            host.microsoft.beforeSilent = { throw MailError("offline") }
+            northwind.assertIsEnabled().performClick()
+            row(work).assert(hasText("Offline"))
+            fun status(value: Status) {
+                fake.answers["status"] = Json.encodeToJsonElement(value)
+                runBlocking { vm.sync.reread("work") }
+            }
+            status(failed.copy(historyRetryAfter = NOW + 600))
+            northwind.assertDoesNotExist()
+            status(failed.copy(retryAfter = NOW + 600))
+            northwind.assertDoesNotExist()
+            status(failed.copy(historyPending = true, historyResumeAt = NOW + 45))
+            northwind.assertDoesNotExist()
+            val change = AddressChange("work", work, "new@northwind.example", "review", NOW + 60)
+            status(failed.copy(addressChange = change))
+            northwind.assertDoesNotExist()
+            row(work).assert(hasText("Review address in Settings"))
+            status(failed.copy(addressChange = change.copy(accountId = "personal")))
+            northwind.assertIsEnabled()
+            status(failed)
+            host.microsoft.beforeSilent = { throw MailError("unauthorized") }
+            northwind.assertIsEnabled().performClick()
+            row(work).assert(hasText("Sign-in expired"))
+            northwind.assertDoesNotExist()
+            rule.onNode(sheet and hasContentDescription("Sign in again to Northwind")).assertIsEnabled()
+            fake.sync = { throw MailError("addressChanged") }
+            harbor.assertIsEnabled().performClick()
+            row(personal).assert(hasText("Couldn’t refresh Inbox"))
+            harbor.assertDoesNotExist()
+            row("All accounts").assertIsSelected()
+            assertNull(host.microsoft.asked)
+        }
+    }
+
     @Config(qualifiers = "w320dp-h640dp-night-mdpi")
     @Test fun gmailProgressWrapsAtLargeTextAndOpensAccountDetails() {
         RuntimeEnvironment.setFontScale(2f)

@@ -289,9 +289,12 @@ internal class HeldPlace(private val list: LazyListState) {
     }
     val showActions = !selecting && !vm.searching
     var choosingSender by remember(vm, showActions, vm.place) { mutableStateOf(false) }
-    // A sync can remove the history footer while the account sheet is open.
-    var choosingAccount by rememberSaveable(vm.accounts.size, vm.place, showActions) { mutableStateOf(false) }
-    val showAccounts = { choosingAccount = true }
+    // Keep the tapped notice's order even if a sync changes or removes the footer.
+    // The title opens the same sheet with no accounts promoted.
+    var accountSheet by rememberSaveable(vm.accounts.size, vm.place, showActions) {
+        mutableStateOf<List<String>?>(null)
+    }
+    val showAccounts = { accountSheet = emptyList() }
     if (vm.place != Place.Mail && !choosingSender)
         MailKeys(vm, messages, commands, chooseSender = { choosingSender = true }) { false }
     val floatingCompose = showActions && !split
@@ -320,7 +323,7 @@ internal class HeldPlace(private val list: LazyListState) {
             Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             if (starting) SearchStart(vm, filters)
             else if (vm.place == Place.Mail) Rows(vm, list, held, clock, split, listPadding, messages, commands,
-                choosingSender, recovery, if (showActions) showAccounts else null) { choosingSender = true }
+                choosingSender, recovery, if (showActions) { ids -> accountSheet = ids } else null) { choosingSender = true }
             else Column(Modifier.fillMaxSize()) {
                 // A failed refresh must stay reachable even hundreds of rows into a mailbox.
                 vm.boxProblem?.let { code ->
@@ -332,7 +335,7 @@ internal class HeldPlace(private val list: LazyListState) {
             }
         }
     }
-    if (showActions && choosingAccount) AccountSwitchSheet(vm) { choosingAccount = false }
+    if (showActions) accountSheet?.let { ids -> AccountSwitchSheet(vm, ids) { accountSheet = null } }
     filters.date?.let { filter ->
         DayDialog("Search", clock.at(vm.now()).toLocalDate(), dismiss = { filters.date = null }) { filters.date = null; vm.narrowSearch(filter + it) }
     }
@@ -341,7 +344,7 @@ internal class HeldPlace(private val list: LazyListState) {
 
 @Composable private fun Rows(vm: Mailbox, list: LazyListState, held: HeldPlace, clock: Clock, split: Boolean,
                              listPadding: PaddingValues, messages: SnackbarHostState, commands: MailCommandMenu,
-                             choosingSender: Boolean, recovery: Account?, showAccounts: (() -> Unit)?, chooseSender: () -> Unit) {
+                             choosingSender: Boolean, recovery: Account?, showAccounts: ((List<String>) -> Unit)?, chooseSender: () -> Unit) {
     val page = vm.page
     val rows = page?.rows.orEmpty()
     val now = vm.minute
@@ -438,7 +441,7 @@ internal fun Mailbox.shorterSearch(source: Page): Item? {
     return Item("Try “$words”") { if (current()) search(words, 0) }
 }
 
-private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock, showAccounts: (() -> Unit)?) {
+private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock, showAccounts: ((List<String>) -> Unit)?) {
     val page = vm.page
     val problem = vm.listProblem
     if (problem != null) item("problem") {
@@ -497,9 +500,9 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock, s
             val ink = MaterialTheme.colorScheme.onSurfaceVariant
             val style = MaterialTheme.typography.bodyMedium
             val inset = Modifier.padding(horizontal = Edge, vertical = 16.dp)
-            if (note.history) {
+            if (note.historyAccounts.isNotEmpty()) {
                 val link = if (showAccounts == null) Modifier else Modifier.clickable(
-                    onClickLabel = "Show account status", role = Role.Button, onClick = showAccounts,
+                    onClickLabel = "Show account status", role = Role.Button, onClick = { showAccounts(note.historyAccounts) },
                 )
                 HStack(Modifier.fillMaxWidth().then(link).heightIn(min = 48.dp).then(inset)
                     .semantics(mergeDescendants = true) { note.progress?.let { stateDescription = it } },
@@ -678,50 +681,79 @@ private fun Account.switcherProvider(name: String): String? {
     return label.takeUnless { it.equals(visible, ignoreCase = true) }
 }
 
-@Composable internal fun AccountChoices(vm: Mailbox, forSearch: Boolean = false, leave: (() -> Unit) -> Unit) {
+private fun Mailbox.canRetryFolders(account: Account): Boolean {
+    if (account.sample) return false
+    val health = sync.health[account.id] ?: return false
+    val status = health.status
+    if (status?.addressChange?.matches(account) == true) return false
+    val now = now()
+    if ((status?.retryAfter ?: 0) > now || status?.historyResumeDeadline(now) != null) return false
+    val failed = status?.hasFolderFailure(now) == true
+    if (status?.historyStalled == true && !failed && (status.historyRetryAfter ?: 0) > now) return false
+
+    // A failed refresh can also mark the next list page offline. Keep the
+    // open sheet's retry while that page replaces the old folder warning.
+    return when (health.refreshProblem) {
+        null -> failed && page?.offline != true && account.id !in page?.offlineAccounts.orEmpty()
+        "offline", "unavailable", "cancelled" -> true
+        else -> false
+    }
+}
+
+@Composable internal fun AccountChoices(vm: Mailbox, forSearch: Boolean = false, historyAccounts: List<String> = emptyList(),
+                                        leave: (() -> Unit) -> Unit) {
     val clock = rememberClock()
     val activity = LocalActivity.current
     val selected = if (forSearch) vm.filter else vm.folderAccount
+    val choices = if (historyAccounts.isEmpty()) vm.accounts else {
+        val remaining = vm.accounts.associateByTo(linkedMapOf()) { it.id }
+        historyAccounts.mapNotNull { remaining.remove(it) } + remaining.values
+    }
     Column(CellInset) {
         if (vm.accounts.size > 1) Cell("All accounts", selected == null, account = true) { leave { vm.narrow(null, forSearch) } }
-        vm.accounts.forEach { account ->
-            val name = vm.listAccountName(account.id)
-            val provider = account.switcherProvider(name)
-            @Composable fun Choice() = Cell(name, vm.accounts.size == 1 || selected == account.id,
-                detail = account.email.takeUnless { it == name }, account = true,
-                status = { AccountInboxStatus(vm, account, clock, provider) }) {
-                leave { if (vm.accounts.size > 1 && vm.account(account.id) === account) vm.narrow(account.id, forSearch) }
-            }
-            if (forSearch && !account.sample && vm.sync.health[account.id]?.refreshProblem != "unauthorized") {
-                HStack(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) { Choice() }
-                    RefreshSearchAccount(vm, account, name)
+        choices.forEach { account ->
+            key(account.id) {
+                val name = vm.listAccountName(account.id)
+                val provider = account.switcherProvider(name)
+                @Composable fun Choice() = Cell(name, vm.accounts.size == 1 || selected == account.id,
+                    detail = account.email.takeUnless { it == name }, account = true,
+                    status = { AccountInboxStatus(vm, account, clock, provider) }) {
+                    leave { if (vm.accounts.size > 1 && vm.account(account.id) === account) vm.narrow(account.id, forSearch) }
                 }
-            } else Choice()
-            // Keep the row for switching. Renewing another mailbox leaves the current Inbox selected.
-            if (activity != null && vm.canRenewSignIn(account)) {
-                val showName = vm.accounts.size > 1 && name.isNotBlank() && name != account.email
-                TextButton(onClick = {
-                    leave {
-                        if (vm.account(account.id) === account && vm.canRenewSignIn(account))
-                            vm.signIn(activity, account.provider, account)
+                val refresh = if (forSearch) !account.sample && vm.sync.health[account.id]?.refreshProblem != "unauthorized"
+                    else account.id in historyAccounts && vm.canRetryFolders(account)
+                if (refresh) {
+                    HStack(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) { Choice() }
+                        RefreshSheetAccount(vm, account, name, forSearch)
                     }
-                }, modifier = Modifier.semantics {
-                    contentDescription = "Sign in again to $name"
-                    if (provider != null) stateDescription = provider
-                }) {
-                    Text(if (showName) "Sign in to $name" else "Sign in again")
+                } else Choice()
+                // Keep the row for switching. Renewing another mailbox leaves the current Inbox selected.
+                if (activity != null && vm.canRenewSignIn(account)) {
+                    val showName = vm.accounts.size > 1 && name.isNotBlank() && name != account.email
+                    TextButton(onClick = {
+                        leave {
+                            if (vm.account(account.id) === account && vm.canRenewSignIn(account))
+                                vm.signIn(activity, account.provider, account)
+                        }
+                    }, modifier = Modifier.semantics {
+                        contentDescription = "Sign in again to $name"
+                        if (provider != null) stateDescription = provider
+                    }) {
+                        Text(if (showName) "Sign in to $name" else "Sign in again")
+                    }
                 }
             }
         }
     }
 }
 
-/** Checking another Inbox leaves the sheet open and the search in its current account. */
-@Composable private fun RefreshSearchAccount(vm: Mailbox, account: Account, name: String) {
+/** Checking another Inbox leaves the sheet open and preserves the current scope. */
+@Composable private fun RefreshSheetAccount(vm: Mailbox, account: Account, name: String, forSearch: Boolean) {
     val refreshing = account.id in vm.sync.refreshingAccounts
     val label = if (refreshing) "Refreshing $name" else "Refresh $name"
-    fun ready() = vm.signingIn == null && !vm.removing && !vm.changingAddress && vm.sync.canRefresh(account)
+    fun ready() = vm.signingIn == null && !vm.removing && !vm.changingAddress && vm.sync.canRefresh(account) &&
+        (forSearch || vm.canRetryFolders(account))
     Hint(label) {
         IconButton(onClick = {
             if (vm.account(account.id) === account && ready()) vm.sync.refreshAccount(account)
@@ -755,7 +787,8 @@ private fun Account.switcherProvider(name: String): String? {
     val stamp = remember(clock, checked, vm.minute) {
         clock.lastSync(lastSyncedAt = null, now = vm.now(), inboxCheckedAt = checked)
     }
-    val warning = when (health?.refreshProblem) {
+    val warning = if (health?.status?.addressChange?.matches(account) == true) "Review address in Settings"
+    else when (health?.refreshProblem) {
         null -> null
         "unauthorized" -> "Sign-in expired"
         "offline" -> "Offline"
@@ -830,8 +863,8 @@ private fun Account.switcherProvider(name: String): String? {
     }
 }
 
-@Composable private fun AccountSwitchSheet(vm: Mailbox, dismiss: () -> Unit) = Sheet(dismiss) { leave ->
-    AccountChoices(vm, leave = leave)
+@Composable private fun AccountSwitchSheet(vm: Mailbox, historyAccounts: List<String>, dismiss: () -> Unit) = Sheet(dismiss) { leave ->
+    AccountChoices(vm, historyAccounts = historyAccounts, leave = leave)
     if (!vm.sample && vm.signingIn == null) {
         HorizontalDivider(Modifier.padding(horizontal = Edge, vertical = 8.dp))
         Column(CellInset) { Cell("Add account") { leave { dismiss(); vm.connectServers() } } }

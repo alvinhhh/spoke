@@ -25,6 +25,7 @@ internal static class SyncScheduleTests
         await OfflineReadBudget(gmail);
         await RefreshOneMailbox(gmail, outlook);
         await InboxNotice(gmail, outlook);
+        await FolderIssueRetries(gmail, outlook);
         HistoryResumeTime();
         await MailboxHistory(gmail, outlook);
         await GmailHistoryTotals(gmail, outlook);
@@ -1269,6 +1270,116 @@ internal static class SyncScheduleTests
             slow.TrySetResult("fixture");
             await running;
         }
+    }
+
+    private static async Task FolderIssueRetries(Account gmail, Account outlook)
+    {
+        var clock = new Clock(1_800_000_000);
+        var review = gmail with { Id = "review", Email = "review@example.net" };
+        var paused = gmail with { Id = "paused", Email = "paused@example.net" };
+        Account[] accounts = [gmail, outlook, review, paused];
+        long? hold = null;
+        var stalled = new MailStatus(0, true, false, false, 0, null, HistoryStalled: true);
+        var work = stalled;
+        bool disconnected = false;
+        var engine = new Recorder(new Script()
+            .On("sync", r => disconnected && r.GetProperty("accountId").GetString() == outlook.Id
+                ? throw new MailException("offline") : new SyncPage(false, 0))
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("status", r => r.GetProperty("accountId").GetString() switch
+            {
+                "review" => stalled with { AddressChange = new(review.Id, review.Email, "new@example.net", "review", clock.Now + 60) },
+                "paused" => stalled with { HistoryRetryAfter = clock.Now + 90, RetryAfter = hold },
+                var id when id == outlook.Id => work,
+                _ => stalled
+            }));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fixture"), clock);
+        bool configured = true;
+        bool Configured(Provider provider) => provider != Provider.Graph || configured;
+        Task Tick() => pump.Run(accounts, () => Task.CompletedTask, default);
+        Task Reconnect(Account _) => throw new Exception("Folder retry requested sign-in");
+        await Tick();
+        engine.Clear();
+        var notice = pump.InboxNotice(accounts, Configured, out var folders);
+        That(notice == ("Folder sync issues in 3 accounts", null) &&
+            folders.Select(f => f.Email).SequenceEqual([gmail.Email, outlook.Email, review.Email]) &&
+            folders[0].Retry?.Name == $"Retry sync for {gmail.Email}" && folders[0].Detail == null &&
+            folders[2].Retry == null && folders[2].Detail == "Review address in Settings",
+            "List stalled addresses in scope order, excluding paused history and keeping address review disabled");
+        var retry = folders[1].Retry ?? throw new Exception("Missing Outlook folder retry");
+        Task Click() => retry.Run(pump, accounts, Tick, Reconnect);
+        await retry.Run(new SyncPump(mail, (_, _) => Task.FromResult("fixture")), accounts, Tick, Reconnect);
+        await retry.Run(pump, [gmail, outlook], Tick, Reconnect);
+        await retry.Run(pump, [gmail, outlook with { }, review, paused], Tick, Reconnect);
+        configured = false;
+        await Click();
+        pump.InboxNotice(accounts, Configured, out var disabled);
+        That(disabled[1].Retry == null && disabled[1].Detail == "Provider unavailable" &&
+            disabled[0].Retry != null && engine.Calls.Length == 0,
+            "A different store, changed scope, replacement account or missing provider invalidates a menu retry");
+
+        configured = true;
+        work = stalled with { HistoryStalled = false };
+        await Click();
+        await Click();
+        CheckInboxFirst(engine, outlook, true);
+        pump.InboxNotice(accounts, Configured, out var remaining);
+        That(engine.Count("sync") == 1 && remaining.Select(f => f.Email).SequenceEqual([gmail.Email, review.Email]),
+            "Retry only the chosen mailbox and ignore a late click after recovery while other folders still fail");
+        work = stalled;
+        pump.RequestMailbox(outlook);
+        await Tick();
+        engine.Clear();
+        await Click();
+        That(engine.Calls.Length == 0 && !pump.CheckingMailbox(outlook),
+            "An old menu item cannot retry a later failure of the same address");
+        pump.InboxNotice(accounts, Configured, out var current);
+        pump.RequestMailbox(outlook);
+        await current[1].Retry!.Run(pump, accounts, Tick, Reconnect);
+        pump.InboxNotice(accounts, Configured, out var queued);
+        That(engine.Calls.Length == 0 && queued[1].Retry == null && queued[1].Detail == "Checking…" &&
+            queued[0].Retry != null && queued[0].Detail == null,
+            "A pending check disables just its own folder retry");
+        hold = clock.Now + 45;
+        pump.RequestMailbox(paused);
+        await Tick();
+        var mixed = pump.InboxNotice(accounts, Configured, out var refreshed);
+        That(mixed.Action == null && mixed.Text.Contains("Folder sync issues in 3 accounts") &&
+            mixed.Text.Contains($"{paused.Email}: the provider asked Spoke to wait") &&
+            refreshed.Select(f => f.Mailbox).SequenceEqual([gmail, outlook, review]) &&
+            refreshed[1].Retry != null && refreshed[1].Detail == null &&
+            !current[1].Retry!.Matches(refreshed[1].Retry),
+            "A new attempt restores retry in place, separate from another mailbox’s provider hold");
+
+        Account[] pair = [gmail, outlook];
+        pump.InboxNotice(pair, Configured, out var both);
+        That(both.Length == 2, "Both accounts have folder issues before the hold");
+        work = stalled with { RetryAfter = hold };
+        pump.RequestMailbox(outlook);
+        await Tick();
+        var duringHold = pump.InboxNotice(pair, Configured, out var available);
+        That(duringHold.Action == null && duringHold.Text.Contains($"{gmail.Email} · Some folders couldn’t update") &&
+            duringHold.Text.Contains($"{outlook.Email}: the provider asked Spoke to wait") &&
+            available.Length == 1 && available[0].Retry?.Name == $"Retry sync for {gmail.Email}",
+            "When one mailbox pauses the other keeps its own folder retry");
+        work = stalled;
+        disconnected = true;
+        clock.Now = hold.Value + 1;
+        pump.RequestMailbox(outlook);
+        await Tick();
+        var offline = pump.InboxNotice(pair, Configured, out var online);
+        That(offline.Action == null && offline.Text.Contains($"{outlook.Email}: {new MailException("offline").Message}") &&
+            online.Length == 1 && online[0].Mailbox == gmail && online[0].Retry != null,
+            "A second account going offline leaves the folder action reachable");
+        bool checking = false;
+        await online[0].Retry!.Run(pump, pair, () =>
+        {
+            pump.InboxNotice(pair, Configured, out var updated);
+            checking = updated.Length == 1 && updated[0].Detail == "Checking…" && updated[0].Retry == null;
+            return Task.CompletedTask;
+        }, Reconnect);
+        That(checking, "The accepted request is visible before a worker can start it");
     }
 
     private static async Task ConfirmedAddress(Account work, Account home)

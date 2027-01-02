@@ -12,6 +12,7 @@ class MailHistoryTest {
     private val home = Account("home", Provider.gmail, "home@example.test", "Home", emptyList(), "", false)
     private val work = Account("work", Provider.graph, "work@example.test", "Work", emptyList(), "", false)
     private val accounts = listOf(home, work)
+    private val both = listOf(home.id, work.id)
     private val listing = Status(0, false, historyPending = true, historyMessages = 5)
     private val count = NumberFormat.getIntegerInstance()
     private val clock = Clock(ZoneOffset.UTC, Locale.US, true) {
@@ -107,9 +108,9 @@ class MailHistoryTest {
         assertNull(note(listing.copy(historyMessages = null))?.progress)
         assertNull(note(listing.copy(historyChecked = -1))?.progress)
         assertEquals("10 on device", note(listing, null)?.progress)
-        assertEquals(MailNote("Some folders couldn’t update", history = true, progress = "5 messages on device"),
+        assertEquals(MailNote("Some folders couldn’t update", historyAccounts = listOf(home.id), progress = "5 messages on device"),
             note(listing.copy(historyStalled = true, historyResumeAt = 120)))
-        assertEquals(MailNote("Some folders paused until 00:10", history = true, progress = "1 message checked"),
+        assertEquals(MailNote("Some folders paused until 00:10", historyAccounts = listOf(home.id), progress = "1 message checked"),
             note(listing.copy(historyStalled = true, historyRetryAfter = 600, historyChecked = 1)))
     }
 
@@ -124,16 +125,16 @@ class MailHistoryTest {
         assertEquals("Older mail pending · 7 messages on device", paused.historyNote(600, clock))
         assertEquals("Older mail pending", waiting.historyNote(600, clock))
         val mixed = mapOf(work.id to Health(status = paused), home.id to Health(status = listing))
-        assertEquals(MailNote("work@example.test · Some folders paused until 00:10", history = true,
+        assertEquals(MailNote("work@example.test · Some folders paused until 00:10", historyAccounts = listOf(work.id),
             progress = "2 accounts · 12 on device"), historyNotice(accounts, null, mixed, 100, clock))
         assertEquals("Older mail", historyNotice(accounts, home.id, mixed, 100, clock)?.text)
-        assertEquals(MailNote("Older mail in 2 accounts", history = true, progress = "12 on device"),
+        assertEquals(MailNote("Older mail in 2 accounts", historyAccounts = both, progress = "12 on device"),
             historyNotice(accounts, null, mixed, 600, clock))
-        assertEquals(MailNote("Folders paused in 2 accounts", history = true,
+        assertEquals(MailNote("Folders paused in 2 accounts", historyAccounts = both,
             progress = "work@example.test · 7 messages on device"),
             historyNotice(accounts, null, mixed + (home.id to Health(status = waiting)), 100, clock))
         val failed = waiting.copy(historyRetryAfter = Long.MAX_VALUE)
-        assertEquals(MailNote("home@example.test · Some folders couldn’t update", history = true,
+        assertEquals(MailNote("home@example.test · Some folders couldn’t update", historyAccounts = listOf(home.id),
             progress = "work@example.test · 7 messages on device"),
             historyNotice(accounts, null, mixed + (home.id to Health(status = failed)), 100, clock))
         assertEquals("Older mail paused", waiting.copy(retryAfter = 700).historyNote(100, clock))
@@ -146,9 +147,32 @@ class MailHistoryTest {
         val failed = Health(status = Status(0, false, historyStalled = true))
         val ready = Health(status = listing)
         val health = mapOf(home.id to failed, work.id to failed, studio.id to ready, school.id to ready)
-        assertEquals(MailNote("Folder sync issues in 2 accounts", history = true,
+        assertEquals(MailNote("Folder sync issues in 2 accounts", historyAccounts = both,
             progress = "2 other accounts · 10 on device"),
             historyNotice(accounts + studio + school, null, health, 100, clock))
+    }
+
+    @Test fun noticeTargetsFollowTheCaptionInMailboxOrderAndRespectHoldsAndScope() {
+        val others = List(20) { home.copy(id = "other$it", email = "other$it@example.test") }
+        val all = others + work + home
+        val failed = Status(0, false, historyStalled = true)
+        val paused = failed.copy(historyRetryAfter = 300)
+        val health = others.associate { it.id to Health(status = listing) } + mapOf(
+            work.id to Health(status = failed), home.id to Health(status = failed),
+            others[0].id to Health(status = paused),
+            others[1].id to Health(status = failed.copy(retryAfter = 500)),
+            others[2].id to Health(refreshProblem = "unauthorized", status = failed),
+            others[3].id to Health(status = Status(0, false)),
+        )
+        fun targets(scope: String? = null, offline: Set<String> = emptySet()) =
+            incompleteMailNote(all, scope, health, 100, clock, offline)?.historyAccounts
+        assertEquals(listOf(work.id, home.id), targets())
+        assertEquals(listOf(home.id), targets(home.id))
+        assertEquals(listOf(others[0].id), targets(offline = setOf(work.id, home.id)))
+        assertEquals(listOf(others.last().id), targets(others.last().id))
+        assertEquals(false, paused.hasFolderFailure(100))
+        assertEquals(false, paused.hasFolderFailure(300))
+        assertEquals(true, failed.hasFolderFailure(100))
     }
 
     @Test fun expiredPauseKeepsTheCaptionButDoesNotCountAnIdleMailbox() {
@@ -156,9 +180,9 @@ class MailHistoryTest {
             historyMessages = 900)
         val health = mapOf(work.id to Health(status = paused), home.id to Health(status = listing.copy(historyChecked = 1)))
         val progress = "home@example.test · 1 message checked"
-        assertEquals(MailNote("work@example.test · Older mail paused until 00:10", history = true, progress = progress),
+        assertEquals(MailNote("work@example.test · Older mail paused until 00:10", historyAccounts = listOf(work.id), progress = progress),
             historyNotice(accounts, null, health, 599, clock))
-        assertEquals(MailNote("Mail history in 2 accounts", history = true, progress = progress),
+        assertEquals(MailNote("Mail history in 2 accounts", historyAccounts = both, progress = progress),
             historyNotice(accounts, null, health, 600, clock))
         for (now in listOf(599L, 600L)) {
             assertNull(historyNotice(accounts, work.id, health, now, clock)?.progress)
@@ -205,15 +229,15 @@ class MailHistoryTest {
         val checking = listing.copy(historyChecked = 2)
         fun summary(status: Status) = historyNotice(accounts, null,
             mapOf(home.id to Health(status = checking), work.id to Health(status = status)), 100, clock)
-        assertEquals(MailNote("Mail history in 2 accounts", history = true, progress = "2 checked · 10 on device"),
+        assertEquals(MailNote("Mail history in 2 accounts", historyAccounts = both, progress = "2 checked · 10 on device"),
             summary(listing))
-        assertEquals(MailNote("Mail recheck in 2 accounts", history = true, progress = "${count.format(1234)} checked"),
+        assertEquals(MailNote("Mail recheck in 2 accounts", historyAccounts = both, progress = "${count.format(1234)} checked"),
             summary(checking.copy(historyChecked = 1232)))
-        assertEquals(MailNote("Mail history in 2 accounts", history = true, progress = "home@example.test · 2 checked"),
+        assertEquals(MailNote("Mail history in 2 accounts", historyAccounts = both, progress = "home@example.test · 2 checked"),
             summary(listing.copy(historyMessages = null)))
-        assertEquals(MailNote("Mail recheck in 2 accounts", history = true),
+        assertEquals(MailNote("Mail recheck in 2 accounts", historyAccounts = both),
             summary(checking.copy(historyChecked = Long.MAX_VALUE)))
-        assertEquals(MailNote("home@example.test · Mail recheck", history = true, progress = "2 messages checked"),
+        assertEquals(MailNote("home@example.test · Mail recheck", historyAccounts = listOf(home.id), progress = "2 messages checked"),
             summary(listing.copy(retryAfter = 200)))
     }
 
@@ -251,7 +275,7 @@ class MailHistoryTest {
         val health = all.associate { it.id to Health(status = listing) } +
             mapOf(failed.id to Health(refreshProblem = "unauthorized", status = listing),
                 delayed.id to Health(status = listing.copy(retryAfter = 101)))
-        assertEquals(MailNote("Older mail in 2 accounts", history = true, progress = "10 on device"),
+        assertEquals(MailNote("Older mail in 2 accounts", historyAccounts = both, progress = "10 on device"),
             incompleteMailNote(all, null, health, 100, clock, setOf(offline.id)))
     }
 
@@ -260,7 +284,7 @@ class MailHistoryTest {
             """{"rows":[],"more":false,"incomplete":true,"offline":false,"version":1,"offlineAccounts":["work"]}""")
         val health = accounts.associate { it.id to Health(status = listing) }
         assertEquals("work@example.test · Showing cached mail", offlineNotice(accounts, null, health, page, null))
-        assertEquals(MailNote("home@example.test · Older mail", history = true, progress = "5 messages on device"),
+        assertEquals(MailNote("home@example.test · Older mail", historyAccounts = listOf(home.id), progress = "5 messages on device"),
             incompleteMailNote(accounts, null, health, 100, clock, page.offlineAccounts))
         assertNull(incompleteMailNote(accounts, null, emptyMap(), 100, clock, page.offlineAccounts))
         assertNull(offlineNotice(accounts, home.id, health, page, null))

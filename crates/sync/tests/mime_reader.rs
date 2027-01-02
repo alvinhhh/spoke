@@ -364,6 +364,81 @@ fn misplaced_emphasis_does_not_flatten_a_whole_receipt() {
 }
 
 #[test]
+fn mso_hide_keeps_receipt_rows_and_button_without_loading_remote_images() {
+    let page = html(concat!(
+        "<div style='display:none'><a href='https://shop.example.org/preview'>Preheader</a></div>",
+        "<!--[if mso]><a href='https://shop.example.org/word'>Outlook only</a><![endif]-->",
+        "<div style='mso-hide:all'><table><tr><td>Tea</td><td>$18.00</td></tr></table>",
+        "<a href='https://shop.example.org/order'><strong>View order</strong></a>",
+        "<img src='https://cdn.example.org/banner.jpg' width=240></div>",
+    ));
+    let message = parse(&group("alternative", "a", &[PLAIN, &page]));
+    assert!(message.body_images.is_empty());
+    assert_eq!(message.html_targets, ["https://shop.example.org/order"]);
+    assert_eq!(
+        message.reader_html.unwrap(),
+        concat!(
+            "<div><table><tr><td>Tea</td><td>$18.00</td></tr></table>",
+            r#"<a data-spoke-link="0"><strong>View order</strong></a></div>"#,
+        )
+    );
+}
+
+#[test]
+fn outlook_only_hiding_keeps_a_sized_buttons_label_but_not_a_tracking_pixel() {
+    let message = parse(&html(concat!(
+        "<h2>Order</h2><div style='MSO-hide: all !important'>",
+        "<a href='https://shop.example.org/order'>",
+        "<img width=160 height=44 src='//cdn.example.org/order.png' alt='View order'></a>",
+        "<a href='https://shop.example.org/other'>",
+        "<img width=1 height=1 src='//cdn.example.org/id' alt='Invisible'></a>",
+        "<div style='mso-hide:all;max-height:0'>Hidden</div>",
+        "<div style='opacity:0;mso-hide:all'>Hidden</div></div>"
+    )));
+    assert_eq!((message.remote_images, message.suspected_trackers), (2, 2));
+    assert!(message.body_images.is_empty());
+    assert_eq!(message.html_targets, ["https://shop.example.org/order"]);
+    assert_eq!(
+        message.reader_html.as_deref(),
+        Some(r#"<h2>Order</h2><div><a data-spoke-link="0">View order</a></div>"#)
+    );
+}
+
+#[test]
+fn misplaced_anchor_end_in_a_receipt_cell_keeps_following_text_unlinked() {
+    let message = parse(&html(concat!(
+        "<table><tr><td><a href='https://shop.example.org/tea'><div>Tea</a> after</div>",
+        "</td><td>$18.00</td></tr>",
+        "<tr><td><a href='https://shop.example.org/cake'>Cake</a></td><td>$5.00</td></tr></table>",
+    )));
+    assert_eq!(
+        message.html_targets,
+        [
+            "https://shop.example.org/tea",
+            "https://shop.example.org/cake"
+        ]
+    );
+    assert_eq!(
+        message.reader_html.unwrap(),
+        concat!(
+            r#"<table><tr><td><a data-spoke-link="0"><div>Tea</div></a><div> after</div>"#,
+            "</td><td>$18.00</td></tr>",
+            r#"<tr><td><a data-spoke-link="1">Cake</a></td><td>$5.00</td></tr></table>"#,
+        )
+    );
+}
+
+#[test]
+fn nested_anchors_across_a_table_boundary_discard_the_fragment_and_targets() {
+    let message = parse(&html(concat!(
+        "<a href='https://shop.example.org/order'>Order<table><tr><td>",
+        "<a href='https://shop.example.org/tea'>Tea</a></td></tr></table></a>",
+    )));
+    assert!(message.reader_html.is_none());
+    assert!(message.html_targets.is_empty());
+}
+
+#[test]
 fn zero_size_layouts_keep_logos_and_cells_that_restore_text_size() {
     let message = parse(&html(concat!(
         "<div style='font-size:0'>preheader",

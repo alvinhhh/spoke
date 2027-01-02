@@ -66,32 +66,52 @@ fn tiny(value: &str) -> bool {
     (0.0..=2.0).contains(&(n * scale))
 }
 
-fn small_image(tag: &Tag, style: &str) -> bool {
+#[derive(PartialEq)]
+enum Visibility {
+    Visible,
+    TextOnly,
+    Hidden,
+}
+
+fn visibility(tag: &Tag, style: &str) -> Visibility {
     // Table boxes expand to fit their contents, even with height=1.
     // The tokenizer maps th to td. Still honor explicit limits and opacity.
     let flexible = matches!(tag.name.as_str(), "table" | "tbody" | "tr" | "td");
-    (!flexible
+    if !flexible
         && ["width", "height"]
             .iter()
-            .any(|key| tag.get(key).is_some_and(|s| tiny(&s))))
-        || style.split(';').any(|rule| {
-            let Some((key, value)) = rule.split_once(':') else {
-                return false;
-            };
-            let value = value.split('!').next().unwrap_or_default().trim();
-            match key.trim().to_ascii_lowercase().as_str() {
-                "width" | "height" | "inline-size" | "block-size" => !flexible && tiny(value),
-                "max-width" | "max-height" | "max-inline-size" | "max-block-size" => tiny(value),
-                "opacity" => value
-                    .trim_end_matches('%')
-                    .trim()
-                    .parse::<f64>()
-                    .is_ok_and(|n| n <= 0.0),
-                "content-visibility" => value.eq_ignore_ascii_case("hidden"),
-                "mso-hide" => value.eq_ignore_ascii_case("all"),
-                _ => false,
+            .any(|key| tag.get(key).is_some_and(|s| tiny(&s)))
+    {
+        return Visibility::Hidden;
+    }
+    let mut visibility = Visibility::Visible;
+    for rule in style.split(';') {
+        let Some((key, value)) = rule.split_once(':') else {
+            continue;
+        };
+        let value = value.split('!').next().unwrap_or_default().trim();
+        let hidden = match key.trim().to_ascii_lowercase().as_str() {
+            "width" | "height" | "inline-size" | "block-size" => !flexible && tiny(value),
+            "max-width" | "max-height" | "max-inline-size" | "max-block-size" => tiny(value),
+            "opacity" => value
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                .is_ok_and(|n| n <= 0.0),
+            "content-visibility" => value.eq_ignore_ascii_case("hidden"),
+            // Outlook-only hiding often surrounds a standard button or table.
+            // Restore the text and links without permitting new image requests.
+            "mso-hide" if value.eq_ignore_ascii_case("all") => {
+                visibility = Visibility::TextOnly;
+                continue;
             }
-        })
+            _ => continue,
+        };
+        if hidden {
+            return Visibility::Hidden;
+        }
+    }
+    visibility
 }
 
 fn inline_style<'a>(tag: &Tag<'a>) -> Cow<'a, str> {
@@ -434,11 +454,12 @@ impl Page {
         let style = inline_style(tag);
         let hidden = tag.hidden(&style);
         let shown = !hidden && self.hidden == 0;
-        let small = small_image(tag, &style);
+        let visibility = visibility(tag, &style);
+        let concealed_images = visibility != Visibility::Visible;
         let omit = !shown
             || self.in_head
             || self.open.last().is_some_and(|e| e.omit)
-            || small
+            || visibility == Visibility::Hidden
             || fragment::omit(tag, &style);
         if matches!(name, "img" | "source")
             || (name == "input"
@@ -446,10 +467,12 @@ impl Page {
                     .get("type")
                     .is_some_and(|s| s.eq_ignore_ascii_case("image")))
         {
-            let concealed = !shown || small || self.open.iter().any(|e| e.conceals_images);
+            let concealed =
+                !shown || concealed_images || self.open.iter().any(|e| e.conceals_images);
             let suspicious = images.inspect(tag, concealed);
-            if !concealed && name != "source" {
+            if name != "source" {
                 if name == "img"
+                    && !concealed
                     && !self.suppress_images
                     && !self.in_head
                     && !suspicious
@@ -478,7 +501,7 @@ impl Page {
                     let alt = images::alt(tag);
                     if !alt.is_empty()
                         && !fragment::url_label(&alt)
-                        && (!suspicious
+                        && ((!suspicious && !concealed)
                             || ["width", "height"]
                                 .into_iter()
                                 .filter_map(|key| fragment::image_dimension(tag, &style, key))
@@ -486,13 +509,13 @@ impl Page {
                                 .is_some_and(|size| size >= 24))
                     {
                         self.visible_text(&alt);
-                        if render && suspicious && self.link.is_none() {
+                        if render && (suspicious || concealed) && self.link.is_none() {
                             fallback.space(Gap::Line);
                             fallback.text(&alt);
                         }
                     }
                 }
-                if render {
+                if render && !concealed {
                     self.image(tag, suspicious, fallback);
                 }
             }
@@ -507,8 +530,8 @@ impl Page {
             }
             "html" | "body" => {
                 self.in_head = false;
-                self.suppress_images |= hidden || small;
-                if self.suppress_images || fragment::omit(tag, &style) {
+                self.suppress_images |= hidden || concealed_images;
+                if hidden || visibility == Visibility::Hidden || fragment::omit(tag, &style) {
                     self.fragment = None;
                 }
                 return;
@@ -573,7 +596,7 @@ impl Page {
                     _ => 0,
                 },
                 hidden,
-                conceals_images: name == "noscript" || small,
+                conceals_images: name == "noscript" || concealed_images,
                 pre,
                 foreign,
                 scope: scope(name),
@@ -685,19 +708,17 @@ impl Page {
             let inner = self.open[n..].iter().filter_map(|e| e.presentation);
             if inner.clone().next().is_none() {
                 fragment.close(name);
-            } else if name == "a"
-                || inner.clone().any(|tag| {
-                    matches!(
-                        tag,
-                        "a" | "table" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot"
-                    )
-                })
-            {
+            } else if inner.clone().any(|tag| {
+                matches!(
+                    tag,
+                    "a" | "table" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot"
+                )
+            }) {
                 // Never repair a tree by moving a label across a link or a cell.
                 self.fragment = None;
             } else {
-                // Split an overlapping inline style around a paragraph instead
-                // of discarding the whole letter for one misplaced end tag.
+                // Split the inner blocks at the end tag. A link ends here
+                // and is never reopened around the following text.
                 for tag in inner.clone().rev() {
                     fragment.close(tag);
                 }

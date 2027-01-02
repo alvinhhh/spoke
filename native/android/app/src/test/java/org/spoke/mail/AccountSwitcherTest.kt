@@ -54,6 +54,60 @@ class AccountSwitcherTest {
         host.microsoft.kept += "test-work"
     }
 
+    @Test fun historyCaptionShowsLiveAccountStatusWithoutChangingTheInbox() {
+        val work = "alex@northwind.example"
+        val personal = "alex@harbor.example"
+        connect(work, personal)
+        val fake = host.fake
+        fake.messages.removeAll { it.threadId != "quote" }
+        fake.incomplete = true
+        val listing = Status(0, false, historyPending = true, historyMessages = 5)
+        fake.answers["status"] = Json.encodeToJsonElement(listing)
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity { vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!! }
+            val caption = rule.onNodeWithText("Older mail in 2 accounts")
+            activity.onActivity { vm.startSelecting() }
+            caption.assertIsDisplayed().assertHasNoClickAction()
+            rule.onNodeWithContentDescription("Stop selecting").performClick()
+            caption.assertHeightIsAtLeast(48.dp).assertHasClickAction()
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            assertEquals("Show account status", caption.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+            caption.performTouchInput { click() }
+            row("All accounts").assertIsSelected()
+            row(personal).assertIsDisplayed().assert(hasText("Older mail pending · 5 messages on device"))
+            fake.answers["status"] = Json.encodeToJsonElement(listing.copy(historyMessages = 7,
+                historyStalled = true, historyRetryAfter = NOW + 600))
+            runBlocking { vm.sync.reread("work") }
+            row(work).assertIsDisplayed().assert(hasText("7 messages on device · Some folders paused until", substring = true))
+            row(personal).assert(hasText("Older mail pending · 5 messages on device"))
+
+            // Finishing the import removes the footer, but the same sheet must stay open.
+            fake.answers["status"] = Json.encodeToJsonElement(Status(0, false))
+            runBlocking { vm.sync.reread("work"); vm.sync.reread("personal") }
+            row(work).assert(hasText("7 messages on device", substring = true).not())
+            row("All accounts").assertIsSelected()
+            rule.onNode(sheet and SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+                .performSemanticsAction(SemanticsActions.Dismiss)
+            row("All accounts").assertDoesNotExist()
+            caption.assertDoesNotExist()
+            switcher.assert(hasStateDescription("All accounts"))
+            assertNull(vm.filter)
+            assertEquals(Place.Mail, vm.place)
+            assertEquals(Folder.inbox, vm.folder)
+        }
+    }
+
+    @Test fun incompleteMailWithoutHistoryIsPlainText() {
+        val fake = host.fake.install()
+        fake.messages.removeAll { it.threadId != "quote" }
+        fake.incomplete = true
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNodeWithText("Some mail has not been downloaded yet.").assertIsDisplayed().assertHasNoClickAction()
+        }
+    }
+
     @Test fun searchChecksOnlyOutlookAndOnlyChangesScopeWhenAnAccountIsChosen() {
         val work = "alex@northwind.example"
         val personal = "alex@harbor.example"

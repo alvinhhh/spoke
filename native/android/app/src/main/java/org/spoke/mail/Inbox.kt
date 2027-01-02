@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -286,11 +287,14 @@ internal class HeldPlace(private val list: LazyListState) {
             shown = current
         }
     }
-    val showCompose = !selecting && !vm.searching
-    var choosingSender by remember(vm, showCompose, vm.place) { mutableStateOf(false) }
+    val showActions = !selecting && !vm.searching
+    var choosingSender by remember(vm, showActions, vm.place) { mutableStateOf(false) }
+    // A sync can remove the history footer while the account sheet is open.
+    var choosingAccount by rememberSaveable(vm.accounts.size, vm.place, showActions) { mutableStateOf(false) }
+    val showAccounts = { choosingAccount = true }
     if (vm.place != Place.Mail && !choosingSender)
         MailKeys(vm, messages, commands, chooseSender = { choosingSender = true }) { false }
-    val floatingCompose = showCompose && !split
+    val floatingCompose = showActions && !split
     val inOutbox = vm.place == Place.Outbox
     val recovery = vm.inboxRecovery()
     val listPadding = PaddingValues(bottom = if (floatingCompose) ComposeSize + 32.dp else 0.dp)
@@ -299,7 +303,7 @@ internal class HeldPlace(private val list: LazyListState) {
         Bar(list.canScrollBackward && !starting, 0.dp) {
             if (selecting) SelectionTitle(vm)
             else Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)).padding(top = 8.dp)) {
-                if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose, commands, held.jumpToNewMail) {
+                if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose, commands, held.jumpToNewMail, showAccounts) {
                     if (split) ComposeButton(vm, choosingSender, floating = false) { choosingSender = it }
                 }
             }
@@ -315,7 +319,8 @@ internal class HeldPlace(private val list: LazyListState) {
         PullToRefreshBox(vm.sync.refreshing, vm::refresh,
             Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             if (starting) SearchStart(vm, filters)
-            else if (vm.place == Place.Mail) Rows(vm, list, held, clock, split, listPadding, messages, commands, choosingSender, recovery) { choosingSender = true }
+            else if (vm.place == Place.Mail) Rows(vm, list, held, clock, split, listPadding, messages, commands,
+                choosingSender, recovery, if (showActions) showAccounts else null) { choosingSender = true }
             else Column(Modifier.fillMaxSize()) {
                 // A failed refresh must stay reachable even hundreds of rows into a mailbox.
                 vm.boxProblem?.let { code ->
@@ -327,6 +332,7 @@ internal class HeldPlace(private val list: LazyListState) {
             }
         }
     }
+    if (showActions && choosingAccount) AccountSwitchSheet(vm) { choosingAccount = false }
     filters.date?.let { filter ->
         DayDialog("Search", clock.at(vm.now()).toLocalDate(), dismiss = { filters.date = null }) { filters.date = null; vm.narrowSearch(filter + it) }
     }
@@ -335,7 +341,7 @@ internal class HeldPlace(private val list: LazyListState) {
 
 @Composable private fun Rows(vm: Mailbox, list: LazyListState, held: HeldPlace, clock: Clock, split: Boolean,
                              listPadding: PaddingValues, messages: SnackbarHostState, commands: MailCommandMenu,
-                             choosingSender: Boolean, recovery: Account?, chooseSender: () -> Unit) {
+                             choosingSender: Boolean, recovery: Account?, showAccounts: (() -> Unit)?, chooseSender: () -> Unit) {
     val page = vm.page
     val rows = page?.rows.orEmpty()
     val now = vm.minute
@@ -416,7 +422,7 @@ internal class HeldPlace(private val list: LazyListState) {
                     })
             }
         }
-        end(vm, recovery != null, clock)
+        end(vm, recovery != null, clock, showAccounts)
     }
 }
 
@@ -432,7 +438,7 @@ internal fun Mailbox.shorterSearch(source: Page): Item? {
     return Item("Try “$words”") { if (current()) search(words, 0) }
 }
 
-private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock) {
+private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock, showAccounts: (() -> Unit)?) {
     val page = vm.page
     val problem = vm.listProblem
     if (problem != null) item("problem") {
@@ -479,17 +485,26 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock) {
     }
     if (problem == null && page != null && !page.more) {
         val note = when {
-            vm.providerLimited -> "Some mail couldn’t be searched online."
+            vm.providerLimited -> MailNote("Some mail couldn’t be searched online.")
             vm.providerPending || (page.rows.isEmpty() && vm.incompleteSearch) -> null
             page.incomplete && !page.offline && vm.terms.isEmpty() ->
                 incompleteMailNote(vm.accounts, vm.folderAccount, vm.sync.health, vm.now(), clock, page.offlineAccounts)
-            vm.terms.isNotEmpty() && page.offlineAccounts.isNotEmpty() -> "Search results may be incomplete."
-            page.incomplete || vm.incompleteSearch -> "Some mail has not been downloaded yet."
+            vm.terms.isNotEmpty() && page.offlineAccounts.isNotEmpty() -> MailNote("Search results may be incomplete.")
+            page.incomplete || vm.incompleteSearch -> MailNote("Some mail has not been downloaded yet.")
             else -> null
         }
         if (note != null) item("incomplete") {
-            Text(note, Modifier.padding(horizontal = Edge, vertical = 16.dp),
-                MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            val ink = MaterialTheme.colorScheme.onSurfaceVariant
+            val style = MaterialTheme.typography.bodyMedium
+            val inset = Modifier.padding(horizontal = Edge, vertical = 16.dp)
+            if (note.history && showAccounts != null) {
+                HStack(Modifier.fillMaxWidth().clickable(onClickLabel = "Show account status", role = Role.Button,
+                    onClick = showAccounts).heightIn(min = 48.dp).then(inset),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(note.text, Modifier.weight(1f), color = ink, style = style)
+                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(18.dp), ink)
+                }
+            } else Text(note.text, inset, color = ink, style = style)
         }
     }
 }
@@ -561,7 +576,7 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock) {
 private val Mailbox.headerAccount get() = (filter ?: accounts.singleOrNull()?.id)?.let(::account)
 
 @Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?, commands: MailCommandMenu,
-                                  newMail: (() -> Unit)?, compose: @Composable () -> Unit) {
+                                  newMail: (() -> Unit)?, showAccounts: () -> Unit, compose: @Composable () -> Unit) {
     val mail = vm.place == Place.Mail
     val colors = MaterialTheme.colorScheme
     val current = vm.headerAccount
@@ -584,7 +599,7 @@ private val Mailbox.headerAccount get() = (filter ?: accounts.singleOrNull()?.id
                 }
             }
             if (filterable && !largeText && newMail != null) NewMail(newMail)
-            AccountSwitch(vm, current, name)
+            AccountSwitch(vm, current, name, showAccounts)
         }
     }
     HStack(Modifier.fillMaxWidth().padding(start = if (mail || choose == null) ListEdge else 8.dp, end = 8.dp)
@@ -600,7 +615,7 @@ private val Mailbox.headerAccount get() = (filter ?: accounts.singleOrNull()?.id
             Text(name, Modifier.padding(end = 8.dp), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
                 maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
         }
-        if (!mail) AccountSwitch(vm, current, name)
+        if (!mail) AccountSwitch(vm, current, name, showAccounts)
         if (filterable && !largeText) UnreadFilter(vm)
         compose()
         Overflow(listOfNotNull(if (mail) Item("Select", action = vm::startSelecting) else null, Item("Refresh", action = vm::refresh),
@@ -769,9 +784,7 @@ private fun Account.switcherProvider(name: String): String? {
     InboxCountNote(counts)
 }
 
-@Composable private fun AccountSwitch(vm: Mailbox, current: Account?, name: String) {
-    // A successful connection changes the account list and returns to the new inbox.
-    var choosing by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
+@Composable private fun AccountSwitch(vm: Mailbox, current: Account?, name: String, showAccounts: () -> Unit) {
     val action = if (vm.accounts.size > 1) "Switch account" else "Accounts"
     val provider = current?.switcherProvider(name)
     val colors = MaterialTheme.colorScheme
@@ -781,7 +794,7 @@ private fun Account.switcherProvider(name: String): String? {
         else -> "$provider · $name"
     }
     Hint(hint) {
-        IconButton(onClick = { choosing = true }, modifier = Modifier.semantics {
+        IconButton(onClick = showAccounts, modifier = Modifier.semantics {
             contentDescription = action
             stateDescription = name
         }) {
@@ -792,12 +805,13 @@ private fun Account.switcherProvider(name: String): String? {
             }
         }
     }
-    if (choosing) Sheet({ choosing = false }) { leave ->
-        AccountChoices(vm, leave = leave)
-        if (!vm.sample && vm.signingIn == null) {
-            HorizontalDivider(Modifier.padding(horizontal = Edge, vertical = 8.dp))
-            Column(CellInset) { Cell("Add account") { leave { choosing = false; vm.connectServers() } } }
-        }
+}
+
+@Composable private fun AccountSwitchSheet(vm: Mailbox, dismiss: () -> Unit) = Sheet(dismiss) { leave ->
+    AccountChoices(vm, leave = leave)
+    if (!vm.sample && vm.signingIn == null) {
+        HorizontalDivider(Modifier.padding(horizontal = Edge, vertical = 8.dp))
+        Column(CellInset) { Cell("Add account") { leave { dismiss(); vm.connectServers() } } }
     }
 }
 

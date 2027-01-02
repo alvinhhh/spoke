@@ -141,18 +141,20 @@ internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<
     return "$title in ${targets.size} accounts"
 }
 
+internal data class MailNote(val text: String, val history: Boolean = false)
+
 // Old engines and saved pages can report an incomplete list without an
 // account status. Once we know the cause, never turn a single missing body
 // or a separately displayed refresh error into a perpetual import notice.
 internal fun incompleteMailNote(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long, clock: Clock,
-                                offlineAccounts: Set<String> = emptySet()): String? {
-    historyNotice(accounts, scope, health, now, clock, offlineAccounts)?.let { return it }
+                                offlineAccounts: Set<String> = emptySet()): MailNote? {
+    historyNotice(accounts, scope, health, now, clock, offlineAccounts)?.let { return MailNote(it, history = true) }
     if (offlineAccounts.isNotEmpty()) return null
     val visible = accounts.filter { scope == null || scope == it.id }
     return if (visible.any { account ->
         val state = health[account.id]
         account.sample || state?.status == null && state?.refreshProblem == null
-    }) "Some mail has not been downloaded yet." else null
+    }) MailNote("Some mail has not been downloaded yet.") else null
 }
 
 /**

@@ -70,7 +70,7 @@ class MailHistoryTest {
         assertNull(incompleteMailNote(accounts, null, health, 100, clock))
         assertNull(incompleteMailNote(accounts, home.id, health, 100, clock))
         assertNull(incompleteMailNote(accounts, work.id, health, 100, clock))
-        assertEquals("Some mail has not been downloaded yet.", incompleteMailNote(accounts, null, emptyMap(), 100, clock))
+        assertEquals(MailNote("Some mail has not been downloaded yet."), incompleteMailNote(accounts, null, emptyMap(), 100, clock))
         assertEquals("Older mail pending · 5 messages on device · Some folders couldn’t update",
             listing.copy(historyStalled = true).historyNote(100, clock))
     }
@@ -91,7 +91,8 @@ class MailHistoryTest {
             """{"rows":[],"more":false,"incomplete":true,"offline":false,"version":1,"offlineAccounts":["work"]}""")
         val health = accounts.associate { it.id to Health(status = listing) }
         assertEquals("work@example.test · Showing cached mail", offlineNotice(accounts, null, health, page, null))
-        assertEquals("home@example.test · Older mail", incompleteMailNote(accounts, null, health, 100, clock, page.offlineAccounts))
+        assertEquals(MailNote("home@example.test · Older mail", history = true),
+            incompleteMailNote(accounts, null, health, 100, clock, page.offlineAccounts))
         assertNull(incompleteMailNote(accounts, null, emptyMap(), 100, clock, page.offlineAccounts))
         assertNull(offlineNotice(accounts, home.id, health, page, null))
         assertNull(offlineNotice(accounts, null, health, page, work))

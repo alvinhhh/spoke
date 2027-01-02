@@ -94,19 +94,32 @@ internal sealed partial class Workspace
         // Tab and automation traversal follow the same children as the stacked layout.
         // The wide grid still uses each cell's original row and column.
         var cells = table.ReadingOrder();
-        foreach (var cell in cells)
-            grid.Children.Add(FormattedReader(row, cell.Content, pictures, links));
+        var receipt = table.Receipt;
+        var values = new StackPanel[cells.Count];
+        var labels = new TextBlock?[cells.Count];
+        for (int i = 0; i < cells.Count; i++)
+        {
+            if (receipt?.Label(i, cells[i]) is { } name)
+            {
+                var label = Theme.Text(name, Theme.Secondary);
+                label.TextWrapping = TextWrapping.Wrap;
+                labels[i] = label;
+                grid.Children.Add(label);
+            }
+            values[i] = FormattedReader(row, cells[i].Content, pictures, links);
+            grid.Children.Add(values[i]);
+        }
 
-        bool stacked = false;
+        var mode = FormattedBody.TableMode.Wide;
         double scale = display.TextScaleFactor;
         int minimum = widths.Sum(w => w == 0 ? 112 : w) + 8 * (widths.Length - 1);
         ArrangeCells();
         grid.SizeChanged += (_, e) =>
         {
             if (e.NewSize.Width <= 0) return;
-            bool narrow = e.NewSize.Width < minimum * display.TextScaleFactor;
-            if (narrow == stacked && scale == display.TextScaleFactor) return;
-            stacked = narrow;
+            var next = table.Mode(e.NewSize.Width, display.TextScaleFactor, minimum);
+            if (next == mode && scale == display.TextScaleFactor) return;
+            mode = next;
             scale = display.TextScaleFactor;
             ArrangeCells();
         };
@@ -114,23 +127,45 @@ internal sealed partial class Workspace
 
         void ArrangeCells()
         {
+            bool wide = mode == FormattedBody.TableMode.Wide;
+            bool beside = mode == FormattedBody.TableMode.SideBySide;
             grid.ColumnDefinitions.Clear();
             grid.RowDefinitions.Clear();
-            if (!stacked)
+            if (wide)
                 foreach (int width in widths)
                     grid.ColumnDefinitions.Add(width == 0 ? new ColumnDefinition() :
                         new ColumnDefinition { Width = GridLength.Auto, MaxWidth = width * scale });
-            int rows = stacked ? cells.Count : table.Rows;
-            for (int i = 0; i < rows; i++) grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            else if (beside)
+            {
+                grid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star), MaxWidth = 128 * scale });
+                grid.ColumnDefinitions.Add(new() { Width = new GridLength(2, GridUnitType.Star) });
+            }
+
+            int rows = wide ? table.Rows : cells.Count;
             for (int i = 0; i < cells.Count; i++)
             {
                 var cell = cells[i];
-                var child = (FrameworkElement)grid.Children[i];
-                Grid.SetRow(child, stacked ? i : cell.Row);
-                Grid.SetRowSpan(child, stacked ? 1 : cell.Rows);
-                Grid.SetColumn(child, stacked ? 0 : cell.Column);
-                Grid.SetColumnSpan(child, stacked ? 1 : cell.Columns);
+                var value = values[i];
+                int line = i, column = 0;
+                if (labels[i] is { } label) label.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
+                if (!wide && receipt != null)
+                {
+                    if (receipt.Position(i, beside) is not { } position)
+                    {
+                        value.Visibility = Visibility.Collapsed;
+                        continue;
+                    }
+                    (line, column) = position;
+                    if (labels[i] is { } heading) Grid.SetRow(heading, beside ? line : line - 1);
+                    rows = line + 1;
+                }
+                value.Visibility = Visibility.Visible;
+                Grid.SetRow(value, wide ? cell.Row : line);
+                Grid.SetRowSpan(value, wide ? cell.Rows : 1);
+                Grid.SetColumn(value, wide ? cell.Column : column);
+                Grid.SetColumnSpan(value, wide ? cell.Columns : 1);
             }
+            for (int i = 0; i < rows; i++) grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
         }
     }
 }

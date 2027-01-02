@@ -11,6 +11,8 @@ internal static class FormattedBodyTests
         ("native receipt layout, emphasis and image slots", Receipt),
         ("centered receipt tables keep names and amounts aligned", ReceiptAlignment),
         ("receipt gutters, amounts and blank lines", Spacing),
+        ("narrow receipts keep headings, actions and totals in order", ReceiptFields),
+        ("statement columns and ambiguous receipt layouts", ReceiptBoundaries),
         ("photo rows keep captions, prices and links together", PhotoCaptions),
         ("blocked thumbnails only repeat a title if linked", OfflineCaptions),
         ("complete photo bands use their own names and prices", PhotoBands),
@@ -124,6 +126,143 @@ internal static class FormattedBodyTests
             "A column containing only a picture still counts");
         That(Read(Letter("Start" + string.Concat(Enumerable.Repeat("<br>", 8200)) + "End"))?.Blocks is
             [Paragraph, Blank, Blank, Blank, Paragraph], "Limit a run of breaks without dropping the surrounding text");
+        return Task.CompletedTask;
+    }
+
+    private static Task ReceiptFields()
+    {
+        var message = Letter("""
+            <table><thead><tr><th>Photo</th><th><br>Item <b>name</b></th><th>Qty</th><th>Price</th></tr></thead>
+            <tbody><tr><td><a data-spoke-link="2"><img src="spoke-image://local/1" width="64"></a></td>
+            <td><a data-spoke-link="31">Notebook</a><br>Blue</td><td>&#160;</td><td>$8</td></tr>
+            <tr><td><img src="spoke-image://local/0" width="64"></td><td>Pen</td><td>2</td><td>$4</td></tr></tbody>
+            <tfoot><tr><th colspan="3">Shipping</th><td>Free</td></tr>
+            <tr><td><br></td><td colspan="2">Tax</td><td>$1</td></tr>
+            <tr><td colspan="2"></td><th>Total</th><td style="text-align:right;">$13</td></tr></tfoot></table>
+            """, formattedLinks: new[] { Target(2), Target(31, Url + "1") });
+        var layout = Read(message)!;
+        var table = (Table)layout.Blocks.Single();
+        var fields = table.Receipt!;
+        That(fields is { Labels: ["Photo", "Item name", "Qty", "Price"], TotalsStart: 11 } &&
+            table.Cells.Select((cell, i) => fields.Label(i, cell)).ToArray() is
+                [null, null, null, null, "Photo", "Item name", "Price", "Photo", "Item name", "Qty", "Price",
+                 null, null, null, null, null, null], "Only nonempty detail cells repeat their own column names");
+        That(layout.Links.Count == 2 && table.Cells[4].Content is [Picture { Index: 1, LinkIndex: 0 }] &&
+            table.Cells[5].Content is [Paragraph { Parts: [{ Text: "Notebook", Style.LinkIndex: 1 }] }, Paragraph] &&
+            table.Cells[7].Content is [Picture { Index: 0, LinkIndex: null }],
+            "The two picture slots and independent review actions stay on their original cells");
+        var widths = table.CompactWidths();
+        int minimum = widths.Sum(w => w == 0 ? 112 : w) + 8 * (widths.Length - 1);
+        That(table.Mode(minimum, 1, minimum) == TableMode.Wide &&
+            table.Mode(minimum - 1, 1, minimum) == TableMode.SideBySide &&
+            table.Mode(200, 1.5, minimum) == TableMode.Stacked &&
+            table.Mode(300, 1.5, minimum) == TableMode.SideBySide &&
+            table.Mode(minimum * 1.5, 1.5, minimum) == TableMode.Wide,
+            "Cross both thresholds in each direction as available width and text scale change");
+        That(fields.Position(3, true) == null && fields.Position(4, true) == (0, 1) &&
+            fields.Position(6, true) == (2, 1) && fields.Position(11, true) == (7, 0) &&
+            fields.Position(12, true) == (7, 1) && fields.Position(16, true) == (9, 1) &&
+            fields.Position(4, false) == (1, 0) && fields.Position(11, false) == (14, 0) &&
+            fields.Position(16, false) == (19, 0), "Very narrow fields place the label directly above its value");
+        CheckOrder(table, Enumerable.Range(0, 17).ToArray());
+        That(table.Cells[11] is { Row: 3, Column: 0, Columns: 3 } &&
+            table.Cells[^1] is { Row: 5, Column: 3, Content: [Paragraph { Style.Align: "right" }] } &&
+            widths.SequenceEqual(table.CompactWidths()), "Wide placement and alignment survive stacking");
+        return Task.CompletedTask;
+    }
+
+    private static Task ReceiptBoundaries()
+    {
+        const string header = "<tr><th>Item</th><th>Qty</th><th>Amount</th></tr>";
+        const string item = "<tr><td>Tea</td><td>2</td><td>$6</td></tr>";
+        const string total = """<tr><td colspan="2">Total</td><td>$6</td></tr>""";
+        That(PhotoTable(header + item + total).Receipt is { Labels.Length: 3, TotalsStart: 6 },
+            "Three explicit headings with a merged trailing total");
+        That(PhotoTable(header + item + """
+            <tr><td><br></td></tr><tr><td>Tea tin</td><td></td><td>$9</td></tr>
+            <tfoot><tr><td>Delivery</td><td></td><td>Free</td></tr>
+            <tr><td></td><td>Total</td><td>$15</td></tr></tfoot>
+            """).Receipt is { TotalsStart: 8 }, "An empty quantity stays distinct from blank-padded totals");
+        That(PhotoTable("""
+            <tr><th>Item</th><th>Qty</th><th>Price</th><th>Code</th></tr>
+            <tr><td>Tea</td><td>2</td><td>$6</td><td>A1</td></tr>
+            <tr><th colspan="2">Total</th><td>$6</td><td></td></tr>
+            """).Receipt is { TotalsStart: 8 }, "A trailing blank does not detach a merged total");
+        var statement = PhotoTable("""
+            <tr><td></td><th>Date</th><th>Reference</th><th>Memo</th><th>Debit</th><th>Credit</th><th>Balance</th></tr>
+            <tr><td></td><td>Jan 4</td><td>A12</td><td>Refund</td><td></td><td>CAD 12</td><td>CAD 42</td></tr>
+            <tr><td></td><td>Jan 5</td><td>A13</td><td>Paper</td><td>CAD 5</td><td></td><td>CAD 37</td></tr>
+            """);
+        That(statement.Receipt is { Labels.Length: 6, TotalsStart: 16 } fields &&
+            fields.Label(9, statement.Cells[9]) == "Credit" && fields.Label(14, statement.Cells[14]) == "Debit",
+            "Empty gutters disappear and sparse statement entries retain their heading");
+        var sameDay = PhotoTable("""
+            <tr><th>Date</th><th>Memo</th><th>Debit</th><th>Credit</th></tr>
+            <tr><td>Jan 4</td><td>Paper</td><td>CAD 5</td><td></td></tr>
+            <tr><td></td><td>Refund</td><td></td><td>CAD 12</td></tr>
+            <tr><td></td><td>Tax</td><td>CAD 2</td><td></td></tr>
+            """);
+        That(sameDay.Receipt is { TotalsStart: 11 } day &&
+            day.Label(8, sameDay.Cells[8]) == "Credit" && day.Label(10, sameDay.Cells[10]) == "Debit",
+            "A missing date cannot turn a credit or debit into an unlabelled total");
+        var split = PhotoTable("""
+            <tr><th>Date</th><th>Ref</th><th>Debit</th><th>Credit</th></tr>
+            <tr><td>Jan 4</td><td>1042</td><td>$8</td><td></td></tr>
+            <tr><td>Jan 5</td><td>1043</td><td></td><td>$4</td></tr>
+            <tr><td></td><td>Tax</td><td></td><td>$2</td></tr>
+            <tfoot><tr><td>Total</td><td></td><td>$8</td><td></td></tr>
+            <tr><td>Total</td><td></td><td></td><td>$6</td></tr></tfoot>
+            """);
+        That(split.Receipt is { TotalsStart: 16 } splitFields &&
+            splitFields.Label(11, split.Cells[11]) == "Credit" &&
+            splitFields.Label(13, split.Cells[13]) == "Debit" && splitFields.Label(15, split.Cells[15]) == "Credit",
+            "Totals in separate amount columns still need their column name");
+        foreach (var quantity in new[] { "1.5", "1,5", "<span>2</span>\n", "2&#160;" })
+            That(PhotoTable(header + item.Replace(">2<", $">{quantity}<") +
+                "<tr><td></td><td>Total</td><td>$6</td></tr>").Receipt is { TotalsStart: 6 },
+                $"Amount follows a decimal or formatted quantity {quantity}");
+        That(PhotoTable(header + item + """
+            <tr><td></td><td>Shipping</td><td>Free</td></tr>
+            <tr><td>Total</td><td></td><td>$6</td></tr>
+            """).Receipt is { TotalsStart: 6 }, "Totals can have an empty cell on either side of their label");
+        That(PhotoTable(header + item + """
+            <tr><td></td><td>1</td><td>$3</td></tr>
+            <tfoot><tr><th>Total TTC</th><td></td><td>$9</td></tr></tfoot>
+            """).Receipt is { TotalsStart: 8 }, "Missing item names keep the quantity before a translated footer");
+        foreach (string rows in new[]
+        {
+            header + item + "<tr><td>Paid by card</td><td>Total</td><td>$6</td></tr>",
+            header.Replace("Qty", "Unit price") + item.Replace(">2<", ">$3<") +
+                "<tr><td>Thank you</td><td>Total</td><td>$6</td></tr>",
+            header.Replace("th", "td") + item,
+            header.Replace("<th>Qty</th>", "<td><b>Qty</b></td>") + item,
+            header.Replace("Qty", "ITEM") + item,
+            header.Replace("Qty", "") + item,
+            header.Replace("Qty", "How many were ordered in this shipment") + item,
+            header.Replace("Qty", "How<br>many") + item,
+            header.Replace("Qty", Anchor) + item,
+            header.Replace("Qty", """<img src="spoke-image://local/0">""") + item,
+            header.Replace("<th>Qty</th>", "") + item.Replace("<td>2</td>", ""),
+            header.Replace("Qty", "Qty</th><th>A</th><th>B</th><th>C</th><th>D") +
+                item.Replace(">2<", ">2</td><td>A</td><td>B</td><td>C</td><td>D<"),
+            header + item.Replace("$6", "Pending"),
+            header + item.Replace("Tea", "1.25"),
+            header + item.Replace("<td>Tea", """<td colspan="bad">Tea"""),
+            header + item.Replace("Tea", "<table><tr><td>Tea</td></tr></table>"),
+            header + item.Replace("<td>2</td>", ""),
+            header.Replace("<th>Item", """<th colspan="2">Item""") + item.Replace("<td>Tea", "<td></td><td>Tea"),
+            header + item.Replace("<td>Tea", """<td rowspan="2">Tea""") + "<tr><td>3</td><td>$9</td></tr>",
+            header + item + header + item,
+            header + item + total + item,
+            header + item + total.Replace("$6", "See invoice"),
+            header + item + total.Replace("Total", "Notes<br>and terms"),
+            header + item + """<tr><td colspan="3">Pickup tomorrow</td></tr>"""
+        })
+        {
+            var table = PhotoTable(rows);
+            That(table.Receipt == null && table.Mode(240, 1, 320) == TableMode.Stacked &&
+                ReferenceEquals(table.ReadingOrder(), table.Cells), $"Keep the original stack for {rows}");
+        }
         return Task.CompletedTask;
     }
 

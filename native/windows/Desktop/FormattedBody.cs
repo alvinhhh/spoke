@@ -27,11 +27,133 @@ internal sealed class FormattedBody
     }
     internal sealed record Rule : Block;
     internal sealed record Blank : Block;
-    internal sealed record Cell(int Row, int Column, int Rows, int Columns, List<Block> Content);
+    internal sealed record Cell(int Row, int Column, int Rows, int Columns, List<Block> Content,
+        bool Header = false, bool Footer = false);
+    internal sealed record ReceiptColumns(string[] Labels, int TotalsStart)
+    {
+        internal string? Label(int index, Cell cell) =>
+            index >= Labels.Length && index < TotalsStart ? Labels[cell.Column] : null;
+
+        // Each detail occupies one pair. Totals supply both halves themselves.
+        internal (int Row, int Column)? Position(int index, bool beside)
+        {
+            if (index < Labels.Length) return null;
+            int details = TotalsStart - Labels.Length;
+            int offset = index - TotalsStart;
+            int line = offset < 0 ? index - Labels.Length : details + offset / 2;
+            int column = offset < 0 ? 1 : offset % 2;
+            return beside ? (line, column) : (line * 2 + column, 0);
+        }
+    }
+    internal enum TableMode { Wide, Stacked, SideBySide }
     internal sealed record Table(int Rows, int Columns, List<Cell> Cells) : Block
     {
         private List<Cell>? grouped;
         internal IReadOnlyList<Cell> ReadingOrder() => grouped ?? Cells;
+        internal ReceiptColumns? Receipt { get; private set; }
+
+        internal TableMode Mode(double width, double scale, int minimum) =>
+            width >= minimum * scale ? TableMode.Wide :
+            Receipt != null && width >= 200 * scale ? TableMode.SideBySide : TableMode.Stacked;
+
+        // Only repeat plain column names. Keep the original controls for every
+        // value and for the label and amount of each trailing summary.
+        internal void IdentifyReceipt()
+        {
+            if (Columns is < 3 or > 6 || Cells.Count <= Columns || !Cells[0].Header) return;
+            static string? ShortText(Cell cell)
+            {
+                Paragraph? line = null;
+                foreach (var block in cell.Content)
+                {
+                    if (block is Blank || block is Paragraph space &&
+                        space.Parts.All(part => string.IsNullOrWhiteSpace(part.Text))) continue;
+                    if (block is not Paragraph p || line != null || p.Parts.Any(part => part.Style.LinkIndex != null))
+                        return null;
+                    line = p;
+                }
+                if (line == null || line.Parts.Sum(part => part.Text.Length) > 64) return null;
+                string text = string.Concat(line.Parts.Select(part => part.Text)).Trim();
+                if (text.Length is 0 or > 32 || text.Any(char.IsControl)) return null;
+                return Spaces.Replace(text.Replace('\u00a0', ' '), " ");
+            }
+            static string? ShortLabel(Cell cell) =>
+                ShortText(cell) is { } text && text.Any(char.IsLetter) ? text : null;
+
+            var labels = new string[Columns];
+            for (int i = 0; i < Columns; i++)
+            {
+                var cell = Cells[i];
+                if (!cell.Header || cell.Footer || cell.Row != Cells[0].Row || cell.Column != i || cell.Columns != 1 ||
+                    ShortLabel(cell) is not { } label || labels.Contains(label, StringComparer.OrdinalIgnoreCase)) return;
+                labels[i] = label;
+            }
+
+            static bool TotalLabel(string? text) => text?.TrimEnd(':', ' ').ToLowerInvariant() is
+                "total" or "subtotal" or "grand total" or "shipping" or "handling" or "tax" or "sales tax";
+
+            var numeric = new bool[Columns];
+            var commonAmounts = Enumerable.Repeat(true, Columns).ToArray();
+            int totals = Cells.Count;
+            bool hasAmount = false;
+            for (int start = Columns; start < Cells.Count;)
+            {
+                int end = start + 1;
+                while (end < Cells.Count && Cells[end].Row == Cells[start].Row) end++;
+                var first = Cells[start];
+                var last = Cells[end - 1];
+                // A statement can leave the date empty for the next debit or
+                // credit. Only treat padding as a total with evidence from
+                // the earlier quantities and amounts, or explicit markup.
+                var label = end - start == 2 ? ShortLabel(first) : null;
+                bool summary = first.Columns > 1 || first.Header || first.Footer ||
+                    (last.Column == Columns - 1 && TotalLabel(label) &&
+                     (first.Column == 0 ? numeric.AsSpan(1, Columns - 2).Contains(true) : numeric[first.Column]));
+                if (label != null && summary && commonAmounts[last.Column] && (!last.Header || last.Footer) &&
+                    (Classify(last, null) == Caption.Amount ||
+                        string.Equals(ShortText(last), "Free", StringComparison.OrdinalIgnoreCase)))
+                {
+                    totals = Math.Min(totals, start);
+                }
+                else
+                {
+                    if (totals != Cells.Count || end - start < 2) return;
+                    bool priced = false, described = false;
+                    bool continuation = first.Column > 0 && numeric[first.Column] && numeric[last.Column];
+                    // Keep a heading for each amount when rows alternate
+                    // between separate Debit and Credit columns.
+                    int column = 0;
+                    for (int i = start; i < end; i++)
+                    {
+                        var cell = Cells[i];
+                        if ((cell.Header && !cell.Footer) || cell.Columns != 1 || cell.Content.Any(b => b is Table or Rule)) return;
+                        while (column < cell.Column) commonAmounts[column++] = false;
+                        column++;
+                        var kind = Classify(cell, null);
+                        if (kind == Caption.Amount)
+                        {
+                            numeric[cell.Column] = priced = hasAmount = true;
+                            continue;
+                        }
+                        string? text = ShortText(cell);
+                        if (i == end - 1 && string.Equals(text, "Free", StringComparison.OrdinalIgnoreCase))
+                        {
+                            priced = true;
+                            continue;
+                        }
+                        commonAmounts[cell.Column] = false;
+                        if (decimal.TryParse(text?.Replace(',', '.'), NumberStyles.AllowDecimalPoint,
+                            CultureInfo.InvariantCulture, out _)) numeric[cell.Column] = true;
+                        else if (numeric[cell.Column] && commonAmounts[last.Column] && TotalLabel(text)) return;
+                        else if (kind.HasFlag(Caption.Name) || cell.Content.Any(b => b is Picture)) described = true;
+                    }
+                    while (column < Columns) commonAmounts[column++] = false;
+                    if (!priced || (!described && !continuation)) return;
+                }
+                start = end;
+            }
+            if (hasAmount) Receipt = new(labels, totals);
+        }
 
         // Keep the original picture for loading and accessibility. Only an
         // exact match with a visible item name can replace its fallback.
@@ -444,6 +566,7 @@ internal sealed class FormattedBody
         int[] until = new int[32];
         int row = 0, width = 0;
         bool plainRows = true;
+        bool receiptRows = true;
         List<Cell> cells = [];
         void Rows(XElement section, Style group)
         {
@@ -477,7 +600,12 @@ internal sealed class FormattedBody
                             }
                             var content = new List<Block>();
                             Flow(cell, Apply(cell, next), content, names);
-                            cells.Add(new(row, col, down, across, content));
+                            bool header = cell.Name == "th";
+                            if (down != 1 || cell.Attribute("rowspan") is { Value: not "1" } ||
+                                (cell.Attribute("colspan") is { } span && span.Value != across.ToString(CultureInfo.InvariantCulture)) ||
+                                cell.Descendants("table").Any() || (header && cell.Descendants("a").Any()))
+                                receiptRows = false;
+                            cells.Add(new(row, col, down, across, content, header, section.Name == "tfoot"));
                             col += across;
                             width = Math.Max(width, col);
                         }
@@ -496,6 +624,11 @@ internal sealed class FormattedBody
         // table should not keep the empty padding cells beside its body.
         static bool Empty(Block block) => block is Blank ||
             block is Paragraph p && p.Parts.All(part => string.IsNullOrWhiteSpace(part.Text));
+        // Explicit blanks are safe to omit. A short row could instead have lost a field.
+        if (width >= 3 && receiptRows && cells.Exists(c => c.Header))
+            receiptRows = cells.GroupBy(c => c.Row).All(r => r.Sum(c => c.Columns) == width ||
+                r.All(c => c.Content.All(Empty)));
+        else receiptRows = false;
         var keep = Enumerable.Repeat(true, width).ToArray();
         foreach (var cell in cells)
             if (cell.Content.All(Empty)) Array.Fill(keep, false, cell.Column, cell.Columns);
@@ -517,6 +650,8 @@ internal sealed class FormattedBody
             Column = offsets[cell.Column], Columns = offsets[cell.Column + cell.Columns] - offsets[cell.Column]
         })]);
         if (plainRows) grid.GroupPhotos(names);
+        if (receiptRows && !cells.Any(c => c.Columns > 1 && offsets[c.Column + c.Columns] - offsets[c.Column] == 1))
+            grid.IdentifyReceipt();
         grid.PairTitles();
         blocks.Add(grid);
     }

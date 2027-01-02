@@ -69,7 +69,7 @@ pub(crate) fn restore_blind_recipients(
         || mail.folder != "sent"
         || !mail.bcc.is_empty()
         || !mail.id.starts_with("imap:")
-        || !mail.internet_id.ends_with("@spoke.invalid")
+        || !evidence::generated(&mail.internet_id)
         || mail.labels.iter().any(|l| l.eq_ignore_ascii_case("draft"))
         || address::own(account, &mail.from).is_none()
     {
@@ -116,7 +116,7 @@ pub(crate) fn adopt(db: &Connection, account: &Account, message: &Message) -> Re
     if account.provider != Provider::Imap
         || message.folder != "sent"
         || !message.id.starts_with("imap:")
-        || !message.internet_id.ends_with("@spoke.invalid")
+        || !evidence::generated(&message.internet_id)
         || address::own(account, &message.from).is_none()
         || message
             .labels

@@ -108,7 +108,7 @@ fn dispatch(app: &Engine, input: Value) -> Result<Value> {
 fn assert_body(mail: &Value, body: &str, footer: bool) {
     let mut expected = body.to_owned();
     if footer {
-        expected.push_str("\n\nSent with Spoke <https://spoke.alvinhua.ng/>");
+        expected = spoke_sync::with_spoke_footer(body);
     }
     let received = mail["body"].as_str().unwrap().replace("\r\n", "\n");
     assert_eq!(received.trim_end(), expected);

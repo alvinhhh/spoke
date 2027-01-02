@@ -7,7 +7,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use spoke_model::Provider;
 
-const DOMAIN: &str = "@spoke.invalid";
+const DOMAIN: &str = "@spoke.alvinhua.ng";
 
 pub(super) struct Attempt {
     pub internet_id: String,
@@ -28,6 +28,15 @@ pub(super) struct Attempt {
 
 pub(super) fn message_id() -> String {
     format!("{}{DOMAIN}", random_id())
+}
+
+/// Existing outbox tickets, draft copies and replies keep their original IDs.
+/// Matching the shape only selects candidates. The stored attempt must also match.
+pub(super) fn generated(id: &str) -> bool {
+    id.ends_with("@spoke.invalid")
+        || id
+            .strip_suffix(DOMAIN)
+            .is_some_and(|nonce| nonce.len() == 32 && nonce.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// A user can edit an uncertain draft, save it, and then undo the edit.
@@ -125,7 +134,7 @@ pub(super) fn expect(db: &Connection, draft: &str, now: i64) -> Result<()> {
 }
 
 pub(super) fn attempt(db: &Connection, internet_id: &str) -> Result<Option<Attempt>> {
-    if !internet_id.ends_with(DOMAIN) {
+    if !generated(internet_id) {
         return Ok(None);
     }
     let row = db
@@ -170,7 +179,7 @@ pub(super) fn observe(db: &Connection, account: &Account, m: &Message) -> Result
     let sent =
         filed_sent && (primary || matches!(account.provider, Provider::Gmail | Provider::Graph));
     let own = primary || sent;
-    let ours = own || m.folder == "drafts" || m.internet_id.ends_with(DOMAIN);
+    let ours = own || m.folder == "drafts" || generated(&m.internet_id);
     let copy = if ours && !drafts::local_only(account) {
         drafts::sighted(db, m, sent)?
     } else {
@@ -232,7 +241,7 @@ pub(super) fn bind_item(
 
 fn match_item(db: &Connection, account: &Account, m: &Message) -> Result<()> {
     if account.provider.is_standard()
-        || m.internet_id.ends_with(DOMAIN)
+        || generated(&m.internet_id)
         || matches!(m.folder.as_str(), "drafts" | "spam" | "trash")
         || !(m.folder == "sent"
             || account.provider == Provider::Gmail && m.labels.iter().any(|l| l == "SENT"))
@@ -604,7 +613,7 @@ pub(super) fn remember_wire_id(db: &Connection, a: &Attempt, wire: &str) -> Resu
 
 fn external_message_id(id: &str) -> bool {
     id.len() <= 998
-        && !id.ends_with(DOMAIN)
+        && !generated(id)
         && !id.chars().any(|c| c.is_control() || c.is_whitespace())
         && id.split_once('@').is_some_and(|(local, domain)| {
             !local.is_empty() && !domain.is_empty() && !domain.contains('@')
@@ -612,7 +621,7 @@ fn external_message_id(id: &str) -> bool {
 }
 
 fn reply_parent(db: &Connection, id: &str) -> Result<Option<Attempt>> {
-    if id.ends_with(DOMAIN) {
+    if generated(id) {
         return attempt(db, id);
     }
     if !external_message_id(id) {

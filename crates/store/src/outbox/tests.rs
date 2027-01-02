@@ -77,6 +77,26 @@ fn state(m: &Mailbox, draft: &str) -> Option<String> {
 }
 
 #[test]
+fn new_sends_use_the_public_domain_and_keep_their_identity_across_restarts() {
+    let mut m = mailbox();
+    let d = draft("fresh", "A short note");
+    compose(&m, &d);
+    m.queue(&d, 101).unwrap();
+    reopen(&m);
+    let job = m.claim(120).unwrap().unwrap();
+    let nonce = job.internet_id.strip_suffix("@spoke.alvinhua.ng").unwrap();
+    assert_eq!(nonce.len(), 32);
+    assert!(nonce.bytes().all(|ch| ch.is_ascii_hexdigit()));
+    assert!(!nonce.contains(&d.id));
+    assert_ne!(job.internet_id, evidence::message_id());
+    assert!(evidence::generated("prior@spoke.invalid"));
+    assert!(!evidence::generated("other@spoke.alvinhua.ng"));
+    assert!(!evidence::generated(&format!("{nonce}@example.test")));
+    let attempt = evidence::attempt(&m.db, &job.internet_id).unwrap().unwrap();
+    assert_eq!(attempt.draft, d.id);
+}
+
+#[test]
 fn undoing_a_send_keeps_the_last_checked_edit_safe_from_an_older_window() {
     let mut m = mailbox();
     let first = draft("checked", "First");

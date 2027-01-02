@@ -458,7 +458,7 @@ pub struct DeliveryOptions {
 
 /// The plain form is what `html_to_text` makes of the HTML form.
 const FOOTER: &str = "Sent with Spoke <https://spoke.alvinhua.ng/>";
-const FOOTER_HTML: &str = "<a href=\"https://spoke.alvinhua.ng/\">Sent with Spoke</a>";
+const FOOTER_HTML: &str = "<span style=\"font-size:12px;color:#70757a\">Sent with <a href=\"https://spoke.alvinhua.ng/\">Spoke</a></span>";
 const FORWARDED: &str = "---------- Forwarded message ----------";
 
 /// The plain text that `outgoing` sends for this body when the footer is on.
@@ -477,13 +477,18 @@ fn around_footer(body: &str) -> (String, String) {
     {
         return (before.into(), body[written.len()..].into());
     }
-    let gap = if own.is_empty() || own.ends_with("\n\n") {
-        ""
-    } else if own.ends_with('\n') {
-        "\n"
+    // Keep the attribution with an existing signature. On its own it
+    // occupies the signature position, well clear of the author's last line.
+    let signature = written.lines().any(|line| line.trim_end() == "--");
+    let separation: usize = if written.is_empty() {
+        0
+    } else if signature {
+        2
     } else {
-        "\n\n"
+        4
     };
+    let supplied = own[written.len()..].bytes().filter(|&c| c == b'\n').count();
+    let gap = "\n".repeat(separation.saturating_sub(supplied));
     let after = if history.is_empty() {
         String::new()
     } else {
@@ -599,10 +604,28 @@ fn body_html(before: &str, after: Option<&str>, pixel: Option<&str>) -> Result<S
     }
     let plain = before.len() + after.map_or(0, |text| FOOTER.len() + text.len());
     let mut html = String::from("<div style=\"white-space:pre-wrap\">");
-    escape(&mut html, before, plain)?;
     if let Some(after) = after {
+        // Some clients drop white-space rules. Explicit breaks keep the
+        // signature off the last line and the quoted message below it.
+        let written = before.trim_end_matches('\n');
+        escape(&mut html, written, plain)?;
+        for _ in written.len()..before.len() {
+            html.push_str("<br>");
+            if html.len() + plain > MAX_MIME {
+                return Err(Error::TooLarge);
+            }
+        }
         html.push_str(FOOTER_HTML);
-        escape(&mut html, after, plain)?;
+        let rest = after.trim_start_matches('\n');
+        for _ in rest.len()..after.len() {
+            html.push_str("<br>");
+            if html.len() + plain > MAX_MIME {
+                return Err(Error::TooLarge);
+            }
+        }
+        escape(&mut html, rest, plain)?;
+    } else {
+        escape(&mut html, before, plain)?;
     }
     html.push_str("</div>");
     if let Some(src) = pixel {

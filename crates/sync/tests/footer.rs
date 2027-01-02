@@ -8,7 +8,7 @@ use spoke_sync::{
 
 const ID: &str = "new@example.test";
 const FOOTER: &str = "Sent with Spoke <https://spoke.alvinhua.ng/>";
-const ANCHOR: &str = "<a href=\"https://spoke.alvinhua.ng/\">Sent with Spoke</a>";
+const ANCHOR: &str = "Sent with <a href=\"https://spoke.alvinhua.ng/\">Spoke</a>";
 
 fn account() -> Account {
     Account {
@@ -90,15 +90,30 @@ fn off_by_default_and_then_absent() {
 fn adds_one_plain_line_and_one_escaped_link() {
     let body = "  Hi </div><a href='https://evil.invalid'>x</a> & \"✓\"";
     let (text, html) = sent(body);
-    assert_eq!(text, format!("{body}\n\n{FOOTER}"));
+    assert_eq!(text, format!("{body}\n\n\n\n{FOOTER}"));
     assert_eq!(
         html,
         format!(
             "<div style=\"white-space:pre-wrap\">  Hi &lt;/div&gt;\
              &lt;a href=&#39;https://evil.invalid&#39;&gt;x&lt;/a&gt; &amp; &quot;✓&quot;\
-             \n\n{ANCHOR}</div>"
+             <br><br><br><br><span style=\"font-size:12px;color:#70757a\">{ANCHOR}</span></div>"
         )
     );
+}
+
+#[test]
+fn footer_is_separate_from_the_message_and_appended_to_the_signature() {
+    for end in ["", "\n", "\n\n", "\n\n\n", "\n\n\n\n"] {
+        let (plain, html) = sent(&format!("Thanks{end}"));
+        assert_eq!(plain, format!("Thanks\n\n\n\n{FOOTER}"));
+        assert!(html.contains("Thanks<br><br><br><br>"));
+        assert!(html.contains(ANCHOR));
+        assert_eq!(html.matches("<a ").count(), 1);
+    }
+    let (plain, html) = sent("Thanks\n\n-- \nZoë\nNorthwind");
+    assert_eq!(plain, format!("Thanks\n\n-- \nZoë\nNorthwind\n\n{FOOTER}"));
+    assert!(html.contains("Northwind<br><br>"));
+    assert!(html.find("Northwind") < html.find(ANCHOR));
 }
 
 #[test]
@@ -167,7 +182,7 @@ fn stays_above_history_and_below_everything_else() {
     let wrapped = "On Tue, Dec 22, 2026 at 9:30 AM Lee\n<lee@example.test> wrote:\n\n> Old";
     for history in [forward, quote, wrapped] {
         // A line directly above the history is not part of it.
-        for (own, gap) in [("Hi\n", "\n"), ("Hi\n\n-- \nZoë\n\n", ""), ("", "")] {
+        for (own, gap) in [("Hi\n", "\n\n\n"), ("Hi\n\n-- \nZoë\n\n", ""), ("", "")] {
             let body = format!("{own}{history}");
             let (text, html) = sent(&body);
             assert_eq!(text, format!("{own}{gap}{FOOTER}\n\n{history}"), "{body}");
@@ -188,7 +203,7 @@ fn stays_above_history_and_below_everything_else() {
         "See ---------- Forwarded message ----------\nFrom: a\nSubject: b",
         "---------- Forwarded message ----------\nHello",
     ] {
-        assert_eq!(sent(body).0, format!("{body}\n\n{FOOTER}"), "{body}");
+        assert_eq!(sent(body).0, format!("{body}\n\n\n\n{FOOTER}"), "{body}");
     }
 }
 

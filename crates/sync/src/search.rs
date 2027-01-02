@@ -163,6 +163,7 @@ mod tests {
                 sample: false,
             },
             transport: Never,
+            gmail_total: None,
             folder_ids: Default::default(),
             retry: crate::ContentRetry::Headers,
             window: Some(Window {
@@ -201,6 +202,7 @@ mod tests {
         let pass = Client {
             account: limited().account,
             transport: Listed,
+            gmail_total: None,
             folder_ids: Default::default(),
             retry: crate::ContentRetry::Headers,
             window: limited().window,
@@ -307,6 +309,7 @@ mod tests {
         let client = Client {
             account: limited().account,
             transport: Unavailable,
+            gmail_total: None,
             folder_ids: Default::default(),
             retry: crate::ContentRetry::Strict,
             window: None,

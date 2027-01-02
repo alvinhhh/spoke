@@ -150,7 +150,7 @@ impl ImportRetry {
         // Recheck the authenticated mailbox before checkpointing those IDs.
         if self.verify_access && self.deferred.len() == listed {
             let account = &client.account;
-            let profile = crate::profile_with(
+            let (profile, _) = crate::profile_with(
                 &client.transport,
                 account.provider,
                 false,

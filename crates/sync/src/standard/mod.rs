@@ -92,6 +92,7 @@ impl Client<Direct> {
         Ok(Self {
             account,
             transport: Direct(Box::new(protocol)),
+            gmail_total: None,
             folder_ids: Default::default(),
             retry: crate::ContentRetry::Strict,
             window: None,

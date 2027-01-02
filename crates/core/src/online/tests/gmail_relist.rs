@@ -28,6 +28,80 @@ fn status(f: &Fixture) -> Value {
         .unwrap()
 }
 
+fn reconnect(f: &mut Fixture, total: Value) {
+    f.wire.expect([get(
+        "profile",
+        json!({"emailAddress":f.account.email, "messagesTotal":total}),
+    )]);
+    f.client = Client::with_transport_bound(
+        f.account.clone(),
+        TransportFixture(f.wire.clone()),
+        "google-subject-1",
+    )
+    .unwrap();
+    f.wire.done();
+}
+
+#[test]
+fn mailbox_size_is_optional_and_never_decides_if_a_listing_is_done() {
+    let mut f = Fixture::gmail();
+    for total in [
+        json!(-1),
+        json!(0),
+        json!(1.25),
+        json!("22"),
+        json!(4294967296_u64),
+    ] {
+        reconnect(&mut f, total);
+        assert_eq!(f.client.gmail_message_total(), None);
+    }
+    f.wire.expect([
+        get("profile", json!({"historyId":"22"})),
+        get(
+            "messages",
+            json!({"messages":[{"id":"one"}],"resultSizeEstimate":700,"nextPageToken":"more"}),
+        ),
+        get("messages/one?format=raw", raw("one", "Statement")),
+    ]);
+    assert_eq!(f.sync(None).unwrap()["more"], true);
+    assert!(status(&f)["historyTotal"].is_null());
+    f.restart();
+    reconnect(&mut f, json!(9100));
+    f.wire.expect([
+        get(
+            "messages?pageToken=more",
+            json!({"messages":[{"id":"two"}],"nextPageToken":"third"}),
+        ),
+        get("messages/two?format=raw", raw("two", "Receipt")),
+    ]);
+    assert_eq!(f.sync(None).unwrap()["more"], true);
+    f.restart();
+    let progress = status(&f);
+    assert_eq!(progress["historyMessages"], 2);
+    assert_eq!(progress["historyTotal"], 9100);
+    reconnect(&mut f, json!(3));
+    f.wire.expect([
+        get(
+            "messages?pageToken=third",
+            json!({"messages":[{"id":"three"}],"nextPageToken":"last"}),
+        ),
+        get("messages/three?format=raw", raw("three", "Invoice")),
+        get("history?startHistoryId=22", json!({"historyId":"43"})),
+        get("messages?pageToken=last", json!({})),
+    ]);
+    assert_eq!(f.sync(None).unwrap()["more"], true);
+    let progress = status(&f);
+    assert_eq!(progress["historyPending"], true);
+    assert_eq!(progress["historyMessages"], 3);
+    assert_eq!(progress["historyTotal"], 3);
+    // A fresh delivery check still runs after three listing pages.
+    assert_eq!(f.sync(None).unwrap()["more"], true);
+    assert_eq!(status(&f)["historyPending"], true);
+    assert_eq!(f.sync(None).unwrap()["more"], false);
+    assert_eq!(status(&f)["historyPending"], false);
+    f.wire.done();
+}
+
 #[test]
 fn repeated_expiration_pauses_the_listing_without_counting_page_one_again() {
     let mut f = Fixture::gmail();
@@ -168,6 +242,7 @@ fn a_lost_history_anchor_during_a_pause_can_receive_mail_before_the_listing_resu
 #[test]
 fn interrupted_first_import_counts_unchanged_mail_after_restart() {
     let mut f = Fixture::gmail();
+    reconnect(&mut f, json!(80));
     f.wire.expect([
         get("profile", json!({"historyId":"22"})),
         get(
@@ -194,9 +269,11 @@ fn interrupted_first_import_counts_unchanged_mail_after_restart() {
     let read = status(&f);
     assert_eq!(read["historyMessages"], 1);
     assert_eq!(read["historyChecked"], 1);
+    assert_eq!(read["historyTotal"], 80);
     assert_eq!(read["historyPending"], true);
     assert_eq!(f.sync(None).unwrap()["more"], false);
     assert!(status(&f)["historyChecked"].is_null());
+    assert!(status(&f)["historyTotal"].is_null());
     f.wire.done();
 }
 

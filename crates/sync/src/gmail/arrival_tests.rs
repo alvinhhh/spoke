@@ -80,6 +80,7 @@ fn a_prefetched_listing_body_still_has_time_to_drain_after_a_large_first_message
     let mail = Client {
         account: client(vec![]).account,
         transport: LargePair::default(),
+        gmail_total: None,
         folder_ids: Mutex::default(),
         retry: ContentRetry::Strict,
         window: None,
@@ -228,6 +229,7 @@ fn arrival_history_drains_a_slow_record_across_wakes_before_advancing() {
         let mut mail = Client {
             account: client(vec![]).account,
             transport: SlowRecord(Instant::now() + Duration::from_secs(20)),
+            gmail_total: None,
             folder_ids: Mutex::default(),
             retry: ContentRetry::Strict,
             window: None,
@@ -310,6 +312,7 @@ fn client(replies: Vec<Result<Value>>) -> Client<Mailbox> {
             replies,
             ..Default::default()
         },
+        gmail_total: None,
         folder_ids: Mutex::default(),
         retry: ContentRetry::Strict,
         window: None,
@@ -393,6 +396,7 @@ fn arrival_body_timeout_leaves_room_for_headers_and_a_healthy_sibling() {
                 timed_out: Mutex::default(),
                 drained: AtomicBool::new(false),
             },
+            gmail_total: None,
             folder_ids: Mutex::default(),
             retry: ContentRetry::Strict,
             window: None,
@@ -466,6 +470,7 @@ fn strict_import_counts_an_exhausted_wake_only_after_a_message_read() {
                     open,
                     wake: Instant::now() + Duration::from_secs(12),
                 },
+                gmail_total: None,
                 folder_ids: Mutex::default(),
                 retry: ContentRetry::Strict,
                 window: None,

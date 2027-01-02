@@ -1376,6 +1376,7 @@ impl Engine {
                     "lastSyncedAt":m.last_synced_at(clock)?,
                     "inboxCheckedAt":progress.inbox_checked_at,
                     "historyPending":progress.messages.is_some(),"historyMessages":progress.messages,
+                    "historyTotal":progress.total,
                     "historyChecked":progress.rechecked,"historyStalled":progress.stalled,
                     "historyRetryAfter":progress.retry_after,"historyResumeAt":progress.resume_at,
                     "nextSendAt":online::next_send_at(m)?

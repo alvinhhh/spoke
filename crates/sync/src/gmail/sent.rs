@@ -410,6 +410,7 @@ mod verify_sent_headers {
                 sample: false,
             },
             transport: Metadata(Mutex::new(item)),
+            gmail_total: None,
             folder_ids: Mutex::default(),
             retry: crate::ContentRetry::Strict,
             window: None,

@@ -156,6 +156,7 @@ fn mailbox(entries: Value, lookup: Option<Result<Value>>, more: bool) -> Client<
             failure: None,
             requests: Mutex::default(),
         },
+        gmail_total: None,
         folder_ids: Mutex::new(HashMap::from([
             ("inbox".into(), "In".into()),
             ("archive".into(), "Out".into()),

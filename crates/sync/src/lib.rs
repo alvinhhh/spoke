@@ -175,6 +175,7 @@ impl ContentRetry {
 pub struct Client<T = Http> {
     account: Account,
     transport: T,
+    gmail_total: Option<u32>,
     // Graph folder IDs are mailbox-specific, including well-known folders. Custom
     // folders map to themselves once seen. Missing or hidden folders map to "".
     folder_ids: Mutex<HashMap<String, String>>,
@@ -249,7 +250,7 @@ fn profile_with(
     p: Provider,
     bind_subject: bool,
     known: Option<&str>,
-) -> Result<Profile> {
+) -> Result<(Profile, Option<u32>)> {
     let request = match p {
         Provider::Imap | Provider::Pop3 => return Err(Error::Unsupported),
         Provider::Gmail => Request::endpoint(p, Method::GET, &["profile"])?,
@@ -307,12 +308,23 @@ fn profile_with(
         return Err(Error::AccountMismatch);
     }
     mime::address(&profile.email).map_err(|_| Error::Protocol)?;
-    Ok(profile)
+    // The Gmail profile is already fetched to check account identity.
+    // A missing or malformed count must never prevent that check.
+    let total = if p == Provider::Gmail {
+        v.get("messagesTotal")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+    } else {
+        None
+    };
+    Ok((profile, total))
 }
 
 impl Client<Http> {
     pub fn profile(provider: Provider, access_token: String) -> Result<Profile> {
         profile_with(&Http::new(provider, access_token)?, provider, true, None)
+            .map(|(profile, _)| profile)
     }
     /// Checks the address only. Use `new_bound` once the profile ID is known.
     pub fn new(account: Account, access_token: String) -> Result<Self> {
@@ -367,7 +379,7 @@ impl<T: Transport> Client<T> {
         if account.sample || account.id.is_empty() || expected.is_some_and(str::is_empty) {
             return Err(Error::AccountMismatch);
         }
-        let profile = profile_with(
+        let (profile, gmail_total) = profile_with(
             &transport,
             account.provider,
             expected.is_some(),
@@ -387,10 +399,17 @@ impl<T: Transport> Client<T> {
         Ok(Self {
             account,
             transport,
+            gmail_total,
             folder_ids: Mutex::default(),
             retry: ContentRetry::Strict,
             window: None,
         })
+    }
+
+    /// Number of messages reported by Gmail at the last account check.
+    /// Only the listing and change cursors can establish coverage.
+    pub fn gmail_message_total(&self) -> Option<u32> {
+        self.gmail_total
     }
 
     /// Retry a repeatedly failed page. Keep verified headers when possible.
@@ -411,6 +430,7 @@ impl<T: Transport> Client<T> {
         Client {
             account: self.account.clone(),
             transport: transport::SearchTransport::new(&self.transport, cancel),
+            gmail_total: self.gmail_total,
             folder_ids: Mutex::default(),
             retry: ContentRetry::Headers,
             window: Some(search::Window::new()),

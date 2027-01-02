@@ -37,6 +37,7 @@ fn client(steps: Vec<(&'static str, Value)>) -> Client<Script> {
             sample: false,
         },
         transport: Script(Mutex::new(steps.into())),
+        gmail_total: None,
         folder_ids: Mutex::default(),
         retry: crate::ContentRetry::Strict,
         window: None,

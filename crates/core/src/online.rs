@@ -143,6 +143,9 @@ struct FolderPage {
 #[derive(Default, Serialize, Deserialize)]
 struct SyncState {
     streams: Vec<Stream>,
+    /// Reference size at the most recent committed Gmail listing or change page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gmail_total: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gmail_history: Option<GmailHistory>,
     turn: usize,
@@ -891,6 +894,7 @@ fn verified_items(page: &model::Page) -> u64 {
 pub(super) struct MailboxProgress {
     pub inbox_checked_at: Option<i64>,
     pub messages: Option<i64>,
+    pub total: Option<u32>,
     pub rechecked: Option<u64>,
     pub stalled: bool,
     pub retry_after: Option<i64>,
@@ -919,6 +923,7 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
     #[derive(Deserialize)]
     struct Check {
         inbox_checked_at: Option<i64>,
+        gmail_total: Option<u32>,
         #[serde(default)]
         discovery_failures: u8,
         #[serde(default)]
@@ -977,9 +982,19 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
                 .min(),
         )
     };
+    let messages = listing.then(|| m.count()).transpose()?;
+    let count = rechecked.or_else(|| messages.and_then(|n| u64::try_from(n).ok()));
+    let total = check.gmail_total.filter(|n| {
+        // An equal count can still contribute to a larger combined listing.
+        m.account.provider == Provider::Gmail
+            && listing
+            && *n > 0
+            && count.is_some_and(|c| c <= u64::from(*n))
+    });
     Ok(MailboxProgress {
         inbox_checked_at: checked,
-        messages: listing.then(|| m.count()).transpose()?,
+        messages,
+        total,
         rechecked,
         stalled: failed || retry.is_some(),
         // A timer for one listing cannot explain an unrelated folder failure.
@@ -2127,6 +2142,11 @@ impl Engine {
                 *stream = history.feed;
                 stream.rounds = stream.rounds.saturating_add(1);
             }
+        }
+        if a.provider == Provider::Gmail {
+            cursor.gmail_total = client
+                .gmail_message_total()
+                .filter(|_| cursor.streams.iter().any(|s| s.cursor.is_none()));
         }
         if check_folders {
             cursor.begin_folder_pass(now());

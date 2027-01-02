@@ -406,7 +406,7 @@ fn pop_recovery_also_runs_when_every_interruption_saves_new_mail() {
         let state = app.lock().unwrap();
         let m = state.store.mailbox(&id).unwrap();
         assert_eq!(m.message(arrival).unwrap().subject, "New delivery");
-        let progress = mailbox_progress(m, now()).unwrap();
+        let progress = mailbox_progress(m, now(), false).unwrap();
         assert!(progress.messages.is_some() && !progress.stalled);
     }
     drop(app);
@@ -1248,14 +1248,14 @@ fn recurring_expirations_wait_across_restart_and_reset_only_on_completion() {
             let state = app.lock().unwrap();
             let m = state.store.mailbox(&id).unwrap();
             assert_eq!(m.message("second").unwrap().subject, "New arrival");
-            let progress = mailbox_progress(m, now()).unwrap();
+            let progress = mailbox_progress(m, now(), false).unwrap();
             assert!(progress.stalled && progress.messages.is_none());
             let retry = progress.retry_after.unwrap();
             assert_eq!(
                 retry,
                 m.get::<Checkpoint>("sync").unwrap().unwrap().retry_after
             );
-            assert_eq!(mailbox_progress(m, retry).unwrap().retry_after, None);
+            assert_eq!(mailbox_progress(m, retry, false).unwrap().retry_after, None);
             assert!(!settling(m, now()).unwrap());
         }
         tune(&app, |s| s.retry_after = now() - 1);

@@ -140,6 +140,26 @@ struct FolderPage {
     recovery: bool,
 }
 
+// A wake can retry a read before it ends. Only failures from that wake
+// belong in its result, even when another folder still needs attention.
+#[derive(Default)]
+struct MissedReads {
+    inbox_front: bool,
+    inbox_gap: bool,
+    folders: HashSet<String>,
+}
+
+impl MissedReads {
+    fn pending(&self) -> bool {
+        self.inbox_front || self.inbox_gap || !self.folders.is_empty()
+    }
+
+    fn inbox_progress(&mut self, sync: &SyncState) {
+        self.inbox_front &= sync.front_failures != 0;
+        self.inbox_gap &= sync.head_failures != 0;
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct SyncState {
     streams: Vec<Stream>,
@@ -158,6 +178,10 @@ struct SyncState {
     discovered: i64,
     #[serde(default)]
     retry_discovery: i64,
+    /// A real folder walk is due after an interruption. A new folder
+    /// disappearing before its first read only schedules a verification.
+    #[serde(default)]
+    initial_discovery_pending: bool,
     /// A reserved retry can also mean the operating system ended a wake.
     /// Only count completed, unsuccessful folder walks.
     #[serde(default)]
@@ -646,6 +670,13 @@ impl SyncState {
                 .is_some_and(|s| s.next.is_some() && history.due(poll))
     }
 
+    // A routine poll of the next folder need not show a backfill banner.
+    fn incomplete(&self, graph: bool) -> bool {
+        (graph && self.discovered == 0)
+            || self.retry_discovery != 0
+            || self.streams.iter().any(Stream::incomplete)
+    }
+
     fn more(&self, graph: bool) -> bool {
         let clock = now();
         if self.listings_paused(clock) {
@@ -916,7 +947,7 @@ pub(super) struct MailboxProgress {
 
 /// History pages, deltas and individual repairs can all set `incomplete`.
 /// Only an unfinished listing is evidence that older mail is still coming.
-pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgress> {
+pub(super) fn mailbox_progress(m: &Mailbox, clock: i64, reserved: bool) -> Result<MailboxProgress> {
     use serde::de::IgnoredAny;
     if m.account.sample {
         return Ok(MailboxProgress::default());
@@ -938,6 +969,8 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
         inbox_checked_at: Option<i64>,
         gmail_total: Option<u32>,
         #[serde(default)]
+        initial_discovery_pending: bool,
+        #[serde(default)]
         discovery_failures: u8,
         #[serde(default)]
         retry_discovery: i64,
@@ -957,9 +990,14 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
     };
     // A failed Outlook folder walk has its own backoff. Refreshing the
     // Inbox during that wait cannot make the folder list retry sooner.
-    let missing_folders = m.account.provider == Provider::Graph && check.discovery_failures >= 2;
-    let folder_retry =
-        (missing_folders && check.retry_discovery > clock).then_some(check.retry_discovery);
+    // There is no previous folder list to fall back on during the first
+    // import. Show its scheduled pause even if the Inbox is already current.
+    let graph = m.account.provider == Provider::Graph;
+    let missing_folders = graph && check.discovery_failures >= 2;
+    let folder_retry = ((missing_folders || (graph && check.initial_discovery_pending))
+        && !reserved
+        && check.retry_discovery > clock)
+        .then_some(check.retry_discovery);
     let (checked, listing, rechecked, failed, retry) = if m.account.provider.is_standard() {
         let verifying = check.change_started.is_some() || check.rechecked.is_some();
         let importing = check.anchor.is_none();
@@ -1030,7 +1068,7 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
         folder_list_paused: !failed && folder_retry.is_some() && retry == folder_retry,
         // A local page wait can coexist with a successful check for arrivals.
         // Derive it from the same rolling window, even after a restart.
-        resume_at: if listing && m.account.provider == Provider::Gmail {
+        resume_at: if !reserved && listing && m.account.provider == Provider::Gmail {
             gmail_budget::Reads::load(m, clock)?.resume_at(LISTING_LIMIT)
         } else {
             None
@@ -1183,6 +1221,20 @@ fn commit_mail_page(
 }
 
 impl Engine {
+    // The reservation on disk survives a short wake or termination. Its
+    // in-flight marker must disappear with the calling process.
+    fn reserve_read(&self, id: &str) -> Result<Lease<'_>> {
+        let pending = &self.read_reservations;
+        if !pending
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(id.to_owned())
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(Lease(pending, id.to_owned()))
+    }
+
     pub(super) fn connect(
         &self,
         provider: Provider,
@@ -1379,7 +1431,11 @@ impl Engine {
         mode: SyncMode,
     ) -> Result<Value> {
         let mut changed = 0u64;
-        let mut result = json!({"changed":0, "more":true, "incomplete":true});
+        let mut checked = 0u64;
+        let mut missed = MissedReads::default();
+        let mut interrupted = false;
+        // A window can close during sign-in, before a single page is read.
+        let mut result = json!({"changed":0, "more":true, "incomplete":true, "partial":true});
         for page in 0..8 {
             check(cancel)?;
             if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(500) {
@@ -1431,11 +1487,37 @@ impl Engine {
                 }
             }
             plan.prepare(client);
-            result = match self.fetch_page(a, client, cancel, plan) {
-                Err(Error::Cancelled) if !cancel.load(Ordering::Acquire) => break,
+            result = match self.fetch_page(a, client, cancel, plan, &mut missed) {
+                Err(Error::Cancelled) if !cancel.load(Ordering::Acquire) => {
+                    interrupted = true;
+                    break;
+                }
                 other => other?,
             };
             changed += result["changed"].as_u64().ok_or(Error::Internal)?;
+            checked = checked.saturating_add(result["checked"].as_u64().unwrap_or_default());
+        }
+        if interrupted {
+            let mut state = self.lock()?;
+            let mailbox = state.store.mailbox(&a.id)?;
+            let sync = mailbox.get::<SyncState>("sync")?.unwrap_or_default();
+            let graph = a.provider == Provider::Graph;
+            // A spare page can save newly discovered folders before its
+            // first read times out. A redundant poll of a settled folder,
+            // on the other hand, must not restart the import.
+            if sync.incomplete(graph) || mailbox.status()?.0 {
+                result["incomplete"] = true.into();
+                if sync.more(graph) {
+                    result["more"] = true.into();
+                }
+                state.mark_incomplete(&a.id)?;
+            }
+        }
+        if missed.pending() {
+            result["partial"] = true.into();
+        }
+        if checked > 0 {
+            result["checked"] = checked.into();
         }
         result["changed"] = json!(changed);
         Ok(result)
@@ -1459,7 +1541,7 @@ impl Engine {
         };
         let plan = plan_page(self.lock()?.store.mailbox(&account.id)?, poll)?;
         plan.prepare(client);
-        self.fetch_page(account, client, cancel, plan)
+        self.fetch_page(account, client, cancel, plan, &mut MissedReads::default())
     }
 
     #[cfg(test)]
@@ -1486,7 +1568,7 @@ impl Engine {
             return search::pull(self, a, client, q, cancel);
         }
         let plan = plan_page(self.lock()?.store.mailbox(&a.id)?, poll)?;
-        self.fetch_page(a, client, cancel, plan)
+        self.fetch_page(a, client, cancel, plan, &mut MissedReads::default())
     }
 
     fn fetch_page<T: Transport>(
@@ -1495,6 +1577,7 @@ impl Engine {
         client: &Client<T>,
         cancel: &Cancel,
         plan: PagePlan,
+        missed: &mut MissedReads,
     ) -> Result<Value> {
         let PagePlan {
             poll,
@@ -1636,6 +1719,11 @@ impl Engine {
                     }
                     if damaged {
                         check(cancel)?;
+                        if at_front {
+                            missed.inbox_front = true;
+                        } else {
+                            missed.inbox_gap = true;
+                        }
                         return Ok(
                             json!({"changed":0, "more":true, "incomplete":true, "partial":true}),
                         );
@@ -1688,6 +1776,7 @@ impl Engine {
                 true,
                 Some(&|message| live(message.at)),
             )?;
+            missed.inbox_progress(&cursor);
             let more = !cursor.listings_paused(clock) || cursor.inbox_scan.is_some();
             let mut response = json!({"more":more,"changed":changed,"incomplete":true});
             if more && changed == 0 && pending == 0 && cursor.history_ready(poll, clock) {
@@ -1702,12 +1791,19 @@ impl Engine {
         {
             // A continuation already used this wake for mail. Reserving the
             // next one as well would repeatedly skip the outgoing queue.
+            let _reservation = self.reserve_read(id)?;
+            // A 404 schedules verification even though we already have a
+            // folder list. Only the first walk has no list to fall back on.
+            if cursor.discovered == 0 && cursor.retry_discovery == 0 {
+                cursor.initial_discovery_pending = true;
+            }
             cursor.retry_discovery = now() + 300;
             cursor.read_first = poll.foreground() || matches!(poll, Poll::Wake);
             self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
             let folders = match client.folders() {
                 Ok(folders) => {
                     cursor.discovered = now();
+                    cursor.initial_discovery_pending = false;
                     cursor.retry_discovery = 0;
                     cursor.discovery_failures = 0;
                     cursor.read_first = false;
@@ -2016,6 +2112,7 @@ impl Engine {
                 let m = state.store.mailbox(id)?;
                 m.mark_gap(Some(&gone.folder))?;
                 m.set("sync", &cursor)?;
+                missed.folders.remove(&gone.folder);
                 return Ok(json!({"more":true,"changed":0,"recovering":true}));
             }
             Err(Remote::RateLimited { .. }) => return Err(Error::RateLimited),
@@ -2051,6 +2148,7 @@ impl Engine {
                         && cursor.streams.len() > 1
                         && matches!(e, Remote::Forbidden | Remote::Server | Remote::Protocol)
                     {
+                        missed.folders.insert(cursor.streams[i].folder.clone());
                         return Ok(json!({"changed":0, "more":cursor.more(graph),
                             "incomplete":true, "partial":true}));
                     }
@@ -2186,10 +2284,7 @@ impl Engine {
         cursor.turn = next_turn;
         let more = cursor.more(graph)
             || (graph && poll.foreground() && cursor.discovery_due(now()) && !sent_yielded);
-        // A routine poll of the next folder need not show a backfill banner.
-        let incomplete = graph && cursor.discovered == 0
-            || cursor.retry_discovery != 0
-            || cursor.streams.iter().any(Stream::incomplete);
+        let incomplete = cursor.incomplete(graph);
         let mut s = self.lock()?;
         check(cancel)?;
         let (n, pending) = commit_mail_page(
@@ -2201,6 +2296,10 @@ impl Engine {
             Some(&|message| inbox_delta || page.gmail_added.contains(&message.id)),
         )?;
         drop(s);
+        // Restarting an expired cursor clears its consecutive error count,
+        // but the missed read is only resolved by a committed page.
+        missed.folders.remove(&cursor.streams[i].folder);
+        missed.inbox_progress(&cursor);
         // A failed folder or discovery walk must not block repairs in healthy
         // folders. Absence from a listing never proves deletion. Each
         // unmatched ID still needs its own provider read.

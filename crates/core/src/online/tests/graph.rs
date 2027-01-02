@@ -953,6 +953,53 @@ fn a_full_page_of_unchanged_outlook_mail_advances_without_downloading_bodies() {
 }
 
 #[test]
+fn a_wake_totals_verified_mail_even_if_the_last_page_is_quiet() {
+    let first = mail("first", DESK, "Monday", "Delivery");
+    let second = mail("second", DESK, "Tuesday", "Invoice");
+    let third = mail("third", DESK, "Wednesday", "Pickup");
+    let cached = [&first, &second, &third];
+    let f = Fixture::new(&[INBOX], &cached);
+    f.server().lookups = true;
+    f.expect([holds(INBOX, &cached)]);
+    f.settle();
+    f.expect([step(
+        Method::GET,
+        delta(INBOX, "1"),
+        error(410, "SyncStateNotFound"),
+    )]);
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[first.state()], skip(INBOX, "older")),
+    )]);
+    f.sync().unwrap();
+    let start = f.server().calls.len();
+    f.expect([
+        get(
+            skip(INBOX, "older"),
+            partial(&[second.state()], skip(INBOX, "oldest")),
+        ),
+        get(
+            skip(INBOX, "oldest"),
+            partial(&[third.state()], skip(INBOX, "end")),
+        ),
+        get(skip(INBOX, "end"), complete(&[], delta(INBOX, "2"))),
+    ]);
+    let wake = f.check(SyncMode::Background).unwrap();
+    f.done();
+    assert_eq!(wake["changed"], 0);
+    assert_eq!(wake["checked"], 2);
+    assert_eq!(wake["incomplete"], false);
+    assert_eq!(wake["more"], false);
+    assert!(
+        f.server().calls[start..]
+            .iter()
+            .all(|request| !request.path().ends_with("/$value"))
+    );
+    assert!(f.check(SyncMode::Background).unwrap()["checked"].is_null());
+}
+
+#[test]
 fn a_moved_message_is_one_message_whichever_folder_reports_it_first() {
     let renewal = mail("renewal", DESK, "Filing renewal", "Due soon.");
     let archived = renewal.moved(ARCHIVE);
@@ -1879,7 +1926,11 @@ fn a_new_folder_missing_on_its_first_read_needs_another_folder_walk() {
     f.settle();
     f.done();
     f.restart();
-    assert_eq!(f.status()["incomplete"], true);
+    let status = f.status();
+    assert_eq!(status["incomplete"], true);
+    assert_eq!(status["folderListPaused"], false);
+    assert_eq!(status["historyStalled"], false);
+    assert!(status["historyRetryAfter"].is_null());
     assert!(
         f.mailbox(|m| m.get::<i64>("lastFullRefresh"))
             .unwrap()
@@ -1889,6 +1940,16 @@ fn a_new_folder_missing_on_its_first_read_needs_another_folder_walk() {
         assert!(sync.retry_discovery > now());
         sync.retry_discovery = now() - 1;
     });
+    // A failed verification still has a previous folder list to use.
+    f.expect([step(Method::GET, "mailFolders", Err(Remote::Server))]);
+    f.check(SyncMode::Background).unwrap();
+    f.done();
+    f.restart();
+    let status = f.status();
+    assert_eq!(status["incomplete"], true);
+    assert_eq!(status["folderListPaused"], false);
+    assert_eq!(status["historyStalled"], false);
+    f.tune(|sync| sync.retry_discovery = now() - 1);
     f.expect([holds(FILINGS, &[])]);
     f.settle();
     f.done();
@@ -2379,11 +2440,41 @@ fn a_short_wake_checks_inbox_and_finishes_the_interrupted_rotation() {
 }
 
 #[test]
+fn a_receive_only_wake_preserves_partial_after_a_later_folder_succeeds() {
+    let f = Fixture::new(&[INBOX, ARCHIVE, FILINGS], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[]), holds(FILINGS, &[])]);
+    f.settle();
+
+    f.expect([
+        step(
+            Method::GET,
+            delta(ARCHIVE, "1"),
+            error(500, "ErrorInternalServerError"),
+        ),
+        news(FILINGS, "1", &[], "2"),
+    ]);
+    let wake = f.check(SyncMode::ReceiveOnly).unwrap();
+    f.done();
+    assert_eq!(f.cursor(FILINGS), Some(delta(FILINGS, "2")));
+    assert_eq!(wake["more"], false);
+    assert_eq!(wake["incomplete"], true);
+    assert_eq!(wake["partial"], true);
+
+    f.expect([news(ARCHIVE, "1", &[], "2")]);
+    let healthy = f.check(SyncMode::ReceiveOnly).unwrap();
+    f.done();
+    assert_ne!(healthy["partial"], true);
+    assert_eq!(healthy["incomplete"], false);
+    assert_eq!(healthy["more"], false);
+}
+
+#[test]
 fn a_closed_window_or_cancellation_never_starts_another_page() {
     let f = Fixture::new(&[INBOX, ARCHIVE], &[]);
     let answer = f.wake(&Arc::default(), Instant::now()).unwrap();
     assert_eq!(answer["more"], true);
     assert_eq!(answer["changed"], 0);
+    assert_eq!(answer["partial"], true, "no successful read this wake");
     let cancel = Arc::new(AtomicBool::new(true));
     assert_eq!(
         f.wake(&cancel, Instant::now() + Duration::from_secs(20)),
@@ -2676,6 +2767,163 @@ fn discovery_survives_a_timeout_fetching_the_next_message_page() {
     f.settle();
     f.done();
     assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "1")));
+}
+
+#[test]
+fn a_spare_read_timeout_keeps_a_completed_folder_pass_settled() {
+    let f = Fixture::new(&[INBOX], &[]);
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    f.tune(|s| s.discovered -= 7200);
+    f.expect([
+        news(INBOX, "1", &[], "2"),
+        step(Method::GET, delta(INBOX, "2"), Err(Remote::WindowClosed)),
+    ]);
+    let wake = f.check(SyncMode::Background).unwrap();
+    f.done();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "2")));
+    assert_eq!(wake["incomplete"], false);
+    assert_eq!(wake["more"], false);
+    assert_ne!(wake["partial"], true);
+    assert_eq!(f.status()["incomplete"], false);
+}
+
+#[test]
+fn a_quiet_wake_is_incomplete_if_the_window_closes_after_discovering_a_new_folder() {
+    let f = Fixture::new(&[INBOX], &[]);
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    f.tune(|sync| sync.discovered -= 7200);
+    f.server().folders.push(FOLDERS[1]);
+
+    // The quiet Inbox delta finishes the rotation. The spare page discovers
+    // Archive, then the window closes on the next Inbox read.
+    f.expect([
+        news(INBOX, "1", &[], "2"),
+        step(Method::GET, delta(INBOX, "2"), Err(Remote::WindowClosed)),
+    ]);
+    let wake = f.check(SyncMode::Background).unwrap();
+    f.done();
+    f.tune(|sync| {
+        let archive = sync.streams.iter().find(|s| s.folder == "archive").unwrap();
+        assert!(archive.cursor.is_none());
+    });
+    assert_eq!(wake["incomplete"], true);
+    assert_eq!(wake["more"], true);
+    f.mailbox(|m| record_refresh(m, &Ok(wake))).unwrap();
+    assert!(
+        f.mailbox(|m| m.get::<i64>("lastFullRefresh"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(f.status()["incomplete"], true);
+    assert_eq!(f.status()["historyPending"], true);
+
+    f.expect([holds(ARCHIVE, &[])]);
+    let healthy = f.check(SyncMode::Background).unwrap();
+    f.done();
+    assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "1")));
+    assert_eq!(healthy["incomplete"], false);
+    f.mailbox(|m| record_refresh(m, &Ok(healthy))).unwrap();
+    assert!(
+        f.mailbox(|m| m.get::<i64>("lastFullRefresh"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn an_active_folder_walk_does_not_report_its_reserved_retry_as_a_pause() {
+    let f = Arc::new(Fixture::new(&[INBOX, ARCHIVE], &[]));
+    let reader = Arc::downgrade(&f);
+    f.expect([
+        holds(INBOX, &[]),
+        Step {
+            verb: Method::GET,
+            target: "mailFolders".into(),
+            answer: Box::new(move |_| {
+                let status = reader.upgrade().unwrap().status();
+                assert_eq!(status["folderListPaused"], false);
+                assert_eq!(status["historyStalled"], false);
+                assert!(status["historyRetryAfter"].is_null());
+                Err(Remote::WindowClosed)
+            }),
+        },
+    ]);
+    assert_eq!(f.check(SyncMode::Background).unwrap()["incomplete"], true);
+    f.done();
+    assert_eq!(f.status()["folderListPaused"], true);
+}
+
+#[test]
+fn an_unfinished_first_walk_stops_being_active_when_the_process_exits() {
+    let f = Arc::new(Fixture::new(&[INBOX, ARCHIVE], &[]));
+    let reader = Arc::downgrade(&f);
+    let snapshot = Arc::new(Mutex::new(None));
+    let saved = snapshot.clone();
+    f.expect([
+        holds(INBOX, &[]),
+        Step {
+            verb: Method::GET,
+            target: "mailFolders".into(),
+            answer: Box::new(move |_| {
+                let owner = reader.upgrade().unwrap();
+                *saved.lock().unwrap() = owner.mailbox(|m| m.get::<Value>("sync")).unwrap();
+                Err(Remote::WindowClosed)
+            }),
+        },
+    ]);
+    f.check(SyncMode::Background).unwrap();
+    f.done();
+    // Restore exactly what reached disk before the transport returned.
+    let mut f = Arc::into_inner(f).unwrap();
+    let saved = snapshot.lock().unwrap().take().unwrap();
+    f.mailbox(|m| m.set("sync", &saved)).unwrap();
+    f.restart();
+    let state = f.status();
+    assert_eq!(state["folderListPaused"], true);
+    assert_eq!(state["historyStalled"], true);
+    assert!(
+        state["historyRetryAfter"]
+            .as_i64()
+            .is_some_and(|at| at > now())
+    );
+    assert!(state["retryAfter"].is_null());
+}
+
+#[test]
+fn a_first_folder_walk_that_runs_out_of_time_reports_the_pause_across_restarts() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([
+        holds(INBOX, &[]),
+        step(Method::GET, "mailFolders", Err(Remote::WindowClosed)),
+    ]);
+    let interrupted = f.check(SyncMode::Background).unwrap();
+    f.done();
+    assert_eq!(interrupted["incomplete"], true);
+    f.restart();
+    let inbox = f.check(SyncMode::Background).unwrap();
+    assert_eq!(inbox["incomplete"], true);
+    assert_eq!(inbox["more"], false);
+    let paused = f.status();
+    assert_eq!(paused["historyPending"], false);
+    assert_eq!(paused["historyStalled"], true);
+    assert_eq!(paused["folderListPaused"], true);
+    assert!(
+        paused["historyRetryAfter"]
+            .as_i64()
+            .is_some_and(|at| at > now())
+    );
+    assert!(paused["retryAfter"].is_null());
+
+    f.tune(|s| s.retry_discovery = now() - 1);
+    f.expect([holds(ARCHIVE, &[])]);
+    let resumed = f.check(SyncMode::Background).unwrap();
+    f.done();
+    assert_eq!(resumed["incomplete"], false);
+    assert_eq!(resumed["more"], false);
+    assert_eq!(f.status()["historyStalled"], false);
+    assert!(f.status()["historyRetryAfter"].is_null());
 }
 
 #[test]
@@ -3977,6 +4225,52 @@ fn parallel_listings_use_spare_live_pages_and_finish_within_the_wake_budget() {
         assert_eq!(f.feeds(next), [delta("project2", "1")]);
         assert!(f.writes().is_empty());
     }
+}
+
+#[test]
+fn an_expired_retry_cannot_erase_a_missed_page_from_this_wake() {
+    let f = parallel_listings();
+    f.expect([
+        step(Method::GET, skip(ARCHIVE, "a"), Err(Remote::Server)),
+        get(skip(SENT, "a"), complete(&[], delta(SENT, "2"))),
+        step(Method::GET, skip(ARCHIVE, "a"), Err(Remote::Expired)),
+    ]);
+    let wake = f.check(SyncMode::Background).unwrap();
+    f.done();
+    assert_eq!(wake["incomplete"], true);
+    assert_eq!(wake["partial"], true);
+}
+
+#[test]
+fn a_listing_that_recovers_during_the_wake_leaves_no_missed_read() {
+    let f = parallel_listings();
+    f.expect([
+        step(Method::GET, skip(ARCHIVE, "a"), Err(Remote::Server)),
+        get(skip(SENT, "a"), complete(&[], delta(SENT, "2"))),
+        get(skip(ARCHIVE, "a"), complete(&[], delta(ARCHIVE, "2"))),
+    ]);
+    let wake = f.check(SyncMode::Background).unwrap();
+    f.done();
+    assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "2")));
+    assert_eq!(wake["incomplete"], false);
+    assert_ne!(wake["partial"], true);
+}
+
+#[test]
+fn a_recovered_listing_does_not_inherit_a_failure_from_another_wake() {
+    let f = parallel_listings();
+    // An older failed folder sits beyond this eight-page wake.
+    f.tune(|s| s.streams[32].failures = 1);
+    f.expect([
+        step(Method::GET, skip(ARCHIVE, "a"), Err(Remote::Server)),
+        get(skip(SENT, "a"), complete(&[], delta(SENT, "2"))),
+        get(skip(ARCHIVE, "a"), complete(&[], delta(ARCHIVE, "2"))),
+    ]);
+    let wake = f.check(SyncMode::Background).unwrap();
+    f.done();
+    f.tune(|s| assert_eq!(s.streams[32].failures, 1));
+    assert_eq!(wake["incomplete"], true);
+    assert_ne!(wake["partial"], true);
 }
 
 #[test]

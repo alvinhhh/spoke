@@ -73,16 +73,7 @@ impl Reads {
         limit: u16,
         clock: i64,
     ) -> Result<Lease<'a>> {
-        let pending = &engine.gmail_reservations;
-        let id = &mailbox.account.id;
-        if !pending
-            .lock()
-            .map_err(|_| Error::Internal)?
-            .insert(id.clone())
-        {
-            return Err(Error::Conflict);
-        }
-        let reservation = Lease(pending, id.clone());
+        let reservation = engine.reserve_read(&mailbox.account.id)?;
         self.reserve(mailbox, limit, clock)?;
         Ok(reservation)
     }

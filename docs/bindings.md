@@ -117,7 +117,7 @@ For a binding smoke test, use `spoke_open` in an isolated directory. Call sample
 
 ## Mailbox progress
 
-Use each account’s `status` to explain older mail in a combined inbox. `historyPending` marks an unfinished listing. `historyMessages` counts messages on this device while it runs. After a listing restarts, `historyChecked` counts messages checked even when the local total stays the same. `historyStalled` reports repeated failures to list mail, check a folder or discover folders. One account can have both flags when another folder is making progress. A single failed request or a cancelled background check does not trigger a stall.
+Use each account’s `status` to explain older mail in a combined inbox. `historyPending` marks an unfinished listing. `historyMessages` counts messages on this device while it runs. After a listing restarts, `historyChecked` counts messages checked even when the local total stays the same. `historyStalled` reports a scheduled pause or repeated failures to list mail, check a folder or discover folders. One account can have both flags when another folder is making progress. A single transient error does not require manual action.
 
 When Outlook rechecks several folders together, `historyChecked` includes work already finished in the other folders. A pause can hide the count until a folder resumes. The count clears when the last recheck finishes. A new listing for an expired folder starts its own count over.
 
@@ -128,6 +128,10 @@ When a listing repeatedly expires or loops through the same pages, the engine pa
 A scheduled pause sets `historyStalled`. If scheduled pauses explain all the stalled folders, `historyRetryAfter` gives the earliest retry time in Unix seconds. When `folderListPaused` is true, that time applies to checking Outlook's folder list. Refreshing the Inbox cannot shorten the wait. Show the pause until that time and omit the failure warning and Retry action. An independent folder failure still takes priority. Use this time for display only. Other folders, new mail and queued sends keep their usual schedule. Only a mailbox-wide read pause returns `resumeAt`.
 
 The list’s `incomplete` flag also covers missing bodies and gaps in search. It can remain true after all listings finish. Keep those warnings in search and account details. Use `checked` on a sync response to recognize a productive recheck when `changed` is zero. A page that lists a message but cannot read it can commit its ID for a later repair. That repair retains any usable cached copy and has its own retry time.
+
+For Gmail and Outlook, `checkReplies` and `backgroundSync` report `changed` and `checked` across the entire call. A quiet final page does not erase an earlier recheck. Treat `partial` as a missed read. It can mean the window ended before any page was read or that a folder failed and did not recover during the call.
+
+If Outlook discovers a folder just before the window closes, `incomplete` remains true until its listing finishes. An interruption during the first folder search sets `folderListPaused` while waiting for another attempt. A search still in progress or a recheck after a folder disappears does not by itself indicate a pause.
 
 When Outlook restarts a listing, Spoke checks each continuation item against its current metadata. It can reuse a complete local copy if the account, folder, revision and message state still match. The engine checks that copy again when saving the page. A missing item stays on the device until the provider confirms its removal.
 

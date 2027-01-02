@@ -360,9 +360,9 @@ pub struct Engine {
     version: Arc<AtomicU64>,
     local: Arc<Mutex<State>>,
     busy: Mutex<HashSet<String>>,
-    // Only a sync page makes the saved Gmail cost provisional. Search,
-    // message opens and other mailbox leases leave that cost unchanged.
-    gmail_reservations: Mutex<HashSet<String>>,
+    // Only an active Gmail page or Outlook folder walk makes a saved wait
+    // provisional. Message opens and other mailbox leases leave it visible.
+    read_reservations: Mutex<HashSet<String>>,
     // Each claimed message holds a read guard until its outcome is durable.
     delivery_stopped: RwLock<bool>,
     oauth: oauth::Sessions,
@@ -410,7 +410,7 @@ impl Engine {
                 arrivals,
             })),
             busy: Mutex::default(),
-            gmail_reservations: Mutex::default(),
+            read_reservations: Mutex::default(),
             delivery_stopped: RwLock::default(),
             oauth: Default::default(),
             device_model: Default::default(),
@@ -1356,18 +1356,12 @@ impl Engine {
                 let m = state.store.mailbox(&account_id)?;
                 let (part, offline) = m.status()?;
                 let (pending, failed) = m.pending_counts()?;
-                let mut progress = online::mailbox_progress(m, clock)?;
-                // Active reads reserve the worst-case cost before network I/O.
-                // Only announce a pause once that estimate has settled.
-                if progress.resume_at.is_some()
-                    && self
-                        .gmail_reservations
-                        .lock()
-                        .map_err(|_| Error::Internal)?
-                        .contains(&account_id)
-                {
-                    progress.resume_at = None;
-                }
+                let reserved = self
+                    .read_reservations
+                    .lock()
+                    .map_err(|_| Error::Internal)?
+                    .contains(&account_id);
+                let progress = online::mailbox_progress(m, clock, reserved)?;
                 return Ok(json!({
                     "addressChange":online::address_offer(m)?,"incomplete":part,"offline":offline,
                     "pending":pending,"failed":failed,"lostEdits":m.lost_edits()?,"conflicts":m.conflicts()?,

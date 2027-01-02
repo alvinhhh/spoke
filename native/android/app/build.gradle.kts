@@ -75,8 +75,8 @@ android {
         minSdk = 28
         targetSdk = 36
         // Raise the code with every release: major * 10000 + minor * 100 + patch.
-        versionCode = 10002
-        versionName = "1.0.2"
+        versionCode = 10003
+        versionName = "1.0.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // The engine is built for this ABI only. Other devices refuse the APK instead of opening it without an engine.
         ndk { abiFilters += engineAbi }

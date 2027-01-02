@@ -14,7 +14,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SpokeMail</AssemblyName>
-    <Version>1.0.2</Version>
+    <Version>1.0.3</Version>
     <Copyright>Copyright © 2026 Spoke contributors</Copyright>
     <!-- As in the binding, so the package does not tell where it was built. -->
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>

@@ -22,6 +22,8 @@ struct Stream {
     folder: String,
     cursor: Option<String>,
     next: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<PageCheckpoint>,
     rounds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     change_started: Option<i64>,
@@ -46,7 +48,52 @@ struct Stream {
     #[serde(default)]
     retry_listing: bool,
 }
+
+/// Detect a repeating sequence of continuation links across restarts without
+/// keeping a copy of every URL. Sample pages 1, 3, 7, 15, ... so the interval
+/// eventually spans any cycle. A fresh listing starts its own sequence.
+#[derive(Clone, Serialize, Deserialize)]
+struct PageCheckpoint {
+    pages: u64,
+    link: [u8; 16],
+}
+
 impl Stream {
+    // The fifth attempt lets even a page full of unreadable bodies defer
+    // their IDs individually. A protocol failure after that can be the
+    // continuation itself (for example a page that links straight to itself).
+    fn broken_continuation(&self, error: Remote) -> bool {
+        error == Remote::Protocol && self.next.is_some() && self.failures >= 4
+    }
+
+    fn advance(&mut self, next: Option<&str>) -> spoke_sync::Result<()> {
+        let Some(next) = next else {
+            self.checkpoint = None;
+            return Ok(());
+        };
+        let mut link = [0; 16];
+        link.copy_from_slice(&Sha256::digest(next.as_bytes())[..16]);
+        let previous = self.checkpoint.as_mut().filter(|_| self.next.is_some());
+        if self.next.as_deref() == Some(next) || previous.as_ref().is_some_and(|p| p.link == link) {
+            // A stale listing can restart with backoff. Keep a committed
+            // changes anchor intact on a malformed incremental feed.
+            return Err(if self.cursor.is_none() {
+                Remote::Expired
+            } else {
+                Remote::Protocol
+            });
+        }
+        if let Some(p) = previous {
+            p.pages = p.pages.saturating_add(1);
+            if p.pages.saturating_add(1).is_power_of_two() {
+                p.link = link;
+            }
+        } else {
+            self.checkpoint = Some(PageCheckpoint { pages: 1, link });
+        }
+        Ok(())
+    }
+
     fn incomplete(&self) -> bool {
         self.cursor.is_none()
             || self.next.is_some()
@@ -1730,14 +1777,16 @@ impl Engine {
         }
         // Only successful pages and handled errors save this new state.
         let confirming = stream.pending_since.take().is_some();
-        // A provider must make forward progress. Give a stuck continuation
-        // the same failure accounting and rotation as a malformed response.
-        let page = match fetched.and_then(|page| {
-            if page.next.is_some() && page.next == stream.next {
-                Err(Remote::Protocol)
-            } else {
-                Ok(page)
+        // Check before applying any messages, removals or progress counts.
+        let fetched = match fetched {
+            Err(e) if stream.cursor.is_none() && stream.broken_continuation(e) => {
+                Err(Remote::Expired)
             }
+            other => other,
+        };
+        let page = match fetched.and_then(|page| {
+            stream.advance(page.next.as_deref())?;
+            Ok(page)
         }) {
             Ok(p) => p,
             Err(Remote::Expired)
@@ -1746,6 +1795,7 @@ impl Engine {
                 // Retry the last committed history anchor before discarding a
                 // valid listing. Replaying the intervening pages is idempotent.
                 stream.next = None;
+                stream.checkpoint = None;
                 stream.failures = 0;
                 stream.expirations = 1;
                 if let Some(history) = &mut cursor.gmail_history {
@@ -1781,6 +1831,7 @@ impl Engine {
                     relist_start(stream.change_started, stream.cursor.is_some(), now());
                 stream.cursor = None;
                 stream.next = None;
+                stream.checkpoint = None;
                 stream.rounds = 0;
                 stream.failures = 0;
                 stream.retry_listing = false;
@@ -1845,6 +1896,14 @@ impl Engine {
                         && stream.cursor.is_none()
                         && stream.next.is_some()
                         && matches!(e, Remote::Server | Remote::Offline);
+                    // A malformed continuation can lead straight back to a
+                    // previously applied page. After the individual retries,
+                    // replay changes from the last complete anchor. Applying
+                    // those pages again is safe, even after a restart.
+                    if stream.cursor.is_some() && stream.broken_continuation(e) {
+                        stream.next = None;
+                        stream.checkpoint = None;
+                    }
                     stream.failures = stream.failures.saturating_add(1);
                     cursor.turn = next_turn;
                     if reserve && e == Remote::Offline {

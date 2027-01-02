@@ -3749,6 +3749,98 @@ fn two_page_wakes_resume_after_a_borrowed_listing_times_out() {
 }
 
 #[test]
+fn a_broken_archive_delta_replays_its_own_anchor_after_retries() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    f.settle();
+    let select_archive = |f: &Fixture| {
+        f.tune(|s| {
+            s.turn = 1;
+            s.last_inbox_check = now();
+        });
+    };
+    select_archive(&f);
+    f.expect([get(delta(ARCHIVE, "1"), partial(&[], skip(ARCHIVE, "bad")))]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    for attempt in 1..=5 {
+        f.restart();
+        select_archive(&f);
+        f.expect([get(
+            skip(ARCHIVE, "bad"),
+            partial(&[], skip(ARCHIVE, "bad")),
+        )]);
+        let page = f.sync().unwrap();
+        assert_eq!(page["partial"], true);
+        assert_eq!(page["changed"], 0);
+        f.done();
+        assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "1")));
+        assert_eq!(f.status()["historyStalled"], attempt >= 2);
+    }
+    f.restart();
+    f.expect([news(INBOX, "1", &[], "2"), news(ARCHIVE, "1", &[], "2")]);
+    f.settle();
+    f.done();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "2")));
+    assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "2")));
+    assert_eq!(f.status()["historyStalled"], false);
+}
+
+#[test]
+fn a_cycling_archive_listing_pauses_without_resetting_the_inbox() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    f.settle();
+    f.tune(|sync| {
+        sync.turn = 1;
+        sync.last_inbox_check = now();
+        let archive = &mut sync.streams[1];
+        archive.cursor = None;
+        archive.change_started = Some(now());
+        archive.expirations = 1;
+    });
+    f.expect([
+        get(listing(ARCHIVE), partial(&[], skip(ARCHIVE, "a"))),
+        get(skip(ARCHIVE, "a"), partial(&[], skip(ARCHIVE, "b"))),
+        get(skip(ARCHIVE, "b"), partial(&[], skip(ARCHIVE, "a"))),
+    ]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    f.restart();
+    // Inbox can take its regular turns between Archive pages.
+    f.settle();
+    f.done();
+    f.restart();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+    f.expect([news(INBOX, "1", &[], "2")]);
+    let live = f.sync().unwrap();
+    assert_eq!(live["more"], false);
+    assert_eq!(live["incomplete"], true);
+    assert!(live["resumeAt"].is_null());
+    f.done();
+    let status = f.status();
+    assert_eq!(status["historyPending"], false);
+    assert_eq!(status["historyStalled"], true);
+    assert!(
+        status["historyRetryAfter"]
+            .as_i64()
+            .is_some_and(|at| at > now())
+    );
+    f.tune(|s| {
+        assert!(s.streams[1].next.is_none());
+        assert!(s.streams[1].checkpoint.is_none());
+        s.turn = 1;
+        s.streams[1].retry_after = now() - 1;
+    });
+    f.expect([
+        get(listing(ARCHIVE), partial(&[], skip(ARCHIVE, "a"))),
+        get(skip(ARCHIVE, "a"), complete(&[], delta(ARCHIVE, "2"))),
+    ]);
+    f.settle();
+    f.done();
+    assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "2")));
+    assert_eq!(f.status()["historyStalled"], false);
+}
+
+#[test]
 fn a_stale_archive_does_not_restart_other_folders_or_count_their_first_import() {
     let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT], &[]);
     f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[]), holds(SENT, &[])]);

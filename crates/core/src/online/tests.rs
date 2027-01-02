@@ -1,6 +1,7 @@
 //! Deterministic provider exchanges over the actual scheduler, store and adapter.
 //! Unlisted requests fail the test. The transport has no network fallback.
 mod address;
+mod gmail_page_cycle;
 mod gmail_relist;
 mod graph;
 mod reconcile;
@@ -175,6 +176,49 @@ impl Fixture {
         drop(std::mem::replace(&mut self.engine, blank));
         self.engine = Engine::open(self.dir.path(), &[35; 32]).unwrap();
     }
+}
+
+#[test]
+fn continuation_cycles_are_bounded_even_after_a_long_distinct_prefix() {
+    for prefix in [0, 7, 64, 259] {
+        for length in [2, 3, 4, 7, 31, 78] {
+            let mut stream = Stream::default();
+            let mut turns = 0;
+            for i in 0..4 * (prefix + length) {
+                let token = if i < prefix {
+                    i
+                } else {
+                    prefix + (i - prefix) % length
+                };
+                let next = token.to_string();
+                if let Err(error) = stream.advance(Some(&next)) {
+                    assert_eq!(error, Remote::Expired);
+                    break;
+                }
+                stream.next = Some(next);
+                turns += 1;
+            }
+            assert!(turns >= prefix + length && turns < 4 * (prefix + length));
+        }
+    }
+}
+
+#[test]
+fn a_finished_feed_forgets_its_links_and_a_cycle_keeps_its_committed_anchor() {
+    let mut stream = Stream {
+        cursor: Some("saved".into()),
+        ..Stream::default()
+    };
+    for token in ["one", "two"] {
+        stream.advance(Some(token)).unwrap();
+        stream.next = Some(token.into());
+    }
+    assert_eq!(stream.advance(Some("one")), Err(Remote::Protocol));
+    assert_eq!(stream.cursor.as_deref(), Some("saved"));
+    stream.advance(None).unwrap();
+    assert!(stream.checkpoint.is_none());
+    stream.next = None;
+    stream.advance(Some("one")).unwrap();
 }
 
 #[test]

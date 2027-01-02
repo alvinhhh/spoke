@@ -703,7 +703,7 @@ struct ServerSetup: View {
 
     private func finish(_ account: MailAccount, operation: UUID) async {
         if operationID == operation && firstAccount { model.sheet = .firstServer }
-        // Once saved, a late Cancel must still open the inbox. A closed or replaced form
+        // Once saved, a late Cancel must still finish sign-in. A closed or replaced form
         // refreshes the account list without taking over navigation.
         do {
             try await Task { try await model.loadAccounts() }.value
@@ -714,10 +714,11 @@ struct ServerSetup: View {
             return
         }
         guard operationID == operation else { return }
-        model.syncIssues.removeValue(forKey: account.id)
-        model.sheet = nil
-        model.navigate(.inbox, account: account.id)
-        model.refresh(intent: .automatic)
+        do {
+            try model.finishSignIn(account, existing: existing)
+        } catch {
+            issue = error.localizedDescription
+        }
     }
 }
 

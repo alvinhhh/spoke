@@ -150,8 +150,12 @@ final class Workspace {
                 searchOrigin?.badges = .empty
                 searchOrigin?.moreDrafts = false
             }
-            if let id = syncSettingsAccount, !accounts.contains(where: { $0.id == id }) {
-                syncSettingsAccount = nil
+            if !settingsGroup.isEmpty, accounts != oldValue {
+                settingsGroup = settingsGroup.compactMap { previous in
+                    guard isCurrent(previous) else { return nil }
+                    return accounts.first { $0.id == previous.id }
+                }
+                if !settingsGroup.contains(where: { $0.id == syncSettingsAccount }) { syncSettingsAccount = nil }
             }
             if accounts != oldValue, !onlinePages.isEmpty {
                 remoteTask?.cancel()
@@ -620,8 +624,24 @@ final class Workspace {
 
     func openHistorySettings(_ notice: HistoryNotice, at now: Date = .now) {
         guard sheet == nil, historyRows(at: now).contains(where: { $0.notice == notice }) else { return }
+        settingsGroup = notice.accounts
         syncSettingsAccount = notice.destination
         sheet = .accounts
+    }
+
+    // Keep the group the user opened together while individual imports
+    // finish. The mailbox switcher and the inbox keep their usual order.
+    private(set) var settingsGroup = [MailAccount]()
+
+    private func inSettingsGroup(_ account: MailAccount?) -> Bool {
+        guard let account, isCurrent(account) else { return false }
+        return settingsGroup.contains { $0.id == account.id }
+    }
+
+    var accountsInSettings: [MailAccount] {
+        guard !settingsGroup.isEmpty else { return accounts }
+        let first = Set(settingsGroup.map(\.id))
+        return settingsGroup + accounts.filter { !first.contains($0.id) }
     }
 
     func lastSyncNote(_ account: MailAccount, at now: Date = .now) -> String? {
@@ -756,6 +776,7 @@ final class Workspace {
 
     func openSyncSettings(_ issue: SyncIssue) {
         guard sheet == nil, visibleSyncIssues.contains(where: { $0.account == issue.account }) else { return }
+        settingsGroup = [issue.account]
         syncSettingsAccount = issue.account.id
         sheet = .accounts
     }
@@ -940,7 +961,11 @@ final class Workspace {
                 sideGeneration &+= 1
             }
             if sheet != .drafts { draftLocation = nil }
-            if sheet != .accounts { syncSettingsAccount = nil }
+            let reconnecting = oldValue == .accounts && sheet == .servers && inSettingsGroup(serverAccount)
+            if sheet != .accounts && !reconnecting {
+                syncSettingsAccount = nil
+                settingsGroup = []
+            }
             if sheet == nil { offerSendNotice() }
             if oldValue == .related { relatedThread = nil }
             if oldValue == .label { filing = nil }
@@ -1693,6 +1718,7 @@ final class Workspace {
             sheet = existing == nil && accounts.isEmpty ? .firstServer : .servers
             return
         }
+        let stayInInbox = keepInbox || inSettingsGroup(existing)
         working = true
         signingIn = true
         Task {
@@ -1702,16 +1728,7 @@ final class Workspace {
                 guard self.engine === engine else { return }
                 try await loadAccounts()
                 guard self.engine === engine else { return }
-                if keepInbox, let existing {
-                    // Reauthorizing another inbox must leave the current view and search alone.
-                    guard existing.id == account.id, existing.provider == account.provider,
-                          isCurrent(account), !account.sample else { throw MailFailure(code: "wrongAccount") }
-                    refreshAfterSignIn(account)
-                } else {
-                    sheet = nil
-                    navigate(.inbox, account: account.id)
-                    refresh(intent: .automatic)
-                }
+                try finishSignIn(account, existing: existing, keepInbox: stayInInbox)
             } catch let error as MailFailure where error.code == "addressChanged" {
                 do {
                     try await loadAccounts()
@@ -4167,8 +4184,25 @@ extension Workspace {
         try? await loadSideLists()
     }
 
-    func refreshAfterSignIn(_ account: MailAccount) {
-        refresh(only: [account.id], intent: .inboxes([account.id]))
+    func finishSignIn(_ account: MailAccount, existing: MailAccount?, keepInbox: Bool = false) throws {
+        if let existing {
+            guard existing.id == account.id, existing.provider == account.provider,
+                  isCurrent(account), !account.sample else { throw MailFailure(code: "wrongAccount") }
+        }
+        if account.provider.isStandard { syncIssues.removeValue(forKey: account.id) }
+        if existing != nil && (keepInbox || inSettingsGroup(existing)) {
+            // The server form temporarily replaces Accounts. Return to the same
+            // warning group without changing the inbox, its search or its selection.
+            if sheet == .servers && inSettingsGroup(existing) {
+                syncSettingsAccount = account.id
+                sheet = .accounts
+            }
+            refresh(only: [account.id], intent: .inboxes([account.id]))
+        } else {
+            sheet = nil
+            navigate(.inbox, account: account.id)
+            refresh(intent: existing == nil ? .automatic : .inboxes([account.id]))
+        }
     }
 
     enum RefreshIntent {
@@ -4239,7 +4273,7 @@ extension Workspace {
                 case .manual: needsNewPage = account.provider == .graph
                 case .inboxes(let ids):
                     guard ids.contains(account.id) else { continue }
-                    needsNewPage = account.provider == .graph || account.provider == .gmail
+                    needsNewPage = true
                 }
                 visibleRefreshes[account.id] = RefreshTarget(account)
                 if needsNewPage { pendingInboxChecks[account.id] = RefreshTarget(account) }

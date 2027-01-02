@@ -42,13 +42,15 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         // The warning names a specific mailbox, even when another account
         // has an address change or the selected conversation belongs to it.
         if let id = model.syncSettingsAccount { return (.accounts, id) }
+        if let account = model.settingsGroup.first { return (.accounts, account.id) }
         return opening(model.accounts, offers: model.addressChanges, preferred: model.currentAccount?.id,
                        showAccounts: model.sheet == .accounts)
     }
 
     @MainActor
     static func detailsToReveal(_ model: Workspace, at now: Date) -> String? {
-        guard let id = model.syncSettingsAccount, let account = model.accounts.first(where: { $0.id == id }),
+        guard model.settingsGroup.count < 2, let id = model.syncSettingsAccount,
+              let account = model.accounts.first(where: { $0.id == id }),
               model.settingsAttention(account, at: now) != nil || model.accountSyncStatus(account, at: now)?.pause != nil
         else { return nil }
         return id
@@ -128,6 +130,7 @@ struct DesktopSettings: View {
     @State private var page = SettingsPage.general
     @State private var accountId: String?
     @State private var revealAccount: String?
+    @State private var showAllAccounts = false
     @State private var lastWake = Date.distantPast
     @State private var editingDelivery = false
     @State private var query = ""
@@ -144,7 +147,7 @@ struct DesktopSettings: View {
         searching = destination == .shortcuts
     }
 
-    private var account: MailAccount? { SettingsPage.account(accountId, in: model.accounts) }
+    private var account: MailAccount? { SettingsPage.account(accountId, in: model.accountsInSettings) }
     private var busy: Bool { progress != nil || model.working }
 
     private var now: Date { max(.now, lastWake) }
@@ -203,6 +206,12 @@ struct DesktopSettings: View {
         .redrawHistory(at: nextHold, lastWake: $lastWake)
         .interactiveDismissDisabled(editingDelivery)
         .onChange(of: account?.id) { _, _ in editingDelivery = false }
+        .onChange(of: model.settingsGroup) { old, current in
+            guard model.sheet == .accounts else { return }
+            if old.contains(where: { $0.id == accountId }), !current.contains(where: { $0.id == accountId }) {
+                accountId = current.first?.id
+            }
+        }
         .onChange(of: model.engine == nil) { _, missing in if missing { editingDelivery = false } }
         .onAppear {
             guard accountId == nil else { return }
@@ -287,8 +296,8 @@ struct DesktopSettings: View {
         case .delivery: Text("Choose an account to edit delivery options.").foregroundStyle(MailColor.secondary)
         case .shortcuts: ShortcutSettings(sections: ShortcutGuide.sections)
         case .accounts:
-            accounts.onAppear {
-                guard let id = revealAccount else { return }
+            accounts.onChange(of: revealAccount, initial: true) { _, id in
+                guard let id else { return }
                 revealAccount = nil
                 if account?.id == id { reader.scrollTo(DetailsID(account: id), anchor: .top) }
             }
@@ -299,25 +308,39 @@ struct DesktopSettings: View {
     private struct DetailsID: Hashable { let account: String }
 
     private var accounts: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        let group = model.settingsGroup
+        let selected = account?.id
+        let focused = !showAllAccounts && group.count < model.accounts.count && group.contains { $0.id == selected }
+        let visible = focused ? group : model.accountsInSettings
+        return VStack(alignment: .leading, spacing: 24) {
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(model.accounts) { item in
-                    Button { accountId = item.id } label: {
+                ForEach(Array(visible.enumerated()), id: \.element.id) { index, item in
+                    Button {
+                        accountId = item.id
+                        if !group.isEmpty && visible.count > 2 { revealAccount = item.id }
+                    } label: {
                         HStack(spacing: 10) {
-                            AccountSummary(account: item, showingDetails: item.id == account?.id)
+                            AccountSummary(account: item, showingDetails: item.id == selected && group.count < 2)
                             Spacer(minLength: 0)
-                            if item.id == account?.id {
+                            if item.id == selected {
                                 Image(systemName: "checkmark").fontWeight(.semibold)
+                                    .desktopIdentifier("settings.selectedAccount")
                                     .foregroundStyle(MailColor.accent).accessibilityHidden(true)
                             }
                         }.padding(.vertical, 9)
                     }
-                    .buttonStyle(SettingsChoiceStyle(selected: item.id == account?.id))
+                    .buttonStyle(SettingsChoiceStyle(selected: item.id == selected))
+                    .desktopIdentifier("settings.account.\(index + 1)")
                     .padding(.horizontal, -9)
                     .help(Text(verbatim: item.email))
-                    .accessibilityAddTraits(item.id == account?.id ? [.isSelected] : [])
+                    .accessibilityAddTraits(item.id == selected ? [.isSelected] : [])
                 }
-                SettingsRow("Add account…", symbol: "plus") { model.sheet = .connect }
+                if focused {
+                    SettingsRow("Show all \(model.accounts.count) accounts", symbol: "chevron.down") { showAllAccounts = true }
+                        .desktopIdentifier("settings.allAccounts")
+                } else {
+                    SettingsRow("Add account…", symbol: "plus") { model.sheet = .connect }
+                }
             }.disabled(busy)
             if let account {
                 ComposerRule()

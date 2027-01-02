@@ -73,7 +73,7 @@ struct SettingsPane: View {
         .frame(minWidth: 640, idealWidth: 700, minHeight: 435, idealHeight: 520)
         #else
         .onAppear {
-            if let id = model.syncSettingsAccount { path = [id] }
+            if model.settingsGroup.count < 2, let id = model.syncSettingsAccount { path = [id] }
         }
         .onChange(of: model.accounts.map(\.id)) { _, ids in
             path.removeAll { !ids.contains($0) }
@@ -147,7 +147,7 @@ private struct SettingsHome: View {
     var body: some View {
         Form {
             Section("Accounts") {
-                ForEach(model.accounts) { account in
+                ForEach(model.accountsInSettings) { account in
                     NavigationLink(value: account.id) { AccountSummary(account: account) }
                 }
                 if !model.isDemo {

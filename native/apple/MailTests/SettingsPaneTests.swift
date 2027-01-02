@@ -25,6 +25,26 @@ final class SettingsPaneTests: XCTestCase {
         XCTAssertNil(SettingsPage.opening([], offers: [:], preferred: "two", now: now).account)
     }
 
+    func testOpeningCombinedHistoryStartsWithAMailboxThatIsActuallyImporting() throws {
+        let mail = Workspace()
+        let other = account("other"), work = account("work"), home = account("home")
+        mail.accounts = [other, work, home]
+        mail.incomplete = true
+        let status = MailStatus(incomplete: true, offline: false, localAI: false, historyPending: true,
+                                deviceModel: nil, pending: 0, failed: 0, conflicts: [], retryAfter: nil)
+        mail.noteLastCheck(status, for: work)
+        mail.noteLastCheck(status, for: home)
+        let combined = try XCTUnwrap(mail.historyNotice)
+        XCTAssertEqual(combined.accounts, [work, home])
+        mail.openHistorySettings(combined)
+        XCTAssertEqual(SettingsPage.opening(mail).account, work.id)
+        XCTAssertNil(SettingsPage.detailsToReveal(mail, at: .now))
+        XCTAssertNil(mail.accountId)
+        mail.sheet = nil
+        mail.sheet = .accounts
+        XCTAssertEqual(SettingsPage.opening(mail).account, other.id)
+    }
+
     func testFolderWarningRevealsRefreshBelowALongListOfAccounts() async throws {
         let mail = Workspace()
         let work = account("work")
@@ -37,12 +57,32 @@ final class SettingsPaneTests: XCTestCase {
         mail.noteLastCheck(status, for: work)
         mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
         XCTAssertEqual(mail.syncSettingsAccount, work.id)
+        try await checkRefreshInLongAccountList(mail)
+    }
 
-        var refresh: CGRect?
+    func testFolderWarningGroupShowsBothAccountsAndRevealsRefreshForTheChoice() async throws {
+        let mail = Workspace()
+        let work = account("work"), home = account("home")
+        mail.accounts = (1...24).map { account("inbox\($0)") } + [work, home]
+        mail.incomplete = true
+        var status = MailStatus(incomplete: true, offline: false, localAI: false,
+                                historyPending: false, deviceModel: nil, pending: 0,
+                                failed: 0, conflicts: [], retryAfter: nil)
+        status.historyStalled = true
+        mail.noteLastCheck(status, for: work)
+        mail.noteLastCheck(status, for: home)
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
+        XCTAssertEqual(Array(mail.accountsInSettings.prefix(2)), [work, home])
+        try await checkRefreshInLongAccountList(mail, choosingSecond: true)
+        XCTAssertNil(mail.accountId)
+    }
+
+    private func checkRefreshInLongAccountList(_ mail: Workspace, choosingSecond: Bool = false) async throws {
+        var frames = [String: CGRect]()
         let host = NSHostingView(rootView: SettingsPane().environment(mail)
             .coordinateSpace(name: "contentWindow")
             .onPreferenceChange(DesktopControlBounds.self) { bounds in
-                MainActor.assumeIsolated { refresh = bounds["settings.refreshAccount"] }
+                MainActor.assumeIsolated { frames = bounds }
             })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 520),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -53,14 +93,36 @@ final class SettingsPaneTests: XCTestCase {
         window.orderBack(nil)
         defer { window.close() }
 
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-        while refresh.map({ host.bounds.contains($0) && $0.minY > 54 }) != true && ContinuousClock.now < deadline {
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(20))
+        func visible(_ id: String, line: UInt = #line) async throws -> CGRect {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while frames[id].map({ host.bounds.contains($0) && $0.minY > 54 }) != true && ContinuousClock.now < deadline {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let frame = try XCTUnwrap(frames[id], line: line)
+            XCTAssertGreaterThan(frame.minY, 54, line: line)
+            XCTAssertTrue(host.bounds.contains(frame), "\(id) was outside Settings: \(frame)", line: line)
+            return frame
         }
-        let frame = try XCTUnwrap(refresh)
-        XCTAssertGreaterThan(frame.minY, 54)
-        XCTAssertTrue(host.bounds.contains(frame), "Refresh was outside Settings: \(frame)")
+        if choosingSecond {
+            _ = try await visible("settings.account.1")
+            let second = try await visible("settings.account.2")
+            _ = try await visible("settings.refreshAccount")
+            XCTAssertNil(frames["settings.account.3"])
+            try window.clickContent(second.midX, second.midY)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while frames["settings.selectedAccount"].map(second.intersects) != true && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(second.intersects(try XCTUnwrap(frames["settings.selectedAccount"])))
+            _ = try await visible("settings.refreshAccount")
+            let all = try await visible("settings.allAccounts")
+            try window.clickContent(all.midX, all.midY)
+            _ = try await visible("settings.account.3")
+            let first = try await visible("settings.account.1")
+            try window.clickContent(first.midX, first.midY)
+        }
+        _ = try await visible("settings.refreshAccount")
     }
 
     func testInboxLayoutSurvivesLeavingGeneralSettings() async throws {

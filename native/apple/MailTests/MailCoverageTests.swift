@@ -132,11 +132,14 @@ final class MailCoverageTests: XCTestCase {
         mail.openHistorySettings(notice)
         XCTAssertEqual(mail.sheet, .accounts)
         XCTAssertEqual(mail.syncSettingsAccount, work.id)
+        XCTAssertEqual(mail.accountsInSettings, [work, other, home])
         XCTAssertNil(mail.accountId)
         #if os(macOS)
         XCTAssertEqual(SettingsPage.opening(mail).account, work.id)
+        XCTAssertNil(SettingsPage.detailsToReveal(mail, at: .now))
         #endif
         mail.sheet = nil
+        XCTAssertEqual(mail.accountsInSettings, mail.accounts)
         let progress = try XCTUnwrap(mail.historyRows(at: .now).last?.notice)
         XCTAssertEqual(progress.accounts, [home, work, other])
         mail.openHistorySettings(progress)
@@ -706,6 +709,81 @@ final class MailCoverageTests: XCTestCase {
         XCTAssertEqual(mail.coverageSummary(work, at: now)?.retryAt, rescheduled.retryAt)
     }
 
+    func testHistoryGroupKeepsItsPlaceUntilDismissedButNeverFollowsAReusedLogin() throws {
+        let mail = Workspace()
+        let other = account("other"), work = account("work"), home = account("home")
+        mail.accounts = [other, work, home]
+        mail.incomplete = true
+        mail.noteLastCheck(status(true), for: work)
+        mail.noteLastCheck(status(true), for: home)
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
+        XCTAssertEqual(mail.accountsInSettings, [work, home, other])
+        XCTAssertEqual(mail.accounts, [other, work, home])
+        XCTAssertNil(mail.syncSettingsAccount)
+        mail.noteLastCheck(status(false), for: work)
+        mail.noteLastCheck(status(true), for: other)
+        let renamed = MailAccount(id: home.id, provider: home.provider, email: home.email, name: "Home",
+                                  aliases: [], signature: "", sample: false)
+        mail.accounts = [other, renamed, work]
+        XCTAssertEqual(mail.accountsInSettings, [work, renamed, other])
+        let replacement = account(work.id, provider: .graph)
+        mail.accounts = [other, replacement, renamed]
+        XCTAssertEqual(mail.accountsInSettings, [renamed, other, replacement])
+        mail.accounts = [other, work, renamed]
+        XCTAssertEqual(mail.accountsInSettings, [renamed, other, work])
+        mail.sheet = nil
+        mail.sheet = .accounts
+        XCTAssertEqual(mail.accountsInSettings, mail.accounts)
+        XCTAssertNil(mail.accountId)
+    }
+
+    func testSigningBackInFromAWarningKeepsAllAccountsAndTheOtherWarningInView() throws {
+        let mail = Workspace()
+        let first = account("first"), work = account("work"), home = account("home", provider: .imap)
+        mail.accounts = [first, work, home]
+        mail.incomplete = true
+        mail.noteLastCheck(status(true), for: work)
+        mail.noteLastCheck(status(true), for: home)
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
+        XCTAssertEqual(mail.settingsGroup, [work, home])
+        XCTAssertThrowsError(try mail.finishSignIn(first, existing: work))
+        try mail.finishSignIn(work, existing: work)
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.sheet, .accounts)
+        XCTAssertEqual(mail.accountsInSettings, [work, home, first])
+
+        mail.serverAccount = home
+        mail.sheet = .servers
+        try mail.finishSignIn(home, existing: home)
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.sheet, .accounts)
+        XCTAssertEqual(mail.syncSettingsAccount, home.id)
+        XCTAssertEqual(mail.accountsInSettings, [work, home, first])
+        mail.sheet = .servers
+        mail.sheet = nil
+        XCTAssertTrue(mail.settingsGroup.isEmpty)
+        XCTAssertNil(mail.syncSettingsAccount)
+    }
+
+    func testNewConnectionsAndOtherAccountsDontInheritAHistoryWarning() throws {
+        let mail = Workspace()
+        let first = account("first", provider: .imap), work = account("work")
+        mail.accounts = [first, work]
+        mail.incomplete = true
+        mail.noteLastCheck(status(true), for: work)
+        for target in [first, nil] {
+            mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
+            XCTAssertEqual(mail.settingsGroup, [work])
+            mail.serverAccount = target
+            mail.sheet = .servers
+            XCTAssertTrue(mail.settingsGroup.isEmpty)
+            mail.sheet = nil
+        }
+        try mail.finishSignIn(first, existing: first)
+        XCTAssertEqual(mail.accountId, first.id)
+        XCTAssertNil(mail.sheet)
+    }
+
     func testReusedAccountCannotOpenAnIdenticalLookingPause() throws {
         let mail = Workspace()
         let old = account("work")
@@ -731,6 +809,9 @@ final class MailCoverageTests: XCTestCase {
         mail.openHistorySettings(current, at: now)
         XCTAssertEqual(mail.sheet, .accounts)
         XCTAssertEqual(mail.syncSettingsAccount, replacement.id)
+        mail.accounts = [old]
+        XCTAssertNil(mail.syncSettingsAccount)
+        XCTAssertTrue(mail.settingsGroup.isEmpty)
     }
 
     func testRecheckShowsWorkEvenWhenCacheSizeDoesNotChange() throws {

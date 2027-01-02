@@ -45,6 +45,14 @@ final class PostSignInRefreshTests: XCTestCase {
         try await checkOldPageRefusedAfterSignIn(to: .graph, whileReading: .gmail)
     }
 
+    func testIMAPChecksTheNewPasswordAfterAnOldPageIsRefused() async throws {
+        try await checkOldPageRefusedAfterSignIn(to: .imap, whileReading: .gmail)
+    }
+
+    func testPOPChecksTheNewPasswordAfterAnOldPageIsRefused() async throws {
+        try await checkOldPageRefusedAfterSignIn(to: .pop3, whileReading: .graph)
+    }
+
     private func checkOldPageRefusedAfterSignIn(to renewed: MailProvider, whileReading other: MailProvider) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -89,7 +97,7 @@ final class PostSignInRefreshTests: XCTestCase {
         // signIn(keepInbox:) needs the provider to verify the address, so stand in
         // for its return: the new sign-in is saved, then it makes this same call.
         provider.signIn = .new
-        mail.refreshAfterSignIn(target)
+        try mail.finishSignIn(target, existing: target, keepInbox: true)
         XCTAssertEqual(provider.reads, [.init(account: target.id, signIn: .old)],
                        "The old page is still in flight")
 

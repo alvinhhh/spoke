@@ -37,6 +37,29 @@ final class ServerRoutingTests: XCTestCase {
         XCTAssertEqual(workspace.serverAccount, account)
     }
 
+    func testPasswordWarningReturnsToAccountsWithoutFilteringTheInbox() throws {
+        let mail = Workspace()
+        let accounts = ["work", "home"].map { id in
+            MailAccount(id: id, provider: .imap, email: "\(id)@example.test",
+                        name: "", aliases: [], signature: "", sample: false)
+        }
+        mail.engine = engine
+        mail.accounts = accounts
+        let target = accounts[1]
+        mail.syncFailed(target, MailFailure(code: "unauthorized"))
+        mail.openSyncSettings(try XCTUnwrap(mail.visibleSyncIssue))
+        mail.signIn(.imap, existing: target)
+        XCTAssertEqual(mail.presentedSheet, .servers)
+        XCTAssertEqual(mail.serverAccount, target)
+        // Only exercise the route, without making any provider requests.
+        mail.engine = nil
+        try mail.finishSignIn(target, existing: mail.serverAccount)
+        XCTAssertEqual(mail.sheet, .accounts)
+        XCTAssertEqual(mail.syncSettingsAccount, target.id)
+        XCTAssertNil(mail.syncIssues[target.id])
+        XCTAssertNil(mail.accountId)
+    }
+
     func testAddressDeterminesAvailableSignInMethodsWithoutConnecting() async throws {
         let both = ConnectionRoutes { _ in true }
         let microsoftOnly = ConnectionRoutes { $0 == .graph }

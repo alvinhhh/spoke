@@ -17,6 +17,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 @Composable internal fun UpdateNotice() {
@@ -37,6 +41,13 @@ import androidx.compose.ui.unit.dp
         mutableStateOf(updates.ready && context.packageManager.canRequestPackageInstalls())
     }
     var settingsFailed by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    // The action button stays on screen while the user reads the release notes.
+    LaunchedEffect(updates.busy, updates.ready, updates.issue, settingsFailed, offer?.version) {
+        if (updates.busy || updates.ready || updates.issue != null || settingsFailed || offer != null) {
+            scroll.scrollTo(0)
+        }
+    }
     val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         permission = context.packageManager.canRequestPackageInstalls()
     }
@@ -44,13 +55,13 @@ import androidx.compose.ui.unit.dp
         onDismissRequest = updates::dismiss,
         title = { Text(if (updates.supported) "Spoke updates" else "What’s new") },
         text = {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            Column(Modifier.fillMaxWidth().verticalScroll(scroll),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Installed version ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.labelLarge)
                 if (updates.supported) {
                     if (offer != null) {
-                        Text("Spoke ${offer.version}", style = MaterialTheme.typography.titleMedium)
-                        offer.changes.forEach { Text("•  $it") }
+                        Text("Spoke ${offer.version}", Modifier.semantics { heading() },
+                            style = MaterialTheme.typography.titleMedium)
                     }
                     when {
                         downloading != null -> {
@@ -65,9 +76,13 @@ import androidx.compose.ui.unit.dp
                             Text("Up to date · Checked $time")
                         }
                     }
-                    updates.issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    updates.issue?.let {
+                        Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            color = MaterialTheme.colorScheme.error)
+                    }
                     if (settingsFailed) Text("Open Android settings and allow Spoke to install unknown apps.",
                         color = MaterialTheme.colorScheme.error)
+                    offer?.changes?.forEach { Text("•  $it") }
                     HorizontalDivider()
                     Toggle("Check for updates automatically", updates.automatic, change = updates::changeChecks)
                     if (updates.automatic) {
@@ -76,10 +91,10 @@ import androidx.compose.ui.unit.dp
                     Text("Updates come from GitHub. Installing keeps your accounts, mail and drafts.",
                         style = MaterialTheme.typography.bodySmall)
                     HorizontalDivider()
-                    Text("What’s new", style = MaterialTheme.typography.titleMedium)
+                    Text("What’s new", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
                 }
                 updates.history.forEach { note ->
-                    Text("${note.version} · ${note.date}", style = MaterialTheme.typography.labelLarge)
+                    Text("${note.version} · ${note.date}", Modifier.semantics { heading() }, style = MaterialTheme.typography.labelLarge)
                     note.changes.forEach { Text("•  $it") }
                 }
                 if (updates.historyUnavailable) Text("Release notes are unavailable.")

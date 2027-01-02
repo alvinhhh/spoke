@@ -218,10 +218,11 @@ internal sealed partial class Workspace
         }
         page.Children.Add(new HyperlinkButton { Content = "All releases on GitHub",
             NavigateUri = new("https://github.com/alvinhhh/spoke/releases") });
+        var scroll = new ScrollViewer { Content = page, MaxHeight = Math.Max(120, Math.Min(480, root.ActualHeight - 216)) };
         var sheet = new ContentDialog
         {
             Title = direct ? "Spoke updates" : "What’s new",
-            Content = new ScrollViewer { Content = page, MaxHeight = Math.Max(120, Math.Min(480, root.ActualHeight - 216)) },
+            Content = scroll,
             CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close
         };
         UpdateReply? shown = null;
@@ -236,7 +237,6 @@ internal sealed partial class Workspace
                 offerPanel.Children.Clear();
                 if (offer != null)
                 {
-                    foreach (var line in offer.Changes ?? []) offerPanel.Children.Add(Theme.Text("•  " + line));
                     if (PortableUpdate)
                         offerPanel.Children.Add(Theme.Text($"Spoke will open from a new Spoke-{offer.Version} folder beside this copy. Both copies use the same mail and drafts."));
                     else
@@ -245,6 +245,7 @@ internal sealed partial class Workspace
                     offerPanel.Children.Add(new HyperlinkButton { Content = "Microsoft component terms",
                         NavigateUri = new($"https://github.com/alvinhhh/spoke/blob/v{offer.Version}/notices/windows/ThirdPartyNotices.txt") });
                     if (!ready) offerPanel.Children.Add(Theme.Text($"Download · {offer.Package!.Size / 1048576.0:F1} MB", Theme.Secondary));
+                    foreach (var line in offer.Changes ?? []) offerPanel.Children.Add(Theme.Text("•  " + line));
                 }
             }
             status.Text = updateIssue ?? (updating ? (downloadingUpdate ? "Downloading and verifying…" : "Checking for updates…") :
@@ -268,6 +269,7 @@ internal sealed partial class Workspace
                     return;
                 }
                 e.Cancel = true;
+                scroll.ChangeView(null, 0, null, true);
                 if (shown == null) await CheckForUpdates();
                 else await DownloadUpdate(shown);
             };

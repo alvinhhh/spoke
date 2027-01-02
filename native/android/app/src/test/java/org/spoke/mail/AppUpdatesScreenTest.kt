@@ -25,7 +25,11 @@ class AppUpdatesScreenTest {
     private lateinit var updates: AppUpdates
     private val requests = CopyOnWriteArrayList<String>()
 
-    private fun start() {
+    private fun start(longNotes: Boolean = false) {
+        val notes = buildJsonArray {
+            add("Show new mail sooner.")
+            if (longNotes) repeat(12) { add("Change $it to the inbox, search and reading pane.") }
+        }
         activity = ActivityScenario.launch(MainActivity::class.java)
         activity.onActivity { host ->
             updates = AppUpdates(host.application, supported = true) { request ->
@@ -34,8 +38,9 @@ class AppUpdatesScreenTest {
                 when (action) {
                     "history" -> """{"status":"history","releases":[{"version":"${BuildConfig.VERSION_NAME}",
                         "date":"2026-12-30","changes":["Keep drafts offline."]}]}"""
-                    "check" -> """{"status":"available","version":"99.0.1","changes":["Show new mail sooner."],
+                    "check" -> """{"status":"available","version":"99.0.1","changes":$notes,
                         "package":{"name":"Spoke-99.0.1-android-arm64.apk","size":4096,"sha256":"${"a".repeat(64)}"}}"""
+                    "download" -> """{"status":"error","error":"storage"}"""
                     else -> error("Unexpected update request")
                 }
             }
@@ -80,6 +85,26 @@ class AppUpdatesScreenTest {
         rule.onNodeWithText("Spoke 99.0.1").assertIsDisplayed()
         rule.onNodeWithText("Download ", substring = true).assertIsDisplayed().assertIsEnabled()
         assertEquals(listOf("check", "history"), requests.toList())
+    }
+
+    @Test fun failedDownloadIsVisibleAboveLongReleaseNotes() {
+        start(longNotes = true)
+        rule.runOnIdle {
+            updates.changeDownloads(false)
+            updates.check()
+        }
+        waitForResult { updates.badge }
+        rule.onNodeWithText("Update to 99.0.1").performClick()
+        waitForResult { updates.history.isNotEmpty() }
+        rule.onNodeWithText("•  Change 5", substring = true).performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Download ", substring = true).performClick()
+        rule.waitUntil(10_000) {
+            rule.waitForIdle()
+            !updates.busy && updates.issue != null
+        }
+        rule.onNodeWithText("Check free space and try again.").assertIsDisplayed()
+        rule.onNodeWithText("Download ", substring = true).assertIsEnabled()
+        assertEquals(listOf("check", "history", "download"), requests.toList())
     }
 
     @Test fun historyWorksWithAutomaticChecksOffAndDoesNotContactGitHub() {

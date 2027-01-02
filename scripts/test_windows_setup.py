@@ -254,6 +254,14 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertIn("password.IsEnabled = separatePassword.IsEnabled = true;", submit)
         self.assertIn("password.Focus(FocusState.Programmatic);", submit)
 
+    def test_download_details_precede_the_release_notes(self):
+        updates = (DESKTOP / "Updates.cs").read_text(encoding="utf-8")
+        offer = between(updates, "offerPanel.Children.Clear();", "status.Text = updateIssue")
+        changes = offer.index("offer.Changes")
+        for detail in ("Microsoft component terms", "Download ·", "Windows may show a publisher warning"):
+            self.assertLess(offer.index(detail), changes)
+        self.assertIn('blob/v{offer.Version}/notices/windows/ThirdPartyNotices.txt', offer)
+
     def test_direct_pair_is_verified_before_publication(self):
         direct = DESKTOP.parent / "installer/direct"
         pack = (direct / "pack.ps1").read_text(encoding="utf-8")

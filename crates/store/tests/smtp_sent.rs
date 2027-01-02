@@ -8,6 +8,13 @@ const REMOTE: &str = "imap:U2VudA:3:42";
 const PRIVATE: &str = "archive@work.test";
 
 fn submitting(provider: Provider) -> (tempfile::TempDir, Store, Delivery) {
+    submitting_with(provider, |_| {})
+}
+
+fn submitting_with(
+    provider: Provider,
+    edit: impl FnOnce(&mut Draft),
+) -> (tempfile::TempDir, Store, Delivery) {
     let root = tempfile::tempdir().unwrap();
     let mut store = Store::open(root.path(), &KEY).unwrap();
     store
@@ -22,7 +29,7 @@ fn submitting(provider: Provider) -> (tempfile::TempDir, Store, Delivery) {
         })
         .unwrap();
     let m = store.mailbox_mut("work").unwrap();
-    let draft = Draft {
+    let mut draft = Draft {
         id: "travel".into(),
         account_id: "work".into(),
         to: "jo@studio.test".into(),
@@ -39,6 +46,7 @@ fn submitting(provider: Provider) -> (tempfile::TempDir, Store, Delivery) {
         remind_at: Some(999),
         ..Draft::default()
     };
+    edit(&mut draft);
     m.origin(&draft, SENDER, None, 11).unwrap();
     m.queue(&draft, 12).unwrap();
     let job = m.claim(30).unwrap().unwrap();
@@ -89,6 +97,79 @@ fn verify(m: &Mailbox, job: &Delivery, uid: &str) {
     assert!(m.outbox().unwrap().is_empty());
     assert!(m.drafts().unwrap().is_empty());
     assert_eq!(m.reminders().unwrap().len(), 1);
+}
+
+#[test]
+fn local_filing_keeps_text_styles_and_pictures_after_expanding_a_link() {
+    use spoke_model::{BodyImage, BodyRun, DraftFormat, ImageSource};
+    let url = "https://example.test/visit";
+    let (root, mut store, job) = submitting_with(Provider::Pop3, |d| {
+        d.body = "😀 Map \u{fffc} now".into();
+        d.attachments.push(Attachment {
+            name: "photo.png".into(),
+            mime: "image/png".into(),
+            data: "MTIz".into(),
+        });
+        d.formatting = vec![
+            DraftFormat {
+                start: 3,
+                length: 3,
+                style: DraftFormat::BOLD | DraftFormat::UNDERLINE,
+                link: Some(url.into()),
+                ..Default::default()
+            },
+            DraftFormat {
+                start: 7,
+                length: 1,
+                image: Some(1),
+                ..Default::default()
+            },
+            DraftFormat {
+                start: 9,
+                length: 3,
+                style: DraftFormat::ITALIC | DraftFormat::STRIKE,
+                ..Default::default()
+            },
+        ];
+    });
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .settle(&job, SendOutcome::Submitted)
+        .unwrap();
+    drop(store);
+    let reopened = Store::open(root.path(), &KEY).unwrap();
+    let m = reopened.mailbox("work").unwrap();
+    let mail = m
+        .message(&format!("smtp-copy:{}", job.internet_id))
+        .unwrap();
+    let prefix = format!("😀 Map <{url}> ");
+    assert_eq!(mail.body, format!("{prefix}[photo.png] now"));
+    let offset = prefix.encode_utf16().count() as u32;
+    assert_eq!(
+        mail.body_images,
+        [BodyImage {
+            offset,
+            alt: "photo.png".into(),
+            source: ImageSource::Attachment(1),
+        }]
+    );
+    assert_eq!(
+        mail.body_runs,
+        [
+            BodyRun {
+                start: 3,
+                length: 3,
+                style: 1
+            },
+            BodyRun {
+                start: offset + 12,
+                length: 3,
+                style: 2
+            },
+        ]
+    );
+    assert_eq!(mail.bcc, [PRIVATE]);
 }
 
 #[test]

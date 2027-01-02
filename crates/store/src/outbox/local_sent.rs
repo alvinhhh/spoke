@@ -30,6 +30,7 @@ pub(super) fn save(db: &Connection, account: &Account, job: &Delivery, started: 
         .transpose()?
         .flatten()
         .unwrap_or_default();
+    let (body, body_runs, body_images) = draft.local_body().ok_or(Error::Invalid)?;
     let mail = Message {
         account_id: account.id.clone(),
         id,
@@ -45,7 +46,9 @@ pub(super) fn save(db: &Connection, account: &Account, job: &Delivery, started: 
         cc: address::addresses(&draft.cc),
         bcc: address::addresses(&draft.bcc),
         subject: draft.subject.clone(),
-        body: draft.plain_body().ok_or(Error::Invalid)?.into_owned(),
+        body,
+        body_runs,
+        body_images,
         at: started,
         folder: "sent".into(),
         attachments: draft.attachments.clone(),

@@ -1,6 +1,6 @@
 //! The editable body is always text. A draft may also describe how to display
 //! parts of it. Never persist HTML, an attributed-string archive or a file URL.
-use super::Draft;
+use super::{BodyImage, BodyRun, Draft, ImageSource};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, ops::Range};
 
@@ -183,6 +183,48 @@ impl Draft {
     /// Text-only readers and the provider's editable draft copy both need
     /// the destination of each link. A change of emphasis doesn't end a link.
     pub fn plain_body(&self) -> Option<Cow<'_, str>> {
+        self.project_text(|_, _, _| {})
+    }
+
+    /// Some SMTP servers never return a Sent copy. Position the reader's
+    /// styles and pictures in the same text that gets indexed, after link
+    /// destinations and picture names have been added.
+    pub fn local_body(&self) -> Option<(String, Vec<BodyRun>, Vec<BodyImage>)> {
+        let mut runs = Vec::new();
+        let mut images = Vec::new();
+        let (mut byte, mut units) = (0, 0);
+        let body = self.project_text(|text, range, format| {
+            units += text[byte..range.start].encode_utf16().count();
+            let length = text[range.clone()].encode_utf16().count();
+            let start = units as u32;
+            byte = range.end;
+            units += length;
+            // Underline and strike occupy the reader's code and heading bits.
+            let style =
+                format.style & (DraftFormat::BOLD | DraftFormat::ITALIC | DraftFormat::QUOTE);
+            if style != 0 {
+                runs.push(BodyRun {
+                    start,
+                    length: length as u32,
+                    style,
+                });
+            }
+            if let Some(index) = format.image {
+                images.push(BodyImage {
+                    offset: start,
+                    alt: self.attachments[index].name.clone(),
+                    source: ImageSource::Attachment(index),
+                });
+            }
+        })?;
+        u32::try_from(units).ok()?;
+        Some((body.into_owned(), runs, images))
+    }
+
+    fn project_text(
+        &self,
+        mut record: impl FnMut(&str, Range<usize>, &DraftFormat),
+    ) -> Option<Cow<'_, str>> {
         if self.formatting.is_empty() {
             return Some(Cow::Borrowed(&self.body));
         }
@@ -192,6 +234,7 @@ impl Draft {
         let mut link_start = None;
         for (i, (range, f)) in runs.iter().enumerate() {
             result.push_str(&self.body[end..range.start]);
+            let start = result.len();
             if let Some(index) = f.image {
                 result.push('[');
                 result.push_str(&self.attachments[index].name);
@@ -199,6 +242,7 @@ impl Draft {
             } else {
                 result.push_str(&self.body[range.clone()]);
             }
+            record(&result, start..result.len(), f);
             end = range.end;
             if let Some(url) = &f.link {
                 let start = *link_start.get_or_insert(range.start);

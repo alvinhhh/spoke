@@ -619,21 +619,31 @@ final class FormattedMailTests: XCTestCase {
                         [...document.images].every(i => !i.hidden && i.naturalWidth > 0);
                     """)
             }
-            let compact = try await page.check("""
+            try await page.assertReceiptLink("Refund photo shown \(loaded)", """
                 const table = document.querySelector('table');
                 const [name, qty, cost] = table.rows[1].cells;
-                const [label, total] = table.rows[3].cells;
-                const link = name.querySelector('[role=link]');
+                const [totalLabel, total] = table.rows[3].cells;
+                const title = link.innerText.trim().replace(/\\s+/g, ' ');
+                check(table.caption.innerText.trim() === 'Items returned', 'caption', table.caption.innerText);
+                check(name.offsetWidth >= innerWidth - 2, 'item width', name.offsetWidth);
+                check(name.contains(link) && link.tabIndex === 0, 'item link', link.tabIndex);
+                check(title.includes('Archival linen notebook'), 'item name', title);
+                check(title.includes('Sage') !== \(loaded) && (label.offsetHeight > 0) !== \(loaded),
+                      'fallback', [title, label.offsetHeight]);
+                const quantity = qty.querySelector(':scope > div');
+                check(qty.dataset.label === 'Quantity' && quantity?.innerText.trim() === '2' && quantity.offsetHeight > 0,
+                      'quantity', [qty.dataset.label, qty.innerText]);
+                check(cost.dataset.label === 'Refund' && cost.innerText.trim() === '$64.00',
+                      'refund', [cost.dataset.label, cost.innerText]);
+                const tops = [name, qty, cost, totalLabel, total].map(c => c.getBoundingClientRect().top);
+                check(tops[0] < tops[1] && tops[1] < tops[2] && tops[2] < tops[3], 'item rows', tops);
+                check(Math.abs(tops[3] - tops[4]) < 1, 'total row', tops);
+                check(totalLabel.innerText.trim() === 'Total' && total.innerText.trim() === '$69.40',
+                      'total', [totalLabel.innerText, total.innerText]);
                 const right = cell => cell.querySelector('.amount').getBoundingClientRect().right;
-                return table.caption.innerText === 'Items returned' && name.offsetWidth >= innerWidth - 2 &&
-                    link.tabIndex === 0 && link.innerText.includes('Archival linen notebook') &&
-                    (link.innerText.includes('Sage') !== \(loaded)) &&
-                    qty.dataset.label === 'Quantity' && qty.innerText === '2' && cost.dataset.label === 'Refund' &&
-                    qty.offsetTop > name.offsetTop && cost.offsetTop > qty.offsetTop &&
-                    label.offsetTop === total.offsetTop && total.innerText === '$69.40' &&
-                    Math.abs(right(cost) - right(total)) < 2 && document.body.scrollWidth <= innerWidth;
+                check(Math.abs(right(cost) - right(total)) < 2, 'amount edges', [right(cost), right(total)]);
+                check(document.body.scrollWidth <= innerWidth, 'page width', document.body.scrollWidth);
                 """)
-            XCTAssertTrue(compact, "Picture loaded: \(loaded)")
         }
         page.window.setContentSize(NSSize(width: 960, height: 150))
         try await page.wait { try await page.check("return innerWidth === 960;") }
@@ -684,6 +694,94 @@ final class FormattedMailTests: XCTestCase {
             const [small, large] = document.querySelectorAll('table');
             return small.rows[3].cells[1].offsetLeft === small.rows[1].cells[1].offsetLeft &&
                 large.rows[3].cells[3].offsetLeft === large.rows[1].cells[3].offsetLeft;
+            """)
+        XCTAssertTrue(wide)
+    }
+
+    @MainActor
+    func testSparseStatementsKeepDebitAndCreditWhileTotalsUseTheirOwnLabels() async throws {
+        let page = Page("""
+            <table><tr><th>Date</th><th>Memo</th><th>Debit</th><th>Credit</th></tr>
+              <tr><td>Jan 4</td><td>Paper</td><td>CAD 5</td><td></td></tr>
+              <tr><td></td><td>Refund</td><td></td><td>CAD 12</td></tr>
+              <tr><td></td><td>Tax</td><td>CAD 2</td><td></td></tr></table>
+            <table><tr><th>Item</th><th>Qty</th><th>Price</th></tr>
+              <tr><td>Tea</td><td>2</td><td>$6</td></tr>
+              <tr><td></td><td>1</td><td>$3</td></tr>
+              <tr><td>Total</td><td></td><td>$9</td></tr></table>
+            <table><tr><th>Item</th><th>Qty</th><th>Price</th></tr>
+              <tr><td>Ink</td><td>1</td><td>$9</td></tr>
+              <tr><td>Paid by card</td><td>Total</td><td>$9</td></tr></table>
+            """)
+        defer { page.close() }
+        try await page.loaded()
+        let fieldNames = try await page.check("""
+            const [bank, receipt, mixed] = document.querySelectorAll('table');
+            return bank.rows[2].cells[3].dataset.label === 'Credit' &&
+                bank.rows[3].cells[2].dataset.label === 'Debit' &&
+                bank.rows[2].cells[1].dataset.label === 'Memo' &&
+                !bank.rows[2].cells[0].offsetWidth && !bank.rows[2].cells[2].offsetWidth &&
+                receipt.rows[2].cells[1].dataset.label === 'Qty' &&
+                receipt.rows[3].classList.contains('summary') && !receipt.rows[3].querySelector('[data-label]') &&
+                !mixed.rows[2].querySelector('[data-label]') && mixed.innerText.includes('Paid by card') &&
+                document.body.scrollWidth <= innerWidth;
+            """)
+        XCTAssertTrue(fieldNames)
+    }
+
+    @MainActor
+    func testStatementTotalsStayWithTheirAmountColumnAfterNumericReferences() async throws {
+        let page = Page("""
+            <table><tr><th>Date</th><th>Ref</th><th>Debit</th><th>Credit</th></tr>
+              <tr><td>Jan 4</td><td>1042</td><td>$8</td><td></td></tr>
+              <tr><td>Jan 5</td><td>1043</td><td></td><td>$4</td></tr>
+              <tr><td></td><td>Tax</td><td></td><td>$2</td></tr>
+              <tfoot><tr><td>Total</td><td></td><td>$8</td><td></td></tr>
+              <tr><td>Total</td><td></td><td></td><td>$6</td></tr></tfoot></table>
+            """)
+        defer { page.close() }
+        try await page.loaded()
+        let labelled = try await page.check("""
+            const rows = document.querySelector('table').rows;
+            const debit = rows[4].cells[2], credit = rows[5].cells[3];
+            return rows[3].cells[3].dataset.label === 'Credit' && debit.dataset.label === 'Debit' &&
+                credit.dataset.label === 'Credit' && debit.innerText.trim() === '$8' &&
+                credit.innerText.trim() === '$6' && debit.offsetHeight && credit.offsetHeight &&
+                document.body.scrollWidth <= innerWidth;
+            """)
+        XCTAssertTrue(labelled)
+    }
+
+    @MainActor
+    func testReceiptFooterHeadingsStayWithTheirAmountWhenTheWindowChangesSize() async throws {
+        let page = Page("""
+            <table><thead><tr><td><b>Item</b></td><td>Qty</td><td>Price</td></tr></thead>
+              <tbody><tr><td>Ink</td><td>1</td><td>9,00 €</td></tr></tbody>
+              <tfoot><tr><th colspan="2">Livraison</th><td>Free</td></tr>
+              <tr><td></td><th>Total TTC</th><td>9,00 €</td></tr></tfoot></table>
+            """)
+        defer { page.close() }
+        page.controller.update(pictures: [], dark: true, pointSize: 23)
+        try await page.loaded()
+        let compact = try await page.check("""
+            const table = document.querySelector('table');
+            const pair = row => {
+                const cells = [...row.cells].filter(cell => cell.offsetWidth);
+                return cells.length === 2 && row.classList.contains('summary') &&
+                    !row.querySelector('[data-label]') && cells[0].offsetTop === cells[1].offsetTop &&
+                    cells[0].offsetLeft < 2 && cells[1].getBoundingClientRect().right >= innerWidth - 2;
+            };
+            return table.rows[1].cells[1].dataset.label === 'Qty' &&
+                pair(table.rows[2]) && pair(table.rows[3]) && document.body.scrollWidth <= innerWidth;
+            """)
+        XCTAssertTrue(compact)
+        page.window.setContentSize(NSSize(width: 960, height: 180))
+        try await page.wait { try await page.check("return innerWidth === 960;") }
+        let wide = try await page.check("""
+            const rows = document.querySelector('table').rows;
+            return rows[3].cells[1].offsetLeft === rows[1].cells[1].offsetLeft &&
+                rows[2].cells[1].offsetLeft === rows[1].cells[2].offsetLeft &&
+                rows[0].cells[0].innerText === 'Item';
             """)
         XCTAssertTrue(wide)
     }

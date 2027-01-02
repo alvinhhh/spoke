@@ -453,10 +453,10 @@ private extension LetterController {
         grid-template-columns:minmax(0,1fr) fit-content(62%)
       }
       table.statement>*>tr.summary { display:flex; justify-content:space-between; gap:.5rem; padding:.2rem 0 }
-      table.statement>*>tr.summary>td { padding:0!important; border:0 }
-      table.statement>*>tr.summary>td.gutter { display:none }
-      table.statement>*>tr.summary>td:last-child { min-width:0; text-align:end!important }
-      table.statement>*>tr.summary>td:last-child:has(>.amount) { flex:none }
+      table.statement>*>tr.summary>:is(td,th) { padding:0!important; border:0; min-width:0 }
+      table.statement>*>tr:is(.line,.summary)>.gutter { display:none }
+      table.statement>*>tr.summary>:last-child { text-align:end!important }
+      table.statement>*>tr.summary>:last-child:has(>.amount) { flex:none }
       table.statement>*>tr.line:has(+.summary),
       table.statement:has(>tfoot>tr.summary)>tbody:last-of-type>tr.line:last-child {
         border-bottom:1px solid var(--line); margin-bottom:.3rem
@@ -658,21 +658,40 @@ private extension LetterController {
       // Totals can use a spanning label or blank cells before the amount.
       // Keep incomplete records or merged sections between items in the grid.
       const headings = allCells[0], width = headings.length;
+      const section = rows[0].parentElement;
+      const header = section.localName === 'thead' && section.rows.length === 1;
       if (width < 3 || rows.length < 2 || table.querySelector('table,[rowspan]') ||
-          !headings.every(cell => cell.localName === 'th' && cell.colSpan === 1 && cell.textContent.trim() &&
+          !headings.every(cell => (header || cell.localName === 'th') && cell.colSpan === 1 && cell.textContent.trim() &&
                                   cell.textContent.length <= 60 && !cell.querySelector('[role=link],.picture'))) return;
+      const numeric = new Set();
+      const total = /^(?:shipping|handling|tax|sales tax|subtotal|total|grand total)\s*:?$/i;
+      const amount = c => price.test(c.textContent.trim()) || /^free$/i.test(c.textContent.trim());
+      let sharedAmount = true;
       let end = 1;
       for (let i = 1; i < rows.length; i++) {
         const cells = allCells[i];
-        if (!cells.every(c => c.localName === 'td')) return;
         const full = cells.length === width && cells.every(c => c.colSpan === 1);
         const [label, value] = grid[i];
-        const padded = full && grid[i].length === 2 && label !== cells[0] && value === cells.at(-1) &&
-                       !price.test(label.textContent.trim());
-        if (i === end && full && !padded) { end++; continue }
+        const footer = rows[i].parentElement.localName === 'tfoot';
+        // A missing date in a statement must not erase the Debit or Credit
+        // heading. Look for a total under an earlier quantity or price.
+        const padded = full && grid[i].length === 2 && value === cells.at(-1) && sharedAmount &&
+            (footer || label.localName === 'th' ||
+             (label === cells[0] ? numeric.size && /^(?:subtotal|total|grand total)\s*:?$/i.test(label.textContent.trim()) :
+              numeric.has(label.cellIndex) && total.test(label.textContent.trim())));
+        if (i === end && full && !padded) {
+          if (cells.some(c => c.localName !== 'td' ||
+              (sharedAmount && numeric.has(c.cellIndex) && total.test(c.textContent.trim())))) return;
+          if (amount(cells.at(-1))) {
+            for (const c of cells.slice(1, -1)) if (price.test(c.textContent.trim())) numeric.add(c.cellIndex);
+          } else if (cells.some(amount)) sharedAmount = false;
+          end++;
+          continue;
+        }
         const spans = cells.length === 2 && cells[0].colSpan === width - 1 && cells[1].colSpan === 1;
         if (!(padded || spans) || grid[i].length !== 2 || !label.textContent.trim() ||
-            !value.textContent.trim() || value.textContent.trim().length > 32 || rows[i].querySelector('.picture')) return;
+            price.test(label.textContent.trim()) || value.textContent.trim().length > 32 ||
+            !amount(value) || rows[i].querySelector('.picture')) return;
       }
       if (end === 1) return;
       table.classList.add('statement');

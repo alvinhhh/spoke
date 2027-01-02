@@ -456,7 +456,7 @@ final class ReaderActionFlowTests: XCTestCase {
             try failFirstRead(explicit: true)
             try finishRead(allowed: false)
             try failFirstRead(explicit: true)
-            mail.readerImageChanges[key.accountId, default: 0] &+= 1
+            mail.remoteImageSettingsChanged(for: key.accountId)
             mail.retryThread(key)
             try finishRead(allowed: false)
             try failFirstRead(explicit: true)
@@ -519,7 +519,7 @@ final class ReaderActionFlowTests: XCTestCase {
             let messages = mail.messages
             mail.messages = []
             _ = try XCTUnwrap(mail.beginThreadRead(key, showMobile: true))
-            mail.readerImageChanges[key.accountId, default: 0] &+= 1
+            mail.remoteImageSettingsChanged(for: key.accountId)
             let refreshed = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
             mail.finishThreadRead(.success(messages), for: key, generation: refreshed)
             XCTAssertTrue(mail.mobileThread)
@@ -811,11 +811,12 @@ final class ReaderActionFlowTests: XCTestCase {
         }
     }
 
-    private func legacyMessage(_ sample: MailMessage, revision: String, content: String = "original") -> MailMessage {
+    private func legacyMessage(_ sample: MailMessage, revision: String, content: String = "original",
+                               labels: [String] = []) -> MailMessage {
         MailMessage(id: sample.id, accountId: sample.accountId, threadId: sample.threadId,
                     internetId: "", inReplyTo: "", references: [], from: sample.from, senderName: sample.senderName,
                     subject: sample.subject, body: sample.body, revision: revision, to: [], cc: [], at: sample.at,
-                    attachments: [], labels: [], unread: false, starred: false, needsHtmlRefresh: true,
+                    attachments: [], labels: labels, unread: false, starred: false, needsHtmlRefresh: true,
                     contentVersion: content, folder: "inbox")
     }
 
@@ -1157,6 +1158,104 @@ final class ReaderActionFlowTests: XCTestCase {
         }
     }
 
+    func testImageSettingsKeepOnlyOpenedPicturesAfterFormatting() async throws {
+        try await withInbox { mail, _ in
+            mail.search("800")
+            try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+            var sibling = try XCTUnwrap(mail.messages.last)
+            mail.messages = [try XCTUnwrap(mail.messages.first { $0.id == "q1" })]
+            let target = try openLegacyMessage(in: mail)
+            let receipt = try formattedReceipt(in: mail)
+            sibling.pictures = receipt.pictures
+            let task = try XCTUnwrap(mail.loadMessage(target, using: { _ in
+                mail.messages = [receipt, sibling]
+                return ProviderResult(more: false, changed: 1, incomplete: nil, readerImageVersion: "invoice")
+            }))
+            await task.value
+            XCTAssertTrue(mail.openedImages(in: receipt))
+            XCTAssertFalse(mail.openedImages(in: sibling))
+
+            let original = mail.imageScope(for: target.key)
+            mail.sheet = .options
+            mail.remoteImageSettingsChanged(for: target.account.id)
+            mail.remoteImageSettingsChanged(for: target.account.id)
+            mail.sheet = nil
+            let updated = mail.imageScope(for: target.key)
+            XCTAssertEqual(updated.visit, original.visit)
+            XCTAssertEqual(updated.settings, original.settings + 2)
+            XCTAssertTrue(mail.openedImages(in: receipt))
+            mail.allowVisibleImages(in: original, message: sibling)
+            XCTAssertFalse(mail.openedImages(in: sibling))
+
+            mail.allowVisibleImages(in: updated, message: sibling)
+            mail.remoteImageSettingsChanged(for: target.account.id)
+            XCTAssertTrue(mail.openedImages(in: sibling))
+            XCTAssertTrue(mail.openedImages(in: receipt))
+            var replacement = receipt
+            replacement.pictures = PictureLayout(version: "replacement", sender: nil, items: [])
+            XCTAssertFalse(mail.openedImages(in: replacement))
+        }
+    }
+
+    func testImageSettingsOnlyAffectTheOwningAccountAndExplicitVisit() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            let receipt = try formattedReceipt(in: mail)
+            let task = try XCTUnwrap(mail.loadMessage(target, using: { _ in
+                mail.messages = [receipt]
+                return ProviderResult(more: false, changed: 1, incomplete: nil, readerImageVersion: "invoice")
+            }))
+            await task.value
+            let original = mail.imageScope(for: target.key)
+            mail.remoteImageSettingsChanged(for: "other-account")
+            XCTAssertEqual(mail.readerImageChanges["other-account"], 1)
+            XCTAssertEqual(mail.imageScope(for: target.key), original)
+            XCTAssertTrue(mail.openedImages(in: receipt))
+
+            mail.selection = nil
+            mail.selection = target.key
+            mail.remoteImageSettingsChanged(for: target.account.id)
+            XCTAssertNil(mail.imageVisit)
+            XCTAssertFalse(mail.openedImages(in: receipt))
+        }
+    }
+
+    func testImageSettingsDiscardReceiptsForLateOrUnavailableBodies() async throws {
+        for unavailable in [false, true] {
+            try await withInbox { mail, _ in
+                let target = try openLegacyMessage(in: mail)
+                let receipt = try formattedReceipt(in: mail)
+                var shown = legacyMessage(receipt, revision: "2", labels: unavailable ? ["spoke:body-unavailable"] : [])
+                shown.pictures = unavailable ? receipt.pictures : PictureLayout(version: "other", sender: nil, items: [])
+                let task = try XCTUnwrap(mail.loadMessage(target, using: { _ in
+                    mail.messages = [shown]
+                    return ProviderResult(more: false, changed: 1, incomplete: nil, readerImageVersion: "invoice")
+                }))
+                await task.value
+                XCTAssertTrue(mail.openedImages(in: receipt))
+                XCTAssertFalse(mail.openedImages(in: shown))
+                mail.remoteImageSettingsChanged(for: target.account.id)
+                mail.messages = [receipt]
+                XCTAssertFalse(mail.openedImages(in: receipt))
+                XCTAssertFalse(mail.openedImages(in: shown))
+            }
+        }
+    }
+
+    func testImageSettingsDiscardAnInFlightFormattingReceipt() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            let receipt = try formattedReceipt(in: mail)
+            let task = try XCTUnwrap(mail.loadMessage(target, using: { _ in
+                mail.messages = [receipt]
+                mail.remoteImageSettingsChanged(for: target.account.id)
+                return ProviderResult(more: false, changed: 1, incomplete: nil, readerImageVersion: "invoice")
+            }))
+            await task.value
+            XCTAssertFalse(mail.openedImages(in: receipt))
+        }
+    }
+
     func testUndoRestoresTheDownloadedPicturesOnlyForTheOriginalReceipt() async throws {
         try await withInbox { mail, _ in
             let target = try openLegacyMessage(in: mail)
@@ -1349,7 +1448,7 @@ final class ReaderActionFlowTests: XCTestCase {
             mail.readSelection()
             mail.perform(.archive, label: "Done")
             let next = try XCTUnwrap(mail.selection)
-            mail.readerImageChanges[next.accountId, default: 0] &+= 1
+            mail.remoteImageSettingsChanged(for: next.accountId)
             try await settle(mail)
             XCTAssertNil(mail.imageVisit)
 

@@ -482,7 +482,7 @@ struct MessagePictures: View {
                 let _: ReaderImageSettings = try await engine.extensionCall(request, lane: .write)
                 if model.engine === engine {
                     model.allowVisibleImages(in: scope, message: record)
-                    model.readerImageChanges[record.accountId, default: 0] &+= 1
+                    model.remoteImageSettingsChanged(for: record.accountId)
                 }
             } catch {
                 if model.engine === engine, visit.scope == scope { issue = "Couldn’t save image settings." }
@@ -698,7 +698,7 @@ struct ReaderImagesSettings: View {
                 if request.action == "setFormatted" || request.action == "setFormattedSender" {
                     if let key = model.selection, key.accountId == account.id { model.open(key) }
                 } else {
-                    model.readerImageChanges[account.id, default: 0] &+= 1
+                    model.remoteImageSettingsChanged(for: account.id)
                 }
             } catch { failed = true }
         }

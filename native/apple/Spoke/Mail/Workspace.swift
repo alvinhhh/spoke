@@ -79,6 +79,22 @@ final class Workspace {
         return loaded.receipt.matches(message)
     }
 
+    func remoteImageSettingsChanged(for accountId: String) {
+        let previous = selection.map { imageScope(for: $0) }
+        readerImageChanges[accountId, default: 0] &+= 1
+        guard let previous, previous.key.accountId == accountId, imageVisit == previous.key,
+              threadFailure == nil else { return }
+
+        // Settings can cover the reader. Keep only finished receipts for bodies
+        // already in this visit. One-time loads still expire with the old scope.
+        let scope = imageScope(for: previous.key)
+        for message in messages where !message.isUnsent && loadingMessage?.messageId != message.id {
+            guard let loaded = messageAttempts[message.id]?.pictures, loaded.scope == previous,
+                  loaded.receipt.matches(message) else { continue }
+            messageAttempts[message.id]?.pictures = (scope, loaded.receipt)
+        }
+    }
+
     func allowVisibleImages(in scope: ImageScope, message: MailMessage? = nil) {
         guard readerImagesVisible, selection == scope.key,
               scope == imageScope(for: scope.key) else { return }

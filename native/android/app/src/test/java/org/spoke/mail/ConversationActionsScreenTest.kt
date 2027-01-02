@@ -228,21 +228,105 @@ class ConversationActionsScreenTest {
         assertTrue(fake.thread(key).all { it.folder == "archive" })
     }
 
-    @Config(qualifiers = "w1000dp-h700dp-land-240dpi")
-    @Test fun splitReaderSwipeUsesTheWidthOfTheReaderAndLeavesTheListAlone() {
+    private fun wideSplitReader(): SemanticsNodeInteraction {
         open()
         val body = rule.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText(subject) and isHeading()))
+        val width = body.getBoundsInRoot().width
+        assertTrue("Reader is only $width wide", width > 500.dp)
+        return body
+    }
+
+    private fun doneReveal() = rule.onNode(hasText("Done") and !hasClickAction())
+
+    private fun assertReaderSwipeDidNotFile() {
+        rule.runOnIdle {
+            assertEquals(key, vm.opened)
+            assertTrue(fake.operations("mutate").isEmpty())
+            assertTrue(fake.thread(key).all { it.folder == "inbox" })
+            assertTrue(fake.thread(ThreadKey("personal", "weekend")).all { it.folder == "inbox" })
+        }
+        doneReveal().assertDoesNotExist()
+    }
+
+    @Config(qualifiers = "w1000dp-h700dp-land-240dpi")
+    @Test fun wideSplitReaderCommitsAt150dpButNotAfterRetreat() {
+        val body = wideSplitReader()
         val before = row().getBoundsInRoot()
         body.performTouchInput {
             down(Offset(width * 0.75f, center.y))
-            moveBy(Offset(-width * 0.4f, 0f), 200)
+            moveBy(Offset(-150.dp.toPx(), 0f), 180)
+            moveBy(Offset(10.dp.toPx(), 0f), 60)
+            up()
         }
+        assertReaderSwipeDidNotFile()
+        body.performTouchInput {
+            down(Offset(width * 0.75f, center.y))
+            moveBy(Offset(-150.dp.toPx(), 0f), 180)
+        }
+        doneReveal().assertIsDisplayed()
+        assertTrue(archiveRequests().isEmpty())
         assertEquals(before, row().getBoundsInRoot())
         body.performTouchInput { up() }
         rule.waitForIdle()
         assertArchivedOnlyThisThread()
         row().assertDoesNotExist()
         button("Undo").assertIsDisplayed()
+    }
+
+    @Config(qualifiers = "w1000dp-h700dp-land-240dpi")
+    @Test fun wideSplitReaderAcceptsAnEarlyArcThatStraightens() {
+        val body = wideSplitReader()
+        body.performTouchInput {
+            val start = Offset(width * 0.75f, center.y)
+            down(start)
+            moveTo(start - Offset(7.5.dp.toPx(), 4.dp.toPx()), 16)
+            moveTo(start - Offset(20.dp.toPx(), 10.5.dp.toPx()), 16)
+            moveBy(Offset(-130.dp.toPx(), 0f), 140)
+            up()
+        }
+        rule.waitForIdle()
+        assertArchivedOnlyThisThread()
+    }
+
+    @Config(qualifiers = "w1000dp-h700dp-land-240dpi")
+    @Test fun wideSplitReaderCancelsAnArcThatContinuesPast24dp() {
+        val body = wideSplitReader()
+        body.performTouchInput {
+            val start = Offset(width * 0.75f, center.y)
+            down(start)
+            moveTo(start - Offset(7.5.dp.toPx(), 4.dp.toPx()), 16)
+            moveTo(start - Offset(26.dp.toPx(), 14.dp.toPx()), 24)
+            moveBy(Offset(-124.dp.toPx(), 0f), 140)
+            up()
+        }
+        assertReaderSwipeDidNotFile()
+    }
+
+    @Config(qualifiers = "w1600dp-h960dp-land-240dpi")
+    @Test fun wideSplitReaderCancelsOnLateDriftOrDiagonalTurn() {
+        val body = wideSplitReader()
+        val before = row().getBoundsInRoot()
+        body.performTouchInput {
+            down(Offset(width * 0.75f, center.y))
+            moveBy(Offset(-width * 0.4f, 0f), 180)
+        }
+        doneReveal().assertIsDisplayed()
+        body.performTouchInput {
+            // Still more than twice as far horizontally, but drift reaches half the cap.
+            moveBy(Offset(0f, 72.dp.toPx()), 80)
+            up()
+        }
+        assertReaderSwipeDidNotFile()
+        body.performTouchInput {
+            down(Offset(width * 0.75f, center.y))
+            moveBy(Offset(-96.dp.toPx(), 0f), 100)
+            // Turning diagonal cancels even if the finger straightens before release.
+            moveBy(Offset(0f, -48.dp.toPx()), 60)
+            moveBy(Offset(-width * 0.25f, 0f), 80)
+            up()
+        }
+        assertReaderSwipeDidNotFile()
+        assertEquals(before, row().getBoundsInRoot())
     }
 
     @Test fun verticalReaderScrollCannotTurnIntoDone() {

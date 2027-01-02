@@ -52,7 +52,9 @@ import kotlin.math.abs
             val edge = 24.dp.roundToPx()
             if (down.type != PointerType.Touch || down.position.x < maxOf(edge, edges.getLeft(this, direction)) ||
                 down.position.x >= size.width - maxOf(edge, edges.getRight(this, direction))) return@awaitEachGesture
-            val threshold = size.width * 0.35f
+            val threshold = (size.width * 0.30f).coerceIn(88.dp.toPx(), 144.dp.toPx())
+            val arcLimit = 24.dp.toPx()
+            var minHorizontalRatio = 1.5f
             var sign = 0
             try {
                 while (true) {
@@ -62,14 +64,16 @@ import kotlin.math.abs
                     if (sign == 0) {
                         if (!change.pressed || change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis) break
                         if (delta.getDistance() < viewConfiguration.touchSlop) continue
-                        if (abs(delta.x) < abs(delta.y) * 1.5f) break
                         sign = if (delta.x > 0) 1 else -1
                         val toEnd = (sign > 0) != rtl
                         if ((if (toEnd) settings.right else settings.left) != Swipe.Archive) break
                     }
+                    val distance = delta.x * sign
+                    val drift = abs(delta.y)
+                    // Allow a small initial arc. Retreating never restores that allowance.
+                    if (distance > arcLimit) minHorizontalRatio = 2f
+                    if (distance <= minHorizontalRatio * drift || drift >= threshold * 0.5f) break
                     change.consume()
-                    val distance = (delta.x * sign).coerceAtLeast(0f)
-                    if (abs(delta.y) > maxOf(viewConfiguration.touchSlop, distance / 1.5f)) break
                     if (!change.pressed) {
                         // A fast flick alone never files mail. Recheck the mapping and visit at release.
                         if (distance >= threshold && vm.settings.left == settings.left && vm.settings.right == settings.right) done()

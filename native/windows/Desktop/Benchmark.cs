@@ -389,13 +389,21 @@ internal sealed partial class Workspace
         {
             const string caption = "Older mail in 2 accounts";
             var button = app.historyLink;
-            app.SetHistoryLink(caption);
+            app.SetHistoryLink(caption, detail: "985 on device");
             try
             {
                 button.UpdateLayout();
                 if (!button.Focus(FocusState.Keyboard) || AutomationProperties.GetName(button) != caption ||
                     button.Flyout is not MenuFlyout menu)
                     throw new BenchmarkStop("The mail history caption was not keyboard accessible.");
+                const string count = "1,225 on device";
+                app.SetHistoryLink(caption, detail: count);
+                button.UpdateLayout();
+                if (app.historyCount.Text != count || app.historyCount.ActualHeight <= 0 || app.historyCount.IsTextTrimmed ||
+                    AutomationProperties.GetItemStatus(button) != count || AutomationProperties.GetName(button) != caption ||
+                    AutomationProperties.GetLiveSetting(app.historyNote) != AutomationLiveSetting.Polite ||
+                    AutomationProperties.GetLiveSetting(button) != AutomationLiveSetting.Off || !app.HasFocus(button))
+                    throw new BenchmarkStop("Mail history did not update its count independently of the caption.");
                 var peer = FrameworkElementAutomationPeer.FromElement(button) ??
                     FrameworkElementAutomationPeer.CreatePeerForElement(button);
                 if (peer?.GetPattern(PatternInterface.Invoke) is not IInvokeProvider show)
@@ -409,6 +417,8 @@ internal sealed partial class Workspace
                 app.SetHistoryLink("");
                 if (!menu.IsOpen || button.Visibility != Visibility.Visible)
                     throw new BenchmarkStop("Finishing mail history interrupted the open account menu.");
+                if (app.historyCount.Visibility != Visibility.Collapsed || AutomationProperties.GetItemStatus(button) != "")
+                    throw new BenchmarkStop("Finishing mail history left a stale count in the open menu.");
                 menu.Hide();
                 await Settle(() => !menu.IsOpen && button.Visibility == Visibility.Collapsed, "closing account status");
             }

@@ -200,60 +200,90 @@ private struct HistoryButton: View {
     @State private var lastWake = Date.distantPast
 
     var body: some View {
-        ForEach(model.historyRows(at: max(.now, lastWake))) { row in
-            let history = row.notice
-            Button { model.openHistorySettings(history) } label: {
-                HStack(spacing: 5) {
-                    if history.needsAttention {
-                        Image(systemName: "exclamationmark.triangle")
-                            .accessibilityHidden(true)
-                    }
-                    ViewThatFits(in: .horizontal) {
-                        if let count = row.count {
-                            HStack(spacing: 5) {
-                                title(history)
-                                Text(verbatim: "· \(count)").monospacedDigit()
-                            }
-                            .fixedSize()
-                        }
-                        if let name = history.name {
-                            title(history).fixedSize()
-                            VStack(alignment: .leading, spacing: 2) {
-                                if let count = row.count {
-                                    Text(verbatim: "\(history.title) · \(count)").monospacedDigit().lineLimit(nil)
-                                } else {
-                                    Text(verbatim: history.title).lineLimit(nil)
-                                }
-                                Text(verbatim: name).truncationMode(.middle)
-                            }
-                        } else {
-                            Text(verbatim: history.title).lineLimit(nil)
-                        }
-                    }
-                    Image(systemName: "chevron.right").accessibilityHidden(true)
-                }
-                .font(.caption).foregroundStyle(MailColor.secondary).lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 22).padding(.vertical, 6)
-                #if os(iOS)
-                .frame(minHeight: 44)
-                #endif
-                .contentShape(Rectangle())
+        let display = model.historyDisplay(at: max(.now, lastWake))
+        VStack(spacing: 0) {
+            ForEach(display.rows) { row in
+                historyButton(row)
             }
-            .buttonStyle(.plain)
-            .help(Text(verbatim: row.detail))
-            .accessibilityLabel(Text(verbatim: row.detail))
-            .accessibilityHint("Show account status")
-            .redrawHistory(at: row.refreshAt, lastWake: $lastWake)
         }
+        .redrawHistory(at: display.refreshAt, lastWake: $lastWake)
     }
 
-    private func title(_ history: Workspace.HistoryNotice) -> some View {
+    private func historyButton(_ row: Workspace.HistoryRow) -> some View {
+        let history = row.notice
+        return Button { model.openHistorySettings(history) } label: {
+            HStack(spacing: 5) {
+                if history.needsAttention {
+                    Image(systemName: "exclamationmark.triangle")
+                        .accessibilityHidden(true)
+                }
+                HistoryProgressLabel(title: history.title, name: history.name, count: row.count)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").accessibilityHidden(true)
+            }
+            .font(.caption).foregroundStyle(MailColor.secondary)
+            .padding(.horizontal, 22).padding(.vertical, 6)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(Text(verbatim: row.detail))
+        .accessibilityLabel(Text(verbatim: row.detail))
+        .accessibilityHint("Show account status")
+    }
+}
+
+struct HistoryProgressLabel: View {
+    let title: String
+    let name: String?
+    let count: String?
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 5) {
+                heading
+                if let count { Text(verbatim: "· \(count)") }
+            }
+            .fixedSize()
+
+            if let count {
+                VStack(alignment: .leading, spacing: 2) {
+                    heading
+                    Text(verbatim: count)
+                }
+                .fixedSize()
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                if let count {
+                    ViewThatFits(in: .horizontal) {
+                        Text(verbatim: "\(title) · \(count)").fixedSize()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: title)
+                            Text(verbatim: count)
+                        }
+                        .lineLimit(nil)
+                    }
+                } else {
+                    Text(verbatim: title).lineLimit(nil)
+                }
+                if let name {
+                    Text(verbatim: name).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .monospacedDigit()
+    }
+
+    private var heading: some View {
         HStack(spacing: 5) {
-            Text(verbatim: history.title).layoutPriority(1)
-            if let name = history.name {
+            Text(verbatim: title)
+            if let name {
                 Text("·")
-                Text(verbatim: name).truncationMode(.middle).layoutPriority(1)
+                Text(verbatim: name)
             }
         }
     }

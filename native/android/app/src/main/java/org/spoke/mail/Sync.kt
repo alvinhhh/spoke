@@ -114,8 +114,47 @@ internal fun offlineNotice(accounts: List<Account>, scope: String?, health: Map<
     }
 }
 
-// The account chooser keeps the per-mailbox counts. Avoid adding together
-// cached messages and rechecks, or changing the caption with every page.
+// A missing or invalid count makes only its own total unknown.
+private inline fun historyTotal(group: List<Pair<Account, Status>>, value: (Status) -> Long?): Long? {
+    if (group.isEmpty()) return null
+    var total = 0L
+    for ((_, status) in group) {
+        val count = value(status) ?: return null
+        if (count < 0 || count > Long.MAX_VALUE - total) return null
+        total += count
+    }
+    return total
+}
+
+private fun historyProgress(mailboxes: List<Pair<Account, Status>>, targets: List<Pair<Account, Status>>): String? {
+    val active = mailboxes.filter { it.second.historyPending }
+    if (active.isEmpty()) return null
+    val checks = active.filter { it.second.historyChecked != null }
+    val checked = historyTotal(checks) { it.historyChecked }
+    // Rechecking mail does not remove it from the device. In mixed mode
+    // count all saved messages separately from the number verified so far.
+    val saved = if (checks.size == active.size) null else historyTotal(active) { it.historyMessages }
+    if (checked == null && saved == null) return null
+    val counted = if (saved == null) checks else active
+    val detail = if (active.size == 1) {
+        active.single().second.historyCount() ?: return null
+    } else {
+        val numbers = java.text.NumberFormat.getIntegerInstance()
+        listOfNotNull(
+            checked?.let { "${numbers.format(it)} checked" },
+            saved?.let { "${numbers.format(it)} on device" },
+        ).joinToString(" · ")
+    }
+    // A folder warning can name a different account, or only part of the import.
+    return when {
+        counted == targets -> detail
+        counted.size == 1 -> "${counted.single().first.email} · $detail"
+        counted.none { it in targets } -> "${java.text.NumberFormat.getIntegerInstance().format(counted.size)} other accounts · $detail"
+        else -> "${java.text.NumberFormat.getIntegerInstance().format(counted.size)} accounts · $detail"
+    }
+}
+
+// Keep the caption stable as each new page changes the progress description.
 internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<String, Health>, now: Long, clock: Clock,
                            offlineAccounts: Set<String> = emptySet()): MailNote? {
     val visible = accounts.filter { !it.sample && (scope == null || scope == it.id) }
@@ -130,12 +169,13 @@ internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<
     val issues = progress.filter { it.second.historyStalled && it.second.historyDeadline(now) == null }
     val paused = progress.filter { (it.second.historyDeadline(now) ?: 0) > now }
     val targets = issues.ifEmpty { paused.ifEmpty { progress } }
+    val detail = historyProgress(progress, targets)
     if (targets.size == 1) {
         val (account, status) = targets.first()
         val warning = status.folderNote(now, clock)
         val title = warning ?: if (status.rechecking) "Mail recheck" else "Older mail"
         val caption = if (visible.size == 1) title else "${account.email} · $title"
-        return MailNote(caption, history = true, progress = if (warning == null) status.historyCount() else null)
+        return MailNote(caption, history = true, progress = detail)
     }
     val checking = targets.count { it.second.rechecking }
     val title = when {
@@ -145,7 +185,7 @@ internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<
         checking > 0 -> "Mail history"
         else -> "Older mail"
     }
-    return MailNote("$title in ${targets.size} accounts", history = true)
+    return MailNote("$title in ${targets.size} accounts", history = true, progress = detail)
 }
 
 internal data class MailNote(val text: String, val history: Boolean = false, val progress: String? = null)

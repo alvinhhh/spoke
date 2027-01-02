@@ -69,11 +69,16 @@ class AccountSwitcherTest {
             activity.onActivity { vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!! }
             val caption = rule.onNodeWithText("Older mail in 2 accounts")
             activity.onActivity { vm.startSelecting() }
-            caption.assertIsDisplayed().assertHasNoClickAction()
+            caption.assertIsDisplayed().assertHasNoClickAction().assert(hasStateDescription("10 on device"))
             rule.onNodeWithContentDescription("Stop selecting").performClick()
             caption.assertHeightIsAtLeast(48.dp).assertHasClickAction()
                 .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
             assertEquals("Show account status", caption.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+            caption.assert(hasStateDescription("10 on device"))
+            fake.answers["status"] = Json.encodeToJsonElement(listing.copy(historyChecked = 3))
+            runBlocking { vm.sync.reread("work") }
+            rule.onNodeWithText("Mail history in 2 accounts")
+                .assertIsDisplayed().assert(hasStateDescription("3 checked · 10 on device"))
             fake.answers["status"] = Json.encodeToJsonElement(Status(0, false))
             runBlocking { vm.sync.reread("work") }
             rule.onNodeWithText("$personal · Older mail").assert(hasStateDescription("5 messages on device"))

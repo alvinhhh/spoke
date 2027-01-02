@@ -53,6 +53,7 @@ internal sealed partial class Workspace
     private Flow syncRow = null!;
     private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary), disconnectedNote = Theme.Text("", Theme.Secondary);
     private readonly TextBlock historyNote = Theme.Text("", Theme.Secondary);
+    private readonly TextBlock historyCount = Theme.Text("", Theme.Secondary);
     private Button historyLink = null!;
     private (Location Place, MailPage? Page)? coverageResult;
     private long coverageRevision;
@@ -1129,15 +1130,19 @@ internal sealed partial class Workspace
         inboxLink.Visibility = Shown(action != InboxEmptyAction.None);
     }
 
-    // The caption stays quiet between pages. The same account menu as the
-    // sidebar shows each mailbox's live counts without leaving the list.
+    // Announce changes of state. The current count is available on focus
+    // without asking a screen reader to announce every new page.
     private Button HistoryLink()
     {
         var content = new Grid { ColumnSpacing = 6 };
         content.ColumnDefinitions.Add(new());
         content.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         historyNote.TextWrapping = TextWrapping.Wrap;
-        Place(content, historyNote, 0);
+        historyCount.TextWrapping = TextWrapping.Wrap;
+        historyCount.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetLiveSetting(historyNote, AutomationLiveSetting.Polite);
+        AutomationProperties.SetAccessibilityView(historyCount, AccessibilityView.Raw);
+        Place(content, new StackPanel { Spacing = 2, Children = { historyNote, historyCount } }, 0);
         var arrow = Theme.Icon("\uE70D");
         arrow.FontSize = 10;
         arrow.VerticalAlignment = VerticalAlignment.Center;
@@ -1147,7 +1152,6 @@ internal sealed partial class Workspace
             Content = content, Style = Theme.Get<Style>(Theme.Subtle), Flyout = MailboxChoices(),
             HorizontalAlignment = HorizontalAlignment.Left, Padding = new(4), Visibility = Visibility.Collapsed
         };
-        AutomationProperties.SetLiveSetting(button, AutomationLiveSetting.Polite);
         AutomationProperties.SetHelpText(button, "Show account status");
         ToolTipService.SetToolTip(button, "Show account status");
         button.Flyout.Closed += (_, _) =>
@@ -1157,8 +1161,14 @@ internal sealed partial class Workspace
         return button;
     }
 
-    private void SetHistoryLink(string caption, bool reset = false)
+    private void SetHistoryLink(string caption, bool reset = false, string? detail = null)
     {
+        var count = caption.Length == 0 ? "" : detail ?? "";
+        if (historyCount.Text != count)
+        {
+            SetNote(historyCount, count);
+            AutomationProperties.SetItemStatus(historyLink, count);
+        }
         if (historyNote.Text == caption) return;
         if (caption.Length == 0)
         {
@@ -1173,6 +1183,8 @@ internal sealed partial class Workspace
         historyNote.Text = caption;
         AutomationProperties.SetName(historyLink, caption);
         historyLink.Visibility = Shown(caption.Length > 0);
+        if (caption.Length > 0 && listPane.Visibility == Visibility.Visible)
+            FrameworkElementAutomationPeer.FromElement(historyNote)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
     }
 
     private MailPage? CurrentCoveragePage => coverageResult?.Page is { } page &&
@@ -1181,18 +1193,19 @@ internal sealed partial class Workspace
     // A sync can replace the list's connection warning without changing rows.
     private void ShowHistoryProgress(bool reset = false)
     {
-        string disconnected = "", history = "";
+        string disconnected = "";
+        string? history = null, count = null;
         if (CurrentCoveragePage is { } page)
         {
             // The empty Inbox already describes a scope-wide outage.
             if (pump.DisconnectedNote(Scope, page, coverageRevision) is string issue &&
                 !(ShowingInboxCoverage && !Rows.Any() && pump.InboxActivity(Scope.ToArray(), page, coverageRevision).Page.Offline))
                 disconnected = issue + ".";
-            if (place.Kind == Kind.Mail && Query == "" && pump.HistoryNote(Scope, page, coverageRevision) is string progress)
-                history = progress;
+            if (place.Kind == Kind.Mail && Query == "")
+                (history, count) = pump.HistoryProgress(Scope, page, coverageRevision);
         }
         if (disconnectedNote.Text != disconnected) SetNote(disconnectedNote, disconnected);
-        SetHistoryLink(history, reset);
+        SetHistoryLink(history ?? "", reset, count);
     }
 
     private string Coverage(Kind kind, MailPage? page)

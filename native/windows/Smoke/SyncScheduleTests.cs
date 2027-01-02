@@ -894,18 +894,18 @@ internal static class SyncScheduleTests
             "A folder warning leaves the other mailbox’s local wait visible in detail without a provider hold.");
         MailPage disconnected = new([], false, true, false, 1, OfflineAccounts: [gmail.Id]);
         That(pump.MailboxNote(gmail, disconnected, pump.StatusRevision) == "Offline" &&
-            pump.HistoryNote(accounts, disconnected, pump.StatusRevision) == null,
+            pump.HistoryProgress(accounts, disconnected, pump.StatusRevision) == (null, null),
             "A newer offline page supersedes a wait in both the account menu and the list.");
         clock.Now += 17;
         That(pump.MailboxNote(gmail) == "Mail recheck pending · 12 messages checked",
             "The saved status loses its wait at the deadline without a new sync.");
         await issue.Action!.Run(pump, [gmail], () => throw new Exception("Switched scope"), _ => throw new Exception("Unexpected login"));
-        async Task<string?> Combined(MailStatus second)
+        async Task<(string? Caption, string? Detail)> Combined(MailStatus second)
         {
             stalled = second;
             clock.Now += 300;
             await pump.Run(accounts, () => Task.CompletedTask, default);
-            return pump.HistoryNote(accounts);
+            return pump.HistoryProgress(accounts);
         }
         long until = clock.Now + 900;
         var local = DateTimeOffset.FromUnixTimeSeconds(until).LocalDateTime;
@@ -917,46 +917,71 @@ internal static class SyncScheduleTests
                 "Mail recheck pending · 12 messages checked · Some folders couldn’t update",
             "A timed wait has its own end time, and an interrupted folder preserves the count in Settings.");
         var mixedNote = $"{outlook.Email} · Older mail paused until {local:t}.\n{gmail.Email} · Mail recheck";
-        That(await Combined(waiting) == mixedNote && pump.HistoryNote([outlook, gmail]) == mixedNote &&
-            pump.HistoryNote([outlook]) == $"Older mail paused until {local:t}" &&
+        That(await Combined(waiting) == (mixedNote, "12 checked") && pump.HistoryNote([outlook, gmail]) == mixedNote &&
+            pump.HistoryProgress([outlook]) == ($"Older mail paused until {local:t}", null) &&
             pump.HistoryNote([gmail]) == "Mail recheck" &&
             pump.InboxNotice(accounts, _ => true) == ("", null) && pump.PausedUntil(outlook.Id) == null,
             "A scheduled pause leaves the other mailbox visible and never blocks the next Inbox check.");
         That(await Combined(waiting with { HistoryPending = true, HistoryMessages = 70 }) ==
-            $"{outlook.Email} · Some folders paused until {local:t}.\n{gmail.Email} · Mail recheck" &&
+            ($"{outlook.Email} · Some folders paused until {local:t}.\nMail history in 2 accounts", "12 checked · 160 on device") &&
+            pump.HistoryProgress([outlook]) == ($"Some folders paused until {local:t}.\nOlder mail", "70 on device") &&
             pump.MailboxNote(outlook) == $"Older mail pending · 70 messages on device · Some folders paused until {local:t}",
             "Remaining folders can progress while a listing waits.");
-        That(await Combined(waiting) == "Mail history in 2 accounts" && pump.InboxNotice(accounts, _ => true) == ("", null),
+        const string history = "Mail history in 2 accounts", recheck = "Mail recheck in 2 accounts";
+        That(await Combined(waiting) == (history, $"{gmail.Email} · 12 checked") && pump.InboxNotice(accounts, _ => true) == ("", null),
             "When the deadline passes the stale snapshot never turns into a folder failure.");
-        That(await Combined(checking) == "Mail recheck in 2 accounts" &&
-            await Combined(checking with { HistoryChecked = 0 }) == "Mail recheck in 2 accounts" &&
-            await Combined(checking with { HistoryChecked = long.MaxValue }) == "Mail recheck in 2 accounts" &&
-            await Combined(checking with { HistoryChecked = null }) == "Mail history in 2 accounts" &&
-            await Combined(checking with { HistoryChecked = null, HistoryMessages = null }) == "Mail history in 2 accounts",
-            "The inbox distinguishes rechecks and mixed work without changing message totals.");
+        That(await Combined(checking) == (recheck, "24 checked") &&
+            await Combined(checking with { HistoryChecked = 0 }) == (recheck, "12 checked") &&
+            pump.HistoryProgress([outlook]).Detail == "0 checked" &&
+            await Combined(checking with { HistoryChecked = long.MaxValue }) == (recheck, null),
+            "A recheck can start at zero. An overflowing sum drops the count, preserving the caption.");
+        var downloading = checking with { HistoryChecked = null };
+        That(await Combined(downloading) == (history, "12 checked · 180 on device") &&
+            await Combined(downloading with { HistoryMessages = -1 }) == (history, $"{gmail.Email} · 12 checked") &&
+            await Combined(downloading with { HistoryMessages = null }) == (history, $"{gmail.Email} · 12 checked"),
+            "The count on device includes both caches. The verified count belongs only to the rechecking mailbox.");
         MailPage mixed = new([], false, true, false, 1, OfflineAccounts: [outlook.Id]);
         long read = pump.StatusRevision;
         That(pump.DisconnectedNote(accounts, mixed, read) == $"{outlook.Email} · Disconnected" &&
             pump.MailboxNote(outlook, mixed, read) == "Offline" &&
             pump.MailboxNote(gmail, mixed, read) == "Mail recheck pending · 12 messages checked" &&
-            pump.HistoryNote(accounts, mixed, read) == $"{gmail.Email} · Mail recheck",
+            pump.HistoryProgress(accounts, mixed, read) == ($"{gmail.Email} · Mail recheck", "12 checked"),
             "A new list supersedes an earlier healthy status for only the mailbox that disconnected.");
         await Combined(checking);
         That(pump.DisconnectedNote(accounts, mixed, read) == null &&
             pump.MailboxNote(outlook, mixed, read) == "Mail recheck pending · 12 messages checked" &&
-            pump.HistoryNote(accounts, mixed, read) == "Mail recheck in 2 accounts",
+            pump.HistoryProgress(accounts, mixed, read) == (recheck, "24 checked"),
             "A later status clears an older list warning without waiting for changed rows.");
         var append = pump.AppendCoverage(new([], false, false, false, 2), mixed, read);
         That(append.Incomplete && !append.IsOffline(outlook.Id),
             "Appending after recovery keeps the search gap without reviving an old warning.");
-        checking = checking with { HistoryChecked = null };
-        That(await Combined(checking) == "Older mail in 2 accounts" &&
-            await Combined(checking with { Offline = true }) == $"{gmail.Email} · Older mail",
-            "Initial downloads retain their own caption and a disconnected mailbox does not hide other mail.");
+        checking = checking with { HistoryChecked = 1240 };
+        downloading = downloading with { HistoryMessages = 8790 };
+        var totals = (history, $"{1240:N0} checked · {8880:N0} on device");
+        That(await Combined(downloading) == totals && pump.HistoryProgress([outlook, gmail]) == totals,
+            "Mixed progress uses local number formatting in a consistent order.");
+        checking = downloading;
+        const string older = "Older mail in 2 accounts";
+        var single = $"{8790:N0} on device";
+        That(await Combined(checking) == (older, $"{17580:N0} on device") &&
+            await Combined(checking with { HistoryMessages = null }) == (older, null) &&
+            await Combined(checking with { HistoryMessages = long.MaxValue }) == (older, null) &&
+            await Combined(checking with { HistoryChecked = -1 }) == (older, $"{17580:N0} on device") &&
+            await Combined(checking with { Offline = true }) == ($"{gmail.Email} · Older mail", single),
+            "Unknown or overflowing totals disappear. An invalid recheck never replaces the device count.");
+        That(await Combined(waiting) == (older, $"{gmail.Email} · {single}") &&
+            await Combined(waiting with { HistoryMessages = 900 }) == (older, $"{gmail.Email} · {single}"),
+            "An expired pause cannot hide another account's count or contribute an idle mailbox's cache.");
         checking = checking with { HistoryStalled = true };
-        That(await Combined(checking) == null &&
+        That(await Combined(checking) == (older, $"{17580:N0} on device") &&
             pump.InboxNotice(accounts, _ => true) == ("Folder sync issues in 2 accounts", null),
-            "Several stalled mailboxes share one warning without an ambiguous Retry.");
+            "Folder warnings retain priority while pending folders continue to count.");
+        until = clock.Now + 900;
+        local = DateTimeOffset.FromUnixTimeSeconds(until).LocalDateTime;
+        checking = gap;
+        That(await Combined(downloading with { HistoryStalled = true, HistoryRetryAfter = until }) ==
+            ($"{outlook.Email} · Some folders paused until {local:t}.\nOlder mail", single),
+            "One mailbox with both waiting and active folders needs its address only once.");
     }
 
     private static async Task HistoryProgress(Account gmail, Account outlook)
@@ -987,12 +1012,12 @@ internal static class SyncScheduleTests
         Task Tick() => pump.Run(accounts, () => { reloads++; return Task.CompletedTask; }, default);
         await Tick();
         reloads = 0;
-        List<string?> progress = [];
+        List<(string? Caption, string? Detail)> progress = [];
         List<string?> detail = [];
         string? warning = null;
         void Show()
         {
-            progress.Add(pump.HistoryNote(accounts));
+            progress.Add(pump.HistoryProgress(accounts));
             detail.Add(pump.MailboxNote(gmail));
             warning = pump.InboxNotice(accounts, _ => true).Text;
         }
@@ -1001,7 +1026,8 @@ internal static class SyncScheduleTests
         remaining = 3;
         pump.RequestMailbox(gmail);
         await Tick();
-        That(reloads == 0 && progress.Count == 3 && progress.All(note => note == $"{gmail.Email} · Mail recheck") &&
+        That(reloads == 0 && progress.All(note => note.Caption == $"{gmail.Email} · Mail recheck") &&
+            progress.Select(note => note.Detail).SequenceEqual(["20 checked", "30 checked", "40 checked"]) &&
             detail.SequenceEqual(new[] { 20, 30, 40 }.Select(count => $"Mail recheck pending · {count} messages checked")) &&
             warning == $"{outlook.Email} · Some folders couldn’t update",
             "Each metadata-only page updates mailbox detail without changing the folder warning or reloading rows");
@@ -1010,19 +1036,19 @@ internal static class SyncScheduleTests
         home = gap;
         pump.RequestMailbox(gmail);
         await Tick();
-        That(reloads == 0 && progress.Count == 1 && progress[0] == null && warning!.Contains(outlook.Email),
+        That(reloads == 0 && progress.Count == 1 && progress[0] == (null, null) && warning!.Contains(outlook.Email),
             "An unrelated coverage gap cannot keep a completed recheck on screen");
 
         home = gap with { HistoryPending = true, RetryAfter = clock.Now + 90 };
         work = gap with { HistoryPending = true, HistoryMessages = 50 };
         pump.Request();
         await Tick();
-        That(reloads == 0 && progress.Last() == $"{outlook.Email} · Older mail" &&
+        That(reloads == 0 && progress.Last() == ($"{outlook.Email} · Older mail", "50 on device") &&
             warning!.Contains(gmail.Email), "The paused mailbox does not mask a different mailbox's progress");
         work = gap with { Incomplete = false };
         pump.RequestMailbox(outlook);
         await Tick();
-        That(reloads == 1 && progress.Last() == null && warning!.Contains(gmail.Email),
+        That(reloads == 1 && progress.Last() == (null, null) && warning!.Contains(gmail.Email),
             "The final status clears progress after the coverage reload even while another mailbox remains paused");
 
         work = gap with { HistoryPending = true, HistoryMessages = 60, InboxCheckedAt = clock.Now };
@@ -1031,7 +1057,7 @@ internal static class SyncScheduleTests
         readable = false;
         pump.RequestMailbox(outlook);
         await Tick();
-        That(progress[^2] == $"{outlook.Email} · Older mail" && progress.Last() == null &&
+        That(progress[^2] == ($"{outlook.Email} · Older mail", "60 on device") && progress.Last() == (null, null) &&
             pump.MailboxNote(outlook) == work.LastSyncNote(outlook, clock.Now, System.Globalization.CultureInfo.CurrentCulture),
             "An unavailable status cannot keep an old progress count alive or erase the last Inbox check");
 

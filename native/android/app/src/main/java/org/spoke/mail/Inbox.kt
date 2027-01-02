@@ -497,15 +497,25 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean, clock: Clock, s
             val ink = MaterialTheme.colorScheme.onSurfaceVariant
             val style = MaterialTheme.typography.bodyMedium
             val inset = Modifier.padding(horizontal = Edge, vertical = 16.dp)
-            val detail = note.progress?.let { inset.semantics { stateDescription = it } } ?: inset
-            if (note.history && showAccounts != null) {
-                HStack(Modifier.fillMaxWidth().clickable(onClickLabel = "Show account status", role = Role.Button,
-                    onClick = showAccounts).heightIn(min = 48.dp).then(detail),
+            if (note.history) {
+                val link = if (showAccounts == null) Modifier else Modifier.clickable(
+                    onClickLabel = "Show account status", role = Role.Button, onClick = showAccounts,
+                )
+                HStack(Modifier.fillMaxWidth().then(link).heightIn(min = 48.dp).then(inset)
+                    .semantics(mergeDescendants = true) { note.progress?.let { stateDescription = it } },
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(note.text, Modifier.weight(1f), color = ink, style = style)
-                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(18.dp), ink)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(note.text, color = ink, style = style)
+                        note.progress?.let {
+                            // The row's state description already speaks this count.
+                            Text(it, Modifier.clearAndSetSemantics {}, color = ink, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    if (showAccounts != null) {
+                        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(18.dp), ink)
+                    }
                 }
-            } else Text(note.text, detail, color = ink, style = style)
+            } else Text(note.text, inset, color = ink, style = style)
         }
     }
 }

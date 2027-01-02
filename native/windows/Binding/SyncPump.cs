@@ -214,37 +214,72 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         };
     }
 
-    public string? HistoryNote(IEnumerable<Account> scope, MailPage? page = null, long pageRevision = 0)
+    public string? HistoryNote(IEnumerable<Account> scope, MailPage? page = null, long pageRevision = 0) =>
+        HistoryProgress(scope, page, pageRevision).Caption;
+
+    // Only the caption belongs in the live region. Counts can change on every page.
+    public (string? Caption, string? Detail) HistoryProgress(
+        IEnumerable<Account> scope, MailPage? page = null, long pageRevision = 0)
     {
+        static string? Total(IEnumerable<long?> counts, string unit)
+        {
+            long sum = 0;
+            foreach (var count in counts)
+            {
+                if (count is not long n || n < 0 || n > long.MaxValue - sum) return null;
+                sum += n;
+            }
+            return $"{sum:N0} {unit}";
+        }
+
         long now = clock.GetUtcNow().ToUnixTimeSeconds();
         var visible = scope.Where(a => !a.Sample).ToArray();
-        Account? pending = null;
+        Account? pending = null, paused = null;
         string? pause = null;
-        int count = 0, rechecks = 0, pauses = 0;
+        int count = 0, pauses = 0;
+        var active = new List<(Account Account, MailStatus Status)>();
         foreach (var account in visible)
         {
             if (CurrentLane(account) is not { Problem: null, LastStatus: { Offline: false } status } lane
                 || status.RetryAfter > now || PausedUntil(account.Id) != null ||
                 Disconnected(account.Id, lane, page, pageRevision)) continue;
-            // InboxNotice has the folder warning and its Retry action.
-            if (status.HistoryFailure(now)) continue;
+            // InboxNotice owns Retry. Other folders in the same account can still progress.
+            if (!status.HistoryPending && status.HistoryFailure(now)) continue;
             if (status.HistoryPause(now, CultureInfo.CurrentCulture) is string until)
             {
+                paused = account;
                 pause = visible.Length > 1 ? $"{account.Email} · {until}" : until;
                 pauses++;
-                continue;
+                if (!status.HistoryPending) continue;
             }
             if (!status.HistoryPending && !status.HistoryStalled) continue;
             pending = account;
             count++;
-            if (status.HistoryChecked >= 0) rechecks++;
+            // A pause expiring changes the caption immediately. Counts have
+            // to wait for a status that actually reports an active listing.
+            if (status.HistoryPending) active.Add((account, status));
         }
         if (pauses > 1) pause = $"Folders paused in {pauses} accounts";
-        if (pending == null) return pause;
+        if (pending == null) return (pause, null);
+        var verifying = active.Where(x => x.Status.HistoryChecked != null).ToList();
+        int rechecks = verifying.Count(x => x.Status.HistoryChecked >= 0);
         var title = rechecks == count ? "Mail recheck" : rechecks == 0 ? "Older mail" : "Mail history";
+        bool alreadyNamed = pauses == 1 && paused == pending;
         var progress = count > 1 ? $"{title} in {count} accounts" :
-            visible.Length > 1 ? $"{pending.Email} · {title}" : title;
-        return pause == null ? progress : $"{pause}.\n{progress}";
+            visible.Length > 1 && !alreadyNamed ? $"{pending.Email} · {title}" : title;
+        var caption = pause == null ? progress : $"{pause}.\n{progress}";
+        var checks = verifying.Count == 0 ? null : Total(verifying.Select(x => x.Status.HistoryChecked), "checked");
+        // A mailbox still contributes its cached messages while it rechecks
+        // them. Switching modes shouldn't make the combined device count fall.
+        var saved = active.Count == verifying.Count ? null : Total(active.Select(x => x.Status.HistoryMessages), "on device");
+        var detail = checks == null || saved == null ? checks ?? saved : $"{checks} · {saved}";
+        var covered = saved == null ? verifying : active;
+        if (detail != null && covered.Count < count)
+        {
+            var name = covered.Count == 1 ? covered[0].Account.Email : $"{covered.Count:N0} accounts";
+            detail = $"{name} · {detail}";
+        }
+        return (caption, detail);
     }
 
     // An open menu can outlive a sync, the account or the store that supplied it.

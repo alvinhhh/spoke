@@ -4,6 +4,37 @@ import XCTest
 @testable import Spoke
 
 @MainActor
+final class ConversationTableHistoryTests: XCTestCase {
+    func testCountGetsAnotherLineWhenOnlyTheHeadingFits() {
+        let name = "work@example.test"
+        let count = "240 checked · 48 on device"
+        let single = height("Older mail", name: name)
+        XCTAssertEqual(height("Older mail", name: name, count: count, width: 500), single)
+        XCTAssertGreaterThan(height("Older mail", name: name, count: count), single)
+        XCTAssertGreaterThan(height("Checking older messages", count: count), single)
+    }
+
+    func testLongAddressKeepsItsLineBelowWrappingProgress() {
+        let name = "long.department.address@accounts.example.test"
+        let count = "240 checked · 48 on device"
+        let title = "Checking older messages"
+        for size: CGFloat in [12, 22] {
+            let progress = height(title, count: count, size: size)
+            let both = height(title, name: name, count: count, size: size)
+            XCTAssertGreaterThan(both, progress)
+            XCTAssertGreaterThan(both, height(title, name: name, size: size))
+        }
+    }
+
+    private func height(_ title: String, name: String? = nil, count: String? = nil,
+                        width: CGFloat = 210, size: CGFloat = 12) -> CGFloat {
+        let label = HistoryProgressLabel(title: title, name: name, count: count)
+            .font(.system(size: size)).frame(width: width)
+        return NSHostingView(rootView: label).fittingSize.height
+    }
+}
+
+@MainActor
 final class ConversationTableFocusTests: XCTestCase {
     func testCheckboxLeavesSearchAndKeepsOtherMarks() async throws {
         try await exerciseResult(checkbox: true)

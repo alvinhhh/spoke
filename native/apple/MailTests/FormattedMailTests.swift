@@ -597,6 +597,116 @@ final class FormattedMailTests: XCTestCase {
     }
 
     @MainActor
+    func testRefundKeepsPicturesLabelsAndSpanningTotalsTogetherAtPhoneWidths() async throws {
+        let page = Page(#"""
+            <table><caption>Items returned</caption>
+              <thead><tr><th>Item</th><th>Quantity</th><th>Refund</th></tr></thead>
+              <tbody><tr><td><a data-spoke-link="1"><img src="spoke-image://local/0" width="86" alt="Sage">Archival linen notebook</a></td>
+                <td>2</td><td>$64.00</td></tr></tbody>
+              <tfoot><tr><td colspan="2">Tax</td><td>$5.40</td></tr>
+                <tr><td colspan="2"><strong>Total</strong></td><td><strong>$69.40</strong></td></tr></tfoot>
+            </table>
+            """#, links: [1])
+        defer { page.close() }
+        page.controller.update(pictures: [], dark: true, pointSize: 24)
+        try await page.loaded()
+        let photo = try picture(172, height: 172, index: 0)
+        for loaded in [false, true, false] {
+            page.controller.update(pictures: loaded ? [photo] : [], dark: true, pointSize: 24)
+            try await page.wait {
+                try await page.check("""
+                    return document.images.length === \(loaded ? 1 : 0) &&
+                        [...document.images].every(i => !i.hidden && i.naturalWidth > 0);
+                    """)
+            }
+            let compact = try await page.check("""
+                const table = document.querySelector('table');
+                const [name, qty, cost] = table.rows[1].cells;
+                const [label, total] = table.rows[3].cells;
+                const link = name.querySelector('[role=link]');
+                const right = cell => cell.querySelector('.amount').getBoundingClientRect().right;
+                return table.caption.innerText === 'Items returned' && name.offsetWidth >= innerWidth - 2 &&
+                    link.tabIndex === 0 && link.innerText.includes('Archival linen notebook') &&
+                    (link.innerText.includes('Sage') !== \(loaded)) &&
+                    qty.dataset.label === 'Quantity' && qty.innerText === '2' && cost.dataset.label === 'Refund' &&
+                    qty.offsetTop > name.offsetTop && cost.offsetTop > qty.offsetTop &&
+                    label.offsetTop === total.offsetTop && total.innerText === '$69.40' &&
+                    Math.abs(right(cost) - right(total)) < 2 && document.body.scrollWidth <= innerWidth;
+                """)
+            XCTAssertTrue(compact, "Picture loaded: \(loaded)")
+        }
+        page.window.setContentSize(NSSize(width: 960, height: 150))
+        try await page.wait { try await page.check("return innerWidth === 960;") }
+        let wide = try await page.check("""
+            const rows = document.querySelector('table').rows;
+            return rows[1].cells[0].offsetTop === rows[1].cells[2].offsetTop &&
+                rows[1].cells[2].offsetLeft === rows[3].cells[1].offsetLeft && rows[3].cells[0].colSpan === 2;
+            """)
+        XCTAssertTrue(wide)
+    }
+
+    @MainActor
+    func testPaddedAndTextTotalsKeepTheirOwnLabels() async throws {
+        let page = Page("""
+            <table><tr><th>Item</th><th>Quantity</th><th>Refund</th></tr>
+              <tr><td>Notebook</td><td>2</td><td>$64.00</td></tr>
+              <tr><td>Gift wrap</td><td></td><td>$0.00</td></tr>
+              <tr><td>&nbsp;</td><td>Tax</td><td>$5.40</td></tr>
+              <tr><td></td><td><strong>Total</strong></td><td><strong>$69.40</strong></td></tr></table>
+            <table><tr><th>Item</th><th>Unit price</th><th>Quantity</th><th>Refund</th></tr>
+              <tr><td>Ink</td><td>$8.00</td><td>2</td><td>$16.00</td></tr>
+              <tr><td colspan="3">Shipping</td><td>Free</td></tr>
+              <tr><td></td><td>Handling</td><td></td><td>$1.00</td></tr>
+              <tr><td colspan="3">Total</td><td>CA$1,234.56 CAD</td></tr></table>
+            """)
+        defer { page.close() }
+        page.controller.update(pictures: [], dark: true, pointSize: 24)
+        try await page.loaded()
+        let compact = try await page.check("""
+            const [small, large] = document.querySelectorAll('table');
+            const pair = (row, name, value) => {
+                const cells = [...row.cells].filter(cell => cell.offsetWidth);
+                return cells.length === 2 && !row.querySelector('[data-label]') &&
+                    cells[0].innerText === name && cells[1].innerText === value &&
+                    cells[0].offsetTop === cells[1].offsetTop && cells[0].offsetLeft < 2 &&
+                    cells[1].getBoundingClientRect().right >= innerWidth - 2;
+            };
+            return small.rows[2].cells[1].dataset.label === 'Quantity' &&
+                pair(small.rows[3], 'Tax', '$5.40') && pair(small.rows[4], 'Total', '$69.40') &&
+                large.rows[1].cells[2].dataset.label === 'Quantity' &&
+                pair(large.rows[2], 'Shipping', 'Free') && pair(large.rows[3], 'Handling', '$1.00') &&
+                pair(large.rows[4], 'Total', 'CA$1,234.56 CAD') && document.body.scrollWidth <= innerWidth;
+            """)
+        XCTAssertTrue(compact)
+        page.window.setContentSize(NSSize(width: 960, height: 150))
+        try await page.wait { try await page.check("return innerWidth === 960;") }
+        let wide = try await page.check("""
+            const [small, large] = document.querySelectorAll('table');
+            return small.rows[3].cells[1].offsetLeft === small.rows[1].cells[1].offsetLeft &&
+                large.rows[3].cells[3].offsetLeft === large.rows[1].cells[3].offsetLeft;
+            """)
+        XCTAssertTrue(wide)
+    }
+
+    @MainActor
+    func testMixedTableRowsAreNeverGivenUnrelatedHeadings() async throws {
+        let page = Page("""
+            <table><tr><th>Title</th><th>Count</th><th>Amount</th></tr>
+              <tr><td>Paper</td><td>3</td><td>$12</td></tr>
+              <tr><td colspan="2">Section</td><td>$8</td></tr>
+              <tr><td>Ink</td><td>1</td><td>$8</td></tr></table>
+            """)
+        defer { page.close() }
+        try await page.loaded()
+        let intact = try await page.check("""
+            const table = document.querySelector('table');
+            return !table.querySelector('[data-label]') && table.rows[2].cells[0].colSpan === 2 &&
+                getComputedStyle(table.rows[1].cells[0]).display === 'table-cell';
+            """)
+        XCTAssertTrue(intact)
+    }
+
+    @MainActor
     func testStatementKeepsHeadingsWithValuesAtPhoneWidths() async throws {
         let page = Page("""
             <table><tr><th>Item</th><th>Qty</th><th>Unit price</th><th>Total</th></tr>

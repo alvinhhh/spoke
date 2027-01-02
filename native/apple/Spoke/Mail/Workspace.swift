@@ -4043,8 +4043,18 @@ extension Workspace {
         }
     }
 
+    private func finishHistory(_ account: MailAccount, after page: ProviderResult) {
+        // A completed mailbox must not rejoin the combined count while the
+        // list and status reads catch up. A quiet or deferred page can still
+        // have older mail, so wait for explicit confirmation.
+        if page.incomplete == false, page.partial != true, page.resumeAt == nil, mailboxCoverage[account.id] != nil {
+            mailboxCoverage.removeValue(forKey: account.id)
+        }
+    }
+
     func syncSucceeded(_ account: MailAccount, _ data: ProviderResult, started: Date = .now, now: Date = .now) {
         guard isCurrent(account) else { return }
+        finishHistory(account, after: data)
         // The list can wait for another batch of changes. Don't keep showing
         // a disconnected warning or suppress pictures until that snapshot.
         offlineAccounts.remove(account.id)
@@ -4107,6 +4117,8 @@ extension Workspace {
             noteLastCheck(status, for: account, at: now)
             timedRateLimits.remove(account.id)
             syncIssues[account.id] = status.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
+        } else {
+            finishHistory(account, after: data)
         }
         syncRecovery.repliesChecked(account, resumeAt: data.resumeAt, at: now)
     }

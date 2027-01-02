@@ -58,6 +58,48 @@ final class MailCoverageTests: XCTestCase {
         XCTAssertEqual(mail.syncSettingsAccount, other.id)
     }
 
+    func testFinishedMailboxStaysOutOfTheCombinedCountWhileItsStatusLoads() {
+        let mail = Workspace()
+        let work = account("work"), home = account("home")
+        mail.accounts = [work, home]
+        mail.incomplete = true
+        mail.noteLastCheck(status(true, messages: 40), for: work)
+        mail.noteLastCheck(status(true, messages: 4), for: home)
+        mail.syncFailed(work, MailFailure(code: "unauthorized"))
+        XCTAssertEqual(mail.historyNotice?.accounts, [home])
+
+        // The list and status reads can complete after the final sync page.
+        let last = ProviderResult(more: false, changed: 12, incomplete: false)
+        mail.syncSucceeded(work, last)
+        XCTAssertNil(mail.coverageNote(work))
+        XCTAssertEqual(mail.historyNotice?.accounts, [home])
+        XCTAssertEqual(mail.historyNotice?.destination, home.id)
+        XCTAssertEqual(mail.historyRows(at: .now).first?.count, "4 on device")
+        mail.noteLastCheck(status(false, incomplete: false), for: work)
+        XCTAssertEqual(mail.historyNotice?.accounts, [home])
+        mail.syncSucceeded(home, last)
+        XCTAssertNil(mail.historyNotice)
+        XCTAssertTrue(mail.incomplete, "The list still has to confirm its own coverage")
+    }
+
+    func testOnlyAnExplicitCompleteReadCanSettleProgressBeforeTheNextStatus() {
+        let mail = Workspace()
+        let home = account("home")
+        mail.accounts = [home]
+        mail.incomplete = true
+        mail.noteLastCheck(status(true, messages: 8), for: home)
+        for page in [
+            ProviderResult(more: false, changed: 0, incomplete: nil),
+            ProviderResult(more: false, changed: 0, incomplete: true),
+            ProviderResult(more: false, changed: 0, incomplete: false, partial: true),
+        ] {
+            mail.syncSucceeded(home, page)
+            XCTAssertEqual(mail.historyNotice?.accounts, [home])
+        }
+        mail.repliesChecked(home, ProviderResult(more: false, changed: 0, incomplete: false), status: nil)
+        XCTAssertNil(mail.historyNotice)
+    }
+
     func testCombinedNoticeSeparatesRechecksFromImportsAndKeepsCountsInSettings() throws {
         let mail = Workspace()
         let work = account("work"), home = account("home")

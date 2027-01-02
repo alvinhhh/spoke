@@ -10,6 +10,8 @@ param(
     [string] $Archive,
     # Test the installed shortcuts and portable ZIP with fictional provider registrations.
     [string] $DirectSetup,
+    # Only for Setup built from current source. Older public installers have no restart option.
+    [switch] $CheckReopen,
     # Leave the synthetic profile beside the normal path for a second clean first run.
     [switch] $KeepFixture,
     # The folder of SpokeSample.exe, the same app built to open fictional mail only.
@@ -45,6 +47,7 @@ if (-not $PSBoundParameters.ContainsKey('Archive')) {
 if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) { throw 'The app package is missing. Run build.ps1 first.' }
 $Archive = (Resolve-Path -LiteralPath $Archive).ProviderPath
 $Direct = [bool]$DirectSetup
+if ($CheckReopen -and !$Direct) { throw 'The restart test requires a direct installer.' }
 if ($Direct) {
     $installed = Join-Path $env:LOCALAPPDATA 'Programs\Spoke\App\SpokeMail.exe'
     $startLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'Spoke.lnk'
@@ -147,6 +150,23 @@ function Save-Screenshot([string] $Name) {
     }
 }
 
+# Neither a shortcut nor Setup gives us the new app's process handle.
+# Only adopt the newly started copy in the verified installation directory.
+function Get-InstalledSpoke {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $candidates = @(Get-Process -Name SpokeMail -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
+        if ($candidates.Count -gt 1) { throw 'More than one installed copy of Spoke started.' }
+        if ($candidates.Count -eq 1) {
+            # Keep the handle so Windows PowerShell can read ExitCode after close.
+            $null = $candidates[0].Handle
+            return $candidates[0]
+        }
+        Start-Sleep -Milliseconds 200
+    } while ($clock.Elapsed.TotalSeconds -lt $StartSeconds)
+    throw 'The installed Spoke executable did not start.'
+}
+
 # The packaged app has no fictional mail and no way to it. -Sample starts the test program built for it instead.
 function Start-Spoke([switch] $Sample, [string] $Arguments, [string] $Shortcut) {
     $program = if ($Sample) { Join-Path $SampleApp 'SpokeSample.exe' } else { Join-Path $work 'SpokeMail.exe' }
@@ -159,20 +179,7 @@ function Start-Spoke([switch] $Sample, [string] $Arguments, [string] $Shortcut) 
         throw 'Spoke is still running before shortcut activation.'
     }
     $launched = [Diagnostics.Process]::Start($start)
-    if ($Shortcut) {
-        # Explorer can handle a .lnk without giving ShellExecute the app's process handle.
-        # Only adopt the newly started copy in the verified installation directory.
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        do {
-            $candidates = @(Get-Process -Name SpokeMail -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
-            if ($candidates.Count -eq 1) { break }
-            Start-Sleep -Milliseconds 200
-        } while ($clock.Elapsed.TotalSeconds -lt $StartSeconds)
-        if ($candidates.Count -ne 1) { throw 'The shortcut did not start the installed Spoke executable.' }
-        $launched = $candidates[0]
-        # Keep the process handle so Windows PowerShell can read ExitCode after close.
-        $null = $launched.Handle
-    }
+    if ($Shortcut) { $launched = Get-InstalledSpoke }
     $script:app = $launched
     if ($Arguments) { return }
     Connect-SpokeWindow
@@ -224,6 +231,40 @@ function Test-SetupWhileOpen {
     Wait-Until 'the same window after refusing an update' $StepSeconds {
         $script:ui.Shows($text, 'Spoke') -and $script:ui.PreviewHolds('Email address', 'other@web.de')
     }
+}
+
+function Assert-InstalledSignIn {
+    Wait-Until 'the installed sign-in page' $StartSeconds {
+        $script:ui.FocusedEdit('Email address', '') -and
+        $script:ui.Shows($text, 'Gmail, Outlook, iCloud, IMAP or POP3') -and
+        $script:ui.Absent($button, 'Try sample inbox')
+    }
+}
+
+function Test-SetupReopen {
+    if (Get-Process -Name SpokeMail -ErrorAction SilentlyContinue) { throw 'Spoke was running before the restart test.' }
+    $receipt = Join-Path $storage 'microsoft-terms.sha256'
+    $before = (Get-FileHash -LiteralPath $receipt).Hash
+    $marker = Join-Path $storage ('mail\restart-' + [guid]::NewGuid().ToString('N') + '.txt')
+    [IO.File]::WriteAllText($marker, 'cached')
+
+    # Match the shell activation used by Restart to update. Setup must exit on
+    # its own and release both instance locks before it launches the app.
+    $start = New-Object Diagnostics.ProcessStartInfo $DirectSetup, '/REOPEN'
+    $start.UseShellExecute = $true
+    $start.WorkingDirectory = Split-Path -Parent $DirectSetup
+    $setup = [Diagnostics.Process]::Start($start)
+    $null = $setup.Handle
+    if (-not $setup.WaitForExit(150000) -or $setup.ExitCode -ne 0) { throw 'Setup failed to finish the update.' }
+    $script:app = Get-InstalledSpoke
+    Connect-SpokeWindow
+    Assert-InstalledSignIn
+    Stop-Spoke
+    if ((Get-FileHash -LiteralPath $receipt).Hash -cne $before -or [IO.File]::ReadAllText($marker) -cne 'cached') {
+        throw 'Restart changed the terms receipt or cleared the mail folder.'
+    }
+    [IO.File]::Delete($marker)
+    Write-Output 'Passed: Setup /REOPEN restarted the installed app with the existing profile.'
 }
 
 function Test-CombinedScope {
@@ -1731,11 +1772,7 @@ try {
     if ($Direct) {
         foreach ($path in $startLink, $desktopLink) {
             Start-Spoke -Shortcut $path
-            Wait-Until 'the installed sign-in page' $StartSeconds {
-                $script:ui.FocusedEdit('Email address', '') -and
-                $script:ui.Shows($text, 'Gmail, Outlook, iCloud, IMAP or POP3') -and
-                $script:ui.Absent($button, 'Try sample inbox')
-            }
+            Assert-InstalledSignIn
             if ($path -eq $startLink) {
                 Test-ServerReview
                 Test-SetupWhileOpen
@@ -1743,6 +1780,7 @@ try {
             Stop-Spoke
         }
         Write-Output 'Passed: the portable app and both installed shortcuts opened and closed without connecting.'
+        if ($CheckReopen) { Test-SetupReopen }
         return
     }
 

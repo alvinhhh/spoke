@@ -130,6 +130,8 @@ try {
                     throw 'Launch only the package with fictional registrations.'
                 }
                 $launchOptions.Portable = $portable
+                # Only the setup built from this source is guaranteed to support /REOPEN.
+                $launchOptions.CheckReopen = $true
             }
             & (Join-Path $PSScriptRoot 'test-install.ps1') -Setup (Join-Path $argsForBuild.Output 'Spoke-Setup.exe') -Reference $reference @launchOptions
         }

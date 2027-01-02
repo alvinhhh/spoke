@@ -1,7 +1,12 @@
 #Requires -Version 7.4
 # Only run on a disposable hosted Windows runner. The optional walkthrough requires an empty profile.
 [CmdletBinding()]
-param([Parameter(Mandatory)] [string] $Setup, [Parameter(Mandatory)] [string] $Reference, [string] $Portable)
+param(
+    [Parameter(Mandatory)] [string] $Setup,
+    [Parameter(Mandatory)] [string] $Reference,
+    [string] $Portable,
+    [switch] $CheckReopen
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -70,6 +75,7 @@ function Assert-Payload {
 }
 Assert-Absent @($root, $start, $desktop, $registration)
 $createdProfile = !(Test-Path -LiteralPath $profileDir)
+if ($CheckReopen -and !$Portable) { throw 'The restart test requires the desktop walkthrough.' }
 if ($Portable -and (!$createdProfile -or $env:SPOKE_DESKTOP_TEST -ne '1')) {
     throw 'The launch test requires a clean desktop test runner.'
 }
@@ -108,7 +114,11 @@ try {
         [IO.File]::Delete($sentinel)
         [IO.Directory]::Delete($profileDir)
         $test = Join-Path $PSScriptRoot '..\..\test-desktop.ps1'
-        & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File $test -Archive $Portable -DirectSetup $Setup
+        $options = @()
+        # Current source opts in even before its first release version bump.
+        # The old public installers through 1.0.2 need a manual launch.
+        if ($CheckReopen -or [version]$version -gt [version]'1.0.2') { $options += '-CheckReopen' }
+        & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File $test -Archive $Portable -DirectSetup $Setup @options
         if ($LASTEXITCODE) { throw 'The installed or portable app failed its walkthrough.' }
         if (!(Test-Path -LiteralPath "$profileDir\mail" -PathType Container)) { throw 'Missing mail store.' }
         Assert-Absent @("$profileDir\sample")
@@ -167,8 +177,13 @@ try {
     if ($release.Build -gt 0) {
         $older = "$($release.Major).$($release.Minor).$($release.Build - 1)"
         Set-ItemProperty -LiteralPath $registration -Name DisplayVersion -Value $older
+        # The previous version managed a resource that the new one no longer ships.
+        $obsolete = 'obsolete-' + [guid]::NewGuid().ToString('N') + '.txt'
+        [IO.File]::WriteAllText("$app\$obsolete", 'old version')
+        [IO.File]::AppendAllText("$app\payload.ini", "$obsolete=1`r`n", [Text.Encoding]::ASCII)
         Invoke-Installer $Setup
         Assert-Installed
+        Assert-Absent @("$app\$obsolete")
         Assert-Payload
     }
 

@@ -15,6 +15,7 @@ internal static class SyncScheduleTests
         await SuspendedMailbox(outlook, gmail, duringSync: false, manual: true);
         await SelectedRefresh(gmail, outlook);
         await InboxPages(outlook);
+        await ClockRollback(outlook);
         await OutlookRefreshAcrossEmptyPage(gmail, outlook);
         await InboxAfterReconnect(outlook);
         await OfflineAfterSleep(outlook);
@@ -104,6 +105,64 @@ internal static class SyncScheduleTests
         }
         That(engine.Calls.Where(c => c.Op == "sync").Skip(1).All(c => !c.Request.TryGetProperty("inboxFirst", out _)),
             "Activation, retries and network recovery keep normal folder rotation");
+    }
+
+    private static async Task ClockRollback(Account outlook)
+    {
+        var clock = new Clock(1_800_000_000);
+        bool more = true;
+        long? due = null, retryAfter = null;
+        Func<SyncPage> reply = () => new(more, 1);
+        var engine = new Recorder(new Script()
+            .On("sync", _ => reply())
+            .On("deliverySchedule", _ => due is long at ? new Dictionary<string, long> { [outlook.Id] = at }
+                : new Dictionary<string, long>())
+            .On("status", _ => new MailStatus(0, false, false, false, 0, retryAfter)));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fictional"), clock);
+        Task Tick(int seconds)
+        {
+            clock.Now += seconds;
+            return pump.Run([outlook], () => Task.CompletedTask, default);
+        }
+
+        pump.RequestRefresh([outlook]);
+        await Tick(0);
+        await Tick(-1);
+        That(engine.Count("sync") == 3, "Small clock adjustments leave the next page scheduled");
+        await Tick(-3600);
+        CheckInboxFirst(engine, outlook, true, false, false, false, false, false);
+        more = false;
+        await Tick(4);
+        That(pump.Revision == 2, "The resumed import keeps its five-second page interval");
+        await Tick(1);
+        That(pump.Revision == 3, "The last page runs on the corrected clock");
+
+        await Tick(-3600);
+        That(pump.Revision == 4, "An ordinary Inbox check also recovers on the first tick");
+        due = clock.Now + 10;
+        await Tick(5);
+        That(pump.Revision == 4, "Queued mail still waits for its scheduled time");
+        await Tick(5);
+        That(pump.Revision == 5, "Queued mail wakes the Inbox at its original deadline");
+
+        due = null;
+        foreach (var hold in new[] { "budget", "rateLimited", "offline" })
+        {
+            const int sleep = 60;
+            retryAfter = hold == "rateLimited" ? clock.Now + sleep + 45 : null;
+            reply = () => hold == "budget" ? new(true, 0, ResumeAt: clock.Now + 45) : throw new MailException(hold);
+            var before = pump.Revision;
+            await Tick(sleep);
+            await Tick(-3600);
+            That(pump.Revision == before + 1, $"Clock rollback preserves the {hold} wait");
+            await Tick(3600);
+            if (hold != "offline") continue;
+            await Tick(10);
+            That(pump.Revision == before + 2, "The wake probe runs at its original deadline");
+            await Tick(-3600);
+            That(pump.Revision == before + 2, "Clock rollback cannot retry a failed probe");
+        }
     }
 
     // The engine accepts true or an absent field. Even false or null would change the request.

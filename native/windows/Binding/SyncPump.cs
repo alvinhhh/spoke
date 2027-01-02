@@ -24,7 +24,10 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         public bool HasCurrentResult => statusOwner is { } owner && Matches(owner);
         public bool Matches(Account other) => Mailbox.Provider == other.Provider && Mailbox.Email == other.Email;
         public bool ProbeDue(DateTimeOffset now) => ProbeAt <= now && now < Next;
-        public bool ReadDue(DateTimeOffset now) => now >= Next || (now >= ReadAfter && ProbeDue(now));
+        // A clock correction can put the start of an ordinary wait in the future.
+        // Only successful, unbudgeted pulls set RegularFrom.
+        public bool ReadDue(DateTimeOffset now) => now >= Next || (now >= ReadAfter &&
+            (ProbeDue(now) || (RegularFrom is { } start && start - now >= ClockRollback)));
         public bool CanDeliver(DateTimeOffset now) => now >= Retry || ProbeDue(now);
 
         public void ScheduleProbe(DateTimeOffset now)
@@ -65,6 +68,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private static readonly TimeSpan HeadStart = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan Soon = TimeSpan.FromSeconds(5), Longest = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan SleepGap = TimeSpan.FromMinutes(1), OfflineRetry = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan ClockRollback = TimeSpan.FromMinutes(1);
     // How old an attempt may be for a new alert, how near a sync makes a check pointless, and how long a check may take.
     private static readonly TimeSpan Recent = TimeSpan.FromMinutes(1), Near = TimeSpan.FromSeconds(30), CheckLimit = TimeSpan.FromMinutes(1);
     private readonly TimeProvider clock = time ?? TimeProvider.System;
@@ -864,7 +868,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             lane.Failures = problem == null ? 0 : Math.Min(lane.Failures + 1, 6);
             var wait = TimeSpan.FromSeconds(15 << lane.Failures);
             // A local read budget only schedules the next pull. Requests and due mail can still run.
-            lane.RegularFrom = problem == null && resumeAt == null && !more ? now : null;
+            lane.RegularFrom = problem == null && resumeAt == null ? now : null;
             if (resumeAt is long at) lane.ReadAfter = Deadline(at, now.ToUnixTimeSeconds());
             else if (problem == null) lane.ReadAfter = default;
             lane.Next = problem != null ? now + Shorter(wait, Longest)

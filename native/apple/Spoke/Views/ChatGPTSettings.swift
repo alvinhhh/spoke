@@ -154,6 +154,20 @@ enum ChatGPT {
         let revocation: String?
         var error: Failure?
 
+        var connectionLabel: String? {
+            switch status {
+            case .ready:
+                if usage?.paused == true { return "Requests paused" }
+                return identity?.label
+            case .notConnected: return "Connect a ChatGPT plan"
+            case .planAccessMissing: return "Allow access to your plan"
+            case .signedOut: return "Sign in again"
+            case .locked: return "Unlock to continue"
+            case .unreadable: return "Reconnect ChatGPT"
+            case .unavailable: return nil
+            }
+        }
+
         var allowsSignIn: Bool {
             status != .locked && status != .unreadable && status != .unavailable
         }
@@ -397,6 +411,20 @@ final class ChatGPTPage {
     func forget() { act(.leaving, at: .connection) { [self] in try await ask(.init(action: .forget)) } }
 
     // MARK: Model and limits
+
+    func selectModel(_ slug: String) {
+        guard slug != model, canAsk(at: .model), state?.models?.contains(where: { $0.slug == slug }) == true else { return }
+        model = slug
+        if problem?.place == .model { problem = nil }
+    }
+
+    var modelIssue: String? {
+        guard let problem, problem.place == .model else { return nil }
+        if problem.failure.kind == "protocol", problem.failure.reason == "content_type" {
+            return "Spoke couldn’t read the reply. Refresh the list or try another model."
+        }
+        return problem.failure.message
+    }
 
     func listModels() { act(.listing, at: .model) { [self] in try await ask(.init(action: .models)) } }
 
@@ -674,7 +702,7 @@ final class ChatGPTPage {
 
 // MARK: Views
 
-/// ChatGPT for one mailbox. Only Spoke's built-in examples can be sent.
+/// Connect a plan for one mailbox. Model checks use a fixed test, never a draft.
 struct ChatGPTSettings: View {
     @Environment(Workspace.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -690,7 +718,7 @@ struct ChatGPTSettings: View {
                                        description: Text("Reopen settings when the mailbox is available."))
             }
         }
-        .frame(width: 540, height: 560)
+        .frame(width: 500, height: account.sample ? 560 : 435)
     }
 }
 
@@ -706,15 +734,13 @@ struct ChatGPTForm: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     ConnectionSection(page: page) { isRemoving = true }
-                        .padding(.vertical, 18).id(ChatGPTPage.Place.connection)
+                        .padding(.vertical, 16).id(ChatGPTPage.Place.connection)
                     if page.state?.status == .ready {
                         Divider()
                         ModelSection(page: page).padding(.vertical, 18)
                         if page.account.sample && (page.choice?.verified == true || page.unfinished != nil || page.suggestion != nil) {
                             Divider()
                             ExampleSection(page: page).padding(.vertical, 18).id(ChatGPTPage.Place.example)
-                        } else if page.account.allowsChatGPTPlan && page.choice?.verified == true {
-                            note("In a draft, choose Writing tools → Ask ChatGPT.").padding(.bottom, 18)
                         }
                         Divider()
                         RequestsSection(page: page).padding(.vertical, 18)
@@ -777,20 +803,33 @@ private struct ConnectionSection: View {
     }
 
     private func row(_ identity: ChatGPT.Identity, _ status: ChatGPT.State.Status) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 14) {
+        HStack(spacing: 12) {
+            Image(systemName: "person.crop.circle.fill")
+                .font(.system(size: 32)).symbolRenderingMode(.hierarchical)
+                .foregroundStyle(MailColor.muted).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: identity.label).font(.headline)
+                Text(verbatim: identity.label).fontWeight(.semibold)
+                    .lineLimit(1).truncationMode(.middle).mailAddressLayout()
                 if !identity.detail.isEmpty { note(identity.detail) }
-            }.textSelection(.enabled).help(identity.full)
+            }
+            .textSelection(.enabled)
+            .help(Text(verbatim: identity.label))
             Spacer(minLength: 8)
             if page.step == .leaving {
                 Working("Signing out…")
             } else if status == .ready || status == .signedOut || status == .planAccessMissing {
-                if status != .signedOut { Button("Sign out", action: page.signOut) }
-                Button("Remove…", action: onRemove).help("Remove this connection to use another ChatGPT account")
+                Menu {
+                    if status != .signedOut { Button("Sign out", action: page.signOut) }
+                    Button("Remove connection…", role: .destructive, action: onRemove)
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(MailColor.muted).frame(width: 28, height: 28).contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .disabled(page.isBusy)
+                .accessibilityLabel("ChatGPT account options").help("ChatGPT account options")
             }
         }
-        .buttonStyle(.borderless).disabled(page.isBusy)
     }
 
     private func text(for state: ChatGPT.State) -> String? {
@@ -864,35 +903,46 @@ private struct ConnectionSection: View {
 }
 
 private struct ModelSection: View {
-    @Bindable var page: ChatGPTPage
+    let page: ChatGPTPage
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            heading("Model")
-            if let models = page.state?.models {
-                HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                heading("Model")
+                Spacer(minLength: 8)
+                if let models = page.state?.models {
                     if models.isEmpty {
-                        Text("Your plan lists no models.")
+                        note("No models available")
                     } else {
-                        Picker("Model", selection: $page.model) {
+                        Picker("Model", selection: Binding(get: { page.model }, set: page.selectModel)) {
                             ForEach(models) { Text(verbatim: $0.name).tag($0.slug) }
-                        }.labelsHidden().fixedSize()
+                        }.labelsHidden().frame(maxWidth: 230, alignment: .trailing)
                     }
-                    Button("Refresh list", action: page.listModels).buttonStyle(.borderless)
-                }.disabled(!page.canAsk(at: .model))
-            } else if page.step != .listing {
-                Button("Show models", action: page.listModels).disabled(!page.canAsk(at: .model))
-            }
+                    Button(action: page.listModels) {
+                        Image(systemName: "arrow.clockwise").frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(QuietButton()).foregroundStyle(MailColor.muted)
+                    .help("Refresh model list").accessibilityLabel("Refresh model list")
+                } else if page.step != .listing {
+                    Button("Show models", action: page.listModels)
+                }
+            }.disabled(!page.canAsk(at: .model))
             if page.step == .listing {
-                Working("Getting the list…", stop: "Stop", action: page.stop)
+                Working("Getting models…", stop: "Stop", action: page.stop)
             } else if page.step == .checking {
-                Working("Waiting for an answer…", stop: "Stop", action: page.stop)
+                Working("Testing model…", stop: "Stop", action: page.stop)
             } else if let choice = page.choice {
                 if choice.verified {
-                    note("Works with your plan." + (choice.servedModel.map { $0 == choice.slug ? "" : " OpenAI answered with \($0)." } ?? ""))
+                    Label("Ready to use", systemImage: "checkmark.circle")
+                        .font(.callout).foregroundStyle(MailColor.muted)
+                        .help(choice.servedModel ?? choice.name)
                 } else {
-                    note("The test sends no mail content. It uses one ChatGPT plan request and may use credits if your personal or workspace settings allow it.")
-                    Button("Send test message", action: page.check).disabled(!page.canSpend(at: .model))
+                    HStack(spacing: 14) {
+                        note("No email is shared. The test uses one plan request and may use credits.")
+                        Spacer(minLength: 0)
+                        Button(page.modelIssue == nil ? "Test model" : "Test again", action: page.check)
+                            .disabled(!page.canSpend(at: .model)).fixedSize()
+                    }
                 }
             }
             Trouble(page: page, place: .model, block: page.choice?.verified == false ? page.block : nil)
@@ -1009,12 +1059,30 @@ private struct RequestsSection: View {
 
     var body: some View {
         if let usage = page.state?.usage {
-            VStack(alignment: .leading, spacing: 10) {
-                heading("Limits")
-                Toggle("Pause requests", isOn: Binding(get: { page.limits.paused }, set: { page.setLimits(paused: $0) }))
-                Stepper("Stop after \(requests(page.limits.maxRequests))", value: Binding(
-                    get: { page.limits.maxRequests }, set: { page.setLimits(maxRequests: $0) }), in: 1...100)
-                note("\(usage.requestsStarted) sent since Spoke opened." + (usage.lastRequest.map { " The last one used \($0.inputTokens + $0.outputTokens) tokens." } ?? ""))
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    heading("Usage")
+                    Spacer()
+                    if page.block != .limitReached {
+                        ManageUsage(page: page).font(.callout).buttonStyle(.plain).foregroundStyle(MailColor.accent)
+                    }
+                }
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        note("\(requests(usage.requestsStarted)) since Spoke opened")
+                        ProgressView(value: Double(min(usage.requestsStarted, page.limits.maxRequests)),
+                                     total: Double(page.limits.maxRequests))
+                            .tint(MailColor.accent).accessibilityLabel("Session usage")
+                    }
+                    Spacer(minLength: 4)
+                    Stepper("Limit \(page.limits.maxRequests)", value: Binding(
+                        get: { page.limits.maxRequests }, set: { page.setLimits(maxRequests: $0) }), in: 1...100)
+                        .monospacedDigit().fixedSize().accessibilityLabel("Request limit")
+                        .accessibilityValue(requests(page.limits.maxRequests))
+                }
+                Toggle(isOn: Binding(get: { page.limits.paused }, set: { page.setLimits(paused: $0) })) {
+                    Text("Pause requests").frame(maxWidth: .infinity, alignment: .leading)
+                }.toggleStyle(LayoutSwitch())
                 Trouble(page: page, place: .requests)
             }
         }
@@ -1030,7 +1098,7 @@ private struct Trouble: View {
     private var failure: ChatGPT.Failure? { page.problem?.place == place ? page.problem?.failure : nil }
 
     private var text: String? {
-        var reason = failure?.message
+        var reason = place == .model ? page.modelIssue : failure?.message
         var end = failure == nil ? nil : page.problem?.retryAt
         switch block {
         case .paused: reason = reason ?? "Requests are paused."
@@ -1056,10 +1124,6 @@ private struct Trouble: View {
                         ManageUsage(page: page).buttonStyle(.borderedProminent).tint(ComposerStyle.accentFill)
                     }
                 }
-            }
-            if let failure, failure.recovery == .report {
-                note("For a bug report: " + [failure.kind, failure.reason, failure.code, failure.requestId].compactMap { $0 }.joined(separator: ", "))
-                    .textSelection(.enabled)
             }
         }
     }

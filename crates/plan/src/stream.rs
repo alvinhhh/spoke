@@ -415,9 +415,84 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
+fn next_chunk(body: &mut dyn Body) -> Result<Option<Vec<u8>>> {
+    body.chunk().map_err(|error| match error {
+        TransportError::Interrupted => Error::new(ErrorKind::Interrupted),
+        other => other.into(),
+    })
+}
+
+enum First {
+    Events(Vec<u8>),
+    Json(Value),
+}
+
+/// Some responses are relayed with a generic MIME type. Inspect just the
+/// first field before streaming. Never retry or accept arbitrary text as a
+/// successful model test. A JSON error can still explain what the user needs.
+fn first_chunk(body: &mut dyn Body, media_type: Option<&str>) -> Result<First> {
+    let label = media_type
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    match label.to_ascii_lowercase().as_str() {
+        "text/event-stream" => return Ok(First::Events(Vec::new())),
+        "" | "text/plain" | "application/json" | "application/octet-stream" => {}
+        _ => return Err(protocol("content_type")),
+    }
+    let mut prefix = Vec::new();
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    const FIELDS: &[&[u8]] = &[b"data:", b"event:", b":", b"id:", b"retry:"];
+    while prefix.len() < 1024 {
+        let bytes = next_chunk(body)?.ok_or_else(|| protocol("content_type"))?;
+        if prefix.is_empty() {
+            prefix = bytes;
+        } else {
+            prefix.extend_from_slice(&bytes);
+        }
+        if BOM.starts_with(&prefix) {
+            continue;
+        }
+        let start = prefix
+            .strip_prefix(BOM)
+            .unwrap_or(&prefix)
+            .trim_ascii_start();
+        let offset = prefix.len() - start.len();
+        if offset >= 1024 {
+            break;
+        }
+        if FIELDS.iter().any(|field| start.starts_with(field)) {
+            prefix.drain(..offset);
+            return Ok(First::Events(prefix));
+        }
+        if start.starts_with(b"{") {
+            let mut data = zeroize::Zeroizing::new(prefix);
+            while data.len() <= MAX_EVENT_BYTES {
+                let Some(chunk) = next_chunk(body)? else {
+                    return serde_json::from_slice(&data[offset..])
+                        .map(First::Json)
+                        .map_err(|_| protocol("content_type"));
+                };
+                if chunk.len() > MAX_EVENT_BYTES - data.len() {
+                    break;
+                }
+                data.extend_from_slice(&chunk);
+            }
+            return Err(protocol("event_size"));
+        }
+        if !FIELDS.iter().any(|field| field.starts_with(start)) {
+            return Err(protocol("content_type"));
+        }
+    }
+    Err(protocol("content_type"))
+}
+
 /// Read a stream until the model finishes.
 pub(crate) fn read(
     mut body: Box<dyn Body>,
+    media_type: Option<&str>,
     request_id: Option<String>,
     requested_model: &str,
     cap: usize,
@@ -432,14 +507,24 @@ pub(crate) fn read(
         served_model: None,
         items: BTreeMap::new(),
     };
+    let mut chunk = match first_chunk(body.as_mut(), media_type)? {
+        First::Events(bytes) => bytes,
+        First::Json(event) => {
+            if event["error"].is_object() {
+                return Err(assembly.failure(&event["error"]));
+            }
+            // A non-streaming Responses envelope has no event wrapper.
+            // It still needs the same status, model, tool and text checks.
+            if event["object"] == "response" && event.get("type").is_none() {
+                return assembly.complete(&event);
+            }
+            return match assembly.event(&event)? {
+                Step::Done(done) => Ok(done),
+                _ => Err(protocol("content_type")),
+            };
+        }
+    };
     loop {
-        let chunk = body.chunk().map_err(|error| match error {
-            TransportError::Interrupted => Error::new(ErrorKind::Interrupted),
-            other => other.into(),
-        })?;
-        let Some(chunk) = chunk else {
-            return Err(Error::new(ErrorKind::Interrupted));
-        };
         let mut events = Vec::new();
         decoder.push(&chunk, &mut events)?;
         for event in events {
@@ -454,6 +539,7 @@ pub(crate) fn read(
                 Step::Done(completed) => return Ok(completed),
             }
         }
+        chunk = next_chunk(body.as_mut())?.ok_or_else(|| Error::new(ErrorKind::Interrupted))?;
     }
 }
 

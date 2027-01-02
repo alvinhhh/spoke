@@ -192,13 +192,22 @@ struct AISettings: View {
     @Environment(Workspace.self) private var model
     @Environment(\.dismiss) private var dismiss
     let account: MailAccount
+    #if os(iOS)
     @State private var style = false
-    #if os(macOS)
-    @State private var chatGPT = false
     #endif
 
     var body: some View {
         SheetFrame("AI settings", done: { dismiss() }) {
+            #if os(macOS)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text(verbatim: account.email)
+                        .mailAddressLayout().foregroundStyle(MailColor.secondary).textSelection(.enabled)
+                    AssistantPage(account: account, busy: model.working).id(account.id)
+                }
+                .padding(20)
+            }
+            #else
             Form {
                 Section("Account") { Text(account.email).mailAddressLayout().textSelection(.enabled) }
                 Section("On this device") {
@@ -213,21 +222,12 @@ struct AISettings: View {
                 if !model.isDemo && EndpointClient.isOffered(for: account) {
                     Section(ModelServerControls.title(for: account)) { ModelServerControls(account: account) }
                 }
-                #if os(macOS)
-                if account.sample || account.allowsChatGPTPlan {
-                    Section {
-                        Button("ChatGPT…") { chatGPT = true }
-                    }
-                }
-                #endif
             }.formStyle(.grouped)
+            .sheet(isPresented: $style, onDismiss: {
+                Task { await model.refreshPreparation(for: account.id) }
+            }) { StyleSettings(account: account) }
+            #endif
         }
-        .sheet(isPresented: $style, onDismiss: {
-            Task { await model.refreshPreparation(for: account.id) }
-        }) { StyleSettings(account: account) }
-        #if os(macOS)
-        .sheet(isPresented: $chatGPT) { ChatGPTSettings(account: account) }
-        #endif
     }
 }
 
@@ -246,25 +246,22 @@ struct AIToggles: View {
     private var templates: Bool { model.enabledAI.contains(account.id) }
 
     var body: some View {
-        Toggle(isOn: Binding(get: { device }, set: { on in
-            update { try await model.allowDevice(on, for: account.id) }
-        })) {
-            label("Apple Intelligence", availability?.localizedDescription
-                  ?? "Drafts and rewrites on this device. Replies can use the open conversation, but not its attachments.")
-        }
-        // It can always be turned off.
-        .disabled(busy || updating || !device && (!checkedDevice || availability != nil))
+        option("Apple Intelligence", symbol: "apple.intelligence", details: deviceSummary,
+               isOn: Binding(get: { device }, set: { on in
+                   update { try await model.allowDevice(on, for: account.id) }
+               }), disabled: busy || updating || !device && (!checkedDevice || availability != nil))
         .accessibilityIdentifier("ai.device")
         .task(id: account.id) {
-            availability = await DeviceModel().unavailableReason
+            checkedDevice = false
+            let issue = await DeviceModel().unavailableReason
+            guard !Task.isCancelled else { return }
+            availability = issue
             checkedDevice = true
         }
-        Toggle(isOn: Binding(get: { templates }, set: { on in
-            if on { update { try await model.setLocal(true, for: account.id) } } else { erasing = true }
-        })) {
-            label("Local templates", "Basic drafts and summaries of the open conversation, without a model.")
-        }
-        .disabled(busy || updating)
+        option("Local templates", symbol: "doc.text", details: "Drafts and summaries without a model.",
+               isOn: Binding(get: { templates }, set: { on in
+                   if on { update { try await model.setLocal(true, for: account.id) } } else { erasing = true }
+               }), disabled: busy || updating)
         .accessibilityIdentifier("ai.templates")
         .mailPrompt("Turn off local templates?", isPresented: $erasing, titleVisibility: .visible) {
             MailPromptAction("Turn off and erase style", role: .destructive) {
@@ -277,13 +274,38 @@ struct AIToggles: View {
         if let failure { ComposerNotice(symbol: "exclamationmark.triangle", text: failure, isProblem: true) }
     }
 
-    private func label(_ title: String, _ details: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-            Text(details).font(.callout).foregroundStyle(MailColor.secondary)
-                .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+    private var deviceSummary: String {
+        #if os(macOS)
+        switch availability {
+        case .unsupportedSystem: return "Requires macOS 26 or later."
+        case .notEligible: return "Unavailable on this Mac."
+        case .turnedOff: return "Turn on Apple Intelligence in System Settings."
+        case .notReady: return "Model not ready. Connect to power and Wi-Fi."
+        case nil: return "Draft and rewrite on this Mac."
+        default: break
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        #endif
+        return availability?.localizedDescription ?? "Drafts and rewrites on this device. Replies can use the open conversation, but not its attachments."
+    }
+
+    private func option(_ title: String, symbol: String, details: String,
+                        isOn: Binding<Bool>, disabled: Bool) -> some View {
+        #if os(macOS)
+        Toggle(isOn: isOn) {
+            AISettingsLabel(title: title, symbol: symbol, detail: details)
+                .padding(.vertical, 9)
+        }
+        .toggleStyle(LayoutSwitch(keepsLabelVisible: true))
+        .disabled(disabled)
+        #else
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(details).font(.callout).foregroundStyle(MailColor.secondary)
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.disabled(disabled)
+        #endif
     }
 
     private func update(_ change: @escaping @MainActor () async throws -> Void) {
@@ -321,19 +343,54 @@ struct ModelServerControls: View {
     }
 
     var body: some View {
-        status
-            .task(id: reads) { await read() }
-            .sheet(item: $start, onDismiss: { reads += 1 }) { start in
-                if let client { EndpointSettings(client: client, provider: start.provider) }
+        Group {
+            #if os(macOS)
+            if isPage, !account.sample {
+                providerRow
+            } else {
+                status
             }
-        if isLoaded {
-            ForEach(Endpoint.starts(for: account, isSetUp: saved != nil)) { item in
-                button(item.title, item.symbol) { start = item }
+            #else
+            status
+            #endif
+        }
+        .task(id: reads) { await read() }
+        .sheet(item: $start, onDismiss: { reads += 1 }) { start in
+            if let client { EndpointSettings(client: client, provider: start.provider) }
+        }
+        if !isPage || account.sample {
+            if isLoaded {
+                ForEach(Endpoint.starts(for: account, isSetUp: saved != nil)) { item in
+                    button(item.title, item.symbol) { start = item }
+                }
+            } else if problem != nil {
+                button("Try again", "arrow.clockwise") { reads += 1 }
             }
-        } else if problem != nil {
-            button("Try again", "arrow.clockwise") { reads += 1 }
         }
     }
+
+    #if os(macOS)
+    private var providerRow: some View {
+        AISettingsLink(problem == nil ? "Model provider" : "Retry model provider",
+                       symbol: problem == nil ? "server.rack" : "arrow.clockwise", detail: providerDetail) {
+            if problem != nil {
+                reads += 1
+            } else {
+                start = Endpoint.starts(for: account, isSetUp: saved != nil).first
+            }
+        }
+        .disabled(busy || !isLoaded && problem == nil)
+        .accessibilityIdentifier("ai.server")
+    }
+
+    private var providerDetail: String {
+        if let problem { return problem }
+        guard let saved else { return "Use an API key, Ollama or LM Studio" }
+        guard saved.isUsable else { return Endpoint.unusable }
+        let target = saved.route.target
+        return "\(target.provider.title) · \(target.model)"
+    }
+    #endif
 
     private var status: some View {
         VStack(alignment: .leading, spacing: 4) {

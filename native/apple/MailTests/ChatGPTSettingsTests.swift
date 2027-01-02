@@ -482,6 +482,42 @@ final class ChatGPTSettingsTests: XCTestCase {
         await assertQuiet()
     }
 
+    func testChangingModelsClearsTheOldTestMessageAndDoesNotSpendARequest() async {
+        desk.signIn(checked: false)
+        let page = await open(sample: false)
+        var refusal = ChatGPTDesk.failure("protocol", "report")
+        refusal["reason"] = "content_type"
+        refusal["requestId"] = "private-request-id"
+        desk.refusals[.verify] = refusal
+        page.check()
+        await idle(page)
+        XCTAssertEqual(page.modelIssue, "Spoke couldn’t read the reply. Refresh the list or try another model.")
+        page.selectModel("missing")
+        XCTAssertEqual(page.model, "model-a")
+        XCTAssertNotNil(page.modelIssue)
+        page.selectModel("model-b")
+        XCTAssertNil(page.modelIssue)
+        XCTAssertEqual(page.model, "model-b")
+        XCTAssertEqual(desk.actions, [.status, .verify])
+    }
+
+    func testChangingModelsCannotSkipARetryDelay() async {
+        desk.signIn(checked: false)
+        let page = await open(sample: false)
+        desk.refusals[.verify] = ChatGPTDesk.failure("busy", "retry", after: 20)
+        page.check()
+        await idle(page)
+        page.selectModel("model-b")
+        XCTAssertEqual(page.model, "model-a")
+        XCTAssertFalse(page.canSpend(at: .model))
+        await pass(20)
+        await wait { page.canSpend(at: .model) }
+        page.selectModel("model-b")
+        XCTAssertEqual(page.model, "model-b")
+        XCTAssertTrue(page.canSpend(at: .model))
+        XCTAssertEqual(desk.actions, [.status, .verify])
+    }
+
     func testNothingIsSentWhileRequestsAreHeld() async throws {
         desk.signIn()
         let page = await open()

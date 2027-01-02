@@ -17,6 +17,7 @@ fn run(bytes: &[u8], size: usize) -> (Result<String>, String) {
     let mut shown = String::new();
     let result = read(
         Box::new(Chunks(chunks.into_iter())),
+        Some("text/event-stream"),
         None,
         "model-a",
         CAP,
@@ -288,4 +289,62 @@ fn failures_inside_the_stream_keep_their_code() {
         assert_eq!(error.kind(), kind);
         assert_eq!(error.http().unwrap().code.as_deref(), Some(code));
     }
+}
+
+#[test]
+fn a_json_terminal_event_must_pass_the_same_checks_as_streamed_output() {
+    let attempt = |bytes: &[u8]| {
+        let chunks = bytes.chunks(4096).map(<[u8]>::to_vec).collect::<Vec<_>>();
+        read(
+            Box::new(Chunks(chunks.into_iter())),
+            Some("application/json"),
+            None,
+            "model-a",
+            CAP,
+            &mut |_| panic!("a single JSON object has no provisional text"),
+        )
+        .map(|done| done.text)
+    };
+    let good = completed(json!([message("final_answer", "hello")]));
+    assert_eq!(
+        attempt(&serde_json::to_vec(&good).unwrap()).unwrap(),
+        "hello"
+    );
+    let mut direct = good["response"].clone();
+    direct["object"] = json!("response");
+    assert_eq!(
+        attempt(&serde_json::to_vec(&direct).unwrap()).unwrap(),
+        "hello"
+    );
+    for (key, value) in [
+        ("model", json!("wrong-model")),
+        ("object", json!("not-a-response")),
+        ("status", json!("failed")),
+        ("tools", json!([{"type": "web_search"}])),
+        ("type", json!("response.created")),
+    ] {
+        let mut invalid = direct.clone();
+        invalid[key] = value;
+        assert!(
+            attempt(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+            "{key}"
+        );
+    }
+    for mut event in [good.clone(), created()] {
+        event["response"]["model"] = json!("wrong-model");
+        assert_eq!(
+            attempt(&serde_json::to_vec(&event).unwrap())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Protocol
+        );
+    }
+    let mut too_big = good;
+    too_big["extra"] = json!("x".repeat(MAX_EVENT_BYTES));
+    assert_eq!(
+        attempt(&serde_json::to_vec(&too_big).unwrap())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Protocol
+    );
 }

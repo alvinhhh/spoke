@@ -466,6 +466,7 @@ private struct SettingsRow: View {
 
 /// A full-width row. Its highlight is wider than the text, which keeps the left edge of the page.
 struct SettingsRowStyle: ButtonStyle {
+    var disabledOpacity = 0.48
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -477,7 +478,7 @@ struct SettingsRowStyle: ButtonStyle {
             .padding(.horizontal, 9)
             .contentShape(Rectangle())
             .pointerHighlight(isPressed: configuration.isPressed)
-            .opacity(isEnabled ? 1 : 0.48)
+            .opacity(isEnabled ? 1 : disabledOpacity)
             .padding(.horizontal, -9)
     }
 }
@@ -504,6 +505,8 @@ private extension View {
 // Each page disables its own controls while Settings is busy, but never a sheet it has open.
 
 struct LayoutSwitch: ToggleStyle {
+    var keepsLabelVisible = false
+    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -527,11 +530,12 @@ struct LayoutSwitch: ToggleStyle {
                             }
                             .frame(width: 15, height: 15).padding(2)
                     }
+                    .opacity(keepsLabelVisible && !isEnabled ? 0.48 : 1)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: on)
             }
             .frame(minHeight: 22).contentShape(Rectangle())
         }
-        .buttonStyle(SettingsRowStyle())
+        .buttonStyle(SettingsRowStyle(disabledOpacity: keepsLabelVisible ? 1 : 0.48))
         .accessibilityRepresentation {
             Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
         }
@@ -728,32 +732,44 @@ private struct MailSettings: View {
     }
 }
 
-private struct AssistantPage: View {
+struct AssistantPage: View {
     @Environment(Workspace.self) private var model
     let account: MailAccount
     let busy: Bool
     @State private var presentingStyle = false
     @State private var presentingChatGPT = false
+    @State private var connection: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
-            SettingsGroup("On this device") {
-                AIToggles(account: account, busy: busy).toggleStyle(LayoutSwitch())
+            SettingsGroup("On this Mac") {
+                AIToggles(account: account, busy: busy)
                 if model.enabledAI.contains(account.id) {
-                    SettingsRow("Writing style and prepared replies…", symbol: "text.alignleft") {
+                    AISettingsLink("Writing style and prepared replies", symbol: "text.alignleft") {
                         model.forgetPrepared(for: account.id)
                         presentingStyle = true
                     }.names(account).disabled(busy)
                 }
             }
-            SettingsGroup(ModelServerControls.title(for: account)) {
-                ModelServerControls(account: account, busy: busy, isPage: true)
-            }
-            if account.sample || account.allowsChatGPTPlan {
-                SettingsGroup("ChatGPT") {
-                    SettingsRow(account.sample ? "Try a preset conversation…" : "ChatGPT account and usage…",
-                                symbol: "text.bubble") { presentingChatGPT = true }
-                        .names(account).disabled(busy)
+            if !model.isDemo {
+                SettingsGroup("Connections") {
+                    if account.sample || account.allowsChatGPTPlan {
+                        AISettingsLink("ChatGPT", symbol: "text.bubble",
+                                       detail: connection ?? (account.sample ? "Try a sample conversation" : "Account and usage")) {
+                            presentingChatGPT = true
+                        }
+                        .disabled(busy)
+                        .task(id: presentingChatGPT) {
+                            guard !presentingChatGPT, let engine = model.engine else { return }
+                            let host = ChatGPTHost(engine: engine)
+                            let result = try? await host.state(.init(accountId: account.id, action: .status))
+                            guard !Task.isCancelled, engine === model.engine else { return }
+                            connection = result?.accountId == account.id ? result?.connectionLabel : nil
+                        }
+                    }
+                    if EndpointClient.isOffered(for: account) {
+                        ModelServerControls(account: account, busy: busy, isPage: true)
+                    }
                 }
             }
         }
@@ -761,6 +777,52 @@ private struct AssistantPage: View {
             Task { await model.refreshPreparation(for: account.id) }
         }) { StyleSettings(account: account) }
         .sheet(isPresented: $presentingChatGPT) { ChatGPTSettings(account: account) }
+    }
+}
+
+struct AISettingsLabel: View {
+    let title: String
+    let symbol: String
+    var detail: String?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol).font(.system(size: 15))
+                .foregroundStyle(MailColor.muted).frame(width: 20).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: title).fontWeight(.medium).foregroundStyle(MailColor.ink)
+                if let detail {
+                    Text(verbatim: detail).font(.callout).foregroundStyle(MailColor.secondary)
+                        .mailAddressLayout()
+                }
+            }
+            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+struct AISettingsLink: View {
+    let title: String
+    let symbol: String
+    let detail: String?
+    let action: () -> Void
+
+    init(_ title: String, symbol: String, detail: String? = nil, action: @escaping () -> Void) {
+        self.title = title
+        self.symbol = symbol
+        self.detail = detail
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                AISettingsLabel(title: title, symbol: symbol, detail: detail)
+                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(MailColor.secondary).frame(width: 22).accessibilityHidden(true)
+            }.padding(.vertical, 9)
+        }.buttonStyle(SettingsRowStyle())
     }
 }
 

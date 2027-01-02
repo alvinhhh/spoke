@@ -1262,17 +1262,23 @@ impl Session {
             )
             .and_then(|response| {
                 let detail = HttpDetail::read(response.status, &response.headers, b"");
-                let streaming = response
+                let media_type = response
                     .headers
                     .get(CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| {
-                        value.to_ascii_lowercase().starts_with("text/event-stream")
-                    });
-                if !streaming {
-                    return Err(Error::because(ErrorKind::Protocol, "content_type"));
-                }
-                stream::read(response.body, detail.request_id, model, cap, on_event)
+                    .map(|value| {
+                        value
+                            .to_str()
+                            .map_err(|_| Error::because(ErrorKind::Protocol, "content_type"))
+                    })
+                    .transpose()?;
+                stream::read(
+                    response.body,
+                    media_type,
+                    detail.request_id,
+                    model,
+                    cap,
+                    on_event,
+                )
             })
             .and_then(|done| {
                 if done.served_model.is_none()

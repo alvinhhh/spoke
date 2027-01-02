@@ -398,3 +398,75 @@ fn an_endless_reply_is_cut_off() {
     let error = draft(&session, &never()).0.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::OutputTooLarge);
 }
+
+#[test]
+fn a_complete_response_stream_survives_a_missing_or_generic_content_type_without_a_retry() {
+    for label in [
+        None,
+        Some("text/plain; charset=UTF-8"),
+        Some("application/octet-stream"),
+        Some("application/json"),
+        Some("TEXT/EVENT-STREAM ; charset=utf-8"),
+    ] {
+        let world = World::new();
+        let session = world.session(&world.sign_in());
+        session.models(&never()).unwrap();
+        let mut body = b"\xef\xbb\xbf: connected\r\n\n".to_vec();
+        body.extend(sse(&completed("OK")));
+        let mut reply = Reply::stream(body.chunks(1).map(|p| Step::Bytes(p.to_vec())).collect());
+        reply.headers = label
+            .map(|v| vec![("content-type", v.to_string())])
+            .unwrap_or_default();
+        world.reply(reply);
+        let response = session.verify_model("model-a", &never()).unwrap();
+        assert_eq!(response.served_model.as_deref(), Some("model-a-2026-12-01"));
+        assert_eq!(world.api.requests("/v1/responses").len(), 1);
+    }
+}
+
+#[test]
+fn an_alternate_label_cannot_bypass_model_or_completion_checks() {
+    let mut wrong = completed("Not for this request");
+    wrong["response"]["model"] = json!("model-b");
+    let mut tool = completed("Not text only");
+    tool["response"]["tools"] = json!([{"type":"web_search"}]);
+    for (bytes, label, expected) in [
+        (sse(&wrong), "text/plain", ErrorKind::Protocol),
+        (sse(&tool), "application/json", ErrorKind::UnexpectedOutput),
+        (
+            sse(&created()),
+            "application/octet-stream",
+            ErrorKind::Interrupted,
+        ),
+        (sse(&completed("OK")), "text/html", ErrorKind::Protocol),
+        (
+            b"<html>Sign in</html>\ndata: {}".to_vec(),
+            "text/plain",
+            ErrorKind::Protocol,
+        ),
+        (
+            b"{\"output_text\":\"OK\"}".to_vec(),
+            "application/json",
+            ErrorKind::Protocol,
+        ),
+    ] {
+        let world = World::new();
+        let session = world.ready();
+        let mut reply = Reply::stream(vec![Step::Bytes(bytes)]);
+        reply.headers = vec![("content-type", label.into())];
+        world.reply(reply);
+        assert_eq!(draft(&session, &never()).0.unwrap_err().kind(), expected);
+        assert_eq!(world.api.requests("/v1/responses").len(), 2);
+    }
+}
+
+#[test]
+fn a_structured_plan_error_in_a_successful_http_reply_still_offers_usage_recovery() {
+    let world = World::new();
+    let session = world.ready();
+    world.reply(Reply::code(200, "insufficient_quota"));
+    let error = draft(&session, &never()).0.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UsageLimitReached);
+    assert!(!format!("{error:?}").contains("secret prose"));
+    assert_eq!(world.api.requests("/v1/responses").len(), 2);
+}

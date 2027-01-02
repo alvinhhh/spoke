@@ -170,7 +170,11 @@ Both switches default to on when unset. Preserve stored choices. With formatting
 
 Limit decoded dimensions and memory before display. Discard images after a selection or version change. If `imagesScanned` is missing or false and the message has image counts or supported files, the reader may offer to refresh it with `loadMessage`. Use the new layout after the refresh.
 
-For an older copy with `needsHtmlRefresh`, the visible reader may request the original once per explicit visit. If only `canRequestHtml` is set, offer a manual check in the message details. The older copy lacks enough information to tell whether the original was formatted. If `htmlRefreshIssue` is present (`notFound`, `tooLarge` or `unavailable`), offer a manual retry and keep showing the saved text. Allow automatic image loading after the refresh only for the same open request, account, conversation and message, with a matching returned `readerImageVersion` and a fresh policy check.
+For an older copy with `needsHtmlRefresh`, the visible reader may request the original once per explicit visit. A message that already has a layout needs both `needsHtmlRefresh` and `canRequestHtml` for automatic recovery. An earlier reader could omit a button while keeping the other links. Spoke checks the destinations in the text against the saved layout before requesting the original.
+
+With only `canRequestHtml`, offer a manual check in message details for a text copy or a saved layout with `htmlVersion` 1. A short text alternative may have no trace of a missing button. Revealing a saved layout through a sender exception does not request this optional refresh.
+
+If `htmlRefreshIssue` is present (`notFound`, `tooLarge` or `unavailable`), keep the saved text or layout visible and offer a manual retry. Keep optional layout retries inside details. After a refresh, allow automatic image loading only for the same open request, account, conversation and message, with a matching returned `readerImageVersion` and a fresh policy check.
 
 ## Online search and message details
 

@@ -105,6 +105,8 @@ pub enum SendingApp {
     Thunderbird,
 }
 
+pub mod reader_links;
+
 /// Increment when changes to the reader can recover previously lost content.
 pub const READER_HTML_VERSION: u16 = 2;
 
@@ -182,31 +184,28 @@ impl Message {
         }
         match self.html_version {
             None | Some(0) => true,
-            // Version one could discard a whole layout or hide its only action.
-            // A labeled link survives as "Label <https://…>" in the text copy.
-            // Keep ordinary letters and working layouts local across the upgrade.
-            Some(1) => {
-                if self.reader_html.is_none() {
-                    return self.has_html_parts();
-                }
-                self.html_targets.is_empty()
-                    && self.body.split(" <https://").skip(1).any(|rest| {
-                        rest.split_once('>').is_some_and(|(url, _)| {
-                            !url.is_empty() && !url.contains(char::is_whitespace)
-                        })
-                    })
-            }
+            // A short text alternative may have no trace of a missing button.
+            // Let the reader request the original from message details.
+            Some(1) => self.reader_html.is_some() || self.has_html_parts(),
             _ => false,
         }
     }
 
     /// Avoid automatically re-fetching ordinary plain letters on upgrade.
     pub fn needs_html_refresh(&self) -> bool {
-        self.can_request_html()
-            && (self.html_deferred
-                || self.reader_html.is_some()
-                || self.has_html_parts()
-                || self.body.contains("\n\n\n\n"))
+        if !self.can_request_html() {
+            return false;
+        }
+        if self.html_version == Some(1)
+            && !self.html_deferred
+            && let Some(layout) = &self.reader_html
+        {
+            return reader_links::missing_action(&self.body, layout, &self.html_targets);
+        }
+        self.html_deferred
+            || self.reader_html.is_some()
+            || self.has_html_parts()
+            || self.body.contains("\n\n\n\n")
     }
 
     fn has_html_parts(&self) -> bool {

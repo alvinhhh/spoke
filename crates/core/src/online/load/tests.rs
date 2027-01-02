@@ -150,6 +150,51 @@ impl Case {
             .unwrap()
     }
 
+    fn receipt_needing_repair() -> Self {
+        let case = Self::new(Provider::Gmail);
+        let mut old = case.full.clone();
+        old.html_version = Some(1);
+        old.body =
+            "Order 41 <https://shop.example.org/>\nView receipt <https://shop.example.org/view>"
+                .into();
+        old.reader_html = Some(r#"<a data-spoke-link="0">Order 41</a>"#.into());
+        old.html_targets = vec!["https://shop.example.org/".into()];
+        old.starred = true;
+        old.unread = true;
+        old.labels = vec!["Orders".into()];
+        old.attachments.push(spoke_model::Attachment {
+            name: "order.txt".into(),
+            mime: "text/plain".into(),
+            data: "VGVzdA==".into(),
+        });
+        case.read(&Cancel::default(), || Ok(old)).unwrap();
+        assert!(case.current().needs_html_refresh());
+        case
+    }
+
+    fn receipt(&self) -> spoke_store::ReaderMessage {
+        let state = self.engine.lock().unwrap();
+        let m = state.store.mailbox(&self.target.account_id).unwrap();
+        assert_eq!(
+            m.get::<Value>("sync").unwrap(),
+            Some(json!({"next":"older"}))
+        );
+        m.reader_thread(&self.target.thread_id).unwrap().remove(0)
+    }
+
+    fn update_cached(&self, message: &Message) {
+        let mut state = self.engine.lock().unwrap();
+        let m = state.store.mailbox_mut(&self.target.account_id).unwrap();
+        m.apply(
+            &Page {
+                messages: vec![message.clone()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    }
+
     fn search(&self) -> Value {
         self.engine
             .execute(Request::List {
@@ -369,7 +414,14 @@ fn earlier_receipt_layouts_refresh_only_when_content_was_lost() {
         "The old renderer lost the layout"
     );
     previous.reader_html = Some("<h2>Order 41</h2>".into());
-    assert!(!needs_download(&previous), "A working layout stays local");
+    assert!(
+        !previous.needs_html_refresh(),
+        "A working layout stays local"
+    );
+    assert!(
+        needs_download(&previous),
+        "An explicit request is available"
+    );
     previous
         .body
         .push_str("\nView order <https://shop.example.org/41>");
@@ -377,7 +429,7 @@ fn earlier_receipt_layouts_refresh_only_when_content_was_lost() {
     complete.html_targets = vec!["https://shop.example.org/41".into()];
     complete.reader_html = Some(r#"<h2>Order 41</h2><a data-spoke-link="0">View order</a>"#.into());
     assert!(
-        !needs_download(&complete),
+        !complete.needs_html_refresh(),
         "The saved button already has a target"
     );
     case.read(&Cancel::default(), || Ok(previous.clone()))
@@ -544,6 +596,102 @@ fn flag_changes_do_not_retry_permanent_formatting_failures() {
 }
 
 #[test]
+fn saved_receipts_check_each_label_before_offering_to_repair_a_missing_link() {
+    for lost in [false, true] {
+        let case = Case::new(Provider::Graph);
+        let mut old = case.full.clone();
+        old.images_scanned = true;
+        old.html_version = Some(1);
+        old.body = "Order 41 <https://shop.example.org/>\nTotal $18.00".into();
+        if lost {
+            old.body
+                .push_str("\nView receipt <https://shop.example.org/view>");
+        }
+        old.reader_html = Some(r#"<a data-spoke-link="0">Order 41</a><p>Total $18.00</p>"#.into());
+        old.html_targets = vec!["https://SHOP.example.org".into()];
+        case.read(&Cancel::default(), || Ok(old.clone())).unwrap();
+        let reader = || {
+            let state = case.engine.lock().unwrap();
+            let m = state.store.mailbox(&case.target.account_id).unwrap();
+            assert_eq!(
+                m.get::<Value>("sync").unwrap(),
+                Some(json!({"next":"older"}))
+            );
+            m.reader_thread(&case.target.thread_id).unwrap().remove(0)
+        };
+        let before = reader();
+        assert_eq!(before.needs_html_refresh, lost);
+        assert!(before.can_request_html);
+        assert_eq!(before.message.html_version, Some(1));
+        assert_eq!(before.message.reader_html, old.reader_html);
+        assert_eq!(before.formatted_links.len(), 1);
+        {
+            let state = case.engine.lock().unwrap();
+            let m = state.store.mailbox(&case.target.account_id).unwrap();
+            m.set_reader_formatted(false).unwrap();
+            let hidden = m.reader_thread(&case.target.thread_id).unwrap().remove(0);
+            assert!(!hidden.can_request_html && !hidden.needs_html_refresh);
+            assert!(hidden.message.reader_html.is_none() && hidden.formatted_links.is_empty());
+            m.set_formatted_sender(&old.from, true).unwrap();
+            m.set("offline", &true).unwrap();
+        }
+        assert_eq!(reader().needs_html_refresh, lost);
+        assert_eq!(
+            case.read(&Cancel::default(), || Ok(case.full.clone())),
+            Err(Error::Unavailable)
+        );
+        let failed = reader();
+        assert_eq!(failed.html_refresh_issue.as_deref(), Some("unavailable"));
+        assert_eq!(failed.message.reader_html, old.reader_html);
+        assert_eq!(failed.formatted_links.len(), 1);
+        assert!(failed.can_request_html);
+        {
+            let state = case.engine.lock().unwrap();
+            let m = state.store.mailbox(&case.target.account_id).unwrap();
+            assert_eq!(m.get::<bool>("offline").unwrap(), Some(false));
+        }
+        let mut fresh = old.clone();
+        fresh
+            .reader_html
+            .as_mut()
+            .unwrap()
+            .push_str(r#"<a data-spoke-link="1">View receipt</a>"#);
+        fresh
+            .html_targets
+            .push("https://shop.example.org/view".into());
+        case.read(&Cancel::default(), || Ok(fresh)).unwrap();
+        let after = reader();
+        assert_eq!(after.formatted_links.len(), 2);
+        assert!(after.html_refresh_issue.is_none());
+        assert!(!after.needs_html_refresh && !after.can_request_html);
+        case.read(&Cancel::default(), || panic!("unexpected extra read"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_deferred_response_does_not_restart_a_formatting_request_on_every_visit() {
+    let case = Case::new(Provider::Gmail);
+    let mut old = case.full.clone();
+    old.html_version = None;
+    old.remote_images = 1;
+    old.body = "The saved order summary".into();
+    case.read(&Cancel::default(), || Ok(old.clone())).unwrap();
+    let mut partial = case.full.clone();
+    partial.html_deferred = true;
+    assert_eq!(
+        case.read(&Cancel::default(), || Ok(partial)),
+        Err(Error::Unavailable)
+    );
+    let state = case.engine.lock().unwrap();
+    let m = state.store.mailbox(&case.target.account_id).unwrap();
+    let saved = m.reader_thread(&case.target.thread_id).unwrap().remove(0);
+    assert_eq!(saved.message.body, old.body);
+    assert_eq!(saved.html_refresh_issue.as_deref(), Some("unavailable"));
+    assert!(saved.can_request_html && saved.needs_html_refresh);
+}
+
+#[test]
 fn cached_receipts_keep_their_text_until_the_original_is_available() {
     for (error, reason) in [
         (Remote::NotFound, Some("notFound")),
@@ -596,6 +744,108 @@ fn cached_receipts_keep_their_text_until_the_original_is_available() {
         assert!(!refreshed.needs_html_refresh);
         case.read(&Cancel::default(), || panic!("already hydrated"))
             .unwrap();
+    }
+}
+
+#[test]
+fn mismatched_receipt_repairs_keep_the_cache_and_report_unavailable() {
+    for alter in [
+        |m: &mut Message| m.internet_id = "<other@example.org>".into(),
+        |m: &mut Message| m.thread_id = "other".into(),
+        |m: &mut Message| m.revision = "20".into(),
+        |m: &mut Message| m.folder = "drafts".into(),
+    ] {
+        let case = Case::receipt_needing_repair();
+        let before = case.current();
+        let file = case.receipt().attachment_info.remove(0).unwrap();
+        let mut other = case.full.clone();
+        other.folder = "trash".into();
+        alter(&mut other);
+        assert_eq!(
+            case.read(&Cancel::default(), || Ok(other)),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(case.current(), before);
+        let saved = case.receipt();
+        assert_eq!(
+            saved.attachment_info[0].as_ref().unwrap().version,
+            file.version
+        );
+        assert_eq!(saved.html_refresh_issue.as_deref(), Some("unavailable"));
+        assert!(saved.can_request_html && saved.needs_html_refresh);
+        assert_eq!(saved.formatted_links.len(), 1);
+    }
+}
+
+#[test]
+fn an_explicit_receipt_retry_keeps_local_edits_and_clears_the_issue() {
+    let case = Case::receipt_needing_repair();
+    assert_eq!(
+        case.read(&Cancel::default(), || Err(Remote::Offline)),
+        Err(Error::Offline)
+    );
+    assert!(case.receipt().html_refresh_issue.is_none());
+    let mut other = case.full.clone();
+    other.thread_id = "other".into();
+    assert_eq!(
+        case.read(&Cancel::default(), || Ok(other)),
+        Err(Error::Unavailable)
+    );
+    assert!(case.receipt().html_refresh_issue.is_some());
+    {
+        let state = case.engine.lock().unwrap();
+        let m = state.store.mailbox(&case.target.account_id).unwrap();
+        assert_eq!(m.get::<bool>("offline").unwrap(), Some(false));
+    }
+    let mut opened = case.current();
+    let mut fresh = opened.clone();
+    fresh
+        .reader_html
+        .as_mut()
+        .unwrap()
+        .push_str(r#"<a data-spoke-link="1">View receipt</a>"#);
+    fresh
+        .html_targets
+        .push("https://shop.example.org/view".into());
+    case.read(&Cancel::default(), || {
+        opened.unread = !opened.unread;
+        opened.starred = !opened.starred;
+        assert_ne!(opened.folder, "inbox");
+        opened.folder = "inbox".into();
+        opened.labels.push("Taxes".into());
+        case.update_cached(&opened);
+        Ok(fresh)
+    })
+    .unwrap();
+    let repaired = case.receipt();
+    assert_eq!(repaired.message.unread, opened.unread);
+    assert_eq!(repaired.message.starred, opened.starred);
+    assert_eq!(repaired.message.folder, opened.folder);
+    assert_eq!(repaired.message.labels, opened.labels);
+    assert_eq!(repaired.formatted_links.len(), 2);
+    assert!(repaired.html_refresh_issue.is_none());
+    assert!(!repaired.needs_html_refresh && !repaired.can_request_html);
+}
+
+#[test]
+fn a_changed_receipt_during_repair_does_not_inherit_a_failure() {
+    for same_revision in [false, true] {
+        let case = Case::receipt_needing_repair();
+        let mut next = case.current();
+        if same_revision {
+            next.body.push_str("\nUpdated total");
+        } else {
+            next.revision = "22".into();
+        }
+        let result = case.read(&Cancel::default(), || {
+            case.update_cached(&next);
+            let mut other = case.full.clone();
+            other.thread_id = "other".into();
+            Ok(other)
+        });
+        assert_eq!(result, Err(Error::Conflict));
+        assert_eq!(case.current(), next);
+        assert!(case.receipt().html_refresh_issue.is_none());
     }
 }
 

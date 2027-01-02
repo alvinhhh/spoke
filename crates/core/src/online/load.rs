@@ -83,7 +83,7 @@ impl Engine {
     ) -> Result<Value> {
         let id = &target.account_id;
         check(cancel)?;
-        let (account, generation, destination) = {
+        let (account, generation, destination, cached) = {
             let state = self.lock()?;
             let m = state.store.mailbox(id)?;
             if m.account.sample || m.account.provider.is_standard() != standard {
@@ -116,7 +116,7 @@ impl Engine {
             {
                 return Err(Error::SyncBusy);
             }
-            (m.account.clone(), m.generation.clone(), destination)
+            (m.account.clone(), m.generation.clone(), destination, cached)
         };
         let _lease = Lease(&self.busy, id.clone());
         check(cancel)?;
@@ -134,11 +134,38 @@ impl Engine {
             m.set("retryAfter", &delivery::retry_at(err))?;
         }
         check(cancel)?;
+        // A cached body can change without a new provider revision. Only
+        // record a repair result against the copy that prompted the request.
+        let is_repair =
+            |mail: &Message| mail.can_request_html() && !spoke_sync::body_unavailable(mail);
+        let formatting = is_repair(&cached);
+        let check_repair = |prior: &Message| {
+            if formatting != is_repair(prior) {
+                return Err(Error::Conflict);
+            }
+            if !formatting {
+                return Ok(());
+            }
+            // A local read, star, label or move need not cancel a repair.
+            // Check eligibility first because a label can mark a partial body.
+            let expected = Message {
+                unread: prior.unread,
+                starred: prior.starred,
+                folder: prior.folder.clone(),
+                labels: prior.labels.clone(),
+                ..cached
+            };
+            if prior != &expected {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        };
         let result = match response {
             Err(Remote::WindowClosed) => Err(Error::Offline),
             Err(err @ (Remote::TooLarge | Remote::NotFound)) => {
                 let prior = selected(m, target, uid, revision)?;
-                if prior.can_request_html() && !spoke_sync::body_unavailable(&prior) {
+                check_repair(&prior)?;
+                if formatting {
                     let reason = if matches!(err, Remote::TooLarge) {
                         "tooLarge"
                     } else {
@@ -150,7 +177,7 @@ impl Engine {
                 Err(Error::Unavailable)
             }
             Err(error) => Err(error.into()),
-            Ok(mut mail) => {
+            Ok(mut mail) => 'save: {
                 let prior = selected(m, target, uid, revision)?;
                 if mail.account_id != *id || mail.id != uid {
                     return Err(Error::WrongAccount);
@@ -158,26 +185,29 @@ impl Engine {
                 if !needs_download(&prior) {
                     return Ok(json!({"more": false, "changed": 0}));
                 }
-                if mail.folder == "drafts"
+                check_repair(&prior)?;
+                let mismatch = mail.folder == "drafts"
                     || (!prior.internet_id.is_empty() && mail.internet_id != prior.internet_id)
                     || (!standard && mail.thread_id != target.thread_id)
                     || (account.provider == Provider::Gmail
                         && matches!((mail.revision.parse::<u64>(), revision.parse::<u64>()),
-                                    (Ok(new), Ok(old)) if new < old))
-                {
+                                    (Ok(new), Ok(old)) if new < old));
+                if mismatch && !formatting {
                     return Err(Error::Conflict);
                 }
-                // A request to restore a missing link can start with a usable
-                // layout. Keep that copy if the provider only returns text.
-                let lost_layout = prior.reader_html.is_some()
-                    && prior.can_request_html()
-                    && (mail.reader_html.is_none() || mail.html_deferred);
-                if spoke_sync::body_unavailable(&mail) || lost_layout {
-                    if prior.can_request_html() && !spoke_sync::body_unavailable(&prior) {
+                // A single-message read has the entire page allowance. If HTML
+                // still does not fit, reopening the reader should not try again.
+                // A body placeholder can still benefit from the returned text.
+                let lost_layout = prior.reader_html.is_some() && mail.reader_html.is_none();
+                if mismatch
+                    || spoke_sync::body_unavailable(&mail)
+                    || (formatting && (lost_layout || mail.html_deferred))
+                {
+                    if formatting {
                         m.record_format_failure(&prior, "unavailable")?;
                         state.changed(vec![target.clone()]);
                     }
-                    return Err(Error::Unavailable);
+                    break 'save Err(Error::Unavailable);
                 }
                 if !spoke_sync::body_unavailable(&prior) {
                     // The provider may return a stale folder or flag snapshot.

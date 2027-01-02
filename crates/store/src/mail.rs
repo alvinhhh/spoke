@@ -1131,6 +1131,9 @@ impl Mailbox {
         if !formatted {
             message.reader_html = None;
         }
+        // Compare the text with the original link slots before consuming
+        // them for the native link review sheet.
+        let needs_html_refresh = formatted && legacy && message.needs_html_refresh();
         let targets = std::mem::take(&mut message.html_targets);
         let formatted_links = if message.reader_html.is_some() {
             links::in_fragment(targets)
@@ -1145,7 +1148,6 @@ impl Mailbox {
         } else {
             None
         };
-        let needs_html_refresh = formatted && legacy && message.needs_html_refresh();
         message.body_images.clear();
         Ok(ReaderMessage {
             html_refresh_issue,

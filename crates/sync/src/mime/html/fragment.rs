@@ -3,13 +3,11 @@
 //! MIME selection has established the final order of the native images.
 use super::{Page, Tag, reorders, tiny};
 use crate::mime::escape_char;
+use spoke_model::reader_links::{MAX_TARGETS, valid_target};
 use std::fmt::Write;
-use url::Url;
 
 pub(super) const MAX_BYTES: usize = 512 * 1024;
 pub(super) const MAX_DEPTH: usize = 64;
-const MAX_TARGETS: usize = 32;
-const MAX_TARGET_BYTES: usize = 2048;
 
 pub(super) fn element(name: &str) -> Option<&'static str> {
     const ALLOWED: &[&str] = &[
@@ -269,32 +267,6 @@ impl Fragment {
         self.html.push('>');
         Some(slot)
     }
-}
-
-// Validate the decoded spelling before a URL parser can discard credentials,
-// default ports or extra slashes. Never use its serialized URL as the target.
-fn valid_target(href: &str) -> bool {
-    let Some(rest) = href.strip_prefix("https://") else {
-        return false;
-    };
-    if href.len() > MAX_TARGET_BYTES
-        || !href.bytes().all(|b| b.is_ascii_graphic())
-        || href.contains(['#', '\\', '"', '<', '>'])
-    {
-        return false;
-    }
-    let host = rest.split(['/', '?']).next().unwrap_or_default();
-    host.len() <= 253
-        && host.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-        && Url::parse(href)
-            .is_ok_and(|url| url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)))
 }
 
 pub(super) fn url_label(alt: &str) -> bool {

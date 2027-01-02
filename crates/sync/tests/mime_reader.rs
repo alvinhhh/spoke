@@ -126,6 +126,26 @@ fn only_visible_children_claim_slots_and_exact_decoded_targets_repeat() {
 }
 
 #[test]
+fn text_can_suggest_a_receipt_check_but_only_the_original_supplies_a_link() {
+    let mut receipt = parse(&html(concat!(
+        "<p><a href='https://shop.example.org/'>Order 41</a></p>",
+        "<p><a href='https://shop.example.org:443/view'>View receipt</a></p>",
+    )));
+    // The plain copy has already lost the explicit port. It looks like a
+    // missing action even though the original link is ineligible.
+    assert!(
+        receipt
+            .body
+            .contains("View receipt <https://shop.example.org/view>")
+    );
+    assert_eq!(receipt.html_targets, ["https://shop.example.org/"]);
+    assert!(!receipt.needs_html_refresh());
+    receipt.html_version = Some(1);
+    assert!(receipt.needs_html_refresh());
+    assert_eq!(receipt.html_targets, ["https://shop.example.org/"]);
+}
+
+#[test]
 fn unsupported_or_ambiguous_links_leave_their_contents_inert() {
     for href in [
         "",

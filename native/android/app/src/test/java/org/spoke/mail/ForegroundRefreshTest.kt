@@ -333,6 +333,58 @@ class ForegroundRefreshTest {
         assertEquals(previous, vm.sync.health.getValue(office.id).status?.lastSyncedAt)
     }
 
+    @Test fun renewingAServerAccountFromMailKeepsTheAllAccountsSearchAndChecksOnlyThatAccount() = runTest {
+        val host = testHost()
+        val owner = host.atServers()
+        host.atServers(FASTMAIL.copy(email = "other@example.test"))
+        host.fake.refused += owner.id
+        val vm = Mailbox(host, host.engine, host.scope, Settings(), host.fake.accounts.toList()) {}
+        val visible = backgroundScope.launch { vm.foreground() }
+        runCurrent()
+        assertEquals("appPassword", vm.sync.health.getValue(owner.id).refreshProblem)
+        vm.choose(null, Folder.starred)
+        vm.openSearch()
+        vm.search("invoice", 0)
+        vm.connectServers(owner)
+        runCurrent()
+        val pulls = mutableListOf<String>()
+        host.fake.sync = { id -> pulls += id; SyncResult(false, 0) }
+        requireNotNull(vm.setup).connect()
+        runCurrent()
+        assertNull(vm.setup)
+        assertEquals(Place.Mail, vm.place)
+        assertNull(vm.filter)
+        assertEquals(Folder.starred, vm.folder)
+        assertTrue(vm.searching)
+        assertEquals("invoice", vm.query)
+        assertEquals(listOf(owner.id), pulls)
+        assertNull(vm.sync.health.getValue(owner.id).refreshProblem)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun aServerPageFinishingAfterSignInCannotConsumeTheFreshCheck() = runTest {
+        val host = testHost()
+        val owner = host.atServers()
+        var pulls = 0
+        host.fake.sync = {
+            if (++pulls == 1) throw MailError("unauthorized")
+            SyncResult(false, 0)
+        }
+        lateinit var sync: Sync
+        sync = Sync(host, host.engine, { listOf(owner) }) {
+            // The old page has returned, but its pass has yet to record the error and retry time.
+            if (pulls == 1) sync.refreshAccount(owner, manual = false)
+            else assertEquals(setOf(owner.id), sync.refreshingAccounts)
+        }
+        sync.refreshAccount(owner)
+        val visible = backgroundScope.launch { sync.run() }
+        runCurrent()
+        assertEquals(2, pulls)
+        assertNull(sync.health.getValue(owner.id).refreshProblem)
+        assertTrue(sync.refreshingAccounts.isEmpty())
+        visible.cancelAndJoin()
+    }
+
     @Test fun refreshingOneAccountJoinsAnActivePullAndRespectsProviderAndImportPauses() = runTest {
         val host = testHost()
         val fake = host.withOutlookSecond()

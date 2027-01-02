@@ -2862,8 +2862,9 @@ internal class Mailbox(
     /** Adds a mailbox, starting with its address, or takes a new app password for [expected]. */
     fun connectServers(expected: Account? = null) {
         if (signingIn == null && !sample && !refreshingAccounts) {
+            val keepPlace = expected != null && place == Place.Mail
             cancelThreadDraft()
-            adding = Setup(host, engine, scope, expected, ::recheckEnrollment) { adding = null; connected(it) }
+            adding = Setup(host, engine, scope, expected, ::recheckEnrollment) { adding = null; connected(it, keepPlace) }
         }
     }
 

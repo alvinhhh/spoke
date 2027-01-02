@@ -15,10 +15,14 @@
 <p>Spoke encrypts each local mailbox database, including synced messages, attachments, search data, drafts, pending actions, reminders and preferences. It uses Apple Keychain, Android Keystore or Windows DPAPI to protect credentials or the keys that secure them. The running app can read the data.</p>
 <p>Mail can stay cached while the account is connected. Spoke can sync changes in the background. Notifications may appear on the lock screen. Exported files, clipboard history and device backups can outlast the local mailbox.</p>
 
+<h2 id="updates">Software updates</h2>
+<p>Starting with Spoke 1.0.3, direct downloads for Mac, Windows and Android check GitHub for updates. GitHub and its download hosts receive your IP address, information about the app and the files requested. On Mac this includes the app version. Update checks don’t include email addresses, messages, searches or sign-in tokens.</p>
+<p>Turn off <a href="/support#updates">automatic checks</a> in Settings. Reading the release notes included in Spoke works offline.</p>
+
 <h2 id="writing">Writing tools</h2>
 <p>On-device suggestions use the selected mailbox. If you create a writing profile, Spoke uses the sent examples you select. Spoke does not sell mail, target ads with it or use it to train a general-purpose model.</p>
 <p><strong>Gmail in Spoke 1.0.2.</strong> Writing stays on this device. Spoke blocks cloud providers, ChatGPT, Claude Code and writing on a paired computer for Gmail.</p>
-<p id="gmail-writing"><strong>Gmail in source builds.</strong> Writing stays local by default. You can enable a provider for one mailbox. Before each request, review the text and destination and confirm that the provider won’t use the text for training. Turn off model improvement and don’t submit feedback. Spoke can’t verify those settings.</p>
+<p id="gmail-writing"><strong>Gmail in Spoke 1.0.3.</strong> Writing stays local by default. You can enable a provider for one mailbox. Before each request, review the text and destination and confirm that the provider won’t use the text for training. Turn off model improvement and don’t submit feedback. Spoke can’t verify those settings.</p>
 <p>OpenAI or Anthropic can receive your approved instructions, subject, draft and selected excerpts through their direct APIs. On Mac and Windows, you can also use OpenAI through a ChatGPT plan. With Claude Code, one session can read the approved subject and excerpts once, without your unsent reply. Use a private session connected directly to Anthropic. Claude Code can save local history.</p>
 <p>Providers may keep logs or charge for requests. Spoke gives them no Gmail sign-in, attachment files, inbox access or permission to send. You can cancel before sharing or disconnect the provider to stop future requests. Disconnecting can’t recall shared text. Gmail does not support custom remote addresses or writing on a paired computer.</p>
 <p>If you choose a local server such as Ollama or LM Studio, Spoke sends the text you approve to a program on this device. That program can log or forward requests. Spoke cannot check its settings. Use only an offline model with logging and cloud forwarding disabled for Gmail.</p>
@@ -27,7 +31,8 @@
 <p>On Android, downloading the optional Qwen3 model sends your IP address to Hugging Face and its file host. The download does not include your mail. The model runs on your device.</p>
 
 <h2 id="tracking">Images and receipts</h2>
-<p>Spoke shows supported images attached to a message. It blocks remote images by default. You can load them once, allow them for the sender and the sites in the message, or allow them for the mailbox. Junk and Trash always ask first. Change these choices in <strong>Images</strong> for that mailbox.</p>
+<p>Spoke shows supported images attached to a message. In 1.0.2, remote images are blocked by default. In 1.0.3, they load by default when you open mail, even in plain text. Spoke keeps existing choices. Junk and Trash always ask first.</p>
+<p>To block automatic requests, turn off <strong>Always load remote images</strong> in the mailbox’s image settings and remove any exceptions. You can still load images once or allow them for a sender and the sites in a message.</p>
 <p>Spoke filters hidden pixels and known trackers. Loading an ordinary image can still reveal your IP address, the time and a unique identifier to the image host. Opening a link in your browser can also identify your visit. Spoke never sends a read receipt automatically.</p>
 <p><strong>Outgoing images.</strong> Image tracking is off by default. If you turn it on, Spoke adds an image link and matches requests to the message on your device. Spoke does not send the tracking service email addresses, subjects or message text.</p>
 <p>A group email has one link. If you stop tracking, it applies to everyone. With <strong>Send separately</strong>, each copy gets its own link. You can check or stop tracking for each copy independently.</p>

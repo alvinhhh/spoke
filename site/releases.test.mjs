@@ -39,6 +39,25 @@ test('empty, incomplete, development, and unexpected downloads never produce an 
   assert.deepEqual(selectDownloads([null, bad, release('../private', 1, ['Spoke.dmg'])]), {});
 });
 
+test('update feeds and checksums never replace the public downloads', () => {
+  const previous = release('v1.0.2', 1, ['Spoke-mac-arm64.dmg', 'Spoke-Setup.exe', 'Spoke-1.0.2-android-arm64.apk']);
+  const next = release('v1.0.3', 2, [
+    'Spoke-mac.xml', 'Spoke-updates.json', 'SHA256SUMS', 'Spoke-win-x64.zip', 'Spoke-mac-arm64.zip',
+    'Spoke-1.0.3-android-arm64.apk', 'Spoke-Setup.exe', 'Spoke-mac-arm64.dmg',
+  ]);
+  const draft = { ...next, draft: true };
+  assert.deepEqual(selectDownloads([draft, previous]), selectDownloads([previous]));
+  const builds = selectDownloads([previous, next]);
+  assert.deepEqual(Object.keys(builds).sort(), ['android', 'macos', 'windows']);
+  assert.deepEqual(builds.macos.links.map(x => x.label), ['DMG', 'ZIP']);
+  assert.deepEqual(builds.windows.links.map(x => x.label), ['Installer', 'Portable ZIP']);
+  assert.deepEqual(builds.android.links.map(x => x.label), ['APK']);
+  for (const build of Object.values(builds)) {
+    assert.equal(build.version, 'v1.0.3');
+    for (const file of build.links) assert.ok(file.href.startsWith('https://github.com/alvinhhh/spoke/releases/download/v1.0.3/'));
+  }
+});
+
 test('Android uses the versioned APK and iOS uses the App Store link from release notes', () => {
   const mobile = release('v1.2.3', 3, ['Spoke-1.2.3-android-arm64.apk', 'Spoke.ipa']);
   const url = 'https://apps.apple.com/us/app/spoke-mail/id6853884849';

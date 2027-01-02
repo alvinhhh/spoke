@@ -11,6 +11,17 @@
 </ul>
 <p>The Windows files are unsigned. Windows may show an unknown publisher warning. Compare the file’s SHA-256 checksum with the one on the <a href="https://github.com/alvinhhh/spoke/releases">GitHub release</a> before opening it. See <a href="https://github.com/alvinhhh/spoke/blob/main/docs/windows-installation.md">Windows installation</a> for update and repair instructions.</p>
 
+<h2 id="updates">Update Spoke</h2>
+<p><strong>On 1.0.2 or earlier?</strong> If <a href="/#downloads">Downloads</a> shows 1.0.3 or later, install it over your current copy. The Mac app in 1.0.2 shows 1.0.0, build 4. Keep the same device account and leave Spoke’s data in place to keep your cached mail, drafts and scheduled messages.</p>
+<p>Choose a version number in Downloads to see what changed. Starting with 1.0.3, Spoke checks for stable releases on Mac, Windows and Android about every six hours while it’s running. You can turn off <a href="/privacy#updates">automatic checks</a> in Settings. <strong>What’s New</strong> works offline.</p>
+<ul>
+  <li><strong>Mac.</strong> Run Spoke from Applications. Choose <strong>Spoke → Check for Updates</strong>. A downloaded update can install when you quit. Change this in <strong>Settings → General</strong>.</li>
+  <li><strong>Windows.</strong> Open <strong>Settings → About → Updates and what’s new</strong>. Review the terms before downloading. Choose <strong>Restart to update</strong> to run Setup. The portable version opens the new copy in a folder beside the old one. Update your shortcut to point there.</li>
+  <li><strong>Android.</strong> Open <strong>Settings → About → Spoke</strong>. By default Spoke downloads the APK on an unmetered connection. Android asks before installing. If prompted, allow installs from Spoke, return to the app and tap <strong>Install</strong>.</li>
+  <li><strong>iPhone and iPad.</strong> The App Store handles updates for store builds. Use TestFlight for betas.</li>
+</ul>
+<p>Reopen Spoke after updating if you have mail scheduled to send from this device.</p>
+
 <h2 id="sign-in">Connect a mailbox</h2>
 <p>Enter your email address. Spoke suggests a provider for common addresses. If you use a work or school address, choose Google for Google Workspace, Microsoft for Microsoft 365, or enter the server settings from your provider. Your administrator may need to allow the connection.</p>
 <p>If Google or Microsoft is missing, check that your build includes <a href="https://github.com/alvinhhh/spoke/blob/main/docs/registration.md">provider sign-in</a>.</p>
@@ -46,7 +57,7 @@
 <h3>ChatGPT, Claude Code and cloud providers</h3>
 <p>For Outlook, IMAP or POP3, open a reply and choose <strong>Writing tools</strong> on Mac or <strong>More</strong> on Windows. <a href="https://github.com/alvinhhh/spoke/blob/main/docs/chatgpt-api.md">Ask ChatGPT</a> uses your plan, including credits if enabled. For <a href="https://github.com/alvinhhh/spoke/blob/main/docs/handoff-api.md">Hand off reply</a>, start a separate Claude Code session and approve the text to share.</p>
 <p>These mailboxes can also use a <a href="https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#use-a-cloud-provider">cloud provider</a> with an API key. API usage can cost extra even with a chat subscription.</p>
-<p><strong>Gmail in source builds.</strong> Choose OpenAI or Anthropic with an API key, or use ChatGPT or Claude Code on Mac and Windows. Follow the <a href="https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#gmail">Gmail setup instructions</a> to turn off training. Review <a href="/privacy#gmail-writing">what each service receives</a> before sharing.</p>
+<p><strong>Gmail in Spoke 1.0.3.</strong> Choose OpenAI or Anthropic with an API key, or use ChatGPT or Claude Code on Mac and Windows. Follow the <a href="https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#gmail">Gmail setup instructions</a> to turn off training. Review <a href="/privacy#gmail-writing">what each service receives</a> before sharing.</p>
 <p>Check the account, <a href="/privacy#writing">text and destination</a> before approving a request. Review names, dates and amounts against the conversation. Edit or discard the suggestion. Inserting text leaves the draft open for you to send.</p>
 
 <h2 id="delete">Delete local data</h2>

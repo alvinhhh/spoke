@@ -218,6 +218,13 @@ try {
     assert.match(await $('[data-os="android"] small').textContent(), /v1\.0\.2/);
     assert.match(await $('[data-os="macos"] small').textContent(), /v1\.0\.0/);
     assert.match(await $('[data-os="ios"] small').textContent(), /v1\.0\.0/);
+    const notes = $('.build-links small a');
+    assert.equal(await notes.count(), 4);
+    for (const link of await notes.all()) {
+      assert.equal(await link.getAttribute('href'), 'https://github.com/alvinhhh/spoke/releases/tag/v1.0.0');
+      assert.ok((await link.getAttribute('aria-label')).endsWith(await link.innerText()));
+    }
+    await page.getByRole('link', {name: 'What’s new in Spoke for Windows v1.0.2'}).click({trial: true});
     assert.equal(await $('.package[aria-label*="Unsigned"]').count(), 2);
     assert.equal(await $('#other-builds').getAttribute('href'), '#downloads');
     await reviewWindows($('#get-spoke'), build.tag_name, build.assets[2].browser_download_url);
@@ -351,6 +358,24 @@ try {
   }
   // On phones the guide's table of contents is hidden. Follow the direct link from the homepage.
   await page.setViewportSize({width: 320, height: 640});
+  const updateLink = page.getByRole('link', {name: 'How to update'});
+  assert.ok(await updateLink.isVisible());
+  const updates = await context.newPage();
+  await updates.setViewportSize({width: 320, height: 640});
+  await updates.goto(url + await updateLink.getAttribute('href'));
+  await updates.waitForURL(url + '/support#updates');
+  await updates.waitForFunction(() => {
+    const heading = document.querySelector('#updates').getBoundingClientRect();
+    return heading.top >= document.querySelector('.nav').getBoundingClientRect().bottom && heading.bottom <= innerHeight;
+  });
+  assert.match(await updates.locator('#updates + p').innerText(), /1\.0\.2.*1\.0\.3.*cached mail, drafts and scheduled messages/);
+  assert.match(await updates.locator('#updates ~ ul').first().innerText(), /Check for Updates.*Restart to update.*Android asks before installing/s);
+  await updates.locator('a[href="/privacy#updates"]').click();
+  await updates.waitForURL(url + '/privacy#updates');
+  assert.match(await updates.locator('#updates + p').innerText(), /GitHub.*IP address.*sign-in tokens/);
+  assert.match(await updates.locator('#tracking + p').innerText(), /1\.0\.2.*blocked by default.*1\.0\.3.*load by default.*Junk and Trash/);
+  assert.match(await updates.locator('#tracking + p + p').innerText(), /Always load remote images.*remove any exceptions/);
+  await updates.close();
   await page.getByRole('link', {name: 'draft replies offline'}).click();
   await page.waitForURL(url + '/support#writing');
   await page.waitForFunction(() => {
@@ -377,7 +402,7 @@ try {
     'https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#gmail');
   await writing.getByRole('link', {name: 'what each service receives'}).click();
   await page.waitForURL(url + '/privacy#gmail-writing');
-  assert.match(await page.locator('#gmail-writing').innerText(), /Gmail in source builds.*local by default.*training/);
+  assert.match(await page.locator('#gmail-writing').innerText(), /Gmail in Spoke 1\.0\.3.*local by default.*training/);
   assert.match(await page.locator('article').innerText(), /Gmail in Spoke 1\.0\.2\..*Writing stays on this device/);
   await page.goBack();
   await page.waitForURL(url + '/support#writing');

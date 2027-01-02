@@ -225,6 +225,8 @@ figcaption strong { font-size: 1.21rem; font-weight: 600; letter-spacing: -.035e
 .system { font-size: 1.12rem; font-weight: 560; line-height: 1.35; overflow-wrap: anywhere }
 .system small { display: block; color: var(--muted); font-size: .85rem; font-weight: 440; margin-top: 3px }
 .system small:empty { display: none }
+.system small a { display: inline-block; line-height: 24px; text-decoration: underline; text-underline-offset: 3px }
+.system small a:hover { color: var(--ink) }
 .packages { gap: 8px; margin-left: auto }
 .packages > * { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; color: var(--muted); font-size: .94rem; font-weight: 510 }
 .packages > *:hover { color: var(--ink) }

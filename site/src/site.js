@@ -383,11 +383,20 @@ function renderDownloads(builds) {
     const {id, name, arch, detail, actions, guide, warning} = platform;
     if (!changed(id)) continue;
     const build = builds[id];
-    detail.textContent = [arch, build?.version, build && warning].filter(Boolean).join(' · ');
+    detail.textContent = arch;
     if (!build) {
       actions.replaceChildren(guide);
       continue;
     }
+    // One release can include different versions of the individual apps.
+    const notes = document.createElement('a');
+    notes.href = 'https://github.com/alvinhhh/spoke/releases/tag/' + build.tag;
+    notes.textContent = build.version;
+    notes.title = 'What’s new in Spoke for ' + name + ' ' + build.version;
+    notes.setAttribute('aria-label', notes.title);
+    if (arch) detail.append(' · ');
+    detail.append(notes);
+    if (warning) detail.append(' · ' + warning);
     const links = build.links.map(file => {
       const {label, href, size} = file;
       const link = downloadControl(platform, build, file);

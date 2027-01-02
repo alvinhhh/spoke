@@ -1125,6 +1125,7 @@ impl Mailbox {
         } else {
             None
         };
+        let needs_html_refresh = formatted && legacy && message.needs_html_refresh();
         message.body_images.clear();
         Ok(ReaderMessage {
             html_refresh_issue,
@@ -1132,7 +1133,7 @@ impl Mailbox {
             formatted_links,
             format_sender,
             content_version,
-            needs_html_refresh: formatted && legacy && message.needs_html_refresh(),
+            needs_html_refresh,
             can_request_html: formatted && legacy,
             can_reply_all: false,
             compose_version: None,

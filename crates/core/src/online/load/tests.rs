@@ -349,6 +349,70 @@ fn plain_legacy_mail_can_be_checked_once_without_automatic_downloads() {
 }
 
 #[test]
+fn embedded_picture_alone_triggers_one_legacy_layout_refresh_for_allowed_senders() {
+    let case = Case::new(Provider::Gmail);
+    let mut receipt = case.full.clone();
+    receipt.body = "Order 41, $18.00".into();
+    receipt.html_version = Some(0);
+    receipt.images_scanned = true;
+    receipt.attachments.push(spoke_model::Attachment {
+        name: "logo.png".into(),
+        mime: "image/png".into(),
+        data: concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk",
+            "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        .into(),
+    });
+    // The MIME decoder has already resolved the CID to its attachment index.
+    receipt.body_images.push(spoke_model::BodyImage {
+        offset: 0,
+        alt: "Logo".into(),
+        source: spoke_model::ImageSource::Attachment(0),
+    });
+    case.read(&Cancel::default(), || Ok(receipt.clone()))
+        .unwrap();
+    let read = |m: &spoke_store::Mailbox| {
+        let view = m.reader_thread(&case.target.thread_id).unwrap().remove(0);
+        let wire = serde_json::to_value(&view).unwrap();
+        assert_eq!(view.message.remote_images, 0);
+        assert!(view.message.body_runs.is_empty());
+        assert!(wire.get("bodyImages").is_none());
+        assert_eq!(wire["attachments"][0]["data"], "");
+        assert_eq!(
+            wire["pictures"]["items"],
+            json!([{"offset": 0, "alt": "Logo", "remote": false}])
+        );
+        view
+    };
+    {
+        let state = case.engine.lock().unwrap();
+        let m = state.store.mailbox(&case.target.account_id).unwrap();
+        assert!(read(m).needs_html_refresh);
+        m.set_reader_formatted(false).unwrap();
+        let plain = read(m);
+        assert!(!plain.needs_html_refresh && !plain.can_request_html);
+        assert_eq!(plain.format_sender.as_deref(), Some(receipt.from.as_str()));
+        m.set_formatted_sender("other@example.org", true).unwrap();
+        assert!(!read(m).needs_html_refresh);
+        m.set_formatted_sender(&receipt.from, true).unwrap();
+        assert!(read(m).needs_html_refresh);
+    }
+    receipt.reader_html =
+        Some(r#"<img src="spoke-image://local/0" alt="Logo"><p>Order 41, $18.00</p>"#.into());
+    let result = case.read(&Cancel::default(), || Ok(receipt)).unwrap();
+    assert_eq!(result["changed"], 1);
+    {
+        let state = case.engine.lock().unwrap();
+        let refreshed = read(state.store.mailbox(&case.target.account_id).unwrap());
+        assert!(refreshed.message.reader_html.is_some());
+        assert!(!refreshed.needs_html_refresh && !refreshed.can_request_html);
+    }
+    case.read(&Cancel::default(), || panic!("unexpected second download"))
+        .unwrap();
+}
+
+#[test]
 fn flag_changes_do_not_retry_permanent_formatting_failures() {
     let case = Case::new(Provider::Gmail);
     let mut old = case.full.clone();

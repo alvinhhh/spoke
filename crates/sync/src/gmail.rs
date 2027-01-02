@@ -240,7 +240,7 @@ impl ReadWindow {
     }
 }
 
-const IMPORT_BODY: Duration = Duration::from_secs(12);
+pub(super) const IMPORT_BODY: Duration = Duration::from_secs(12);
 
 impl<T: Transport> Client<T> {
     pub(super) fn gmail_folders(&self) -> Result<Vec<Folder>> {
@@ -368,10 +368,19 @@ impl<T: Transport> Client<T> {
             .query("format", "raw"))
     }
 
-    fn import_request(&self, id: &str) -> Result<Request> {
-        let mut request = self.raw_request(id)?;
-        request.content_deadline = Some(Instant::now() + IMPORT_BODY);
-        Ok(request)
+    fn imported_body(
+        &self,
+        id: &str,
+        body: Result<Option<Vec<u8>>>,
+        summary: Option<Result<Value>>,
+    ) -> Result<Message> {
+        // Never let the metadata fallback take a second full transfer window.
+        self.gmail_body_with_summary(
+            id,
+            body,
+            summary,
+            Some(Instant::now() + Duration::from_secs(4)),
+        )
     }
 
     fn gmail_body(&self, id: &str, result: Result<Option<Vec<u8>>>) -> Result<Message> {
@@ -443,54 +452,78 @@ impl<T: Transport> Client<T> {
         let mut seen = HashSet::new();
         let mut ids = ids;
         ids.retain(|id| seen.insert(*id));
-        if let Some(mode) = sync.filter(|m| m.allows_headers() && self.window.is_none()) {
+        let Some(mode) = sync.filter(|_| self.window.is_none()) else {
+            return self.load_ids(page, &ids, |id| self.gmail_message(id));
+        };
+        if mode.allows_headers() {
             let mut retry = coverage::ImportRetry::new(mode);
             let wake = self.transport.background_deadline();
             let mut window = ReadWindow::new(wake, mode, ids.len(), Instant::now());
-            let mut prepare = |id: &str| {
+            let prepare = |id: &str| {
                 let mut raw = self.raw_request(id)?;
                 let (body, headers) = window.next(Instant::now());
                 raw.content_deadline = body;
-                Ok((raw, headers))
+                Ok(Some((raw, headers)))
             };
-            let mut attempted = false;
-            let mut finish = |id: &str, headers, body| {
-                attempted |= !matches!(body, Err(Error::WindowClosed));
+            self.read_gmail_page(page, &ids, mode, prepare, |id, headers, body| {
                 retry.message(id, body, |body| {
                     self.gmail_body_with_summary(id, mode.usable_body(body), None, headers)
                 })
-            };
-            let loaded = if mode == ContentRetry::Arrivals && self.can_pair_reads(ids.len()) {
-                self.download_page(page, &ids, |id| prepare(id).map(Some), finish)
-            } else {
-                self.load_page_ids(page, &ids, |id, _| {
-                    let (raw, headers) = prepare(id)?;
-                    finish(id, headers, self.transport.read_content(raw))
-                })
-            };
-            // A wake lost during fallback must count toward the next retry
-            // tier. A wake closed before the first read remains a cancellation.
-            if matches!(loaded, Err(Error::WindowClosed)) && attempted && wake.is_some() {
-                return Err(Error::Offline);
-            }
-            loaded?;
+            })?;
             return retry.finish(page, ids.len(), self);
         }
-        if sync.is_some() && self.can_pair_reads(ids.len()) {
-            return self.download_page(
-                page,
-                &ids,
-                |id| Ok(Some((self.import_request(id)?, ()))),
-                |id, (), body| self.gmail_body(id, body),
-            );
+        self.read_gmail_page(
+            page,
+            &ids,
+            mode,
+            |id| Ok(Some((self.raw_request(id)?, ()))),
+            |id, (), body| self.imported_body(id, body, None).map(Some),
+        )
+    }
+
+    // An interrupted page must count toward the next retry tier if it
+    // started reading messages. Otherwise it can consume every wake.
+    fn gmail_read_result(&self, result: Result<()>, attempted: bool) -> Result<()> {
+        if matches!(result, Err(Error::WindowClosed))
+            && attempted
+            && self.transport.background_deadline().is_some()
+        {
+            return Err(Error::Offline);
         }
-        self.load_ids(page, &ids, |id| {
-            if sync.is_some() {
-                self.gmail_body(id, self.transport.read_content(self.import_request(id)?))
-            } else {
-                self.gmail_message(id)
-            }
-        })
+        result
+    }
+
+    fn read_gmail_page<C>(
+        &self,
+        page: &mut Page,
+        ids: &[&str],
+        mode: ContentRetry,
+        mut prepare: impl FnMut(&str) -> Result<Option<(Request, C)>>,
+        mut finish: impl FnMut(&str, C, Result<Option<Vec<u8>>>) -> Result<Option<Message>>,
+    ) -> Result<()> {
+        let mut attempted = false;
+        let mut complete = |id: &str, context, body| {
+            attempted |= !matches!(body, Err(Error::WindowClosed));
+            finish(id, context, body)
+        };
+        let loaded = if matches!(mode, ContentRetry::Strict | ContentRetry::Arrivals)
+            && self.can_pair_reads(ids.len())
+        {
+            self.download_page(page, ids, prepare, complete)
+        } else {
+            self.load_page_ids(page, ids, |id, _| {
+                let Some((request, context)) = prepare(id)? else {
+                    return Ok(None);
+                };
+                let body = if mode == ContentRetry::Strict {
+                    self.read_page_body(request)
+                } else {
+                    self.transport.read_content(request)
+                };
+                complete(id, context, body)
+            })
+        };
+        self.gmail_read_result(loaded, attempted)
     }
 
     pub(super) fn gmail_list(
@@ -612,11 +645,13 @@ impl<T: Transport> Client<T> {
         cached: &HashMap<String, CachedRevision>,
     ) -> Result<()> {
         let mut verified = Vec::new();
-        let mut prepare = |id: &str| {
+        let mut probed = false;
+        let prepare = |id: &str| {
             let Some(previous) = cached.get(id) else {
-                return Ok(Some((self.import_request(id)?, None)));
+                return Ok(Some((self.raw_request(id)?, None)));
             };
             let summary = self.gmail_summary("messages", id, "metadata");
+            probed |= !matches!(summary, Err(Error::WindowClosed));
             if let Ok(item) = &summary
                 && let Ok(revision) = self.gmail_revision(item)
                 && &revision == previous
@@ -631,26 +666,18 @@ impl<T: Transport> Client<T> {
             {
                 return Err(*e);
             }
-            Ok(Some((self.import_request(id)?, Some(summary))))
+            Ok(Some((self.raw_request(id)?, Some(summary))))
         };
-        if self.can_pair_reads(ids.len()) {
-            self.download_page(page, ids, prepare, |id, summary, body| {
-                self.gmail_body_with_summary(id, body, summary, None)
-            })?;
-        } else {
-            self.load_page_ids(page, ids, |id, _| {
-                let Some((request, summary)) = prepare(id)? else {
-                    return Ok(None);
-                };
-                self.gmail_body_with_summary(
-                    id,
-                    self.transport.read_content(request),
-                    summary,
-                    None,
-                )
-                .map(Some)
-            })?;
-        }
+        let loaded = self.read_gmail_page(
+            page,
+            ids,
+            ContentRetry::Strict,
+            prepare,
+            |id, summary, body| self.imported_body(id, body, summary).map(Some),
+        );
+        // A page of unchanged mail can spend the entire wake verifying
+        // revisions without needing a single body.
+        self.gmail_read_result(loaded, probed)?;
         page.revalidated = verified;
         // Removals and placeholders already include a metadata read.
         page.gmail_extra_metadata = page

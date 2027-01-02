@@ -37,6 +37,119 @@ fn foreground_listing_bounds_the_first_read_but_opening_the_message_is_unrestric
 }
 
 #[test]
+fn a_prefetched_listing_body_still_has_time_to_drain_after_a_large_first_message() {
+    // A streaming response's timeout starts at dispatch, even though the
+    // consumer cannot read its bytes until the first message is complete.
+    #[derive(Default)]
+    struct LargePair(Mutex<Option<Instant>>);
+    impl Transport for LargePair {
+        fn concurrent_reads(&self) -> bool {
+            true
+        }
+
+        fn prefetch_content(
+            &self,
+            request: Request,
+        ) -> Result<impl FnOnce() -> Result<Option<Vec<u8>>> + Send> {
+            let until = request.content_deadline.unwrap();
+            Ok(move || {
+                let first = self.0.lock().unwrap().unwrap();
+                // Two nine-second transfers on the same slow link.
+                let start = first - IMPORT_BODY;
+                if until < start + Duration::from_secs(18) {
+                    return Err(Error::Offline);
+                }
+                self.read_content(request)
+            })
+        }
+
+        fn execute(&self, request: Request) -> Result<Response> {
+            let id = request.url().path().rsplit('/').next().unwrap();
+            if id == "first" {
+                *self.0.lock().unwrap() = request.content_deadline;
+            }
+            let msg = json!({"id": id, "threadId":id, "historyId":"13",
+                "labelIds":["INBOX"],"raw": URL_SAFE_NO_PAD.encode("Subject: Notes\r\n\r\nMeeting notes")});
+            Ok(Response {
+                status: 200,
+                retry_after: None,
+                body: serde_json::to_vec(&msg).unwrap(),
+            })
+        }
+    }
+    let mail = Client {
+        account: client(vec![]).account,
+        transport: LargePair::default(),
+        folder_ids: Mutex::default(),
+        retry: ContentRetry::Strict,
+        window: None,
+    };
+    let mut page = Page::default();
+    mail.gmail_load(
+        &mut page,
+        vec!["first", "second"],
+        Some(ContentRetry::Strict),
+    )
+    .unwrap();
+    assert_eq!(
+        page.messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert!(page.messages.iter().all(|m| m.body == "Meeting notes"));
+}
+
+#[test]
+fn a_listing_fallback_verifies_the_message_once_and_reuses_a_relist_probe() {
+    let meta = json!({"id":"m", "threadId":"t", "historyId":"14", "labelIds":["INBOX"],
+        "payload":{"headers":[{"name":"Subject","value":"Large report"}]}});
+    let mail = client(vec![Err(Error::TooLarge), Ok(meta.clone())]);
+    let before = Instant::now();
+    let mut page = Page::default();
+    mail.gmail_load(&mut page, vec!["m"], Some(ContentRetry::Strict))
+        .unwrap();
+    assert_eq!(page.messages.len(), 1);
+    let message = &page.messages[0];
+    assert_eq!(message.subject, "Large report");
+    assert!(body_unavailable(message));
+    assert_eq!(
+        mail.imported_body("m", Ok(None), Some(Ok(meta)))
+            .unwrap()
+            .id,
+        "m"
+    );
+    let requests = mail.transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .url()
+            .query_pairs()
+            .any(|(k, v)| k == "format" && v == "metadata")
+    );
+    assert!(
+        (before..=Instant::now())
+            .contains(&(requests[1].content_deadline.unwrap() - Duration::from_secs(4)))
+    );
+    drop(requests);
+
+    for error in [
+        Error::Unauthorized,
+        Error::Offline,
+        Error::RateLimited { retry_after: 30 },
+    ] {
+        let mail = client(vec![Err(Error::TooLarge), Err(error)]);
+        let mut page = Page::default();
+        assert_eq!(
+            mail.gmail_load(&mut page, vec!["m"], Some(ContentRetry::Strict)),
+            Err(error)
+        );
+        assert!(page.messages.is_empty() && page.deferred.is_empty());
+    }
+}
+
+#[test]
 fn slow_foreground_history_has_a_bound_per_read_even_without_a_wake() {
     let now = Instant::now();
     for mode in [
@@ -295,6 +408,102 @@ fn arrival_body_timeout_leaves_room_for_headers_and_a_healthy_sibling() {
         assert_eq!(page.messages[1].subject, "Updated schedule");
         assert!(!body_unavailable(&page.messages[1]));
     }
+}
+
+#[test]
+fn strict_import_counts_an_exhausted_wake_only_after_a_message_read() {
+    struct Cutoff {
+        paired: bool,
+        open: usize,
+        wake: Instant,
+    }
+    fn summary(id: &str) -> Value {
+        json!({"id":id,"threadId":id,"historyId":"14","internalDate":"1700000000000","labelIds":["INBOX"],
+            "payload":{"headers":[{"name":"Subject","value":"Schedule"}]}})
+    }
+    impl Transport for Cutoff {
+        fn background_deadline(&self) -> Option<Instant> {
+            Some(self.wake)
+        }
+        fn concurrent_reads(&self) -> bool {
+            self.paired
+        }
+        fn execute(&self, req: Request) -> Result<Response> {
+            let id = req.url().path().rsplit('/').next().unwrap();
+            if id.parse::<usize>().unwrap() >= self.open {
+                return Err(Error::WindowClosed);
+            }
+            if req
+                .url()
+                .query_pairs()
+                .any(|(k, v)| k == "format" && v == "raw")
+            {
+                if self.paired && id != "2" {
+                    // Even on a short wake the queued response has time to
+                    // drain after the first, with time left for metadata.
+                    let spare = if id == "0" { 4 } else { 2 };
+                    assert_eq!(
+                        req.content_deadline,
+                        Some(self.wake - Duration::from_secs(spare))
+                    );
+                }
+                // Same fallback as a body that used its entire allowance.
+                return Err(Error::TooLarge);
+            }
+            Ok(Response {
+                status: 200,
+                retry_after: None,
+                body: serde_json::to_vec(&summary(id)).unwrap(),
+            })
+        }
+    }
+    for paired in [false, true] {
+        for open in 0..=2 {
+            let mail = Client {
+                account: client(vec![]).account,
+                transport: Cutoff {
+                    paired,
+                    open,
+                    wake: Instant::now() + Duration::from_secs(12),
+                },
+                folder_ids: Mutex::default(),
+                retry: ContentRetry::Strict,
+                window: None,
+            };
+            let ids = ["0", "1", "2"];
+            let expected = if open == 0 {
+                Error::WindowClosed
+            } else {
+                Error::Offline
+            };
+            let mut page = Page::default();
+            assert_eq!(
+                mail.gmail_load(&mut page, ids.to_vec(), Some(mail.retry)),
+                Err(expected),
+                "listing: paired={paired} open={open}"
+            );
+            assert_eq!(
+                mail.gmail_relist(&mut Page::default(), &ids, &HashMap::new()),
+                Err(expected),
+                "relist: paired={paired} open={open}"
+            );
+            let cached = ids
+                .into_iter()
+                .map(|id| (id.to_string(), mail.gmail_revision(&summary(id)).unwrap()))
+                .collect();
+            assert_eq!(
+                mail.gmail_relist(&mut Page::default(), &ids, &cached),
+                Err(expected),
+                "verified only: paired={paired} open={open}"
+            );
+        }
+    }
+    let mut mail = client(vec![Err(Error::TooLarge), Err(Error::WindowClosed)]);
+    mail.transport.wake = Some(Instant::now() + Duration::from_secs(18));
+    assert_eq!(
+        mail.gmail_load(&mut Page::default(), vec!["m"], Some(mail.retry)),
+        Err(Error::Offline)
+    );
 }
 
 #[test]

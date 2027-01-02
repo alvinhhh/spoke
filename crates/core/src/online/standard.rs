@@ -32,6 +32,14 @@ struct Checkpoint {
     incomplete: bool,
     #[serde(default)]
     failures: u8,
+    // Count pages that still owe POP content, even if new mail arrived.
+    // Keep this apart from failures that release the live alert hold.
+    #[serde(default)]
+    pop_interruptions: u8,
+    // Some means a previous pass accounted for every UIDL. Carry even an
+    // empty set across pages to distinguish older mid-import checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pop_waiting: Option<Vec<String>>,
     // Running out of time alone doesn't end a live refresh's alert hold.
     #[serde(default)]
     only_deadlines: bool,
@@ -391,16 +399,18 @@ impl Engine {
                 // A lost import cursor doesn't prevent checking for new mail.
                 // Keep one fresh first page and defer its continuation.
                 let latest_only = saved.retry_after > now();
-                // A POP3 cursor covers the previous listing of this maildrop.
-                // Use it only after that listing finished, never for import pages.
-                let live_maildrop =
-                    provider == Provider::Pop3 && saved.anchor.is_some() && !saved.incomplete;
+                // The previous POP3 listing must account for every UIDL.
+                // A complete inventory may still have downloads waiting.
+                let live_maildrop = provider == Provider::Pop3
+                    && saved.anchor.is_some()
+                    && (saved.pop_waiting.is_some() || (!saved.incomplete && saved.next.is_none()));
                 let position = if latest_only {
                     None
                 } else {
                     saved.next.as_deref().or(saved.anchor.as_deref())
                 };
-                client.set_content_retry(saved.failures >= 2);
+                let interruptions = saved.failures.saturating_add(saved.pop_interruptions);
+                client.set_content_retry(interruptions >= 2);
                 let got = client.receive(position, if position.is_none() { 16 } else { 100 });
                 check(cancel)?;
                 let (page, coverage) = match got.and_then(|(page, coverage)| {
@@ -481,6 +491,16 @@ impl Engine {
                     }
                     Ok(value) => value,
                 };
+                // A dropped transfer can still save new messages or rotate
+                // pending UIDLs. Carry that retry across both kinds of page.
+                saved.pop_interruptions = if !imap && (page.next.is_some() || coverage.interrupted)
+                {
+                    interruptions
+                        .saturating_add(u8::from(coverage.interrupted))
+                        .min(2)
+                } else {
+                    0
+                };
                 saved.failures = 0;
                 saved.only_deadlines = false;
                 saved.rechecked = (saved.anchor.is_none()
@@ -494,9 +514,30 @@ impl Engine {
                     };
                     prior.saturating_add(verified_items(&page))
                 });
-                // A limited page only applies to the current pass. Individual
-                // missing bodies and stale UIDs have durable repair records.
-                saved.incomplete = coverage.limited || (saved.next.is_some() && saved.incomplete);
+                let waiting = saved.pop_waiting.clone().unwrap_or_default();
+                if imap {
+                    saved.incomplete =
+                        coverage.limited || (saved.next.is_some() && saved.incomplete);
+                } else if page.next.is_none() {
+                    // Only advance the inventory with its anchor. If a new
+                    // arrival fails to load, it's still new when it recovers.
+                    saved.pop_waiting = if page.pop_overflow && live_maildrop {
+                        // A previously owed UIDL may now be outside the
+                        // retry queue. Preserve the last known exclusions.
+                        Some(waiting.clone())
+                    } else {
+                        (!page.pop_waiting.is_empty()).then(|| {
+                            page.pop_waiting
+                                .iter()
+                                .filter(|id| !live_maildrop || waiting.contains(id))
+                                .cloned()
+                                .collect()
+                        })
+                    };
+                    saved.incomplete = coverage.limited;
+                } else if live_maildrop {
+                    saved.pop_waiting.get_or_insert_default();
+                }
                 saved.change_started = change_start(
                     saved.change_started,
                     saved.anchor.is_some(),
@@ -519,7 +560,14 @@ impl Engine {
                 check(cancel)?;
                 let cursor = serde_json::to_string(&saved)?;
                 let (n, pending) = if live_maildrop {
-                    commit_mail_page(&mut state, id, &page, &cursor, incomplete, Some(&|_| true))?
+                    commit_mail_page(
+                        &mut state,
+                        id,
+                        &page,
+                        &cursor,
+                        incomplete,
+                        Some(&|message| !waiting.contains(&message.id)),
+                    )?
                 } else {
                     // An IMAP move back to Inbox also issues a new UID.
                     commit_page(&mut state, id, &page, &cursor, incomplete)?

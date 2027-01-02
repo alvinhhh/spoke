@@ -17,7 +17,9 @@ Use Google or Microsoft sign-in for Gmail and Outlook. Those buttons appear in [
 
 If the connection drops during an IMAP move, Spoke checks both folders before applying Undo. If the original was already gone or the server renumbered the destination, Spoke leaves other copies in place. Check the destination folder before moving the message again.
 
-If a large POP3 download stalls, Spoke can show the sender and subject first on servers that support `TOP`. When the body arrives, the message keeps its place in the conversation, its read status, star and folder.
+If a POP3 download keeps failing, Spoke checks for other mail and retries the missing message on later refreshes. Servers that support `TOP` can provide the sender and subject first. When the body arrives, the message keeps its place in the conversation, its read status, star and folder.
+
+Once Spoke has accounted for every message in the POP3 mailbox, it can flag new arrivals even while a few downloads are still pending. Retrying an older message does not mark it as new.
 
 You can reply from the header. To forward the original text and attachments, load the full message first.
 

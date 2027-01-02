@@ -127,9 +127,19 @@ impl<S: Read + Write> Run<'_, S> {
                 Err(e) if self.session.lost => {
                     self.state.folders[i].cooldown = COOLDOWN;
                     self.limited = true;
-                    // Persist a change in order only once. With no other work
-                    // left, surface the error so the caller can retry content.
-                    if !cooling && retryable(e) {
+                    // Opening or listing a secondary folder can disconnect
+                    // before the message retry logic runs. Inbox arrivals can
+                    // also reset the account's failure count between attempts.
+                    // Defer this visit only until a fresh connection ends the pass.
+                    if i > 0
+                        && self.open.is_none()
+                        && (self.skip_failing || (cooling && self.progress))
+                        && (retryable(e) || e == Error::WindowClosed)
+                    {
+                        self.state.folders[i].defer_visit = true;
+                        self.progress = true;
+                    } else if !cooling && retryable(e) {
+                        // Rotate once before surfacing a stalled read.
                         self.progress |= self.choose(true).is_some_and(|next| next != i);
                     }
                     return Err(e);
@@ -511,7 +521,6 @@ impl<S: Read + Write> Run<'_, S> {
             }
             Err(e) => return Err(e),
         };
-        self.open = Some(i);
         if self.state.folders[i].validity != now.validity {
             // The server numbered the messages again, so the old IDs mean nothing.
             let folder = &mut self.state.folders[i];
@@ -536,6 +545,8 @@ impl<S: Read + Write> Run<'_, S> {
             whole = self.compare(i, restored, now.next)?;
         }
         self.flags(i, now.modseq, due, restored)?;
+        // Only a fully refreshed folder is ready to fetch message bodies.
+        self.open = Some(i);
         self.now[i].due = false;
         let folder = &mut self.state.folders[i];
         folder.check = false;
@@ -972,7 +983,10 @@ impl<S: Read + Write> Run<'_, S> {
                 }
             }
         }
-        if !retryable(error) {
+        // An arrival can make each interrupted page worth saving. Keep the
+        // same fetch hints when the background window ended mid-message,
+        // even though the successful deliveries reset the account failures.
+        if !retryable(error) && error != Error::WindowClosed {
             return;
         }
         let folder = &mut self.state.folders[i];

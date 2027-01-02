@@ -198,9 +198,26 @@ impl Maildrop {
         limit: u16,
         limits: Limits,
     ) -> Result<(Page, Coverage)> {
+        self.receive_with_recovery(cursor, limit, limits, false)
+    }
+
+    fn receive_with_recovery(
+        &mut self,
+        cursor: Option<&str>,
+        limit: u16,
+        limits: Limits,
+        skip_failing: bool,
+    ) -> Result<(Page, Coverage)> {
         let answer = |command: &str| self.answer(command).into_bytes();
         let mut wire = Wire::new("+OK ready\r\n", self.step, answer);
-        let result = receive(&mut wire, USER, SECRET, "acct", cursor, limit, limits);
+        let io = &mut wire;
+        let result = receive(
+            move || Session::open(io, USER, SECRET, limits),
+            "acct",
+            cursor,
+            limit,
+            skip_failing,
+        );
         let commands = wire.commands;
         let loaded = |c: &String| c.starts_with("RETR") || c.starts_with("TOP");
         let quit = commands.iter().any(|c| c == "QUIT");
@@ -981,7 +998,10 @@ fn a_message_that_breaks_every_session_holds_up_no_other() {
     server.broken = vec!["f".into()];
     let (first, _) = server.page(None, 3);
     assert!(first.messages.is_empty());
-    let (second, _) = server.page(first.next.as_deref(), 3);
+    let (retry, _) = server.page(first.next.as_deref(), 3);
+    assert!(retry.messages.is_empty());
+    assert_eq!(server.commands[5..], ["RETR 6"]);
+    let (second, _) = server.page(retry.next.as_deref(), 3);
     assert_eq!(subjects(&second), "edc");
     let (third, _) = server.page(second.next.as_deref(), 3);
     assert_eq!(subjects(&third), "ba");
@@ -998,19 +1018,461 @@ fn a_message_that_breaks_every_session_holds_up_no_other() {
 }
 
 #[test]
+fn only_a_fully_enumerated_maildrop_supplies_pending_arrival_exclusions() {
+    let mut server = Maildrop::new("abc");
+    server.refused.push("b".into());
+    for messages in [2, 3] {
+        let limits = Limits { messages, ..LIMITS };
+        let (first, _) = server.receive(None, 1, limits).unwrap();
+        assert!(first.next.is_some() && first.pop_waiting.is_empty());
+        let (end, coverage) = server.receive(first.next.as_deref(), 9, limits).unwrap();
+        assert!(end.cursor.is_some() && coverage.limited);
+        assert_eq!(end.pop_waiting.len(), usize::from(messages == 3));
+        assert!(!end.pop_overflow);
+        assert!(
+            serde_json::to_value(&end)
+                .unwrap()
+                .get("popWaiting")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn last_retry_previews_small_mail_once_and_recovers_by_uidl() {
+    let mut server = Maildrop::new("ab");
+    server.broken.push("a".into());
+    let (first, _) = server.page(None, 9);
+    assert_eq!(subjects(&first), "b");
+    let (deferred, _) = server.page(first.next.as_deref(), 9);
+    assert!(deferred.messages.is_empty());
+    let retry = deferred.next.as_deref().unwrap();
+    for _ in 0..2 {
+        assert_eq!(server.receive(Some(retry), 9, LIMITS), Err(Error::Offline));
+        assert_eq!(server.commands[5..], ["RETR 1"]);
+    }
+
+    let (preview, coverage) = server
+        .receive_with_recovery(Some(retry), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(server.commands[5..], ["TOP 1 0", "RETR 1"]);
+    assert_eq!(subjects(&preview), "a");
+    let header = &preview.messages[0];
+    assert_eq!(header.revision, "0");
+    assert!(body_unavailable(header) && header.body.is_empty());
+    assert!(coverage.limited && coverage.unavailable == 1);
+    assert_eq!(preview.pop_waiting, std::slice::from_ref(&header.id));
+    let cursor = preview.cursor.as_deref().unwrap();
+    assert_eq!(server.receive(Some(cursor), 9, LIMITS), Err(Error::Offline));
+    let (paused, coverage) = server
+        .receive_with_recovery(Some(cursor), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(server.commands[5..], ["RETR 1"]);
+    assert!(paused.messages.is_empty() && coverage.limited);
+    assert_eq!(paused.cursor.as_deref(), Some(cursor));
+
+    server.mail = Maildrop::new("bac").mail;
+    let (arrival, coverage) = server
+        .receive_with_recovery(paused.cursor.as_deref(), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(subjects(&arrival), "c");
+    assert_eq!(server.commands[5..], ["RETR 3", "RETR 2"]);
+    assert!(arrival.cursor.is_some() && coverage.limited);
+    assert_eq!(arrival.pop_waiting, preview.pop_waiting);
+    server.broken.clear();
+    let (full, coverage) = server.page(arrival.cursor.as_deref(), 9);
+    assert_eq!(server.commands[5..], ["RETR 2"]);
+    assert_eq!(subjects(&full), "a");
+    assert_eq!(full.messages[0].id, header.id);
+    assert_eq!(full.messages[0].revision, "1");
+    assert!(full.pop_waiting.is_empty());
+    assert!(full.messages[0].body.contains("End") && coverage.is_complete());
+    let (idle, _) = server.page(full.cursor.as_deref(), 9);
+    assert!(idle.messages.is_empty());
+}
+
+#[test]
+fn last_retry_of_a_recovered_small_message_saves_the_body_immediately() {
+    let mut server = Maildrop::new("a");
+    server.broken.push("a".into());
+    let (first, _) = server.page(None, 9);
+    server.broken.clear();
+    let (full, coverage) = server
+        .receive_with_recovery(first.next.as_deref(), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(subjects(&full), "a");
+    assert_eq!(server.commands[5..], ["TOP 1 0", "RETR 1"]);
+    assert_eq!(full.messages[0].revision, "1");
+    assert!(full.messages[0].body.contains("End"));
+    assert!(full.cursor.is_some() && coverage.is_complete());
+    let (idle, _) = server.page(full.cursor.as_deref(), 9);
+    assert!(idle.messages.is_empty());
+}
+
+#[test]
+fn last_retry_can_finish_when_each_refresh_has_a_new_delivery() {
+    let mut server = Maildrop::new("a");
+    server.broken.push("a".into());
+    let (first, _) = server.page(None, 9);
+    let mut cursor = first.next.unwrap();
+    for name in ["b", "c", "d"] {
+        server.mail.push(name.into());
+        let (page, coverage) = server
+            .receive_with_recovery(Some(&cursor), 9, LIMITS, true)
+            .unwrap();
+        assert!(page.next.is_none() && coverage.limited);
+        if name == "b" {
+            assert_eq!(subjects(&page), "ba");
+            assert!(body_unavailable(&page.messages[1]));
+        } else {
+            assert_eq!(subjects(&page), name);
+            assert!(
+                !server
+                    .commands
+                    .iter()
+                    .any(|command| command.starts_with("TOP"))
+            );
+        }
+        cursor = page.cursor.unwrap();
+    }
+    server.broken.clear();
+    let (full, coverage) = server.page(Some(&cursor), 9);
+    assert_eq!(subjects(&full), "a");
+    assert!(full.cursor.is_some() && coverage.is_complete());
+}
+
+#[test]
+fn a_refused_sibling_does_not_hide_an_interrupted_or_short_message() {
+    for short in [false, true] {
+        let mut server = Maildrop::new("an");
+        server.refused.push("n".into());
+        if short {
+            server.sizes.insert("a", mail("a").len() + 1);
+        } else {
+            server.broken.push("a".into());
+        }
+        let (deferred, _) = server.page(None, 9);
+        assert!(deferred.messages.is_empty());
+        let (headers, coverage) = server
+            .receive_with_recovery(deferred.next.as_deref(), 9, LIMITS, true)
+            .unwrap();
+        assert!(coverage.limited && headers.next.is_none());
+        assert_eq!(subjects(&headers), "na");
+        assert!(headers.messages.iter().all(body_unavailable));
+        server.refused.clear();
+        server.sizes.clear();
+        server.broken.clear();
+        let (complete, coverage) = server.page(headers.cursor.as_deref(), 9);
+        assert_eq!(subjects(&complete), "na");
+        assert!(coverage.is_complete());
+        for (message, header) in complete.messages.iter().zip(&headers.messages) {
+            assert_eq!(message.id, header.id);
+            assert!(message.body.contains("End"));
+        }
+    }
+}
+
+#[test]
+fn interrupted_retries_show_each_header_once_across_limited_cursors() {
+    let mut server = Maildrop::new("ab");
+    server.broken = server.mail.clone();
+    let (first, _) = server.page(None, 9);
+    let (retry, _) = server.page(first.next.as_deref(), 9);
+    assert_eq!(server.commands[5..], ["RETR 2"]);
+    let (second, _) = server.page(retry.next.as_deref(), 9);
+    let (last, _) = server.page(second.next.as_deref(), 9);
+    assert_eq!(server.commands[5..], ["RETR 1"]);
+    let mut cursor = last.next.unwrap();
+    for expected in ["b", "a", "", ""] {
+        let (page, coverage) = server
+            .receive_with_recovery(Some(&cursor), 9, LIMITS, true)
+            .unwrap();
+        assert_eq!(subjects(&page), expected);
+        assert!(page.messages.iter().all(body_unavailable));
+        assert!(page.next.is_none() && coverage.limited);
+        cursor = page.cursor.unwrap();
+    }
+    server.broken.clear();
+    let (full, coverage) = server.page(Some(&cursor), 9);
+    assert_eq!(subjects(&full), "ba");
+    assert!(coverage.is_complete());
+}
+
+#[test]
+fn a_cut_first_download_gets_one_fresh_page_before_a_long_import() {
+    let mut server = Maildrop::new("abc");
+    server.broken.push("c".into());
+    let (cut, coverage) = server.page(None, 2);
+    assert!(cut.messages.is_empty() && coverage.interrupted);
+    server.broken.clear();
+    let (fresh, _) = server.page(cut.next.as_deref(), 2);
+    assert_eq!(subjects(&fresh), "cb");
+
+    server.broken.push("c".into());
+    let (again, _) = server.page(cut.next.as_deref(), 2);
+    let (rest, _) = server.page(again.next.as_deref(), 2);
+    assert_eq!(subjects(&rest), "ba");
+}
+
+#[test]
+fn a_new_interrupted_first_message_keeps_its_turn_during_another_retry() {
+    let mut server = Maildrop::new("abc");
+    server.broken.push("c".into());
+    let (cut, _) = server.page(None, 2);
+    server.mail.push("d".into());
+    server.broken.push("d".into());
+    let (again, _) = server.page(cut.next.as_deref(), 2);
+    assert!(again.messages.is_empty());
+    assert_eq!(server.commands[5..], ["RETR 3"]);
+    server.broken.clear();
+    let (retried, _) = server.page(again.next.as_deref(), 2);
+    assert_eq!(subjects(&retried), "db");
+    let (rest, _) = server.page(retried.next.as_deref(), 2);
+    assert_eq!(subjects(&rest), "ac");
+}
+
+#[test]
+fn a_single_new_delivery_gets_a_fresh_connection_before_permanent_retries() {
+    let mut server = Maildrop::new("ab");
+    let mut state = State::default();
+    state.defer(key("acct", b"a").unwrap());
+    let cursor = state.encode(&[]);
+    server.broken = vec!["a".into(), "b".into()];
+    let (cut, _) = server.page(Some(&cursor), 2);
+    server.broken.pop();
+    let (retried, _) = server.page(Some(&cut.next.unwrap()), 2);
+    assert_eq!(subjects(&retried), "b");
+}
+
+#[test]
+fn ordinary_page_timeouts_do_not_park_recent_mail_behind_the_backlog() {
+    let mut server = Maildrop::new("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    let mut cursor = None;
+    // A new transfer runs out of time near the end of every page. The
+    // previous one can finish immediately on a fresh connection.
+    for n in 0..=MAX_RETRY {
+        let incoming = format!("arrival-{n}");
+        server.mail.push(incoming.clone());
+        let next = char::from(b'Z' - n as u8);
+        server.broken = vec![char::from(b'Y' - n as u8).to_string()];
+        let (page, coverage) = server
+            .receive_with_recovery(cursor.as_deref(), 5, LIMITS, true)
+            .unwrap();
+        assert_eq!(subjects(&page), format!("{incoming}{next}"));
+        assert!(coverage.interrupted && !coverage.limited);
+        let saved = page.next.unwrap();
+        assert!(State::decode(&saved).unwrap().retry.is_empty());
+        cursor = Some(saved);
+    }
+    server.broken.clear();
+    let (rest, coverage) = server.page(cursor.as_deref(), 100);
+    assert_eq!(rest.messages.len(), 52 - MAX_RETRY - 1);
+    assert!(coverage.is_complete() && !coverage.interrupted && rest.cursor.is_some());
+}
+
+#[test]
+fn repeated_interruptions_of_the_same_uidl_yield_to_older_mail_and_arrivals() {
+    let mut server = Maildrop::new("abcdefgh");
+    server.broken.push("h".into());
+    let mut cursor = None;
+    for name in ["i", "j", "k"] {
+        server.mail.push(name.into());
+        let (page, _) = server
+            .receive_with_recovery(cursor.as_deref(), 3, LIMITS, true)
+            .unwrap();
+        let expected = if name == "k" { "kgf" } else { name };
+        assert_eq!(subjects(&page), expected);
+        cursor = page.next;
+    }
+    let (rest, coverage) = server
+        .receive_with_recovery(cursor.as_deref(), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(subjects(&rest), "edcbah");
+    assert!(coverage.limited && rest.cursor.is_some());
+    server.broken.clear();
+    let (full, coverage) = server.page(rest.cursor.as_deref(), 9);
+    assert_eq!(subjects(&full), "h");
+    assert!(coverage.is_complete());
+}
+
+#[test]
+fn a_message_that_always_follows_a_new_delivery_can_still_get_a_header() {
+    let mut server = Maildrop::new("a");
+    server.broken.push("a".into());
+    let mut cursor = None;
+    for (n, name) in ["b", "c", "d", "e"].into_iter().enumerate() {
+        server.mail.push(name.into());
+        let (page, coverage) = server
+            .receive_with_recovery(cursor.as_deref(), 9, LIMITS, n >= 2)
+            .unwrap();
+        if name == "e" {
+            assert_eq!(subjects(&page), "ea");
+            assert!(body_unavailable(&page.messages[1]));
+            assert!(coverage.limited && page.cursor.is_some());
+        } else {
+            assert_eq!(subjects(&page), name);
+            assert!(page.next.is_some());
+        }
+        cursor = page.next.or(page.cursor);
+    }
+    server.broken.clear();
+    let (full, coverage) = server.page(cursor.as_deref(), 9);
+    assert_eq!(subjects(&full), "a");
+    assert!(coverage.is_complete());
+}
+
+#[test]
+fn a_dropped_header_for_mail_above_the_download_limit_can_pause_and_recover() {
+    let mut server = Maildrop::new("a");
+    let limits = Limits {
+        message: 1024,
+        header: 256,
+        ..LIMITS
+    };
+    server
+        .contents
+        .insert("a", mail("a") + &"x".repeat(2100) + "\r\n");
+    server.truncate_top = true;
+    let (first, _) = server.receive(None, 9, limits).unwrap();
+    let (paused, coverage) = server
+        .receive_with_recovery(first.next.as_deref(), 9, limits, true)
+        .unwrap();
+    assert!(paused.messages.is_empty() && coverage.limited && paused.next.is_none());
+    assert_eq!(server.commands[5..], ["TOP 1 0"]);
+    server.truncate_top = false;
+    let (preview, coverage) = server.receive(paused.cursor.as_deref(), 9, limits).unwrap();
+    assert_eq!(subjects(&preview), "a");
+    assert!(body_unavailable(&preview.messages[0]) && !coverage.limited);
+}
+
+#[test]
+fn new_deliveries_report_the_deferred_message_even_when_its_header_disconnects() {
+    let mut server = Maildrop::new("a");
+    server.broken.push("a".into());
+    let (first, _) = server.page(None, 9);
+    let mut cursor = first.next.unwrap();
+    for name in ["b", "c"] {
+        server.mail.push(name.into());
+        let (page, coverage) = server.page(Some(&cursor), 9);
+        assert_eq!(subjects(&page), name);
+        assert_eq!(coverage.unavailable, 0);
+        assert!(coverage.interrupted && !coverage.limited);
+        cursor = page.next.unwrap();
+    }
+    server.mail.push("d".into());
+    server.truncate_top = true;
+    let (paused, coverage) = server
+        .receive_with_recovery(Some(&cursor), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(subjects(&paused), "d");
+    assert!(paused.next.is_none() && coverage.limited && coverage.interrupted);
+    assert_eq!(server.commands.last().unwrap(), "TOP 1 0");
+    server.truncate_top = false;
+    let (retry, coverage) = server
+        .receive_with_recovery(paused.cursor.as_deref(), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(subjects(&retry), "a");
+    assert!(coverage.limited && coverage.interrupted);
+    server.broken.clear();
+    let (complete, coverage) = server.page(retry.cursor.as_deref(), 9);
+    assert_eq!(subjects(&complete), "a");
+    assert!(coverage.is_complete());
+}
+
+#[test]
+fn last_retry_refused_top_leaves_a_limited_cursor() {
+    let mut server = Maildrop::new("a");
+    server.broken.push("a".into());
+    server.no_top = true;
+    let (first, _) = server.page(None, 9);
+    let (paused, coverage) = server
+        .receive_with_recovery(first.next.as_deref(), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(server.commands[5..], ["TOP 1 0", "RETR 1"]);
+    assert!(paused.messages.is_empty() && coverage.limited && coverage.unavailable == 0);
+    let cursor = paused.cursor.as_deref().unwrap();
+    let (again, coverage) = server
+        .receive_with_recovery(Some(cursor), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(server.commands[5..], ["RETR 1"]);
+    assert!(again.messages.is_empty() && coverage.limited);
+    assert_eq!(again.cursor.as_deref(), Some(cursor));
+    server.broken.clear();
+    let (full, coverage) = server.page(again.cursor.as_deref(), 9);
+    assert_eq!(server.commands[5..], ["RETR 1"]);
+    assert_eq!(subjects(&full), "a");
+    assert!(coverage.is_complete());
+}
+
+#[test]
+fn last_retry_requires_a_valid_session_listing_and_matching_uidl() {
+    let mut server = Maildrop::new("a");
+    server.broken.push("a".into());
+    let (first, _) = server.page(None, 9);
+    let retry = first.next.as_deref().unwrap();
+    for (command, reply, error) in [
+        ("PASS open sesame", "-ERR\r\n", Error::Unauthorized),
+        ("STAT", "", Error::Offline),
+        ("UIDL", "+OK\r\n1 a\r\n", Error::Offline),
+        ("UIDL", "+OK\r\n1 bad id\r\n.\r\n", Error::Protocol),
+        ("LIST", "", Error::Offline),
+        ("LIST", "+OK\r\n.\r\n", Error::Protocol),
+    ] {
+        let answer = |request: &str| {
+            if request == command {
+                reply.as_bytes().to_vec()
+            } else {
+                server.answer(request).into_bytes()
+            }
+        };
+        let mut wire = Wire::new("+OK\r\n", 1, answer);
+        let result = page_with_recovery(&mut wire, USER, SECRET, "acct", Some(retry), 9, true);
+        assert_eq!(result, Err(error));
+        assert_eq!(wire.commands.last().unwrap(), command);
+    }
+
+    server.broken.clear();
+    server.no_top = true;
+    server.sizes.insert("a", mail("a").len() + 1);
+    assert_eq!(server.receive(Some(retry), 9, LIMITS), Err(Error::Protocol));
+    let (short, coverage) = server
+        .receive_with_recovery(Some(retry), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(server.commands[5..], ["TOP 1 0", "RETR 1"]);
+    assert!(short.messages.is_empty() && short.cursor.is_some() && coverage.limited);
+    server.sizes.clear();
+    let (complete, coverage) = server.page(short.cursor.as_deref(), 9);
+    assert_eq!(subjects(&complete), "a");
+    assert!(coverage.is_complete());
+    server.mail[0] = "b".into();
+    let (replacement, coverage) = server
+        .receive_with_recovery(Some(retry), 9, LIMITS, true)
+        .unwrap();
+    assert_eq!(server.commands[5..], ["RETR 1"]);
+    assert_eq!(subjects(&replacement), "b");
+    assert!(coverage.is_complete());
+}
+
+#[test]
 fn an_interrupted_retry_does_not_block_recovered_mail() {
     let mut server = Maildrop::new("abc");
     server.broken = vec!["b".into(), "a".into()];
     let (first, _) = server.page(None, 1);
     assert_eq!(subjects(&first), "c");
     let (failed_b, _) = server.page(first.next.as_deref(), 9);
-    let (failed_a, _) = server.page(failed_b.next.as_deref(), 9);
-    assert!(failed_b.messages.is_empty() && failed_a.messages.is_empty());
+    let (retry_b, _) = server.page(failed_b.next.as_deref(), 9);
+    assert_eq!(server.commands[5..], ["RETR 2"]);
+    let (failed_a, _) = server.page(retry_b.next.as_deref(), 9);
+    let (retry_a, _) = server.page(failed_a.next.as_deref(), 9);
+    assert_eq!(server.commands[5..], ["RETR 1"]);
+    assert!(
+        failed_b.messages.is_empty() && failed_a.messages.is_empty() && retry_a.messages.is_empty()
+    );
 
     // Both messages are now retries. Only the one behind the broken one recovers.
     server.mail = Maildrop::new("cab").mail;
     server.broken = vec!["b".into()];
-    let (paused, coverage) = server.page(failed_a.next.as_deref(), 9);
+    let (paused, coverage) = server.page(retry_a.next.as_deref(), 9);
     assert_eq!(server.commands[5..], ["RETR 3"]);
     assert!(paused.messages.is_empty() && paused.cursor.is_some() && coverage.limited);
     let (recovered, _) = server.page(paused.cursor.as_deref(), 9);
@@ -1112,11 +1574,19 @@ fn disconnects_beyond_the_retry_limit_stop_paging_but_keep_rotating() {
     server.broken = server.mail.clone();
     let mut cursor = None;
     for (i, number) in (1..=ids.len()).rev().enumerate() {
+        if i < MAX_RETRY {
+            let (cut, coverage) = server.page(cursor.as_deref(), 100);
+            assert_eq!(server.commands[5..], [format!("RETR {number}")]);
+            assert!(cut.messages.is_empty() && coverage.interrupted);
+            cursor = Some(cut.next.unwrap());
+        }
         let (page, coverage) = server.page(cursor.as_deref(), 100);
         assert_eq!(server.commands[5..], [format!("RETR {number}")]);
         assert!(page.messages.is_empty());
         assert_eq!(page.next.is_some(), i < MAX_RETRY);
         assert_eq!(coverage.limited, i >= MAX_RETRY);
+        assert!(page.pop_waiting.is_empty());
+        assert_eq!(page.pop_overflow, i >= MAX_RETRY);
         cursor = page.next.or(page.cursor);
         let state = State::decode(cursor.as_deref().unwrap()).unwrap();
         assert_eq!(state.retry.len(), (i + 1).min(MAX_RETRY));
@@ -1142,7 +1612,9 @@ fn interrupted_large_mail_gets_one_header_and_later_the_same_uidl_gets_its_body(
     let (first, _) = server.receive(None, 1, limits).unwrap();
     assert!(first.messages.is_empty());
     assert_eq!(server.commands.last().unwrap(), "RETR 2");
-    let (older, _) = server.receive(first.next.as_deref(), 1, limits).unwrap();
+    let (retry, _) = server.receive(first.next.as_deref(), 1, limits).unwrap();
+    assert_eq!(server.commands[5..], ["RETR 2"]);
+    let (older, _) = server.receive(retry.next.as_deref(), 1, limits).unwrap();
     assert_eq!(subjects(&older), "a");
     // Restart with different message numbers and another new arrival.
     server.mail = vec!["b".into(), "a".into(), "c".into()];
@@ -1323,15 +1795,16 @@ fn one_probe_per_large_message_survives_a_restart_between_each_attempt() {
     }
     let mut cursor = None;
     let mut subjects_seen = String::new();
-    for i in 0..6 {
+    // Each gets one fresh connection before yielding to the retry list.
+    for i in 0..9 {
         let (page, coverage) = server.receive(cursor.as_deref(), 1, limits).unwrap();
-        if i < 3 {
+        if i < 6 {
             assert!(page.messages.is_empty());
         } else {
             assert_eq!(coverage.unavailable, 1);
             subjects_seen.push_str(&subjects(&page));
         }
-        assert_eq!(page.next.is_some(), i < 5);
+        assert_eq!(page.next.is_some(), i < 8);
         cursor = page.next.or(page.cursor);
     }
     assert_eq!(subjects_seen, "cba");
@@ -1689,7 +2162,8 @@ fn rotating_disconnects_cannot_hide_a_working_uidl() {
         let mut server = Maildrop::new("PONMLKJIHGFEDCBA");
         server.broken = server.mail.clone();
         let mut cursor = None;
-        for _ in 0..MAX_RETRY {
+        // Each UIDL gets a fresh connection before it joins the retry list.
+        for _ in 0..(2 * MAX_RETRY) {
             let (page, _) = server.page(cursor.as_deref(), 1);
             cursor = Some(page.next.unwrap());
         }

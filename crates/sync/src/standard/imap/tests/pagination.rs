@@ -279,12 +279,173 @@ fn a_folder_that_breaks_the_connection_yields_to_other_folders_and_older_mail() 
         assert_eq!(store.mail.len(), 28);
         assert!(store.mail.contains_key(&id("Archive", 13, 2)));
         assert!(store.mail.contains_key(&id("INBOX", 11, 1)));
-        // A permanent interruption cannot keep advancing the same empty page.
+        // Sent dropped twice, with an arrival in between. The pass can
+        // finish, but a fresh check must still report the outage.
+        let (ids, coverage) = store.call(broken(), 100, false).unwrap();
+        assert!(ids.is_empty() && store.done && coverage.limited);
         assert_eq!(store.call(broken(), 100, false).unwrap_err(), error);
         store.sync(&server, 100);
         assert_same(&store, &server);
         assert_harmless(&server);
     }
+}
+
+#[test]
+fn a_repeated_disconnect_opening_sent_can_end_the_pass_with_a_limited_cursor() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "INBOX", 2);
+    seed(&server, "Sent", 1);
+    let broken = || {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("EXAMINE \"Sent\"");
+        io
+    };
+    let (ids, _) = store.call(broken(), 100, false).unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(!store.done);
+    for _ in 0..2 {
+        assert_eq!(store.call(broken(), 100, false), Err(Error::Offline));
+    }
+
+    // Preserve evidence of the interrupted connection. A fresh connection
+    // must check the Inbox before the current round can finish.
+    let (ids, coverage) = store.call(broken(), 100, true).unwrap();
+    assert!(ids.is_empty() && coverage.limited && !store.done);
+    assert!(covered_folders(store.cursor.as_deref().unwrap()).is_empty());
+    let latest = server.borrow_mut().deliver("INBOX", "Parcel received");
+    let (ids, coverage) = store.call(broken(), 100, false).unwrap();
+    assert_eq!(ids, [id("INBOX", 11, latest)]);
+    assert!(store.done && coverage.limited);
+    let folders = covered_folders(store.cursor.as_deref().unwrap());
+    assert!(folders.iter().any(|name| name == "inbox"));
+    assert!(!folders.iter().any(|name| name == "sent"));
+
+    let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert_eq!(ids, [id("Sent", 12, 1)]);
+    assert!(store.done && coverage.is_complete());
+    assert_same(&store, &server);
+    assert_harmless(&server);
+}
+
+#[test]
+fn a_repeated_disconnect_reading_secondary_folder_state_keeps_the_last_good_copy() {
+    for (command, error) in [
+        ("EXAMINE \"Sent\"", Error::WindowClosed),
+        ("UID SEARCH", Error::Offline),
+        ("UID FETCH 1:1 (UID FLAGS)", Error::Offline),
+    ] {
+        let server = shared(MODERN);
+        let mut store = Store::default();
+        seed(&server, "INBOX", 1);
+        seed(&server, "Sent", 1);
+        store.sync(&server, 100);
+        let saved = store.mail.clone();
+        if command.starts_with("UID FETCH") {
+            server.borrow_mut().flag("Sent", 1, "\\Flagged", true);
+        } else {
+            server.borrow_mut().deliver("Sent", "Receipt");
+        }
+        let broken = || {
+            let mut io = Connection::new(&server);
+            io.cut_after = Some(command);
+            io.error = Some(error);
+            io
+        };
+        for _ in 0..2 {
+            assert_eq!(store.call(broken(), 100, false), Err(error), "{command}");
+        }
+        let (ids, coverage) = store.call(broken(), 100, true).unwrap();
+        assert!(
+            ids.is_empty() && coverage.limited && !store.done,
+            "{command}"
+        );
+        let (ids, coverage) = store.call(broken(), 100, false).unwrap();
+        assert!(
+            ids.is_empty() && coverage.limited && store.done,
+            "{command}"
+        );
+        assert_eq!(store.mail, saved, "{command}");
+        let covered = covered_folders(store.cursor.as_deref().unwrap());
+        assert!(!covered.iter().any(|name| name == "sent"));
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_repeated_disconnect_cannot_reopen_the_same_pass_on_every_inbox_arrival() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "Sent", 1);
+    for n in 1..=3 {
+        let uid = server
+            .borrow_mut()
+            .deliver("INBOX", &format!("Delivery {n}"));
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("EXAMINE \"Sent\"");
+        let (ids, coverage) = store.call(io, 100, false).unwrap();
+        assert_eq!(ids, [id("INBOX", 11, uid)]);
+        assert!(coverage.limited);
+        assert_eq!(store.done, n == 3);
+    }
+    store.sync(&server, 100);
+    assert_same(&store, &server);
+}
+
+#[test]
+fn a_body_deadline_in_sent_cannot_restart_the_import_on_each_inbox_delivery() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "INBOX", 2);
+    store.sync(&server, 100);
+    seed(&server, "Sent", 1);
+    server.borrow_mut().mail("Sent", 1).size = Some(20 << 20);
+    let stuck = id("Sent", 12, 1);
+    for n in 1..=8 {
+        let uid = server
+            .borrow_mut()
+            .deliver("INBOX", &format!("Delivery {n}"));
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("UID FETCH 1 (UID BODY.PEEK[])");
+        io.cut_reply = Some("* 1 FETCH (UID 1 BODY[] {20971520}\r\npartial");
+        io.error = Some(Error::WindowClosed);
+        let (ids, coverage) = store.call(io, 100, false).unwrap();
+        assert!(ids.contains(&id("INBOX", 11, uid)));
+        if store.done {
+            assert!(coverage.is_complete());
+            break;
+        }
+        assert!(coverage.limited);
+        assert_eq!(coverage.unavailable, usize::from(ids.contains(&stuck)));
+    }
+    assert!(
+        store.done,
+        "a short background window must eventually settle"
+    );
+    let header = &store.mail[&stuck];
+    assert!(header.body.is_empty() && crate::body_unavailable(header));
+    assert_eq!(header.subject, "Sent 1");
+    let repaired = message(Connection::new(&server), "ada", "pw", "acct", &stuck).unwrap();
+    store.mail.insert(stuck, repaired);
+    assert_same(&store, &server);
+    assert_harmless(&server);
+}
+
+#[test]
+fn a_repeated_disconnect_opening_the_inbox_still_needs_a_connection() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "INBOX", 1);
+    for skip in [false, false, true] {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("EXAMINE \"INBOX\"");
+        assert_eq!(store.call(io, 100, skip), Err(Error::Offline));
+        assert!(store.cursor.is_none());
+    }
+    store.sync(&server, 100);
+    assert_same(&store, &server);
 }
 
 #[test]

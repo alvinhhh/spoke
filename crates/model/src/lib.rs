@@ -293,6 +293,14 @@ pub struct Page {
     /// Only a live provider page can supply this evidence.
     #[serde(skip)]
     pub gmail_added: std::collections::HashSet<String>,
+    /// Exactly the UIDLs still waiting for content after an otherwise complete
+    /// POP3 listing. Only an authenticated listing can supply this evidence.
+    #[serde(skip)]
+    pub pop_waiting: Vec<String>,
+    /// The POP3 listing was complete but more UIDLs remained than the
+    /// cursor could defer. Keep an existing baseline without creating one.
+    #[serde(skip)]
+    pub pop_overflow: bool,
     /// Only a live relist can attest to a cached revision.
     #[serde(skip)]
     pub revalidated: Vec<CachedRevision>,

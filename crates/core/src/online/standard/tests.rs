@@ -16,6 +16,10 @@ struct Fake {
     sent: Arc<AtomicUsize>,
     pages: Arc<AtomicUsize>,
     second_delivery: bool,
+    pop_arrival: Option<Coverage>,
+    pop_waiting: Option<&'static str>,
+    pop_overflow: bool,
+    split_delta: bool,
     interrupt: Option<Cancel>,
     limited: bool,
     receive_failure: Option<Remote>,
@@ -41,6 +45,10 @@ fn fake(provider: Provider) -> Fake {
         sent: Arc::default(),
         pages: Arc::default(),
         second_delivery: false,
+        pop_arrival: None,
+        pop_waiting: None,
+        pop_overflow: false,
+        split_delta: false,
         interrupt: None,
         limited: false,
         receive_failure: None,
@@ -66,7 +74,7 @@ impl MailProtocol for Fake {
         id: &str,
         cursor: Option<&str>,
         limit: u16,
-        _: bool,
+        skip_failing: bool,
     ) -> spoke_sync::Result<(Page, Coverage)> {
         self.pages.fetch_add(1, Ordering::Relaxed);
         self.probe()?;
@@ -89,7 +97,30 @@ impl MailProtocol for Fake {
             unread: true,
             ..Default::default()
         };
-        let page = match cursor {
+        if let Some(coverage) = self.pop_arrival
+            && !skip_failing
+        {
+            let arrival = match cursor {
+                Some("older") => "arrival",
+                Some("arrival") => "another",
+                _ => return Err(Remote::Offline),
+            };
+            return Ok((
+                Page {
+                    messages: vec![Message {
+                        id: arrival.into(),
+                        internet_id: format!("{arrival}@example.test"),
+                        subject: "New delivery".into(),
+                        ..msg
+                    }],
+                    next: (!coverage.limited).then(|| arrival.into()),
+                    cursor: coverage.limited.then(|| arrival.into()),
+                    ..Default::default()
+                },
+                coverage,
+            ));
+        }
+        let mut page = match cursor {
             None if self.second_delivery => Page {
                 messages: vec![
                     Message {
@@ -112,11 +143,16 @@ impl MailProtocol for Fake {
                 next: Some("older".into()),
                 ..Default::default()
             },
-            Some("older") => Page {
+            Some("arrival" | "another") if !skip_failing => return Err(Remote::Offline),
+            Some("older" | "arrival" | "another") => Page {
                 cursor: Some("delta".into()),
                 ..Default::default()
             },
-            Some("delta") if self.second_delivery => Page {
+            Some("delta") if self.split_delta => Page {
+                next: Some("last".into()),
+                ..Default::default()
+            },
+            Some("delta" | "last") if self.second_delivery => Page {
                 messages: vec![Message {
                     id: "second".into(),
                     internet_id: "new@example.test".into(),
@@ -133,6 +169,13 @@ impl MailProtocol for Fake {
             },
             _ => return Err(Remote::Expired),
         };
+        if self.limited
+            && page.next.is_none()
+            && let Some(waiting) = self.pop_waiting
+        {
+            page.pop_waiting.push(waiting.into());
+        }
+        page.pop_overflow = self.pop_overflow && self.limited && page.next.is_none();
         Ok((
             page,
             Coverage {
@@ -301,6 +344,118 @@ fn incoming_encryption_is_bound_to_the_stored_account_before_sign_in() {
         assert_eq!(id, server.register(&app));
         server.refresh(&app, &id).unwrap();
         assert_eq!(server.pages.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn a_new_pop_delivery_does_not_reset_recovery_of_the_last_message_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = [82; 32];
+    let app = Engine::open(dir.path(), &key).unwrap();
+    let mut server = fake(Provider::Pop3);
+    let id = server.register(&app);
+    assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+    server.receive_failure = Some(Remote::Offline);
+    assert_eq!(server.refresh(&app, &id), Err(Error::Offline));
+    server.receive_failure = None;
+    server.pop_arrival = Some(Coverage::default());
+    assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+    {
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox(&id).unwrap();
+        assert_eq!(m.message("arrival").unwrap().subject, "New delivery");
+        let saved = m.get::<Checkpoint>("sync").unwrap().unwrap();
+        assert_eq!(saved.failures, 0);
+        assert_eq!(saved.pop_interruptions, 1);
+        assert_eq!(saved.next.as_deref(), Some("arrival"));
+    }
+    drop(app);
+    let app = Engine::open(dir.path(), &key).unwrap();
+    server.pop_arrival = None;
+    assert_eq!(server.refresh(&app, &id), Err(Error::Offline));
+    server.limited = true;
+    let page = server.refresh(&app, &id).unwrap();
+    assert_eq!(page["more"], false);
+    assert_eq!(page["incomplete"], true);
+    {
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox(&id).unwrap();
+        let saved = m.get::<Checkpoint>("sync").unwrap().unwrap();
+        assert!(saved.next.is_none());
+        assert_eq!(saved.anchor.as_deref(), Some("delta"));
+        assert_eq!(saved.pop_interruptions, 0);
+    }
+    server.limited = false;
+    assert_eq!(server.refresh(&app, &id).unwrap()["incomplete"], false);
+}
+
+#[test]
+fn pop_recovery_also_runs_when_every_interruption_saves_new_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = [84; 32];
+    let app = Engine::open(dir.path(), &key).unwrap();
+    let mut server = fake(Provider::Pop3);
+    let id = server.register(&app);
+    assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+    server.pop_arrival = Some(Coverage {
+        interrupted: true,
+        ..Coverage::default()
+    });
+    for arrival in ["arrival", "another"] {
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox(&id).unwrap();
+        assert_eq!(m.message(arrival).unwrap().subject, "New delivery");
+        let progress = mailbox_progress(m, now()).unwrap();
+        assert!(progress.messages.is_some() && !progress.stalled);
+    }
+    drop(app);
+    let app = Engine::open(dir.path(), &key).unwrap();
+    server.limited = true;
+    let page = server.refresh(&app, &id).unwrap();
+    assert_eq!(page["more"], false);
+    assert_eq!(page["incomplete"], true);
+    // One missing body still needs repair. It must no longer keep the
+    // older-mail indicator visible for the combined inbox.
+    let status = app.execute(Request::Status { account_id: id }).unwrap();
+    assert_eq!(status["historyPending"], false);
+    assert_eq!(status["historyStalled"], false);
+    assert_eq!(status["incomplete"], true);
+}
+
+#[test]
+fn pop_recovery_counts_rotating_disconnects_but_not_large_message_headers() {
+    for interrupted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [85; 32];
+        let app = Engine::open(dir.path(), &key).unwrap();
+        let mut server = fake(Provider::Pop3);
+        let id = server.register(&app);
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+        server.pop_arrival = Some(Coverage {
+            unavailable: usize::from(!interrupted),
+            limited: interrupted,
+            interrupted,
+        });
+        for count in 1..=2 {
+            let page = server.refresh(&app, &id).unwrap();
+            assert_eq!(page["more"], !interrupted);
+            let state = app.lock().unwrap();
+            let m = state.store.mailbox(&id).unwrap();
+            let saved = m.get::<Checkpoint>("sync").unwrap().unwrap();
+            assert_eq!(saved.pop_interruptions, if interrupted { count } else { 0 });
+            assert_eq!(saved.failures, 0);
+        }
+        drop(app);
+        let app = Engine::open(dir.path(), &key).unwrap();
+        if interrupted {
+            // The fake only returns the completed page in recovery mode.
+            let result = server.refresh(&app, &id).unwrap();
+            assert_eq!(result["incomplete"], false);
+            assert_eq!(result["more"], false);
+        } else {
+            assert_eq!(server.refresh(&app, &id), Err(Error::Offline));
+        }
     }
 }
 
@@ -732,6 +887,156 @@ fn queue_delivery(app: &Engine, id: &str) {
     draft.revision = 1;
     m.save(&draft, now() - 50).unwrap();
     m.queue(&draft, now() - 30).unwrap();
+}
+
+#[test]
+fn a_legacy_partial_pop_page_does_not_announce_old_mail_after_reopen() {
+    for legacy in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [79; 32];
+        let app = Engine::open(dir.path(), &key).unwrap();
+        let mut server = fake(Provider::Pop3);
+        let id = server.register(&app);
+        server.refresh(&app, &id).unwrap();
+        server.refresh(&app, &id).unwrap();
+        server.split_delta = true;
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+        if legacy {
+            // Older checkpoints could clear incomplete on any middle
+            // page, even after a cut listing. No baseline was recorded.
+            app.lock()
+                .unwrap()
+                .store
+                .mailbox(&id)
+                .unwrap()
+                .set(
+                    "sync",
+                    &json!({"anchor":"delta","next":"last","incomplete":false}),
+                )
+                .unwrap();
+        }
+        drop(app);
+        let app = Engine::open(dir.path(), &key).unwrap();
+        server.split_delta = false;
+        server.second_delivery = true;
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], false);
+        let request = serde_json::from_value(json!({"op":"list","view":"inbox"})).unwrap();
+        let list = app.execute(request).unwrap();
+        let delivered = list["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["subject"] == "New arrival")
+            .unwrap();
+        assert_eq!(delivered.get("inboxArrival").is_some(), !legacy);
+    }
+}
+
+#[test]
+fn a_new_uidl_that_failed_its_first_download_is_still_new_after_a_restart() {
+    // A previously complete inventory can owe a body or have no missing
+    // messages at all. A truncated inventory supplies no arrival evidence.
+    for (limited, pending, expected) in [
+        (false, None, true),
+        (true, Some("other"), true),
+        (true, Some("second"), false),
+        (true, None, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [64; 32];
+        let app = Engine::open(dir.path(), &key).unwrap();
+        let mut server = fake(Provider::Pop3);
+        let id = server.register(&app);
+        server.limited = limited;
+        server.pop_waiting = pending;
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], false);
+        // A full retry queue can temporarily displace one pending UIDL.
+        // This cannot establish a baseline or erase one we already have.
+        server.limited = true;
+        server.pop_waiting = None;
+        server.pop_overflow = true;
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], false);
+        server.pop_overflow = false;
+        // In an enumerated mailbox, a new message may repeatedly fail
+        // before even a header can be saved.
+        if !limited || pending.is_some() {
+            server.limited = true;
+            server.pop_waiting = Some("second");
+            for _ in 0..2 {
+                assert_eq!(server.refresh(&app, &id).unwrap()["more"], false);
+            }
+        }
+        server.limited = false;
+        if limited {
+            server.split_delta = true;
+            assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+        }
+        drop(app);
+
+        let app = Engine::open(dir.path(), &key).unwrap();
+        server.split_delta = false;
+        server.second_delivery = true;
+        assert_eq!(server.refresh(&app, &id).unwrap()["incomplete"], false);
+        let request = serde_json::from_value(json!({"op":"list","view":"inbox"})).unwrap();
+        let list = app.execute(request).unwrap();
+        let second = list["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["subject"] == "New arrival")
+            .unwrap();
+        assert_eq!(
+            second.get("inboxArrival").is_some(),
+            expected,
+            "{limited}, {pending:?}"
+        );
+    }
+}
+
+#[test]
+fn only_new_pop_deliveries_get_an_arrival_after_a_limited_import_and_restart() {
+    // An account with a truncated listing cannot distinguish an old UIDL
+    // from a new one. An enumerated account can, even if a download failed.
+    for (waiting, expected) in [
+        (None, false),
+        (Some("second"), false),
+        (Some("other"), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [71; 32];
+        let mut server = fake(Provider::Pop3);
+        let app = Engine::open(dir.path(), &key).unwrap();
+        let mut home = fake(Provider::Pop3);
+        home.settings.email = "home@example.test".into();
+        let home_id = home.register(&app);
+        home.refresh(&app, &home_id).unwrap();
+        home.refresh(&app, &home_id).unwrap();
+        let id = server.register(&app);
+        server.limited = true;
+        server.pop_waiting = waiting;
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+        let end = server.refresh(&app, &id).unwrap();
+        assert_eq!(end["more"], false);
+        assert_eq!(end["incomplete"], true);
+        drop(app);
+
+        let app = Engine::open(dir.path(), &key).unwrap();
+        server.second_delivery = true;
+        server.limited = waiting == Some("other");
+        server.refresh(&app, &id).unwrap();
+        let request = serde_json::from_value(json!({"op":"list","view":"inbox"})).unwrap();
+        let list = app.execute(request).unwrap();
+        let rows = list["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(
+                row.get("inboxArrival").is_some(),
+                expected && row["subject"] == "New arrival",
+                "{waiting:?}: {row}"
+            );
+        }
+    }
 }
 
 #[test]

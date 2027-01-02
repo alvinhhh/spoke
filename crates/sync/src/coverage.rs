@@ -59,6 +59,10 @@ pub struct Coverage {
     pub unavailable: usize,
     /// The provider reached its result limit, so older matches can be missing.
     pub limited: bool,
+    /// A POP3 content transfer ended early after a valid listing. This is
+    /// local retry information, independent of how many headers we saved.
+    #[serde(skip)]
+    pub interrupted: bool,
 }
 
 impl Coverage {
@@ -68,6 +72,7 @@ impl Coverage {
             unavailable: page.messages.iter().filter(|m| body_unavailable(m)).count()
                 + page.deferred.len(),
             limited: false,
+            interrupted: false,
         }
     }
 
@@ -399,7 +404,8 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Coverage {
                 unavailable: 1,
-                limited: true
+                limited: true,
+                interrupted: true,
             })
             .unwrap(),
             r#"{"unavailable":1,"limited":true}"#

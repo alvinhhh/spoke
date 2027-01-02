@@ -185,13 +185,14 @@ impl MailProtocol for Server {
                 limit,
                 skip_failing,
             ),
-            Provider::Pop3 => pop3::page(
+            Provider::Pop3 => pop3::page_with_recovery(
                 self.incoming()?,
                 &s.username,
                 &self.incoming_password,
                 account_id,
                 cursor,
                 limit,
+                skip_failing,
             ),
             _ => Err(Error::Invalid),
         }

@@ -36,6 +36,8 @@ const CURSOR: &str = "pop1.";
 const SCAN_CURSOR: &str = "pop2.";
 /// Deferred UIDLs that already had their header request, followed by a regular cursor.
 const TOP_CURSOR: &str = "pop3.";
+/// A page lost its first transfer. Give this UIDL the next connection.
+const FIRST_CURSOR: &str = "pop4.";
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -95,6 +97,18 @@ pub(super) fn find<S: Read + Write>(
     Session::<S>::open(connect()?, username, secret, LIMITS)?.find(account_id, wanted)
 }
 
+#[cfg(test)]
+pub(super) fn page<S: Read + Write>(
+    io: impl Into<Incoming<S>>,
+    username: &str,
+    secret: &str,
+    account_id: &str,
+    cursor: Option<&str>,
+    limit: u16,
+) -> Result<(Page, Coverage)> {
+    page_with_recovery(io, username, secret, account_id, cursor, limit, false)
+}
+
 /// Loads mail that no earlier page returned, most recent first unless a full
 /// retry list requires resuming a scan. Pass `Page.next`, or else `Page.cursor`,
 /// to the next call. An unknown cursor is `Expired`.
@@ -105,25 +119,30 @@ pub(super) fn find<S: Read + Write>(
 ///
 /// `Page.removed` is always empty. Servers and other clients clear a maildrop on
 /// their own, so mail that is gone from it can still be wanted here.
-pub(super) fn page<S: Read + Write>(
+pub(super) fn page_with_recovery<S: Read + Write>(
     io: impl Into<Incoming<S>>,
     username: &str,
     secret: &str,
     account_id: &str,
     cursor: Option<&str>,
     limit: u16,
+    skip_failing: bool,
 ) -> Result<(Page, Coverage)> {
-    receive(io, username, secret, account_id, cursor, limit, LIMITS)
+    receive(
+        || Session::open(io, username, secret, LIMITS),
+        account_id,
+        cursor,
+        limit,
+        skip_failing,
+    )
 }
 
 fn receive<S: Read + Write>(
-    io: impl Into<Incoming<S>>,
-    username: &str,
-    secret: &str,
+    open: impl FnOnce() -> Result<Session<S>>,
     account_id: &str,
     cursor: Option<&str>,
     limit: u16,
-    limits: Limits,
+    skip_failing: bool,
 ) -> Result<(Page, Coverage)> {
     if account_id.is_empty() {
         return Err(Error::AccountMismatch);
@@ -132,19 +151,41 @@ fn receive<S: Read + Write>(
         Some(cursor) => State::decode(cursor).ok_or(Error::Expired)?,
         None => State::default(),
     };
-    let mut session = Session::open(io, username, secret, limits)?;
+    let mut session = open()?;
     let (listed, cut) = session.maildrop(account_id, &state.done)?;
     let queue = state.queue(&listed);
-    let mut page = Page::default();
+    let mut batch = Batch::default();
     let mut more = false;
     if queue.is_empty() {
         session.quit();
     } else {
         let limit = limit.clamp(1, 100).into();
-        more = load(session, &queue, limit, account_id, &mut state, &mut page)?;
+        more = load(
+            session,
+            &queue,
+            limit,
+            account_id,
+            &mut state,
+            &mut batch,
+            skip_failing,
+        )?;
+    }
+    let mut page = batch.page;
+    // Knowing every UIDL is enough to identify future arrivals, even if a
+    // few downloads have to wait. A cut or rotating scan gives no such proof.
+    if !more && !cut && !state.retry.is_empty() {
+        if listed
+            .iter()
+            .all(|entry| state.done.contains(&entry.key) || state.retry.contains(&entry.key))
+        {
+            page.pop_waiting = state.retry.iter().map(message_id).collect();
+        } else {
+            page.pop_overflow = true;
+        }
     }
     let coverage = Coverage {
         limited: cut || (!more && !state.retry.is_empty()),
+        interrupted: batch.interrupted,
         ..Coverage::of(&page)
     };
     let position = Some(state.encode(&listed));
@@ -156,6 +197,12 @@ fn receive<S: Read + Write>(
     Ok((page, coverage))
 }
 
+#[derive(Default)]
+struct Batch {
+    page: Page,
+    interrupted: bool,
+}
+
 /// Loads the first messages of the queue. Returns whether another page should
 /// follow, which is only the case if this one got something done.
 fn load<S: Read + Write>(
@@ -164,8 +211,10 @@ fn load<S: Read + Write>(
     limit: usize,
     account_id: &str,
     state: &mut State,
-    page: &mut Page,
+    batch: &mut Batch,
+    skip_failing: bool,
 ) -> Result<bool> {
+    let page = &mut batch.page;
     let started = Instant::now();
     let limits = session.limits;
     let sizes = session.sizes()?;
@@ -199,10 +248,13 @@ fn load<S: Read + Write>(
                 return Ok(true);
             }
             Ok(None) => {}
-            Err(_) => return Ok(true),
+            Err(_) => {
+                batch.interrupted = true;
+                return Ok(true);
+            }
         }
     }
-    state.scan = None;
+    let resume = state.scan.take();
     let window = limit.max(MAX_RETRY);
     for entry in new.iter().take(window).chain(retries) {
         if tried >= limit && (failure.is_none() || !page.messages.is_empty()) {
@@ -223,11 +275,18 @@ fn load<S: Read + Write>(
         let waiting = state.retry.len();
         state.retry.retain(|key| *key != entry.key);
         let known = state.retry.len() < waiting;
-        // A body that repeatedly outlasts the sync window should still
-        // appear in the inbox. Never use bytes from an interrupted RETR.
-        let preview = known && can_preview(entry) && state.tried_top.insert(entry.key);
+        // Once all new UIDLs have had a turn, any saved retry can be
+        // interrupted, including the first of several broken messages.
+        let recovering = skip_failing && known && tried > new.len();
+        let mut header = None;
+        let preview = known
+            && (can_preview(entry) || (recovering && size <= limits.header))
+            && state.tried_top.insert(entry.key);
         if preview {
             match session.preview(entry.number) {
+                // A small message may already be readable again. Keep the
+                // independent header in reserve until we know how RETR ends.
+                Ok(Some(raw)) if size <= limits.header && !session.over => header = Some(raw),
                 Ok(Some(raw)) => {
                     previews += 1;
                     bytes += raw.len();
@@ -241,13 +300,15 @@ fn load<S: Read + Write>(
                     // header have a turn on a fresh connection.
                     state.tried_top.remove(&entry.key);
                     state.defer(entry.key);
-                    return Ok(true);
+                    batch.interrupted = true;
+                    return Ok(!recovering);
                 }
                 Err(_) => {
                     // The connection may be desynchronized. Save consumption
                     // of the probe so broken TOP cannot prevent a future RETR.
                     state.defer(entry.key);
-                    return Ok(tried < queue.len());
+                    batch.interrupted = true;
+                    return Ok(!recovering && tried < queue.len());
                 }
             }
         }
@@ -260,15 +321,40 @@ fn load<S: Read + Write>(
             }
             Err(e) => e,
         };
-        // One message must not hold up the others, so it goes last. If it broke the
-        // connection, that takes a page that began with it. Any other message is
-        // the first of the next page and gets the time that it may have lacked.
+        // Keep a refusal behind other mail. A timeout can affect a different
+        // healthy download each time, even the first after a long listing.
         let refused = error == Error::NotFound;
-        let room = state.retry.len() < MAX_RETRY && (refused || page.messages.is_empty());
+        batch.interrupted = !refused;
+        if error == Error::Offline
+            && !known
+            && tried == 1
+            && queue.len() > 1
+            && state.retry.len() < MAX_RETRY
+            && resume != Some(entry.key)
+        {
+            state.scan = Some(entry.key);
+            state.first = true;
+            return Ok(true);
+        }
+        let room = state.retry.len() < MAX_RETRY
+            && (refused || page.messages.is_empty() || (skip_failing && resume == Some(entry.key)));
         if known || room {
             state.defer(entry.key);
             moved |= !known;
-            if preview && page.messages.is_empty() && !moved {
+            if recovering && matches!(error, Error::Offline | Error::Protocol | Error::NotFound) {
+                // Never use bytes from a short or interrupted RETR.
+                if let Some(raw) = header {
+                    bytes += raw.len();
+                    previews += 1;
+                    page.messages.push(message(&raw, false, account_id, entry));
+                }
+                // A negative reply leaves the connection usable.
+                if refused {
+                    continue;
+                }
+                return Ok(false);
+            }
+            if preview && can_preview(entry) && page.messages.is_empty() && !moved {
                 // TOP was refused and RETR failed. Keep the rotation without
                 // rescheduling the same probe on every refresh.
                 return Ok(tried < queue.len());
@@ -286,12 +372,18 @@ fn load<S: Read + Write>(
             state.defer(entry.key);
             state.scan = new.get(tried).map(|entry| entry.key);
             return Ok(moved);
+        } else if state.retry.len() < MAX_RETRY {
+            state.scan = Some(entry.key);
         }
         if !refused {
             // Returning an error would discard the rotation and start every
             // refresh with this same broken message. Save a limited cursor so
             // the other retries get a turn, without paging forever on errors.
-            if known && tried < queue.len() && !moved && page.messages.is_empty() {
+            if known
+                && tried < queue.len()
+                && !moved
+                && (page.messages.is_empty() || (skip_failing && tried > new.len()))
+            {
                 return Ok(false);
             }
             failure = Some(error);
@@ -319,6 +411,10 @@ fn load<S: Read + Write>(
 
 /// Identifies a message within its account, also in a cursor.
 type Key = [u8; 12];
+
+fn message_id(key: &Key) -> String {
+    format!("pop:{}", BASE64.encode(key))
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -351,8 +447,11 @@ struct State {
     retry: Vec<Key>,
     /// Old cursors hold no attempts, so already stalled messages qualify too.
     tried_top: HashSet<Key>,
-    /// First untried key after a stalled window, independent of message numbers.
+    /// Interrupted download, or the first untried key when retries are full.
+    /// Both survive changes in server message numbers.
     scan: Option<Key>,
+    /// Only an interruption before any progress gets priority over arrivals.
+    first: bool,
     /// Keep newest-first scan order only while the listing stays in that order.
     order: Option<Key>,
 }
@@ -381,13 +480,15 @@ impl State {
         } else {
             (HashSet::new(), cursor)
         };
-        let (scan, order, fields) = if let Some(rest) = cursor.strip_prefix(SCAN_CURSOR) {
+        let first = cursor.starts_with(FIRST_CURSOR);
+        let prefix = if first { FIRST_CURSOR } else { SCAN_CURSOR };
+        let (scan, order, fields) = if let Some(rest) = cursor.strip_prefix(prefix) {
             let (text, fields) = rest.split_once('.')?;
             let mut resume = [Key::default(); 2];
             let len = BASE64.decode_slice(text, resume.as_flattened_mut()).ok()?;
             let order = match len {
                 n if n == size_of::<Key>() => None,
-                n if n == size_of::<[Key; 2]>() => Some(resume[1]),
+                n if !first && n == size_of::<[Key; 2]>() => Some(resume[1]),
                 _ => return None,
             };
             (Some(resume[0]), order, fields)
@@ -404,6 +505,7 @@ impl State {
             retry,
             tried_top,
             scan,
+            first,
             order,
         })
     }
@@ -418,7 +520,12 @@ impl State {
                     Some(order) => BASE64.encode([key, order].as_flattened()),
                     None => BASE64.encode(key),
                 };
-                format!("{SCAN_CURSOR}{resume}.{done}.{retry}")
+                let prefix = if self.first {
+                    FIRST_CURSOR
+                } else {
+                    SCAN_CURSOR
+                };
+                format!("{prefix}{resume}.{done}.{retry}")
             }
             None => format!("{CURSOR}{done}.{retry}"),
         };
@@ -458,8 +565,18 @@ impl State {
             let digest = hash.finalize();
             std::array::from_fn(|i| digest[i])
         };
+        let first = std::mem::take(&mut self.first);
         if failed.len() < MAX_RETRY {
-            self.scan = None;
+            // A new arrival or renumbering must not displace the one
+            // fresh attempt and restart this cycle on another UIDL.
+            match self
+                .scan
+                .and_then(|key| queue.iter().position(|entry| entry.key == key))
+            {
+                Some(at) if first => queue[..=at].rotate_right(1),
+                None => self.scan = None,
+                _ => {}
+            }
             self.order = None;
         } else if let Some(anchor) = self.scan {
             // Once the listing changes, stay in key order for the rest of
@@ -502,7 +619,7 @@ fn message(raw: &[u8], whole: bool, account_id: &str, entry: &Entry) -> Message 
     let revision = if body_unavailable(&message) { "0" } else { "1" };
     Message {
         account_id: account_id.into(),
-        id: format!("pop:{}", BASE64.encode(entry.key)),
+        id: message_id(&entry.key),
         folder: "inbox".into(),
         unread: true,
         revision: revision.into(),

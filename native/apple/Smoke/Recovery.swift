@@ -11,6 +11,7 @@ enum Recovery {
     }
 
     private static let reply = "Does the USD 650 estimate still include delivery?\nCafé • 금요일"
+    private static let emphasis = DraftFormat(start: 9, length: 7, style: DraftFormat.Trait.bold.rawValue)
     private static let quote = MailKey(accountId: "work", threadId: "quote")
     private static let weekend = MailKey(accountId: "personal", threadId: "weekend")
 
@@ -28,6 +29,7 @@ enum Recovery {
             let receipt: MailReceipt = try await engine.call(.init(op: "mutate", keys: [weekend], action: .archive), lane: .write)
             precondition(receipt.changed == 1)
             draft.body = reply
+            draft.formatting = [emphasis]
             draft.sendAt = fixture.due
             draft.revision += 1
             let saved: ComposeDraft = try await engine.call(
@@ -37,6 +39,7 @@ enum Recovery {
             precondition(action == "schedule")
             let drafts: [ComposeDraft] = try await engine.call(.init(op: "drafts"))
             precondition(drafts.count == 1 && drafts[0].body == reply && drafts[0].sendAt == fixture.due)
+            precondition(drafts[0].formatting == [emphasis])
             let queued: MailQueue = try await engine.call(.init(op: "queue", draft: drafts[0]), lane: .write)
             precondition(queued.due == fixture.due && !queued.ticket.isEmpty)
         }

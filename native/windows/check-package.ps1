@@ -87,7 +87,7 @@ if ($PSBoundParameters.ContainsKey('GoogleClientId')) {
 if ($PSBoundParameters.ContainsKey('MicrosoftClientId')) {
     Test-Package ($metadata['MicrosoftClientId'] -eq $MicrosoftClientId) 'Unexpected Microsoft client ID in the package.'
 }
-foreach ($export in 'spoke_build', 'spoke_open', 'spoke_open_with_status', 'spoke_call', 'spoke_cancel', 'spoke_close', 'spoke_free') {
+foreach ($export in 'spoke_build', 'spoke_updates', 'spoke_open', 'spoke_open_with_status', 'spoke_call', 'spoke_cancel', 'spoke_close', 'spoke_free') {
     Test-Package ($engine.Exports -ccontains $export) "spoke.dll does not export $export."
 }
 $windows = 'advapi32', 'bcrypt', 'bcryptprimitives', 'combase', 'crypt32', 'dbghelp', 'iphlpapi', 'kernel32', 'msvcrt', 'ncrypt', 'ntdll', 'ole32',

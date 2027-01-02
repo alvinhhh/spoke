@@ -26,6 +26,7 @@ VIAddVersionKey "LegalCopyright" "Copyright © 2026 Spoke contributors"
 !include WinVer.nsh
 !include x64.nsh
 !include WordFunc.nsh
+!include FileFunc.nsh
 !include Win\COM.nsh
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Spoke"
 !define APP "$INSTDIR\App"
@@ -455,6 +456,12 @@ Section "Spoke"
     !insertmacro Stop "Spoke could not be installed. Close Spoke and check available disk space and folder permissions."
   done:
     !insertmacro AllowLaunch
+    ${GetParameters} $0
+    ${If} $0 == "/REOPEN"
+      SetOutPath "${APP}"
+      ExecShell "open" "${TARGET}"
+      SetAutoClose true
+    ${EndIf}
 SectionEnd
 
 Section "Uninstall"

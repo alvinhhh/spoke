@@ -177,8 +177,11 @@ internal sealed partial class Workspace
         Place(sidebar, new ScrollViewer { Content = links }, 1);
 
         var settingsLink = Link("Settings", "\uE713", ShowSettings).Button;
-        settingsLink.Margin = new(8);
-        Place(sidebar, settingsLink, 2);
+        updateLink = Link("Update Spoke", "\uE896", ShowUpdates);
+        updateLink.Button.Visibility = Visibility.Collapsed;
+        var bottom = Column(2, updateLink.Button, settingsLink);
+        bottom.Margin = new(8);
+        Place(sidebar, bottom, 2);
         var rule = new Rectangle
         {
             Style = Theme.Get<Style>("LineStyle"), Width = 1, Height = double.NaN,

@@ -289,11 +289,13 @@ internal sealed partial class Workspace
         pane = Command("Show reading pane", "\uE90D", "P", TogglePane);
         newMessage = Command("New message", "\uE70F", "C", () => Compose(ComposeMode.New));
         settingsCommand = Command("Settings", "\uE713", "", ShowSettings);
+        updateCommand = Command("Update Spoke", "\uE896", "", ShowUpdates);
+        updateCommand.Visibility = Visibility.Collapsed;
         Fill(tools, [find, newMessage, pane],
         [
             Command("New message from another address…", "\uE70F", "", () => Compose(ComposeMode.New, true)),
             Command("Refresh", "\uE72C", "F5", Refresh), Command("Search filters…", "\uE71C", "", ChooseFilters),
-            Command("Commands and shortcuts", "\uE765", "Ctrl+K", Palette), settingsCommand
+            Command("Commands and shortcuts", "\uE765", "Ctrl+K", Palette), updateCommand, settingsCommand
         ]);
         toolbar.RowDefinitions.Add(new() { Height = GridLength.Auto });
         toolbar.RowDefinitions.Add(new() { Height = GridLength.Auto });

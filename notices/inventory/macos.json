@@ -2,7 +2,7 @@
   "app": "macos",
   "target": "aarch64-apple-darwin",
   "license": "Apache-2.0",
-  "bundle_sha256": "42d6e7247d46483c84e5a5af16b7b5914a8faa505dbac18a25aa94129a361990",
+  "bundle_sha256": "30b8ccf3dc070eb5436ffb81b9a9327f0c5ac45eb025d83f11a928a87a52efa1",
   "open": [],
   "parts": [
     {"kind": "native", "name": "SQLCipher", "version": "4.14.0", "license": "BSD-3-Clause", "used": "BSD-3-Clause", "note": "Copyright (c) 2008-2026, ZETETIC, LLC", "source": "https://www.zetetic.net/sqlcipher/license/", "texts": ["69ae5d997c788cd0", "a99e30ce1e4a77e2", "1f047ef96b4cb5a2"]},
@@ -208,6 +208,7 @@
     {"kind": "swift", "name": "GTMSessionFetcher", "version": "5.3.1", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/gtm-session-fetcher", "texts": ["0ffddef9e48f8a09"]},
     {"kind": "swift", "name": "MSAL", "version": "2.19.2", "license": "MIT", "used": "MIT", "note": "Includes IdentityCore at 6690a6aa4210ed84dbaebabdbc84c182ca47b9bc.", "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc", "texts": ["50da1661589023a2", "4ba5a40d46aac411"]},
     {"kind": "swift", "name": "RecaptchaInterop", "version": "101.0.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/interop-ios-for-google-sdks", "texts": ["0ffddef9e48f8a09"]},
+    {"kind": "swift", "name": "Sparkle", "version": "2.11.2", "license": "MIT", "used": "MIT", "note": "Includes its updater, installation tools and third-party licenses.", "source": "https://github.com/sparkle-project/Sparkle", "texts": ["1a2f7476dd0a113b"]},
     {"kind": "model", "name": "MinishLab potion-base-8M", "license": "MIT", "used": "MIT", "note": "Word associations for related search.", "source": "https://huggingface.co/minishlab/potion-base-8M/tree/bf8b056651a2c21b8d2565580b8569da283cab23", "texts": ["3a16a774ba4f02fe"]}
   ]
 }

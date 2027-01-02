@@ -1,5 +1,6 @@
 {
   "upstream": {
+    "sparkle.txt": ["https://github.com/sparkle-project/Sparkle/blob/2.11.2/LICENSE"],
     "chromium.txt": ["https://github.com/chromium/chromium/blob/140.0.7339.80/LICENSE"],
     "dotnet-library.txt": ["https://dotnet.microsoft.com/en-us/dotnet_library_license.htm"],
     "windows-sdk.txt": [
@@ -136,6 +137,11 @@
   ],
 
   "swift": [
+    {
+      "identity": "sparkle", "name": "Sparkle", "version": "2.11.2", "apps": ["macos"],
+      "license": "MIT", "texts": ["sparkle.txt"], "source": "https://github.com/sparkle-project/Sparkle",
+      "note": "Includes its updater, installation tools and third-party licenses."
+    },
     {
       "identity": "microsoft-authentication-library-for-objc", "name": "MSAL", "version": "2.19.2", "apps": ["macos", "ios"],
       "license": "MIT", "texts": ["microsoft-mit.txt", "msal-common.txt"],

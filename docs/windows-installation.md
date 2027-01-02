@@ -12,6 +12,10 @@ For the portable build, extract the entire `Spoke-win-x64.zip` to a new folder a
 
 On first launch, review the [Microsoft component terms](../notices/windows/ThirdPartyNotices.txt). **Decline and exit** closes Spoke before it opens mail. **Accept** saves a digest of the terms under `%LOCALAPPDATA%\SpokeMail`. Both builds use that decision until the terms change. If the terms are missing or incomplete, reinstall Spoke or extract the entire ZIP again.
 
+### Updates
+
+In builds with [automatic checks](updates.md), open **Settings → About → Updates and what’s new** to review changes and download a verified update. Setup reopens Spoke after installation. The portable update opens a new versioned folder beside the old one and uses the existing profile. If the folder is read-only, extract the new ZIP to a writable location.
+
 ### Build and verify the direct downloads
 
 Use PowerShell 7.4+, the NSIS 3.13 bundle linked below and 7-Zip with NSIS support. Start with the ZIP produced by `native/windows/build.ps1 -Distribution`. The packager repeats the [dependency and notice checks](../native/windows/README.md#build-the-package) on its private copy before compiling. It needs the x64 MSVC Rust target and cached Cargo sources. Use the matching release engine with `spoke-handoff.exe` next to it. The two client IDs are public registration values. The stable version must match the app assembly and dependency manifest.

@@ -1,6 +1,9 @@
 include:
   - project.yml
 packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle.git
+    exactVersion: 2.11.2
   AppAuth:
     url: https://github.com/openid/AppAuth-iOS.git
     exactVersion: 3.1.0
@@ -38,10 +41,22 @@ targets:
         product: GTMAppAuth
     scheme: {}
   SpokeMac:
+    preBuildScripts:
+      - name: Add Mac update settings
+        inputFiles: ["$(SRCROOT)/Info.plist", "$(SRCROOT)/MacUpdates.plist"]
+        outputFiles: ["$(DERIVED_FILE_DIR)/SpokeMac-Info.plist"]
+        script: |
+          set -eu
+          cd "$SRCROOT"
+          /bin/cp "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+          /usr/libexec/PlistBuddy -c "Merge MacUpdates.plist" "$SCRIPT_OUTPUT_FILE_0"
     settings:
       base:
+        INFOPLIST_FILE: "$(DERIVED_FILE_DIR)/SpokeMac-Info.plist"
         CODE_SIGN_ENTITLEMENTS: "$(SPOKE_SIGNING_ENTITLEMENTS)"
     dependencies:
+      - package: Sparkle
+        product: Sparkle
       - package: AppAuth
         product: AppAuth
       - package: MSAL

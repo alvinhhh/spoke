@@ -104,6 +104,11 @@ internal fun mailLayout(width: Dp): MailLayout {
                 InboxCountNote(counts)
             }
         }
+        LocalUpdates.current?.let { updates ->
+            if (updates.badge) SidebarLink("Update Spoke", Icons.Outlined.Refresh, rail, false) { updates.show() }
+            else if (updates.newNotes && updates.release == null)
+                SidebarLink("What’s new", Icons.Outlined.Info, rail, false) { updates.show() }
+        }
         SidebarLink("Settings", Icons.Outlined.Settings, rail, false) { vm.show(Place.Settings) }
     }
 }

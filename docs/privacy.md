@@ -33,6 +33,10 @@ Selecting an attachment lets Spoke read the selected file. Files you export, tex
 
 Spoke does not send message text to product analytics or a crash reporting service. System crash diagnostics and reports you submit separately are outside the mail engine. Use synthetic data for bug reports. [Support](support.md)
 
+## Software updates
+
+Direct Mac, Windows and Android builds can [check GitHub for updates](updates.md) automatically. GitHub and its download hosts receive normal web request information, including the IP address, client information and requested files. On Mac, Sparkle includes the app version in its user agent. Update checks do not send account addresses, messages, search terms or sign-in tokens. Turn automatic checks off in Settings. Reading the included release notes works offline.
+
 ## Optional writing features
 
 - Local rules and on-device suggestions work on the selected mailbox. A style profile is derived from the sent examples you select. Prepared replies are optional. Suggestions must be reviewed and can be discarded. A suggestion cannot authorize a send or change the recipient.

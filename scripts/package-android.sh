@@ -142,7 +142,8 @@ inspect() { # apk [required providers]
     fail "The APK does not have the requested writer setting."
   fi
   # The NDK compiler path in OpenSSL bypasses Rust's path remapping.
-  python3 -B - "$apk" "$work/manifest" "$writer" <<'PYTHON'
+  python3 -B - "$apk" "$work/manifest" "$writer" "$(field DIRECT_UPDATES)" <<'PYTHON'
+import re
 import sys
 from pathlib import Path
 from zipfile import ZipFile
@@ -152,7 +153,22 @@ with ZipFile(sys.argv[1]) as apk:
     engine = apk.read("lib/arm64-v8a/libspoke.so")
 if b"/Users/" in engine or b"compiler: /home/" in engine:
     sys.exit("The mail engine contains a builder's home path. Rebuild without --reuse-engine.")
-check_apk(Path(sys.argv[1]), Path(sys.argv[2]).read_text(), sys.argv[3] == "true")
+manifest = Path(sys.argv[2]).read_text()
+check_apk(Path(sys.argv[1]), manifest, sys.argv[3] == "true")
+# Older APKs remain valid inputs to --previous but cannot start an in-app update.
+install = '="android.permission.REQUEST_INSTALL_PACKAGES"' in manifest
+if sys.argv[4] == "true":
+    providers = re.findall(r"(?m)^ +E: provider .*\n((?: +A: .*\n?)*)", manifest)
+    providers = [dict(re.findall(r'android:(\w+)\([^)]*\)="?([^"\s]+)', item)) for item in providers]
+    selected = [item for item in providers if item.get("name") == "org.spoke.mail.UpdateProvider"]
+    if (not install or len(selected) != 1 or selected[0].get("exported") != "false"
+            or selected[0].get("grantUriPermissions") != "true"
+            or selected[0].get("authorities") != "org.spoke.mail.updates"
+            or b"Java_org_spoke_mail_Native_updates\0" not in engine):
+        sys.exit("Expected the private Spoke update provider, installer permission and update engine.")
+    print("Direct updates verified.")
+elif install:
+    sys.exit("Unexpected installer permission in a build without direct updates.")
 PYTHON
   echo "On-device writer included: $writer"
 

@@ -102,7 +102,20 @@ def check(platform, configuration, env, app=None):
         declarations = privacy.get("NSPrivacyAccessedAPITypes")
         require(declarations and all(item.get("NSPrivacyAccessedAPITypeReasons") for item in declarations),
                 "Missing API reasons in PrivacyInfo.xcprivacy.")
-        if not ios:
+        framework = bundle / "Frameworks/Sparkle.framework"
+        if ios:
+            require(not framework.exists() and "SUFeedURL" not in info and "SUPublicEDKey" not in info,
+                    "iOS updates must use the App Store.")
+        else:
+            key = Path(__file__).resolve().parents[1] / "crates/bridge/src/updates/public-key.txt"
+            require((framework / "Sparkle").is_file() and info.get("SUPublicEDKey") == key.read_text().strip()
+                    and info.get("SUFeedURL") == "https://github.com/alvinhhh/spoke/releases/latest/download/Spoke-mac.xml"
+                    and info.get("SUScheduledCheckInterval") == 21600
+                    and info.get("SUSignedFeedFailureExpirationInterval") == 0
+                    and all(info.get(flag) is True for flag in (
+                        "SUEnableAutomaticChecks", "SUAutomaticallyUpdate",
+                        "SURequireSignedFeed", "SURequireFeedBundleIdentifier", "SUVerifyUpdateBeforeExtraction")),
+                    "Check the embedded Sparkle framework and signed update settings.")
             require((bundle / "MacOS/spoke-handoff").is_file(), "Missing Mac handoff helper.")
 
 

@@ -26,7 +26,9 @@ On Mac, J/K move through conversations. Return opens a conversation from the lis
 - **One-click unsubscribe.** Spoke recognizes unsubscribe links when sorting newsletters. Today those links open the sender’s page. Add **Unsubscribe** beside the sender when a valid DKIM signature covers both [one-click list headers](https://www.rfc-editor.org/rfc/rfc8058.html#section-3). Send the HTTPS request only after the user chooses it. Leave other lists on their existing link or email flow. Keep the message and report whether the list accepted the request.
 - **Contact details from mail.** Pull names, workplaces and job titles from sender headers and email signatures on the device. In the contact sidebar, link each suggestion to the message it came from. Let people correct or dismiss individual fields. Keep corrections across syncs, ignore quoted signatures and keep contacts separate by mailbox.
 
-- **Automatic updates.** Check GitHub for newer stable releases, skipping drafts and prereleases. Verify the publisher and package before installing. Use a signed Mac update, a signed Windows installer or portable update, and Android’s package installer for direct APKs. Leave App Store updates to Apple. Keep the encrypted mail cache, search index, drafts, pending sends and credentials in place. Test upgrades, interrupted installs and recovery with queued mail. Never run an unsigned download automatically.
+## Updates
+
+[Updates](docs/updates.md) share a dated changelog. Surface stable releases in the app without interrupting reading or writing. Let users check manually, disable automatic checks and review release notes offline. Keep mail, drafts and queued sends in place. Use Sparkle on Mac, verify Windows and Android downloads against signed release metadata, and let the App Store update iOS.
 
 ## Color and contrast
 

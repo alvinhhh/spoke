@@ -24,6 +24,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(target_os = "android")]
 mod android;
+mod updates;
 
 // Static storage lets each client check the linked ABI before providing a
 // directory or encryption key. Never hand a live mailbox to test code.

@@ -140,6 +140,7 @@ private struct SettingsHome: View {
     let activity: OpenActivitySession
     let busy: Bool
     @State private var presentingNotices = false
+    @State private var showingReleases = false
     @State private var presentingPairing = false
     @State private var showPairing = false
 
@@ -164,6 +165,12 @@ private struct SettingsHome: View {
             if showPairing && model.pairing != nil {
                 Section("Devices") { SettingsAction(PairingSettings.menuTitle) { presentingPairing = true } }
             }
+            Section("Spoke \(ReleaseHistory.version)") {
+                SettingsAction("What’s New") { showingReleases = true }
+                #if !SPOKE_DEVELOPMENT && !SPOKE_TEST_HOST && !SPOKE_BENCHMARK && !SPOKE_CALLBACK_PROBE
+                Link("View in App Store", destination: URL(string: "https://apps.apple.com/app/id6853884849")!)
+                #endif
+            }
             Section("Help") {
                 Link("Privacy", destination: HelpPages.privacy)
                 Link("Support", destination: HelpPages.support)
@@ -172,6 +179,7 @@ private struct SettingsHome: View {
         }
         .formStyle(.grouped).disabled(busy || model.working)
         .sheet(isPresented: $presentingNotices) { Notices() }
+        .sheet(isPresented: $showingReleases) { ReleaseHistory() }
         .modifier(PairingVisibility(visible: $showPairing, presented: presentingPairing))
         .sheet(isPresented: $presentingPairing) {
             if let pairing = model.pairing { PairingSettings(center: pairing, accounts: model.accounts) }

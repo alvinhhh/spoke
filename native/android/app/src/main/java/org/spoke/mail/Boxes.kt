@@ -447,6 +447,9 @@ private val Outbox.actionLabel: String
             Section("Inbox Zero")
             RecordSettings(vm) { counting = it }
             Section("About")
+            LocalUpdates.current?.let { updates ->
+                Line("Spoke ${BuildConfig.VERSION_NAME}", detail = updates.label) { updates.show() }
+            }
             HelpLinks(vm)
             Line("Open-source licenses") { licenses = true }
         }

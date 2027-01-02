@@ -61,6 +61,11 @@ android {
     namespace = "org.spoke.mail"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
+    if (distribution) {
+        sourceSets["release"].manifest.srcFile("src/distribution/AndroidManifest.xml")
+        sourceSets["release"].res.srcDir("src/distribution/res")
+        buildTypes["release"].buildConfigField("boolean", "DIRECT_UPDATES", "true")
+    }
     defaultConfig {
         applicationId = when {
             emulatorTests -> "org.spoke.mail.devicecheck"
@@ -75,6 +80,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // The engine is built for this ABI only. Other devices refuse the APK instead of opening it without an engine.
         ndk { abiFilters += engineAbi }
+        buildConfigField("boolean", "DIRECT_UPDATES", "false")
         buildConfigField("boolean", "GOOGLE_REGISTERED", "$googleRegistered")
         buildConfigField("String", "MS_CLIENT", "\"$msClient\"")
         buildConfigField("String", "MS_SIGNATURE", "\"$msSignature\"")
@@ -125,6 +131,7 @@ fun verifyLibrary(bytes: ByteArray, variant: String) {
     verifyElf(bytes, "libspoke.so")
     val contents = bytes.toString(Charsets.ISO_8859_1)
     check(contents.contains("spoke.v1.$variant") && contents.contains("Java_org_spoke_mail_Native_buildKind") &&
+        contents.contains("Java_org_spoke_mail_Native_updates") &&
         contents.contains("benchmarkSeed") == (variant == "benchmark") &&
         contents.contains("synthetic-probe-client") == (variant == "callback")) {
         "Build the $variant library for this app variant."

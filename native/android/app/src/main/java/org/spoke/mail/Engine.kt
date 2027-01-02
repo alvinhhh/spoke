@@ -68,6 +68,7 @@ internal object Native : Bridge {
         if (buildKind() != expected) throw UnsatisfiedLinkError("Unexpected Spoke engine")
     }
     private external fun buildKind(): String?
+    external fun updates(request: String): String?
     external override fun open(directory: String, key: String): Long
     external fun openConnected(directory: String, key: String): Long
     external override fun call(handle: Long, requestId: Long, json: String): String

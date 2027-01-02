@@ -81,6 +81,7 @@ internal sealed partial class Workspace : Window
             SizeMailWindow();
 #endif
             await Start();
+            StartUpdates();
             var pending = launchClicks;
             launchClicks = null;
             if (pending != null && accounts.Length > 0)
@@ -632,7 +633,7 @@ internal sealed partial class Workspace : Window
         });
     }
 
-    private async Task Shut()
+    private async Task Shut(System.Action? afterExit = null)
     {
         if (closing || finishing || unsavedSnippet?.Invoke() == true) return;
         closing = true;
@@ -701,6 +702,8 @@ internal sealed partial class Workspace : Window
         // A mailbox that was just removed still has its stored sign-in to delete.
         try { await removing; } catch (Exception) { }
         await EndAlerts();
+        StopUpdates();
+        App.AfterExit = afterExit;
         closed = true;
         Close();
     }

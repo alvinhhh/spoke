@@ -25,6 +25,8 @@ Spoke works with most email providers. Search downloaded mail offline, reply fro
 
 [Download Spoke](https://spoke.alvinhua.ng/#downloads) for Apple silicon Macs, Windows x64 or Android ARM64. Windows has an installer and a portable ZIP. Both are unsigned. See the [release notes and checksums](https://github.com/alvinhhh/spoke/releases/latest). For iOS, [build from source](docs/build.md#ios).
 
+[What’s new](CHANGELOG.md) · [Updating Spoke](docs/updates.md). Version 1.0.2 needs one manual upgrade to receive automatic updates.
+
 Use Microsoft sign-in for Outlook or [mail server settings](docs/mail-servers.md) for IMAP and POP3. Gmail access is under review. If Google shows an unverified app warning, cancel sign-in for now.
 
 ## Screenshots

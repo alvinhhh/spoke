@@ -13,6 +13,9 @@ struct MailboxSidebar: View {
     var rail = false
 
     @State private var moreExpanded = false
+    @ObservedObject private var updates = MacUpdates.shared
+    @AppStorage(ReleaseHistory.seenKey) private var lastSeen = ""
+    @State private var showingReleases = false
 
     private var ready: Bool {
         model.connected && model.editor == nil && model.browsingMailboxes && model.failure == nil
@@ -35,6 +38,18 @@ struct MailboxSidebar: View {
             }
             .frame(maxHeight: .infinity, alignment: .top)
 
+            if let version = updates.available {
+                row(updates.ready ? "Restart to Update" : "Update Spoke",
+                    icon: "arrow.down.circle", help: "Update to Spoke \(version)") {
+                    updates.check()
+                }
+                .accessibilityIdentifier("sidebar.update")
+            } else if MacUpdates.supported && lastSeen != ReleaseHistory.version {
+                row("What’s New", icon: "newspaper", help: "What’s New in Spoke") {
+                    showingReleases = true
+                }
+                .accessibilityIdentifier("sidebar.releases")
+            }
             row(MailCommand.settings.spec.0, icon: MailCommand.settings.spec.1, help: "Settings  ⌘,") {
                 MailCommand.settings.run(in: model)
             }
@@ -47,6 +62,7 @@ struct MailboxSidebar: View {
         .opacity(model.editor == nil ? 1 : 0.76)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Mailboxes")
+        .sheet(isPresented: $showingReleases) { ReleaseHistory() }
     }
 
     private var compose: some View {

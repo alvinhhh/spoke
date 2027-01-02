@@ -25,8 +25,17 @@ internal sealed partial class App : Application, IXamlMetadataProvider
     public IXamlType GetXamlType(string fullName) => Controls.GetXamlType(fullName);
     public XmlnsDefinition[] GetXmlnsDefinitions() => Controls.GetXmlnsDefinitions();
 
+    internal static Action? AfterExit;
+
     [STAThread]
     private static void Main()
+    {
+        RunDesktop();
+        // Setup takes the same two instance locks. Release them before opening the verified installer.
+        AfterExit?.Invoke();
+    }
+
+    private static void RunDesktop()
     {
 #if !SPOKE_BENCHMARK && !SPOKE_SAMPLE
         // Earlier versions opened fictional mail with this switch. This program has none, and connected mail must not open in its place.

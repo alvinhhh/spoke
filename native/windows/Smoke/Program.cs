@@ -37,6 +37,7 @@ tests.Add(("Done folder and archive wire identity", DoneTests.Run));
 tests.Add(("empty Inbox coverage", InboxEmptyStateTests.Run));
 tests.Add(("Inbox refresh on launch and activation", SyncScheduleTests.Run));
 tests.Add(("offline Microsoft component terms", MicrosoftTermsTests.Run));
+tests.Add(("verified update and side-by-side portable installation", UpdateTests.Run));
 tests.Add(("sidebar preferences", SidebarLayoutTests.Run));
 tests.AddRange(ReaderVisitTests.All);
 tests.AddRange(FormattedBodyTests.All);
@@ -52,6 +53,7 @@ if (args is [var path] && path != "--contract-only")
     var library = Path.GetFullPath(path);
     UseLibrary(library);
     tests.AddRange(LibraryTests.All);
+    tests.Add(("offline changelog", UpdateTests.History));
     tests.Add(("offline draft and scheduled send after abrupt termination", () => CrashRecoveryTests.Run(library)));
 }
 else if (args is not ["--contract-only"])

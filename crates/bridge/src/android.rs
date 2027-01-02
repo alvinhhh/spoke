@@ -6,6 +6,21 @@ use jni::{
 };
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_spoke_mail_Native_updates(
+    mut env: JNIEnv,
+    _: JObject,
+    request: JString,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input = String::from(env.get_string(&request).ok()?);
+        Some(env.new_string(updates::run(&input)).ok()?.into_raw())
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_spoke_mail_Native_buildKind(env: JNIEnv, _: JObject) -> jstring {
     catch_unwind(AssertUnwindSafe(|| {
         env.new_string(BUILD.to_str().unwrap_or_default())

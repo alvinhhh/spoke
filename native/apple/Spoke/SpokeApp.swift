@@ -38,6 +38,8 @@ struct SpokeApp: App {
     private let started = DispatchTime.now().uptimeNanoseconds
     #endif
     #if os(macOS)
+    @ObservedObject private var updates = MacUpdates.shared
+    @State private var presentingReleases = false
     @AppStorage("showMailboxSidebar") private var mailboxes = true
     @FocusedValue(\.contactSidebar) private var contact
     @AppStorage("readerBesideList") private var split = false
@@ -64,10 +66,18 @@ struct SpokeApp: App {
         // running. Use the same value when bringing the inbox back to the front.
         WindowGroup("Spoke", id: "main", for: String.self) { _ in
             content.frame(minWidth: 916, minHeight: 570)
+                .task { updates.start() }
+                .sheet(isPresented: $presentingReleases) { ReleaseHistory() }
         } defaultValue: { "inbox" }
             .defaultSize(width: 1280, height: 805)
             .windowStyle(.hiddenTitleBar)
             .commands {
+                CommandGroup(after: .appInfo) {
+                    if MacUpdates.supported {
+                        Button(updates.action) { updates.check() }
+                    }
+                    Button("What’s New") { presentingReleases = true }
+                }
                 CommandGroup(replacing: .newItem) {
                     Button("New message") { MailCommand.compose.run(in: model) }.keyboardShortcut("n").disabled(!model.connected || model.editor != nil || !model.browsingMailboxes)
                     Button("Search mail") { MailCommand.search.run(in: model) }.keyboardShortcut("f").disabled(!model.connected || model.editor != nil || !model.browsingMailboxes)

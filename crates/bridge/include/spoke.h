@@ -6,6 +6,9 @@ extern "C" {
 #endif
 /* Constant ASCII build identifier. Borrowed, never pass to spoke_free. */
 const char *spoke_build(void);
+/* Update checks and downloads block. No profile or key is needed.
+ * Pass UTF-8 JSON and release the returned string once with spoke_free. */
+char *spoke_updates(const char *request);
 /* UTF-8, NUL-terminated input strings are borrowed for the duration of the
  * call. Use a worker thread. Callers own non-null spoke_call results and must release
  * each once with spoke_free. A failed open returns zero. IDs are per handle. */

@@ -89,6 +89,7 @@ struct SettingsSearch {
                     || matches("show hide mailbox contact sidebar folders people shortcuts below mail")
                     || matches("mark as read when opened automatically")
                     || matches("devices pairing privacy support help notices licenses")
+                    || matches("automatic automatically updates download check version what whats s new changelog release notes")
             case .mail:
                 return matches("mail writing signature snippets auto labels rules achievements notifications reminders alerts")
                     || matches("email display html formatted email plain text remote images loading pictures senders tracking")
@@ -426,7 +427,7 @@ private extension MailAccount {
 
 // MARK: - Rows
 
-private struct SettingsGroup<Content: View>: View {
+struct SettingsGroup<Content: View>: View {
     let title: String
     let content: Content
 
@@ -502,7 +503,7 @@ private extension View {
 // MARK: - Pages
 // Each page disables its own controls while Settings is busy, but never a sheet it has open.
 
-private struct LayoutSwitch: ToggleStyle {
+struct LayoutSwitch: ToggleStyle {
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -588,6 +589,8 @@ private struct GeneralSettings: View {
                     SettingsRow(PairingSettings.menuTitle, symbol: "iphone") { presentingPairing = true }
                 }
             }
+            ComposerRule()
+            DesktopUpdates()
             ComposerRule()
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 20) { helpLinks }.fixedSize()

@@ -53,7 +53,8 @@ class PackageAndroidTest(unittest.TestCase):
     @classmethod
     def make_apk(cls, name, google=False, client="", signature="", *, path=None, enabled=None,
                  version="1.0.0", code=10000, package=None, debug=False, abi="arm64-v8a",
-                 engine=b"synthetic engine", writer=False, worker_enabled=None, isolated=True, exported=False):
+                 engine=b"synthetic engine", writer=False, worker_enabled=None, isolated=True, exported=False,
+                 updates=False, installer=False, public_updates=False):
         folder = cls.shared / name
         source = folder / "org/spoke/mail/BuildConfig.java"
         source.parent.mkdir(parents=True)
@@ -62,6 +63,7 @@ public final class BuildConfig {{
   public static final String ABSENT = "\\ud800";
   public static final String BUILD_TYPE = "{"debug" if debug else "release"}";
   public static final boolean DEBUG = {str(debug).lower()};
+  public static final boolean DIRECT_UPDATES = {str(updates).lower()};
   public static final boolean GOOGLE_REGISTERED = {str(google).lower()};
   public static final boolean WRITER_INCLUDED = {str(writer).lower()};
   public static final String MS_CLIENT = "{client}";
@@ -71,11 +73,16 @@ public final class BuildConfig {{
         worker_enabled = writer if worker_enabled is None else worker_enabled
         if package is None:
             package = "org.spoke.mail" if google or client else "org.spoke.mail.imaptest"
+        permission = '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />' if installer else ""
+        provider = (f'<provider android:name="org.spoke.mail.UpdateProvider" android:authorities="org.spoke.mail.updates" '
+                    f'android:grantUriPermissions="true" android:exported="{str(public_updates).lower()}" />' if updates else "")
         manifest = folder / "AndroidManifest.xml"
         manifest.write_text(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android"
   package="{package}" android:versionCode="{code}" android:versionName="{version}">
   <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
+  {permission}
   <application android:debuggable="{str(debug).lower()}">
+    {provider}
     <service android:name="org.spoke.mail.IsolatedWriterService" android:enabled="{str(worker_enabled).lower()}"
         android:exported="{str(exported).lower()}" android:isolatedProcess="{str(isolated).lower()}" android:process=":writer" />
     <activity android:name="com.microsoft.identity.client.BrowserTabActivity"
@@ -173,13 +180,24 @@ public final class BuildConfig {{
     def test_update_keeps_signer_and_advances_version(self):
         self.package("sign", self.registered, **self.signing)
         old = self.output / "Spoke-1.0.0-android-arm64.apk"
-        update = self.make_apk("update", True, CLIENT, self.signature, version="1.0.1", code=10001)
+        update = self.make_apk("update", True, CLIENT, self.signature, version="1.0.1", code=10001,
+                               updates=True, installer=True, engine=b"Java_org_spoke_mail_Native_updates\0")
         self.package("sign", update, **self.signing)
         new = self.output / "Spoke-1.0.1-android-arm64.apk"
-        self.package("verify", new, "--previous", old)
+        self.assertIn("Direct updates verified.", self.package("verify", new, "--previous", old))
         self.package("verify", old, "--previous", old, error="must increase")
         self.package("verify", old, "--previous", new, error="must increase")
         self.package("verify-test", new, error="does not have the requested providers")
+
+    def test_rejects_incomplete_or_exposed_update_provider(self):
+        for name, options, reason in [
+            ("public", dict(updates=True, installer=True, public_updates=True,
+                            engine=b"Java_org_spoke_mail_Native_updates\0"), "private Spoke update provider"),
+            ("missing-entry", dict(updates=True, installer=True), "update engine"),
+            ("unneeded", dict(installer=True), "Unexpected installer permission"),
+        ]:
+            apk = self.make_apk(name, True, CLIENT, self.signature, **options)
+            self.package("sign", apk, **self.signing, error=reason)
 
     def test_rejects_unsuitable_packages(self):
         good = dict(google=True, client=CLIENT, signature=self.signature)

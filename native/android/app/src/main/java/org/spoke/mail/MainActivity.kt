@@ -40,6 +40,7 @@ class MainActivity : ComponentActivity() {
 
     private var launchTap: ReminderTap? = null
     private var restoreUnavailable = false
+    private val updates: AppUpdates by viewModels()
     private val shell: Shell by viewModels { Shell.factory(launchTap, restoreUnavailable) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,7 +49,15 @@ class MainActivity : ComponentActivity() {
         else restoreUnavailable = savedInstanceState.getBoolean("reminderUnavailable")
         enableEdgeToEdge()
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { shell.foreground() } }
-        setContent { SpokeTheme { Home(shell) } }
+        lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { updates.foreground() } }
+        setContent {
+            SpokeTheme {
+                CompositionLocalProvider(LocalUpdates provides updates) {
+                    Home(shell)
+                    if (updates.showing) UpdateDialog(updates)
+                }
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

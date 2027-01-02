@@ -70,6 +70,7 @@ if ($GoogleClientId) {
     $properties += "-p:GoogleClientId=$GoogleClientId"
 }
 if ($MicrosoftClientId) { $properties += "-p:MicrosoftClientId=$([guid]::Parse($MicrosoftClientId))" }
+if ($Distribution) { $properties += '-p:SpokeDistribution=true' }
 if ($SampleApp) { $properties += '-p:SpokeSample=true' }
 
 if (-not $folderOnly) {

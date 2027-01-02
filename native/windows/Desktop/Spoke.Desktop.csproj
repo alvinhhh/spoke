@@ -24,6 +24,9 @@
     <AppxGeneratePriEnabled>false</AppxGeneratePriEnabled>
     <ManifestTool Condition="!$([MSBuild]::IsOSPlatform('Windows'))">$(MSBuildThisFileDirectory)../merge-manifest.ps1</ManifestTool>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(SpokeDistribution)' == 'true' and '$(SpokeBenchmark)' != 'true' and '$(SpokeSample)' != 'true'">
+    <DefineConstants>$(DefineConstants);SPOKE_DIRECT_UPDATES</DefineConstants>
+  </PropertyGroup>
   <!-- Only benchmark.ps1 sets this. The other name keeps the result out of a package. See docs/windows-benchmark.md. -->
   <PropertyGroup Condition="'$(SpokeBenchmark)' == 'true'">
     <DefineConstants>$(DefineConstants);SPOKE_BENCHMARK</DefineConstants>

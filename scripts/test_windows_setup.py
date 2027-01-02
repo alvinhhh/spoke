@@ -356,8 +356,13 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertIn("new SyncPump.MailboxConnection(pump, account, state, change != null)", self.mailbox)
         self.assertIn('Summary(state, status?.Note ?? "")', self.mailbox)
         self.assertIn("summary.Text = Summary(next.State, next.Note)", self.mailbox)
-        for state in ("notes.Add(note)", "changes waiting", "changes failed", "older mail is still loading"):
+        for state in ("notes.Add(note)", "changes waiting", "changes failed"):
             self.assertIn(state, self.mailbox)
+        # The same progress text as the inbox takes precedence over the missing-mail fallback.
+        self.assertIn("if (snapshot.HistoryNote(Now, CultureInfo.CurrentCulture) is string progress) notes.Add(progress);",
+                      self.mailbox)
+        self.assertIn('else if (snapshot.Incomplete) notes.Add("Some mail may be missing on this device");',
+                      self.mailbox)
 
     def test_only_welcome_uses_its_own_theme_colors(self):
         self.assertIn('x:Key="WelcomePaper" Color="#080808"', self.frame)

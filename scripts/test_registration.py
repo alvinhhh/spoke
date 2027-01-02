@@ -35,7 +35,10 @@ def app_info(ios, env):
     }
     for key, value in values.items():
         template = template.replace(f"$({key})", value)
-    return plistlib.loads(template.encode())
+    info = plistlib.loads(template.encode())
+    if not ios and env.get("SPOKE_APPLE_SPEC") == "registered.yml":
+        info.update(plistlib.loads((Path(__file__).resolve().parents[1] / "native/apple/MacUpdates.plist").read_bytes()))
+    return info
 
 
 class RegistrationTests(unittest.TestCase):
@@ -164,10 +167,26 @@ class RegistrationTests(unittest.TestCase):
                 }
                 if not ios:
                     files[bundle / "MacOS/spoke-handoff"] = b"test"
+                    files[bundle / "Frameworks/Sparkle.framework/Sparkle"] = b"test"
                 for path, data in files.items():
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
                 verify()
+                if not ios:
+                    for replacement in ({"SUPublicEDKey": "wrong"}, {"SURequireSignedFeed": False},
+                                        {"SUSignedFeedFailureExpirationInterval": 3600},
+                                        {"SUEnableAutomaticChecks": False}, {"SUScheduledCheckInterval": 30},
+                                        {"SUFeedURL": "https://example.org/"}, {"SUVerifyUpdateBeforeExtraction": False}):
+                        with self.assertRaisesRegex(ValueError, "Sparkle"):
+                            verify(**replacement)
+                else:
+                    sparkle = bundle / "Frameworks/Sparkle.framework"
+                    sparkle.mkdir()
+                    with self.assertRaisesRegex(ValueError, "App Store"):
+                        verify()
+                    sparkle.rmdir()
+                    with self.assertRaisesRegex(ValueError, "App Store"):
+                        verify(SUFeedURL="https://example.test/feed.xml")
                 manifest = resources / "PrivacyInfo.xcprivacy"
                 privacy = plistlib.loads(files[manifest])
                 manifest.write_bytes(plistlib.dumps(privacy, fmt=plistlib.FMT_BINARY))

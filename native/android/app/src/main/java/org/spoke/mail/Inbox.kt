@@ -610,6 +610,7 @@ private val Mailbox.headerAccount get() = (filter ?: accounts.singleOrNull()?.id
             if (vm.recentOpens.enabled) Item("Recent opens") { opens = true } else null,
             Item("Settings") { vm.show(Place.Settings) }))
     }
+    if (filterable && choose != null) UpdateNotice()
     // Large text needs the whole line for the mailbox and account.
     if (filterable && largeText) HStack(Modifier.fillMaxWidth().padding(horizontal = ListEdge),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

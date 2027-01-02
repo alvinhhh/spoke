@@ -175,6 +175,20 @@ fn works_with_every_other_choice() {
 }
 
 #[test]
+fn paragraphs_signature_and_quote_survive_a_reader_that_drops_styles() {
+    let body = "Hi Dana,\r\n\r\nThursday works.\r\n\r\n-- \r\nSam Rivera\r\nDesign\r\n\r\nOn Jan 1, Dana wrote:\r\n> Is Thursday good?\r\n> Let me know.";
+    let (plain, html) = sent(body);
+    let unstyled = html.replace(" style=\"white-space:pre-wrap\"", "");
+    let read = html_to_text(&unstyled);
+    let lines = |text: &str| {
+        text.lines()
+            .map(|s| s.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&read), lines(&plain));
+}
+
+#[test]
 fn stays_above_history_and_below_everything_else() {
     let forward =
         "---------- Forwarded message ----------\nFrom: lee@example.test\nSubject: Old\n\nOld text";

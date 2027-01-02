@@ -366,7 +366,7 @@ fn pixel_opt_in_adds_only_one_image_to_an_escaped_alternative() {
         let parsed = MessageParser::default().parse(&raw).unwrap();
         let html = parsed.body_html(0).unwrap().replace("\r\n", "\n");
         assert!(html.contains("white-space:pre-wrap"));
-        assert!(html.contains("  Hello  \n\t&lt;/div&gt;&lt;img src=&#39;https://evil.invalid&#39;&gt; &amp; &quot;✓&quot;\n\n-- \nZoë"));
+        assert!(html.contains("  Hello  <br>\t&lt;/div&gt;&lt;img src=&#39;https://evil.invalid&#39;&gt; &amp; &quot;✓&quot;<br><br>-- <br>Zoë"));
         assert_eq!(html.matches("<img").count(), 1);
         assert!(html.contains(&format!("src=\"{}\"", pixel())));
         assert!(!html.contains("blind@example.test"));

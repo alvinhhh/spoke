@@ -605,6 +605,20 @@ fn escape_char(html: &mut String, c: char) {
     }
 }
 
+/// Keep paragraph, signature and quoted line breaks even when a reader drops CSS.
+fn plain_lines(html: &mut String, text: &str, plain: usize) -> Result<()> {
+    for (index, line) in text.split('\n').enumerate() {
+        if index != 0 {
+            html.push_str("<br>");
+            if html.len() + plain > MAX_MIME {
+                return Err(Error::TooLarge);
+            }
+        }
+        escape(html, line, plain)?;
+    }
+    Ok(())
+}
+
 /// The HTML version of a plain body. `after` is the text below the footer, if it has one.
 fn body_html(before: &str, after: Option<&str>, pixel: Option<&str>) -> Result<String> {
     if let Some(src) = pixel {
@@ -612,28 +626,10 @@ fn body_html(before: &str, after: Option<&str>, pixel: Option<&str>) -> Result<S
     }
     let plain = before.len() + after.map_or(0, |text| FOOTER.len() + text.len());
     let mut html = String::from("<div style=\"white-space:pre-wrap\">");
+    plain_lines(&mut html, before, plain)?;
     if let Some(after) = after {
-        // Some clients drop white-space rules. Explicit breaks keep the
-        // signature off the last line and the quoted message below it.
-        let written = before.trim_end_matches('\n');
-        escape(&mut html, written, plain)?;
-        for _ in written.len()..before.len() {
-            html.push_str("<br>");
-            if html.len() + plain > MAX_MIME {
-                return Err(Error::TooLarge);
-            }
-        }
         html.push_str(FOOTER_HTML);
-        let rest = after.trim_start_matches('\n');
-        for _ in rest.len()..after.len() {
-            html.push_str("<br>");
-            if html.len() + plain > MAX_MIME {
-                return Err(Error::TooLarge);
-            }
-        }
-        escape(&mut html, rest, plain)?;
-    } else {
-        escape(&mut html, before, plain)?;
+        plain_lines(&mut html, after, plain)?;
     }
     html.push_str("</div>");
     if let Some(src) = pixel {

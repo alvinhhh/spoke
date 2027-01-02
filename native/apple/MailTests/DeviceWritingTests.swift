@@ -79,7 +79,7 @@ final class DeviceWritingTests: XCTestCase {
                 let result = await accept(placement)
                 XCTAssertEqual(result, "accepted", shape.name)
                 XCTAssertEqual(draft.body, body, shape.name)
-                XCTAssertEqual(suggestion.undoAcceptance(in: draft), shape.body, shape.name)
+                XCTAssertEqual(suggestion.undoAcceptance(in: draft)?.body, shape.body, shape.name)
             }
         }
     }
@@ -93,7 +93,7 @@ final class DeviceWritingTests: XCTestCase {
             let result = await accept(placement)
             XCTAssertEqual(result, "accepted")
             XCTAssertEqual(Array(draft.body.utf8), Array((start + DraftShape.answer + kept).utf8))
-            XCTAssertEqual(suggestion.undoAcceptance(in: draft), body)
+            XCTAssertEqual(suggestion.undoAcceptance(in: draft)?.body, body)
         }
     }
 
@@ -515,7 +515,7 @@ final class TemplateWritingTests: XCTestCase {
                 let result = await accept(placement)
                 XCTAssertEqual(result, "accepted", shape.name)
                 XCTAssertEqual(editor.draft.body, body.replacingOccurrences(of: DraftShape.answer, with: text), shape.name)
-                XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft), shape.body, shape.name)
+                XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft)?.body, shape.body, shape.name)
                 XCTAssertFalse(editor.inOutbox)
             }
         }
@@ -589,7 +589,7 @@ final class TemplateWritingTests: XCTestCase {
             let result = await accept(placement)
             XCTAssertEqual(result, "accepted")
             XCTAssertEqual(Array(editor.draft.body.utf8), Array((start + text + kept).utf8))
-            XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft), body)
+            XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft)?.body, body)
         }
     }
 
@@ -602,7 +602,7 @@ final class TemplateWritingTests: XCTestCase {
         let result = await accept(.replaceMessage)
         XCTAssertEqual(result, "accepted")
         XCTAssertEqual(editor.draft.body, "We need it\r\nto print." + shape.shared + shape.below)
-        XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft), body)
+        XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft)?.body, body)
     }
 
     func testAnotherBodyOrDraftIsRefused() async {

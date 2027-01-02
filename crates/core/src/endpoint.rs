@@ -334,9 +334,8 @@ impl Service {
                 let revision = draft.revision.checked_add(1).ok_or(Error::Conflict)?;
                 check(cancel)?;
                 value(&Draft {
-                    body,
                     revision,
-                    ..draft
+                    ..draft.with_body(body)
                 })
             }
             Action::Cancel { id } => {

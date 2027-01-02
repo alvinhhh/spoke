@@ -943,7 +943,7 @@ final class EndpointTests: XCTestCase {
                 let suggestion = SuggestionSession()
                 suggestion.accepted(body, into: draft)
                 edit { $0.body = body }
-                XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft), shape.body, shape.name)
+                XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft)?.body, shape.body, shape.name)
             }
         }
     }
@@ -1000,7 +1000,7 @@ final class EndpointTests: XCTestCase {
         draft.body += " Thanks."
         XCTAssertNil(suggestion.undoAcceptance(in: draft))
         draft.body = Self.answer
-        XCTAssertEqual(suggestion.undoAcceptance(in: draft), "Mine.")
+        XCTAssertEqual(suggestion.undoAcceptance(in: draft)?.body, "Mine.")
         XCTAssertFalse(suggestion.canUndoAcceptance(in: draft))
     }
 

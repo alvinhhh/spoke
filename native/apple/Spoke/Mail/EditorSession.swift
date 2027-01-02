@@ -99,7 +99,7 @@ extension ComposeDraft {
 
     fileprivate func recoveredContent(for copy: ComposeDraft, revision: Int64) -> ComposeDraft {
         ComposeDraft(id: copy.id, accountId: accountId, threadId: copy.threadId,
-            to: to, cc: cc, bcc: bcc, subject: subject, body: body,
+            to: to, cc: cc, bcc: bcc, subject: subject, body: body, formatting: formatting,
             attachments: attachments, revision: revision)
     }
 }

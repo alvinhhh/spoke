@@ -194,10 +194,10 @@ struct TextEdit: Equatable, Sendable {
     var replacement: String
 
     init(from old: String, to new: String) {
-        let prefix = zip(old, new).prefix { $0 == $1 }.count
+        let prefix = zip(old, new).prefix { String($0).utf8.elementsEqual(String($1).utf8) }.count
         let oldRest = old.dropFirst(prefix)
         let newRest = new.dropFirst(prefix)
-        let suffix = zip(oldRest.reversed(), newRest.reversed()).prefix { $0 == $1 }.count
+        let suffix = zip(oldRest.reversed(), newRest.reversed()).prefix { String($0).utf8.elementsEqual(String($1).utf8) }.count
         range = NSRange(
             location: old.prefix(prefix).utf16.count,
             length: oldRest.dropLast(suffix).utf16.count)

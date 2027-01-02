@@ -146,7 +146,7 @@ final class SplitReviewTests: XCTestCase {
                 XCTAssertEqual(session.accept(placement, into: draft, reviewedMessage: shape.own, threadVersion: "v1"), body, shape.name)
                 XCTAssertNil(session.split)
                 draft.body = body
-                XCTAssertEqual(session.undoAcceptance(in: draft), shape.body, shape.name)
+                XCTAssertEqual(session.undoAcceptance(in: draft)?.body, shape.body, shape.name)
             }
         }
     }

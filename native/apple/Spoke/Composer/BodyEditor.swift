@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 final class BodyEditorHandle {
     #if os(macOS)
+    let formatting = BodyFormatting()
     fileprivate weak var view: NSTextView?
     private var initialCaret: Int?
 
@@ -107,6 +108,8 @@ enum BodySignature {
 #if os(macOS)
 
 final class MessageTextView: NSTextView {
+    weak var formatting: BodyFormatting?
+    private let clipboard = BodyClipboard()
     var onFocus: (() -> Void)?
     var onAttach: (() -> Void)?
     var onBacktab: (() -> Void)?
@@ -156,9 +159,76 @@ final class MessageTextView: NSTextView {
     }
 
     override func insertBacktab(_ sender: Any?) { onBacktab?() }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if formatting?.key(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func insertNewline(_ sender: Any?) {
+        if formatting?.continueList() != true { super.insertNewline(sender) }
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        if isRichText {
+            _ = readSelection(from: .general, type: .string)
+        } else {
+            super.pasteAsPlainText(sender)
+        }
+    }
+
+    override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        isRichText ? BodyClipboard.types : [.string]
+    }
+
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        isRichText ? BodyClipboard.types : [.string]
+    }
+
+    override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        guard isRichText, let storage = textStorage else { return super.writeSelection(to: pasteboard, type: type) }
+        return clipboard.write(storage.attributedSubstring(from: selectedRange()), to: pasteboard, type: type)
+    }
+
+    override func readSelection(from pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        guard isEditable, !hasMarkedText(), readablePasteboardTypes.contains(type) else { return false }
+        if type != .string, let rich = clipboard.read(from: pasteboard, type: type) {
+            return formatting?.paste(rich) == true
+        }
+        guard let text = pasteboard.string(forType: .string) else { return false }
+        let clean = text.replacingOccurrences(of: "\u{fffc}", with: "")
+        guard !clean.isEmpty else { return false }
+        if isRichText, let formatting {
+            // Match surrounding text without silently reusing a replaced link.
+            var style = BodyTypography.style(typingAttributes)
+            style.image = nil
+            style.link = nil
+            return formatting.paste(NSAttributedString(string: clean, attributes: BodyTypography.attributes(style)))
+        }
+        insertText(clean, replacementRange: selectedRange())
+        return true
+    }
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard let layout = layoutManager, let container = textContainer, let storage = textStorage else { return }
+        let origin = textContainerOrigin
+        let local = rect.offsetBy(dx: -origin.x, dy: -origin.y)
+        let glyphs = layout.glyphRange(forBoundingRect: local, in: container)
+        layout.enumerateLineFragments(forGlyphRange: glyphs) { row, _, _, range, _ in
+            guard range.length > 0 else { return }
+            let index = layout.characterIndexForGlyph(at: range.location)
+            guard index < storage.length else { return }
+            let format = BodyTypography.style(storage.attributes(at: index, effectiveRange: nil))
+            guard format.contains(.quote) else { return }
+            NSColor.separatorColor.setFill()
+            NSRect(x: origin.x + CGFloat(format.indent ?? 0) * 24 + 4, y: origin.y + row.minY,
+                   width: 2, height: row.height).fill()
+        }
+    }
 }
 
-/// A plain-text editor that keeps the caret and undo history when the text changes from outside.
+/// A message editor that keeps the caret and undo history when the text changes from outside.
 struct BodyEditor: NSViewRepresentable {
     let text: String
     let isEditable: Bool
@@ -168,6 +238,9 @@ struct BodyEditor: NSViewRepresentable {
     let handle: BodyEditorHandle
     let verticalInset: CGFloat
     let onEdit: (String) -> Void
+    var runs: [DraftFormat] = []
+    var files: [ComposeAttachment] = []
+    var onFormattedEdit: ((String, [DraftFormat], [Int: ComposeAttachment]) -> Void)?
 
     static let fontSize = max(15, NSFont.preferredFont(forTextStyle: .body).pointSize)
 
@@ -176,7 +249,12 @@ struct BodyEditor: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let view = MessageTextView(usingTextLayoutManager: false)
         view.delegate = context.coordinator
-        view.isRichText = false
+        view.isRichText = onFormattedEdit != nil
+        view.usesFontPanel = false
+        view.isAutomaticLinkDetectionEnabled = false
+        view.formatting = view.isRichText ? handle.formatting : nil
+        handle.formatting.view = view
+        context.coordinator.onFormattedEdit = onFormattedEdit
         view.importsGraphics = false
         view.allowsUndo = true
         view.usesFindBar = true
@@ -197,6 +275,11 @@ struct BodyEditor: NSViewRepresentable {
         view.textContainer?.widthTracksTextView = false
         view.setMargins(leading: leading, trailing: trailing)
         view.string = text
+        if let storage = view.textStorage {
+            BodyTypography.paint(storage, runs: runs, files: files)
+        }
+        context.coordinator.lastRuns = runs
+        view.typingAttributes = BodyTypography.attributes(DraftFormat())
         context.coordinator.markFooter(in: view)
         view.setSelectedRange(NSRange(location: 0, length: 0))
         view.setAccessibilityLabel("Message")
@@ -220,7 +303,10 @@ struct BodyEditor: NSViewRepresentable {
         }
         view.setMargins(leading: leading, trailing: trailing)
         context.coordinator.onEdit = onEdit
-        context.coordinator.apply(text, to: view)
+        context.coordinator.onFormattedEdit = onFormattedEdit
+        context.coordinator.apply(text, to: view, runs: runs, files: files)
+        handle.formatting.view = view
+        view.formatting = handle.formatting
         view.isEditable = isEditable
         view.isSelectable = true
         handle.view = view
@@ -229,6 +315,8 @@ struct BodyEditor: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var onEdit: (String) -> Void
+        var lastRuns: [DraftFormat] = []
+        var onFormattedEdit: ((String, [DraftFormat], [Int: ComposeAttachment]) -> Void)?
         private var isApplying = false
         private let footerColor = ComposerStyle.native(MailColor.secondary)
 
@@ -237,7 +325,18 @@ struct BodyEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard !isApplying, let view = notification.object as? NSTextView else { return }
             markFooter(in: view)
-            onEdit(view.string)
+            if let onFormattedEdit, let storage = view.textStorage {
+                lastRuns = BodyTypography.runs(storage)
+                onFormattedEdit(view.string, lastRuns, BodyTypography.photos(storage, runs: lastRuns))
+            } else {
+                onEdit(view.string)
+            }
+            (view as? MessageTextView)?.formatting?.refresh()
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard !isApplying, let view = notification.object as? MessageTextView else { return }
+            view.formatting?.refresh()
         }
 
         // Layout attributes never enter the draft or the undo manager.
@@ -254,9 +353,11 @@ struct BodyEditor: NSViewRepresentable {
                                          forCharacterRange: NSRange(location: start, length: length - start))
         }
 
-        func apply(_ text: String, to view: NSTextView) {
+        func apply(_ text: String, to view: NSTextView, runs: [DraftFormat] = [], files: [ComposeAttachment] = []) {
             // An unrelated SwiftUI refresh must not commit or replace marked input.
-            guard !view.hasMarkedText(), !view.string.utf8.elementsEqual(text.utf8) else { return }
+            guard !view.hasMarkedText(), let storage = view.textStorage else { return }
+            let textChanged = !view.string.utf8.elementsEqual(text.utf8)
+            guard textChanged || runs != lastRuns else { return }
             isApplying = true
             defer { isApplying = false }
 
@@ -267,12 +368,17 @@ struct BodyEditor: NSViewRepresentable {
             // Otherwise undo would treat this change as part of the typing before it.
             view.breakUndoCoalescing()
             defer { view.breakUndoCoalescing() }
-            let edit = TextEdit(from: view.string, to: text)
-            if view.shouldChangeText(in: edit.range, replacementString: edit.replacement) {
-                view.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
-                view.didChangeText()
-                markFooter(in: view)
+            if textChanged {
+                let edit = TextEdit(from: view.string, to: text)
+                guard view.shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
+                storage.replaceCharacters(in: edit.range, with: edit.replacement)
             }
+            if !runs.isEmpty || !lastRuns.isEmpty {
+                BodyTypography.paint(storage, runs: runs, files: files)
+            }
+            lastRuns = runs
+            if textChanged { view.didChangeText() }
+            markFooter(in: view)
         }
     }
 }

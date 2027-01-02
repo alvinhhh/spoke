@@ -45,7 +45,7 @@ pub(super) fn save(db: &Connection, account: &Account, job: &Delivery, started: 
         cc: address::addresses(&draft.cc),
         bcc: address::addresses(&draft.bcc),
         subject: draft.subject.clone(),
-        body: draft.body.clone(),
+        body: draft.plain_body().ok_or(Error::Invalid)?.into_owned(),
         at: started,
         folder: "sent".into(),
         attachments: draft.attachments.clone(),

@@ -2,6 +2,9 @@
 //! Identifiers are opaque and unique only within a mailbox. Dates are UTC Unix seconds.
 use serde::{Deserialize, Serialize};
 
+mod formatting;
+pub use formatting::{DraftAlignment, DraftFont, DraftFormat};
+
 /// A larger message can still be indexed by envelope and fetched on demand.
 pub const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_ATTACHMENT_COUNT: usize = 256;
@@ -222,6 +225,8 @@ pub struct Draft {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub formatting: Vec<DraftFormat>,
     pub attachments: Vec<Attachment>,
     pub send_at: Option<i64>,
     pub remind_at: Option<i64>,

@@ -249,6 +249,91 @@ fn refused_draft_writes_and_failed_checks_stay_distinct() {
 }
 
 #[test]
+fn a_styled_draft_survives_provider_reconciliation_without_losing_link_targets_or_photos() {
+    use spoke_model::DraftFormat;
+    for provider in BOTH {
+        let remote = Mailbox::new(provider);
+        let client = remote.client();
+        let mut local = draft();
+        local.body = "Check the map \u{fffc}".into();
+        local
+            .attachments
+            .push(file("map.png", "image/png", b"photo"));
+        local.formatting = vec![
+            DraftFormat {
+                start: 10,
+                length: 3,
+                style: DraftFormat::BOLD,
+                link: Some("https://example.test/map".into()),
+                ..Default::default()
+            },
+            DraftFormat {
+                start: 14,
+                length: 1,
+                image: Some(2),
+                ..Default::default()
+            },
+        ];
+        let saved = client.save_draft(&local, None, ID, None).unwrap();
+        let read = client.get_draft(&saved).unwrap();
+        assert_eq!(
+            read.body,
+            "Check the map <https://example.test/map> [map.png]"
+        );
+        assert_eq!(read.attachments.len(), 3);
+        assert!(same_draft(&read, &local));
+        let snapshot = client.draft_for_comparison(&saved, None).unwrap();
+        assert!(same_draft(&snapshot, &local));
+        let mut changed = local.clone();
+        changed.formatting[0].link = Some("https://example.test/route".into());
+        assert!(!same_draft(&snapshot, &changed));
+        let updated = client.save_draft(&changed, None, ID, Some(&saved)).unwrap();
+        assert!(same_draft(&client.get_draft(&updated).unwrap(), &changed));
+        assert_eq!(remote.stored().len(), 1);
+        assert_eq!(remote.writes(), 2);
+
+        // Submit from Spoke after the provider draft was updated. Sending the
+        // provider's editable text copy here would silently lose the styles.
+        let (sender, script) = Script::client(provider, vec![reply(202, b"")]);
+        sender
+            .send_with_options(
+                &changed,
+                None,
+                ID,
+                &spoke_sync::DeliveryOptions {
+                    spoke_footer: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let requests = script.done();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        let raw = if provider == Gmail {
+            assert!(request.url().path().ends_with("/messages/send"));
+            URL_SAFE_NO_PAD.decode(body(request)["raw"].as_str().unwrap())
+        } else {
+            assert!(request.url().path().ends_with("/me/sendMail"));
+            STANDARD.decode(request.body())
+        }
+        .unwrap();
+        let mail = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let html = mail.body_html(0).unwrap();
+        assert!(html.contains("href=\"https://example.test/route\""));
+        assert!(html.contains("font-weight:bold"));
+        assert!(html.contains("src=\"cid:photo-2."));
+        assert_eq!(html.matches("Sent with <a href=").count(), 1);
+        assert!(!html.contains("https://example.test/map"));
+        assert!(
+            mail.body_text(0)
+                .unwrap()
+                .contains("map <https://example.test/route> [map.png]")
+        );
+        assert_eq!(mail.attachments().count(), 3);
+    }
+}
+
+#[test]
 fn a_lost_reply_does_not_lead_to_a_second_draft() {
     for provider in BOTH {
         let remote = Mailbox::new(provider);

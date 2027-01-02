@@ -158,6 +158,7 @@ pub(crate) fn checked_saved_draft(m: &Mailbox, draft: &Draft) -> Result<Option<D
     let saved = m.draft(&draft.id)?;
     if let Some(saved) = &saved {
         let same = saved.body == draft.body
+            && saved.formatting == draft.formatting
             && saved.to == draft.to
             && saved.cc == draft.cc
             && saved.bcc == draft.bcc
@@ -527,9 +528,8 @@ impl Service {
         }
         let revision = draft.revision.checked_add(1).ok_or(Error::Conflict)?;
         let updated = value(&Draft {
-            body,
             revision,
-            ..draft
+            ..draft.with_body(body)
         })?;
         check(cancel)?;
         open.remove(found);

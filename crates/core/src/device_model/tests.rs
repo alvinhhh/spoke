@@ -307,6 +307,42 @@ fn new_or_changed_mail_ends_a_request_and_a_review() {
 }
 
 #[test]
+fn reviewed_rewrite_keeps_style_only_on_untouched_text() {
+    use spoke_model::DraftFormat;
+    let app = App::new();
+    app.deliver(vec![mail("m1", 0, "Shall we meet?")]);
+    let mut draft = app.reply("plans");
+    draft.revision += 1;
+    draft.body = "Read maps\n\n-- \nSam".into();
+    draft.formatting = vec![
+        DraftFormat {
+            start: 5,
+            length: 4,
+            link: Some("https://example.test/maps".into()),
+            ..Default::default()
+        },
+        DraftFormat {
+            start: 15,
+            length: 3,
+            style: DraftFormat::ITALIC,
+            ..Default::default()
+        },
+    ];
+    let request = app.begin(&draft);
+    let proposal = app.finish(&request, &draft, "Yes! 👍").unwrap();
+    let checked: Draft = serde_json::from_value(app.check(&proposal, &draft).unwrap()).unwrap();
+    assert_eq!(checked.body, "Yes! 👍\n\n-- \nSam");
+    assert_eq!(
+        checked.formatting,
+        [DraftFormat {
+            start: 13,
+            ..draft.formatting[1].clone()
+        }]
+    );
+    assert_eq!(checked.plain_body().unwrap(), checked.body);
+}
+
+#[test]
 fn reading_filing_and_syncing_change_nothing() {
     let app = App::new();
     app.deliver(vec![mail("m1", 0, "Shall we meet?")]);

@@ -350,8 +350,7 @@ impl Suggestion {
         }
         let mut updated = draft.clone();
         updated.revision = draft.revision.checked_add(1).ok_or(Error::Stale)?;
-        updated.body = self.text(account, draft);
-        Ok(updated)
+        Ok(updated.with_body(self.text(account, draft)))
     }
 }
 

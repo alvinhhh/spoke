@@ -630,6 +630,19 @@ impl<T: Transport> Client<T> {
         internet_id: &str,
         previous: Option<&RemoteDraft>,
     ) -> Result<RemoteDraft> {
+        // Provider draft reconciliation requires a single editable text part.
+        // Keep formatting locally and include link targets in the provider copy.
+        let mirror;
+        let draft = if draft.formatting.is_empty() {
+            draft
+        } else {
+            mirror = Draft {
+                body: draft.plain_body().ok_or(Error::Invalid)?.into_owned(),
+                formatting: vec![],
+                ..draft.clone()
+            };
+            &mirror
+        };
         let raw = outgoing_from(
             &self.account,
             sender,

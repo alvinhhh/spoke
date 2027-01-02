@@ -22,6 +22,7 @@ final class AttachmentImport {
         into editor: DraftEditor,
         limit: Int,
         load: @escaping Loader = AttachmentLoader.loadInBackground,
+        insertInline: (@MainActor (ComposeAttachment, Int) -> Bool)? = nil,
         onFailure: @escaping @MainActor (String) -> Void
     ) {
         let id = UUID()
@@ -38,6 +39,8 @@ final class AttachmentImport {
                     guard attachment.byteCount <= room else {
                         throw AttachmentError.tooLarge(name: attachment.name, limit: limit)
                     }
+                    // Inline insertion records the picture and the file in one undoable edit.
+                    if insertInline?(attachment, current.attachments.count) == true { continue }
                     guard editor.apply({ $0.attachments.append(attachment) }) != nil else { break }
                 } catch {
                     guard !Task.isCancelled else { break }

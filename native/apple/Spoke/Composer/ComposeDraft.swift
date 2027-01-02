@@ -15,7 +15,17 @@ struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
     var cc: String
     var bcc: String
     var subject: String
-    var body: String
+    var body: String {
+        didSet {
+            guard let runs = formatting, !oldValue.utf8.elementsEqual(body.utf8) else { return }
+            // Rewriting the message must never discard a file. A picture
+            // without a position in the new text becomes a normal attachment.
+            let edit = DraftFormat.Edit(from: oldValue, to: body)
+            let rebased = edit.apply(to: runs)
+            formatting = rebased.isEmpty ? nil : rebased
+        }
+    }
+    var formatting: [DraftFormat]?
     var attachments: [ComposeAttachment]
     var sendAt: Int64?
     var remindAt: Int64?
@@ -38,6 +48,7 @@ struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
         bcc: String = "",
         subject: String = "",
         body: String = "",
+        formatting: [DraftFormat]? = nil,
         attachments: [ComposeAttachment] = [],
         sendAt: Int64? = nil,
         remindAt: Int64? = nil,
@@ -51,6 +62,7 @@ struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
         self.bcc = bcc
         self.subject = subject
         self.body = body
+        self.formatting = formatting
         self.attachments = attachments
         self.sendAt = sendAt
         self.remindAt = remindAt
@@ -58,7 +70,7 @@ struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, accountId, threadId, to, cc, bcc, subject, body, attachments, sendAt, remindAt, revision
+        case id, accountId, threadId, to, cc, bcc, subject, body, formatting, attachments, sendAt, remindAt, revision
         case newComposition, wasSeparate
     }
 
@@ -72,6 +84,7 @@ struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
         try fields.encode(bcc, forKey: .bcc)
         try fields.encode(subject, forKey: .subject)
         try fields.encode(body, forKey: .body)
+        try fields.encodeIfPresent(formatting, forKey: .formatting)
         try fields.encode(attachments, forKey: .attachments)
         try fields.encodeIfPresent(sendAt, forKey: .sendAt)
         try fields.encodeIfPresent(remindAt, forKey: .remindAt)
@@ -80,7 +93,7 @@ struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
 
     static func == (a: Self, b: Self) -> Bool {
         a.id == b.id && a.accountId == b.accountId && a.threadId == b.threadId && a.revision == b.revision
-            && a.to == b.to && a.cc == b.cc && a.bcc == b.bcc && a.subject == b.subject && a.body == b.body
+            && a.to == b.to && a.cc == b.cc && a.bcc == b.bcc && a.subject == b.subject && a.body == b.body && a.formatting == b.formatting
             && a.sendAt == b.sendAt && a.remindAt == b.remindAt && a.attachments == b.attachments
     }
 

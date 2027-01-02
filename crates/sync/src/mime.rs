@@ -8,6 +8,7 @@ use serde_json::Value;
 use spoke_model::{Account, Attachment, Draft, Message, SendingApp};
 use url::Url;
 
+mod formatting;
 mod html;
 mod parts;
 
@@ -401,7 +402,7 @@ pub(super) fn references(parent: &Message) -> Result<Vec<&str>> {
 }
 
 /// Builds a part whose bytes arrive unchanged.
-fn file(attachment: &Attachment) -> Result<MimePart<'_>> {
+fn file(attachment: &Attachment, picture: Option<String>) -> Result<MimePart<'_>> {
     let data = STANDARD
         .decode(&attachment.data)
         .map_err(|_| Error::Invalid)?;
@@ -414,9 +415,16 @@ fn file(attachment: &Attachment) -> Result<MimePart<'_>> {
         base64_encode_mime(&data, &mut lines, false).map_err(|_| Error::Invalid)?;
         ("base64", lines)
     };
-    Ok(MimePart::new(mime, data)
-        .transfer_encoding(encoding)
-        .attachment(attachment.name.as_str()))
+    let part = MimePart::new(mime, data).transfer_encoding(encoding);
+    Ok(if let Some(cid) = picture {
+        use mail_builder::headers::content_type::ContentType;
+        part.cid(cid).header(
+            "Content-Disposition",
+            ContentType::new("inline").attribute("filename", attachment.name.as_str()),
+        )
+    } else {
+        part.attachment(attachment.name.as_str())
+    })
 }
 
 /// True for ASCII text in lines that mail servers pass on as they are.
@@ -683,7 +691,7 @@ pub fn outgoing_from(
     address(sender)?;
     header(&account.name)?;
     header(&draft.subject)?;
-    let mut body = newlines(&draft.body);
+    let mut body = newlines(&draft.plain_body().ok_or(Error::Invalid)?);
     let footer = options.spoke_footer.then(|| around_footer(&body));
     if let Some((before, after)) = &footer {
         body = [before.as_str(), FOOTER, after.as_str()].concat();
@@ -703,7 +711,9 @@ pub fn outgoing_from(
         builder = builder.header(RECEIPT, Raw::new(sender));
     }
     let pixel = options.pixel_url.as_deref();
-    if let Some((before, after)) = &footer {
+    if !draft.formatting.is_empty() {
+        builder = builder.html_body(formatting::html(draft, options, internet_id, body.len())?);
+    } else if let Some((before, after)) = &footer {
         builder = builder.html_body(body_html(before, Some(after), pixel)?);
     } else if pixel.is_some() {
         builder = builder.html_body(body_html(&body, None, pixel)?);
@@ -730,7 +740,8 @@ pub fn outgoing_from(
         }
     }
     let mut bytes = draft.body.len();
-    for a in &draft.attachments {
+    let mut related = Vec::new();
+    for (index, a) in draft.attachments.iter().enumerate() {
         if a.name != filename(&a.name) || !media_type(&a.mime) {
             return Err(Error::Invalid);
         }
@@ -738,7 +749,20 @@ pub fn outgoing_from(
         if bytes > MAX_MIME {
             return Err(Error::TooLarge);
         }
-        builder.attachments.get_or_insert_default().push(file(a)?);
+        if draft.formatting.iter().any(|f| f.image == Some(index)) {
+            if related.is_empty() {
+                related.push(builder.html_body.take().ok_or(Error::Invalid)?);
+            }
+            related.push(file(a, Some(formatting::cid(index, internet_id)))?);
+        } else {
+            builder
+                .attachments
+                .get_or_insert_default()
+                .push(file(a, None)?);
+        }
+    }
+    if !related.is_empty() {
+        builder.html_body = Some(MimePart::new("multipart/related", related));
     }
     let raw = builder.write_to_vec().map_err(|_| Error::Invalid)?;
     if raw.len() > MAX_MIME {

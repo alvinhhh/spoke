@@ -284,9 +284,8 @@ impl Session {
                 if body.trim() == kept.trim() {
                     return Err(Error::Invalid);
                 }
-                draft.body = body;
                 draft.revision = draft.revision.checked_add(1).ok_or(Error::Conflict)?;
-                let updated = value(&draft)?;
+                let updated = value(&draft.with_body(body))?;
                 let _open = self.open(cancel)?;
                 if request.expired() {
                     return Err(Error::Unavailable);

@@ -43,6 +43,18 @@ struct SuggestionReviewView: View {
     private var hasText: Bool { !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
+        #if os(macOS)
+        if session.phase == .idle, access.isAllowed, assistance.tools.contains(assistance.tool) {
+            prompt
+        } else {
+            reviewPanel
+        }
+        #else
+        reviewPanel
+        #endif
+    }
+
+    private var reviewPanel: some View {
         GeometryReader { area in
             #if os(iOS)
             let pinned = area.size.height >= 336 && area.size.width >= 318 && typeSize <= .xxLarge
@@ -160,6 +172,134 @@ struct SuggestionReviewView: View {
             if session.phase != .streaming, !session.isEditing { form(pinned: pinned) }
         }
     }
+
+    #if os(macOS)
+    private func actionName(_ item: SuggestionAction) -> String {
+        if item == .write { return "Draft" }
+        if templates && item == .changeTone { return "More formal" }
+        return item.title
+    }
+
+    private var placeholder: String {
+        switch action {
+        case .write: return "What should the draft say?"
+        case .shorten, .expand: return "Anything to keep or add?"
+        case .translate: return "Translate into…"
+        case .changeTone: return "Which tone?"
+        }
+    }
+
+    private var showsField: Bool { !templates || action == .write }
+
+    /// Choosing a task or model here never starts a request.
+    private var promptOptions: some View {
+        Menu {
+            Picker("Action", selection: $action) {
+                ForEach(SuggestionAction.available(for: assistance.tool)) { item in
+                    Text(actionName(item)).tag(item)
+                }
+            }
+            .pickerStyle(.inline)
+            Divider()
+            if assistance.tools.count > 1, let select = assistance.select {
+                Picker("Write with", selection: Binding(get: { assistance.tool }, set: { tool in
+                    guard tool != assistance.tool else { return }
+                    session.clear()
+                    assistance.dismiss?()
+                    select(tool)
+                })) {
+                    ForEach(assistance.tools) { item in Text(item.rawValue).tag(item) }
+                }
+                .pickerStyle(.inline)
+            } else {
+                Text(assistance.tool.rawValue)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "sparkles").foregroundStyle(MailColor.focus)
+                Text(actionName(action)).fontWeight(.medium)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(MailColor.secondary)
+            }
+            .frame(minHeight: ComposerStyle.target)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .foregroundStyle(MailColor.ink)
+        .accessibilityLabel("Writing action")
+        .accessibilityValue("\(actionName(action)), \(assistance.tool.rawValue)")
+        .help(access.disclosure(for: message) ?? assistance.tool.rawValue)
+        .pointerHighlight(outset: 4)
+    }
+
+    private var prompt: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                promptOptions
+                Divider().frame(height: 16)
+                if showsField {
+                    TextField(placeholder, text: $instruction, axis: .vertical)
+                        .font(.system(size: 14))
+                        .lineLimit(1...3)
+                        .textFieldStyle(.plain)
+                        .foregroundStyle(MailColor.ink)
+                        .focused(isInstructionFocused)
+                        .accessibilityLabel(action.instructionLabel)
+                        .accessibilityIdentifier("compose.prompt")
+                        .onKeyPress(.return) {
+                            if canRequest && !checking { onRequest() }
+                            return .handled
+                        }
+                } else {
+                    Text(hasText ? "Use the current draft" : "Write some text first.")
+                        .font(.callout).foregroundStyle(MailColor.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button(action: onRequest) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 23, weight: .medium))
+                        .frame(width: 28, height: 28)
+                        .foregroundStyle(canRequest ? MailColor.ink : MailColor.secondary)
+                }
+                .buttonStyle(.plain).disabled(!canRequest)
+                .help("Get suggestion (Return)")
+                .accessibilityLabel("Get suggestion")
+                .accessibilityIdentifier("compose.request")
+                Button(action: onClose) {
+                    Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
+                        .frame(width: 24, height: 28).foregroundStyle(MailColor.secondary)
+                }
+                .buttonStyle(ComposerToolStyle())
+                .accessibilityLabel("Close writing tools")
+                .help("Close writing tools (Esc)")
+            }
+            .padding(.leading, 12).padding(.trailing, 7).padding(.vertical, 6)
+            .background(MailColor.field, in: RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(isInstructionFocused.wrappedValue ? MailColor.focus : MailColor.line,
+                                  lineWidth: isInstructionFocused.wrappedValue ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            }
+            if showsField && action.needsText && !hasText {
+                Text("Write some text first.").font(.callout).foregroundStyle(MailColor.secondary)
+            }
+            if MessageBody(message).messageHasQuotedLines {
+                Text("Inline quotes are included.").font(.callout).foregroundStyle(MailColor.secondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .disabled(checking)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("compose.writingPrompt")
+        .onChange(of: templates, initial: true) {
+            if templates && action == .translate { action = .write }
+        }
+        .onChange(of: showsField, initial: true) { isInstructionFocused.wrappedValue = showsField }
+    }
+    #endif
 
     // MARK: Request
 

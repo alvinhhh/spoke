@@ -45,9 +45,27 @@ final class SuggestionSession {
     }
 
     private struct Acceptance {
-        var identity: DraftIdentity
-        var before: String
-        var after: String
+        let identity: DraftIdentity
+        let before: String
+        let formatting: [DraftFormat]?
+        let pictures: [Int: ComposeAttachment]
+        let after: String
+        let afterFormatting: [DraftFormat]?
+
+        init(_ draft: ComposeDraft, replacingWith text: String) {
+            identity = DraftIdentity(draft)
+            before = draft.body
+            formatting = draft.formatting
+            var photos: [Int: ComposeAttachment] = [:]
+            for index in draft.inlineFiles where draft.attachments.indices.contains(index) {
+                photos[index] = draft.attachments[index]
+            }
+            pictures = photos
+            after = text
+            var revised = draft
+            revised.body = text
+            afterFormatting = revised.formatting
+        }
     }
 
     static let maximumBytes = 100_000
@@ -288,25 +306,31 @@ final class SuggestionSession {
     ) -> String? {
         guard let body = preview(placement, into: draft, reviewedMessage: reviewedMessage, threadVersion: threadVersion) else { return nil }
         clear()
-        acceptance = Acceptance(identity: DraftIdentity(draft), before: draft.body, after: body)
+        accepted(body, into: draft)
         return body
     }
 
     /// For text that another writing tool has checked, so that it can be undone the same way.
     func accepted(_ body: String, into draft: ComposeDraft) {
-        acceptance = Acceptance(identity: DraftIdentity(draft), before: draft.body, after: body)
+        acceptance = Acceptance(draft, replacingWith: body)
     }
 
     /// Undo is offered only while the accepted text is untouched, so it cannot remove later edits.
     func canUndoAcceptance(in draft: ComposeDraft) -> Bool {
         guard let acceptance, acceptance.identity == DraftIdentity(draft) else { return false }
         return acceptance.after.utf8.elementsEqual(draft.body.utf8)
+            && acceptance.afterFormatting == draft.formatting
+            && acceptance.pictures.allSatisfy { index, file in
+                draft.attachments.indices.contains(index) && draft.attachments[index] == file
+            }
     }
 
-    func undoAcceptance(in draft: ComposeDraft) -> String? {
+    func undoAcceptance(in draft: ComposeDraft) -> ComposeDraft? {
         guard canUndoAcceptance(in: draft), let acceptance else { return nil }
         self.acceptance = nil
-        return acceptance.before
+        var restored = draft
+        restored.replaceEditorContent(acceptance.before, runs: acceptance.formatting ?? [])
+        return restored
     }
 
     /// A retry can reuse the request ID while the cancelled handler is still returning.

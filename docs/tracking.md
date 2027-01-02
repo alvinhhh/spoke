@@ -4,9 +4,9 @@ On Mac, open **Settings → Delivery** and select a mailbox. On iPhone, Android 
 
 ## Sent with Spoke
 
-Outgoing messages include a [Sent with Spoke](https://spoke.alvinhua.ng/) link by default. It uses the same address for everyone. Turn it off for a mailbox or just one draft. On Apple devices, choose **More → Delivery options** in the composer. Windows and Android show the switch in the draft.
+Outgoing messages include a Sent with [Spoke](https://spoke.alvinhua.ng/) footer by default. It uses the same address for everyone. Turn it off for a mailbox or just one draft. On Apple devices, choose **More → Delivery options** in the composer. Windows and Android show the switch in the draft.
 
-Spoke adds the link at send time, below your text and above quoted mail. It leaves your editable text and the copy in your provider’s Drafts folder alone. Changing the default does not rewrite queued mail.
+Spoke adds the footer at send time, after your signature and before quoted mail. Without a signature, it leaves three blank lines after the message. Only the word **Spoke** links to the site in formatted mail. Plain text includes the address. The footer stays out of the editable draft and the copy in your provider’s Drafts folder. Changing the default does not rewrite queued mail.
 
 ## Send separately
 

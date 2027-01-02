@@ -184,6 +184,9 @@ private struct ComposerContent: View {
     @State private var showsIssues = false
     @State private var sheet: ComposerSheet?
     @State private var isPickingFiles = false
+    #if os(macOS)
+    @State private var isPickingPhoto = false
+    #endif
     private var imports: AttachmentImport { host.input.imports }
     @State private var isSubmitting = false
     @State private var checking: Task<Void, Never>?
@@ -241,6 +244,17 @@ private struct ComposerContent: View {
     private var openEndpoint: EndpointWriter? { host.endpoint.flatMap { $0.isOpen ? $0 : nil } }
     private var openPaired: PairedWriter? { host.paired.flatMap { $0.isOpen ? $0 : nil } }
     private var panelVisible: Bool { suggestionsVisible || openEndpoint != nil || openPaired != nil }
+    // An empty local request needs one input, not a second editor.
+    private var compactPrompt: Bool {
+        #if os(macOS)
+        suggestionsVisible && openEndpoint == nil && openPaired == nil
+            && suggestion.phase == .idle && host.assistance.access.isAllowed
+            && host.assistance.tools.contains(host.assistance.tool)
+        #else
+        false
+        #endif
+    }
+
     /// The draft stays editable meanwhile. Only sending waits.
     private var hold: ComposerSendHold? {
         if host.status.senderUnavailable { return .senderUnavailable }
@@ -260,7 +274,7 @@ private struct ComposerContent: View {
 
     private var layout: some View {
         GeometryReader { area in
-            let isWide = area.size.width >= 780 && !typeSize.isAccessibilitySize
+            let isWide = !compactPrompt && area.size.width >= 780 && !typeSize.isAccessibilitySize
             let panelWidth = min(400, area.size.width * 0.4)
             let bars = barInsets(width: area.size.width, panelWidth: panelVisible && isWide ? panelWidth + 0.5 : 0)
             #if os(macOS)
@@ -283,7 +297,7 @@ private struct ComposerContent: View {
                 HStack(spacing: 0) {
                     GeometryReader { column in
                         let text = textColumn(width: column.size.width)
-                        let panelHeight = isWide ? nil : max(280, column.size.height * 0.5)
+                        let panelHeight = isWide || compactPrompt ? nil : max(280, column.size.height * 0.5)
                         #if os(macOS)
                         PinnedHeaderLayout(inline: inline?.expanded == false) {
                             header(text, short: short)
@@ -319,6 +333,12 @@ private struct ComposerContent: View {
                     bottomBar(insets: bars)
                 }
                 #else
+                if compactPrompt {
+                    review
+                        .frame(maxWidth: ComposerColumn.measure)
+                        .padding(.horizontal, ComposerColumn.margin)
+                        .padding(.vertical, 10)
+                }
                 if inline == nil { ComposerRule() }
                 bottomBar(insets: bars, short: short)
                 #endif
@@ -337,7 +357,7 @@ private struct ComposerContent: View {
         #if os(macOS)
         .background {
             ComposerKeys { command in
-                guard canEdit, sheet == nil, !isPickingFiles, !asksToDiscard,
+                guard canEdit, sheet == nil, !isPickingFiles, !isPickingPhoto, bodyHandle.formatting.link == nil, !asksToDiscard,
                       subjectConfirmation == nil, missingDraft == nil, audienceConfirmation == nil else { return false }
                 switch command {
                 case .send: send(.shortcut, intent: .send)
@@ -568,6 +588,18 @@ private struct ComposerContent: View {
         .fileImporter(isPresented: $isPickingFiles, allowedContentTypes: [.data], allowsMultipleSelection: true) {
             attach($0)
         }
+        #if os(macOS)
+        .background {
+            Color.clear.frame(width: 0, height: 0)
+                .fileImporter(isPresented: $isPickingPhoto, allowedContentTypes: [.png, .jpeg, .gif]) { result in
+                    insertPhoto(result)
+                }
+        }
+        .sheet(item: Binding(get: { bodyHandle.formatting.link }, set: { bodyHandle.formatting.link = $0 }),
+               onDismiss: { bodyHandle.focus() }) { edit in
+            ComposerLinkSheet(editor: bodyHandle.formatting, edit: edit)
+        }
+        #endif
         .sheet(item: $sheet, content: sheetContent)
         .mailPrompt((subjectConfirmation?.action ?? "Send") + " without a subject?", isPresented: Binding(get: { subjectConfirmation != nil },
             set: { if !$0 { subjectConfirmation = nil } }), titleVisibility: .visible, presenting: subjectConfirmation) { confirmation in
@@ -1198,12 +1230,7 @@ private struct ComposerContent: View {
             #if os(iOS)
             phoneHeader(column)
             #endif
-            BodyEditor(
-                text: draft.body, isEditable: canEdit, leading: column.leading, trailing: column.trailing,
-                handle: bodyHandle, verticalInset: inset
-            ) { text in
-                edit { $0.body = text }
-            }
+            messageEditor(column, inset: inset)
             .overlay(alignment: .topLeading) {
                 if draft.body.isEmpty || (draft.body.hasPrefix("\n\n") && emptyReply) {
                     Text(draft.threadId == nil ? "Write your message" : "Write a reply")
@@ -1228,6 +1255,23 @@ private struct ComposerContent: View {
             }
             #endif
         }
+    }
+
+    private func messageEditor(_ column: ComposerColumn, inset: CGFloat) -> BodyEditor {
+        var editor = BodyEditor(
+            text: draft.body, isEditable: canEdit, leading: column.leading, trailing: column.trailing,
+            handle: bodyHandle, verticalInset: inset
+        ) { text in
+            edit { $0.editPlainText(text) }
+        }
+        #if os(macOS)
+        editor.runs = draft.formatting ?? []
+        editor.files = draft.attachments
+        editor.onFormattedEdit = { text, runs, photos in
+            edit { $0.applyEditorContent(text, runs: runs, photos: photos) }
+        }
+        #endif
+        return editor
     }
 
     /// Two scroll views would compete for the pointer if a short reply asked for more than it has.
@@ -1417,7 +1461,9 @@ private struct ComposerContent: View {
                 ComposerNotice(symbol: "checkmark", text: "Suggestion added to your message.") {
                     Button("Undo") {
                         guard bodyReady() else { return }
-                        if let body = suggestion.undoAcceptance(in: draft) { edit { $0.body = body } }
+                        if let current = editor.current, let restored = suggestion.undoAcceptance(in: current) {
+                            edit { $0 = restored }
+                        }
                     }
                 }
             }
@@ -1564,12 +1610,14 @@ private struct ComposerContent: View {
     // MARK: Attachments
 
     @ViewBuilder private func attachments(_ column: ComposerColumn) -> some View {
-        if !draft.attachments.isEmpty || imports.isLoading {
+        let inlineFiles = draft.inlineFiles
+        let files = draft.attachments.enumerated().filter { !inlineFiles.contains($0.offset) }
+        if !files.isEmpty || imports.isLoading {
             #if os(iOS)
             ComposerRule().padding(.horizontal, 16)
             #endif
             WrappingLayout(spacing: 8) {
-                ForEach(Array(draft.attachments.enumerated()), id: \.offset) { index, attachment in
+                ForEach(files, id: \.offset) { index, attachment in
                     attachmentItem(attachment, at: index)
                 }
                 if imports.isLoading {
@@ -1599,7 +1647,7 @@ private struct ComposerContent: View {
                 edit { draft in
                     guard draft.attachments.indices.contains(index), draft.attachments[index] == attachment
                     else { return }
-                    draft.attachments.remove(at: index)
+                    draft.removeFile(at: index)
                 }
             } label: {
                 Image(systemName: "xmark").padding(4).touchTarget().contentShape(Rectangle())
@@ -1628,10 +1676,58 @@ private struct ComposerContent: View {
         }
     }
 
+    #if os(macOS)
+    private func insertPhoto(_ result: Result<URL, Error>) {
+        guard canEdit, bodyReady() else { return }
+        switch result {
+        case .failure:
+            reportImportProblem("Couldn’t open the photo. Choose a PNG, JPEG or GIF.")
+        case .success(let url):
+            let selection = bodyHandle.formatting.view?.selectedRange()
+            let original = draft.body
+            imports.start([url], into: editor, limit: host.attachmentLimit, insertInline: { file, index in
+                let format = bodyHandle.formatting
+                guard format.view?.selectedRange() == selection, format.view?.string.utf8.elementsEqual(original.utf8) == true,
+                      let preview = BodyTypography.preview(file),
+                      format.insertPicture(index: index, preview: preview) else {
+                    reportImportProblem("The photo was attached as a file.")
+                    return false
+                }
+                return true
+            }, onFailure: reportImportProblem)
+        }
+    }
+
+    private var formatButton: some View {
+        let format = bodyHandle.formatting
+        return Button {
+            format.visible.toggle()
+            bodyHandle.focus()
+        } label: {
+            Text("Aa").font(.system(size: 15, weight: .medium))
+                .foregroundStyle(format.visible ? MailColor.accent : MailColor.secondary)
+                .frame(width: ComposerStyle.target, height: ComposerStyle.target)
+                .background(format.visible ? MailColor.wash : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(ComposerToolStyle())
+        .help(format.visible ? "Hide formatting" : "Formatting options")
+        .accessibilityLabel("Formatting options")
+        .accessibilityAddTraits(format.visible ? .isSelected : [])
+        .accessibilityIdentifier("compose.formatting")
+    }
+    #endif
+
     // MARK: Bottom bar
 
     private func bottomBar(insets: EdgeInsets, short: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 0) {
+            #if os(macOS)
+            if bodyHandle.formatting.visible, canEdit {
+                FormattingBar(editor: bodyHandle.formatting) { isPickingPhoto = true }
+                    .padding(.bottom, 7)
+            }
+            #endif
             sendFacts
             sendActions
         }
@@ -1665,15 +1761,13 @@ private struct ComposerContent: View {
         } else {
             let audience = ComposerAudience(draft)
             #if os(macOS)
-            // A folded reply already names every address above its text.
-            let status = facts(audience, route: strong(fieldsVisible ? audience.summary : ""),
-                               includeFooter: inline == nil)
-            // An empty line is only there for VoiceOver.
-            let gap = status.characters.isEmpty ? 0 : Self.factsGap
-            let line = Text(status)
-                .frame(height: status.characters.isEmpty ? 0 : nil)
-                .accessibilityLabel(Text(facts(
-                    audience, route: route(to: audience.singleAddress ?? audience.text))))
+            if let warning = audience.problem ?? (delivery?.unavailable == true ? "Check delivery options" : nil) {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(ComposerStyle.detail)
+                    .foregroundStyle(MailColor.flag)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, Self.factsGap)
+            }
             #else
             // Leave the full route one tap away. Only one address can
             // truncate here, so an alias can never merge with its mailbox.
@@ -1724,17 +1818,12 @@ private struct ComposerContent: View {
                 } message: { Text(details) }
             }
             .accessibilityIdentifier("compose.route")
-            let gap = Self.factsGap
-            #endif
             line
-                #if os(iOS)
                 .font(.footnote)
-                #else
-                .font(ComposerStyle.detail)
-                #endif
                 .foregroundStyle(MailColor.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, gap)
+                .padding(.bottom, Self.factsGap)
+            #endif
         }
     }
 
@@ -1771,8 +1860,7 @@ private struct ComposerContent: View {
             + AttributedString(" to ") + strong(target)
     }
 
-    private func facts(_ audience: ComposerAudience, route: AttributedString,
-                       includeFooter: Bool = true) -> AttributedString {
+    private func facts(_ audience: ComposerAudience, route: AttributedString) -> AttributedString {
         var line = route
         func add(_ fact: AttributedString) {
             if !line.characters.isEmpty { line += AttributedString(" · ") }
@@ -1784,7 +1872,7 @@ private struct ComposerContent: View {
             add(strong("\(delivery.summary) requested"))
         }
         if delivery?.unavailable == true { add(strong("Check delivery options")) }
-        if includeFooter, delivery?.addsFooter == true {
+        if delivery?.addsFooter == true {
             add(AttributedString("“Sent with Spoke” footer"))
         }
         return line
@@ -1825,7 +1913,7 @@ private struct ComposerContent: View {
                                 Text("Send later…").desktopIdentifier("compose.sendLaterTitle")
                             }
                         }
-                        .padding(.horizontal, compact ? 0 : 6)
+                        .padding(.horizontal, compact && !showLaterTitle ? 0 : 6)
                         .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
                         .contentShape(Rectangle())
                     }
@@ -1835,8 +1923,12 @@ private struct ComposerContent: View {
                     .fixedSize()
                     .help(ComposerCommand.sendLater.help)
                 }
-                Divider().frame(height: 15).padding(.horizontal, compact ? 0 : 3)
+                Spacer(minLength: 4)
                 Group {
+                    formatButton
+                    if !compact, !bodyHandle.formatting.visible {
+                        iconButton("Insert link", "link", help: "Insert link  ⌘K") { bodyHandle.formatting.startLink() }
+                    }
                     iconButton("Attach files", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
                     if draft.remindAt == nil {
                         iconButton("Remind me", "bell", help: ComposerCommand.remind.help) { sheet = .remind }
@@ -1848,20 +1940,8 @@ private struct ComposerContent: View {
                     }
                 }
                 .modifier(QuietTool())
-                Spacer(minLength: 4)
-                if inline != nil {
-                    // Keep the full height of the text view in a folded reply.
-                    VStack(alignment: .trailing, spacing: 0) {
-                        if let delivery, delivery.addsFooter {
-                            Button("Spoke footer") { delivery.show() }
-                                .buttonStyle(.plain).foregroundStyle(MailColor.read)
-                                .help("Change the “Sent with Spoke” footer")
-                                .accessibilityLabel("Sent with Spoke footer on. Change delivery options")
-                                .desktopIdentifier("compose.footer")
-                        }
-                        saveStatus.foregroundStyle(MailColor.secondary)
-                    }
-                    .font(ComposerStyle.detail)
+                if inline != nil, case .failed = host.status.save {
+                    saveStatus.font(ComposerStyle.detail)
                 }
                 iconMenu("More actions", "ellipsis") { moreItems }
                     .modifier(QuietTool())
@@ -1930,6 +2010,9 @@ private struct ComposerContent: View {
     }
 
     @ViewBuilder private var compactTools: some View {
+        #if os(macOS)
+        formatButton
+        #endif
         iconButton("Attach files", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
         suggestButton.labelStyle(.iconOnly)
         iconMenu("More actions", "ellipsis.circle") {
@@ -2039,7 +2122,9 @@ private struct ComposerContent: View {
             }
         }
         .modifier(DesktopSendGroup())
+        let audience = ComposerAudience(draft)
         return button
+            .accessibilityValue(Text(facts(audience, route: route(to: audience.singleAddress ?? audience.text))))
             .disabled(imports.isLoading || hold != nil || emptyReply)
             .help(hold?.text ?? "\(ComposerCommand.send.help). \(sendExplanation)")
             .accessibilityHint(hold?.text ?? sendExplanation)
@@ -2194,6 +2279,11 @@ private struct ComposerContent: View {
                     .keyboardShortcut("b", modifiers: [.command, .option])
                 if host.assistance.access != .off {
                     shortcut(.suggest) { showsSuggestion.toggle() }
+                    #if os(macOS)
+                    Button("Suggest a draft") { showsSuggestion.toggle() }
+                        .focusable(false)
+                        .keyboardShortcut("j", modifiers: .command)
+                    #endif
                 }
             }
             .disabled(!canEdit)
@@ -2288,6 +2378,9 @@ private struct ComposerContent: View {
     /// one message for everyone.
     private func send(_ action: ComposerSendAction, intent: ComposerSendIntent = .send, approved: ComposeDraft? = nil,
                       separate: SeparateSend? = nil, isGroup: Bool = false) {
+        #if os(macOS)
+        guard bodyHandle.formatting.link == nil, !isPickingPhoto else { return }
+        #endif
         // A fresh Send always replaces any pending confirmation, including Send & Done.
         subjectConfirmation = nil
         missingDraft = nil

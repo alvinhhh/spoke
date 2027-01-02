@@ -46,7 +46,7 @@ fn normalized(d: &Draft, bcc: &str) -> Option<String> {
         people.dedup();
         recipients.push(people);
     }
-    let text = d.body.replace("\r\n", "\n").replace('\r', "\n");
+    let text = d.plain_body()?.replace("\r\n", "\n").replace('\r', "\n");
     let text = text.replace('\0', "");
     let lines = text.trim_end().lines().map(str::trim_end);
     let mut files = Vec::new();
@@ -75,7 +75,10 @@ fn exact(d: &Draft) -> String {
     for part in [&d.to, &d.cc, &d.bcc, &d.subject] {
         add(part);
     }
-    add(&d.body.replace("\r\n", "\n"));
+    add(&d
+        .plain_body()
+        .unwrap_or_else(|| (&d.body).into())
+        .replace("\r\n", "\n"));
     for file in &d.attachments {
         for part in [&file.name, &file.mime, &file.data] {
             add(part);

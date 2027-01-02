@@ -172,6 +172,7 @@ final class EditorCopyInputTests: XCTestCase {
         let (mail, session, store) = try await fixture()
         session.needsRecovery = true
         session.draft.body = "My changes"
+        session.draft.formatting = [DraftFormat(start: 3, length: 7, style: 1)]
         session.draft.revision += 1
         var release: AsyncStream<Void>.Continuation?
         defer { release?.finish() }
@@ -194,5 +195,6 @@ final class EditorCopyInputTests: XCTestCase {
         XCTAssertEqual(store.calls.last?.expectedRevision, copy.revision)
         let stored: ComposeDraft = try await session.engine.call(.init(op: "openDraft", accountId: "work", draftId: copy.id))
         XCTAssertEqual(stored.attachments.map(\.name), ["proof.txt"])
+        XCTAssertEqual(stored.formatting, [DraftFormat(start: 3, length: 7, style: 1)])
     }
 }

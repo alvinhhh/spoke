@@ -354,6 +354,7 @@ fn store(db: &Connection, account: &Account, d: &Draft, now: i64) -> Result<()> 
             .iter()
             .any(|v| v.contains(['\n', '\r', '\0']))
         || d.body.len() > 5 * 1024 * 1024
+        || d.format_ranges().is_none()
         || d.attachments.len() > 100
         || d.attachments.iter().map(|a| a.data.len()).sum::<usize>() > 32 * 1024 * 1024
     {
@@ -400,6 +401,7 @@ fn same_message(a: &Draft, b: &Draft) -> bool {
         &a.bcc,
         &a.subject,
         &a.body,
+        &a.formatting,
         &a.attachments,
         &a.thread_id,
     ) == (
@@ -408,6 +410,7 @@ fn same_message(a: &Draft, b: &Draft) -> bool {
         &b.bcc,
         &b.subject,
         &b.body,
+        &b.formatting,
         &b.attachments,
         &b.thread_id,
     )

@@ -111,7 +111,9 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 
 Use [Send separately](docs/tracking.md#send-separately) for 2 to 25 people. Each gets an individual message. If you turn on image tracking, **Opens** shows which copy loaded.
 
-The **Sent with Spoke** link is on by default. Turn it off in **Delivery** on Mac or **Delivery options** on Windows and mobile. [Image tracking and read receipts](docs/tracking.md) start off.
+The **Sent with Spoke** footer is on by default. Turn it off in **Delivery** on Mac or **Delivery options** on Windows and mobile. [Image tracking and read receipts](docs/tracking.md) start off.
+
+**Mac composer in source builds.** Choose **Aa** to format text, make lists or insert photos. Use ⌘K for a link, ⇧⌘V to paste without formatting and ⌘J for writing tools. Spoke keeps formatting in the local draft and sends both formatted and plain text. If you open a synced draft in Gmail or Outlook, you’ll see the plain text with link destinations and the photos as files.
 
 ## Images and writing tools
 

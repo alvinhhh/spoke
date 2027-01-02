@@ -54,7 +54,7 @@ final class SuggestionSessionTests: XCTestCase {
         XCTAssertEqual(accepted, "Hi Dana, I am away Friday.\n\nThanks for the correction." + tail)
 
         draft.body = accepted!
-        XCTAssertEqual(session.undoAcceptance(in: draft), before)
+        XCTAssertEqual(session.undoAcceptance(in: draft)?.body, before)
     }
 
     func testReplacingNeedsTheTextTheUserReviewed() async {
@@ -159,7 +159,7 @@ final class SuggestionSessionTests: XCTestCase {
         feed.yield(.text("Another"))
         await wait { self.session.text == "Another" }
         session.clear()
-        XCTAssertEqual(session.undoAcceptance(in: draft), "My own words")
+        XCTAssertEqual(session.undoAcceptance(in: draft)?.body, "My own words")
     }
 
     func testStoppingCancelsTheStreamAndIgnoresLateText() async {
@@ -465,7 +465,7 @@ final class SuggestionEditingTests: XCTestCase {
         XCTAssertEqual(Array(body.utf8), Array(("Edited" + Self.kept).utf8))
         XCTAssertFalse(session.isEdited)
         draft.body = body
-        XCTAssertEqual(session.undoAcceptance(in: draft).map { Array($0.utf8) }, Array(before.utf8))
+        XCTAssertEqual(session.undoAcceptance(in: draft).map { Array($0.body.utf8) }, Array(before.utf8))
     }
 
     func testComparisonIncludesTheExactNewlinesThatWillBeApplied() async throws {
@@ -492,7 +492,36 @@ final class SuggestionEditingTests: XCTestCase {
         current.body = "Caf\u{e9}"
         let other = ComposeDraft(id: current.id, accountId: "personal", body: current.body)
         XCTAssertNil(session.undoAcceptance(in: other))
-        XCTAssertEqual(session.undoAcceptance(in: current), before)
+        XCTAssertEqual(session.undoAcceptance(in: current)?.body, before)
+    }
+
+    func testUndoSuggestionRestoresLinkAndPhotoWithoutRevertingOtherEdits() throws {
+        var current = reply("Map \u{fffc}\n\n-- \nJo")
+        let file = ComposeAttachment(name: "spot.png", mime: "image/png", data: "YQ==")
+        current.attachments = [file]
+        current.formatting = [
+            DraftFormat(start: 0, length: 3, link: "https://example.test/"),
+            DraftFormat(start: 4, length: 1, image: 0),
+            DraftFormat(start: 10, length: 2, style: 1),
+        ]
+        let original = current
+        let newBody = "Go north\n\n-- \nJo"
+        session.accepted(newBody, into: current)
+        current.body = newBody
+        XCTAssertEqual(current.formatting, [DraftFormat(start: 13, length: 2, style: 1)])
+        XCTAssertEqual(current.attachments, [file])
+        current.subject = "Route"
+        var changed = current
+        changed.attachments.removeAll()
+        XCTAssertNil(session.undoAcceptance(in: changed))
+        changed = current
+        changed.formatting = nil
+        XCTAssertNil(session.undoAcceptance(in: changed))
+        let restored = try XCTUnwrap(session.undoAcceptance(in: current))
+        XCTAssertEqual(restored.body, original.body)
+        XCTAssertEqual(restored.formatting, original.formatting)
+        XCTAssertEqual(restored.attachments, original.attachments)
+        XCTAssertEqual(restored.subject, "Route")
     }
 
     func testDoneWithoutAChangeNeedsNoCheck() async throws {

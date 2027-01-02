@@ -221,9 +221,12 @@ pub fn same_draft(a: &Draft, b: &Draft) -> bool {
         let lines: Vec<&str> = s.lines().map(str::trim_end).collect();
         lines.join("\n").trim_end().to_owned()
     };
+    let (Some(a_text), Some(b_text)) = (a.plain_body(), b.plain_body()) else {
+        return false;
+    };
     same_envelope(a, b)
         && a.subject.trim() == b.subject.trim()
-        && text(&a.body) == text(&b.body)
+        && text(&a_text) == text(&b_text)
         && same_files(&a.attachments, &b.attachments)
 }
 

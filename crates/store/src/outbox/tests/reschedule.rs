@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn rescheduling_and_reopening_keep_links_and_inline_photos_in_the_correct_revision() {
+    use spoke_model::{Attachment, DraftFormat};
+    let mut m = mailbox();
+    let mut d = draft("poster", "Poster \u{fffc}");
+    d.attachments.push(Attachment {
+        name: "poster.png".into(),
+        mime: "image/png".into(),
+        data: "YQ==".into(),
+    });
+    d.formatting = vec![
+        DraftFormat {
+            start: 0,
+            length: 6,
+            link: Some("https://example.test/poster".into()),
+            ..Default::default()
+        },
+        DraftFormat {
+            start: 7,
+            length: 1,
+            image: Some(0),
+            ..Default::default()
+        },
+    ];
+    compose(&m, &d);
+    let queued = m.queue(&d, 100).unwrap();
+    let later = m.reschedule_send(&d.id, &queued.ticket, 200, 101).unwrap();
+    reopen(&m);
+    d.send_at = Some(200);
+    let mut restored = m
+        .cancel_if_current(&d.id, Some(&later.ticket), None)
+        .unwrap();
+    assert_eq!(restored, d);
+    restored.formatting[0].link = Some("https://example.test/new".into());
+    restored.revision += 1;
+    m.queue_if_current(&restored, 105, Some(d.revision), false)
+        .unwrap();
+    reopen(&m);
+    assert!(m.claim(199).unwrap().is_none());
+    assert_eq!(m.claim(200).unwrap().unwrap().draft, restored);
+}
+
+#[test]
 fn moving_a_send_invalidates_old_controls_and_restores_the_same_draft_after_restart() {
     let mut m = mailbox();
     let mut d = draft("d", "Keep this text.");

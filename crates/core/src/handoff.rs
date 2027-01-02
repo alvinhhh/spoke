@@ -229,8 +229,7 @@ impl Service {
                 })?;
                 let mut draft = live.draft;
                 draft.revision = draft.revision.checked_add(1).ok_or(Error::Conflict)?;
-                draft.body = body;
-                value(&draft)
+                value(&draft.with_body(body))
             }
             Command::Revoke { account_id } => {
                 self.forget(&account_id);

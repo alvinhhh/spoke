@@ -179,6 +179,15 @@ fn registration_outage_still_submits_the_receipt_request_once() {
 
 #[test]
 fn separate_messages_register_independent_images_and_no_group_image() {
+    check_separate_messages(false);
+}
+
+#[test]
+fn separate_messages_keep_the_reviewed_formatting_through_a_restart() {
+    check_separate_messages(true);
+}
+
+fn check_separate_messages(formatted: bool) {
     use spoke_store::tracking::Update;
     use spoke_sync::opens::{Capability, Opens};
     use std::collections::{BTreeMap, BTreeSet};
@@ -187,6 +196,15 @@ fn separate_messages_register_independent_images_and_no_group_image() {
     let cancel = Arc::default();
     let mut d = f.draft();
     d.to = "one@example.org, two@example.org".into();
+    if formatted {
+        d.formatting.push(spoke_model::DraftFormat {
+            start: 7,
+            length: 5,
+            style: spoke_model::DraftFormat::BOLD,
+            link: Some("https://example.test/check".into()),
+            ..Default::default()
+        });
+    }
     d.revision += 1;
     let settings = spoke_store::tracking::Settings {
         origin: Some(ORIGIN.into()),
@@ -256,8 +274,12 @@ fn separate_messages_register_independent_images_and_no_group_image() {
         assert_eq!(mail.to.len(), 1);
         assert!(mail.cc.is_empty());
         assert!(recipients.insert(mail.to[0].clone()));
-        assert_eq!(mail.body.trim(), d.body);
+        assert_eq!(mail.body.trim(), d.plain_body().unwrap());
         let rendered = std::str::from_utf8(raw).unwrap().replace("=\r\n", "");
+        if formatted {
+            assert!(rendered.contains("font-weight:bold;"));
+            assert!(rendered.contains("https://example.test/check"));
+        }
         assert!(rendered.contains(&url));
         by_recipient.insert(mail.to[0].clone(), url.clone());
         assert!(urls.insert(url));

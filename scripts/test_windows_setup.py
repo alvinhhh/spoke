@@ -231,7 +231,13 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertLess(reopen, sample_start)
         self.assertIn("Stop-Spoke", later[reopen:sample_start])
         self.assertNotIn("Start-Spoke\n", later[sample_start:])
-        self.assertEqual(script.count("Start-Spoke -Sample\n"), 4)
+        # One sample launch must close immediately, before waiting for the
+        # inbox. The following launch must still reach the stored sample.
+        self.assertEqual(script.count("Start-Spoke -Sample\n"), 5)
+        starts = later[sample_start:].split("Start-Spoke -Sample\n")[1:]
+        self.assertEqual(len(starts), 3)
+        self.assertTrue(starts[1].lstrip().startswith("Stop-Spoke\n"))
+        self.assertTrue(starts[2].lstrip().startswith("Assert-SampleInbox $StartSeconds\n"))
 
     def test_work_can_be_seen_and_ends_after_an_error(self):
         option = between(self.form, "Button Option(", "void Providers(")
@@ -389,7 +395,7 @@ class WindowsSetupTests(unittest.TestCase):
             self.assertIn(state, self.mailbox)
         # The same progress text as the inbox takes precedence over the missing-mail fallback.
         self.assertIn("long now = Now;", self.mailbox)
-        self.assertIn("if (snapshot.HistoryNote(now, CultureInfo.CurrentCulture, pump.PausedUntil(account.Id) != null) "
+        self.assertIn("if (snapshot.HistoryNote(now, CultureInfo.CurrentCulture, pump.PausedUntil(account.Id) != null, account.Kind) "
                       "is string progress) notes.Add(progress);", " ".join(self.mailbox.split()))
         self.assertIn('else if (snapshot.Incomplete) notes.Add("Some mail may be missing on this device");',
                       self.mailbox)

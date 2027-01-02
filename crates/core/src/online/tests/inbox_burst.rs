@@ -2141,6 +2141,19 @@ fn relisting_an_expired_inbox_cannot_certify_a_gap_from_an_earlier_refresh() {
     )]);
     assert_eq!(f.sync().unwrap()["recovering"], true);
     f.restart();
+    // Losing only a continuation cannot certify the gap or discard the
+    // folder checkpoint. The checkpoint itself must expire to force a relist.
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    f.tune(|s| assert!(s.inbox_gap));
+    f.expect([step(
+        Method::GET,
+        delta(INBOX, "1"),
+        error(410, "SyncStateNotFound"),
+    )]);
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    f.restart();
+    assert_eq!(f.cursor("inbox"), None);
     f.expect([top()]);
     f.sync().unwrap();
     f.done();

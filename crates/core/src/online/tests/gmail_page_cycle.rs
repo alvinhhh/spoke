@@ -249,6 +249,114 @@ fn live_history_replays_a_broken_continuation_from_the_last_complete_anchor() {
     }
 }
 
+fn first_arrival(token: &str) -> [Exchange; 2] {
+    [
+        get(
+            "history?startHistoryId=20",
+            json!({"historyId":"23","nextPageToken":token,"history":[
+                {"id":"21","messagesAdded":[{"message":{"id":"first"}}]}
+            ]}),
+        ),
+        get("messages/first?format=raw", raw("first", "Invoice")),
+    ]
+}
+
+fn expired_live_continuation(code: u16) -> Fixture {
+    let mut f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({})),
+    ]);
+    assert_eq!(f.sync(None).unwrap()["more"], false);
+    f.wire.expect(first_arrival("stale"));
+    let page = f.sync(None).unwrap();
+    assert_eq!(page["changed"], 1);
+    assert_eq!(page["more"], true);
+    f.restart();
+    f.wire.expect([reply(
+        Method::GET,
+        "history?startHistoryId=20&pageToken=stale",
+        code,
+        json!({}),
+    )]);
+    let recovery = f.sync(None).unwrap();
+    assert_eq!(recovery["recovering"], true);
+    assert_eq!(recovery["more"], true);
+    assert_eq!(recovery["changed"], 0);
+    f.wire.done();
+    f.restart();
+    assert_eq!(status(&f)["historyPending"], false);
+    {
+        let state = f.engine.lock().unwrap();
+        let m = state.store.mailbox(&f.account.id).unwrap();
+        assert_eq!(m.message("first").unwrap().subject, "Invoice");
+        assert_eq!(m.next_recheck(now()).unwrap(), None);
+    }
+    f
+}
+
+#[test]
+fn expired_live_history_continuation_replays_without_a_relist() {
+    for code in [404, 400] {
+        let mut f = expired_live_continuation(code);
+        f.wire.expect(first_arrival("fresh"));
+        assert_eq!(f.sync(None).unwrap()["more"], true);
+        f.restart();
+        let mut second = raw("second", "Receipt");
+        second["historyId"] = json!("23");
+        f.wire.expect([
+            get(
+                "history?startHistoryId=20&pageToken=fresh",
+                json!({"historyId":"23","history":[
+                    {"id":"23","messagesAdded":[{"message":{"id":"second"}}]}
+                ]}),
+            ),
+            get("messages/second?format=raw", second),
+            get("history?startHistoryId=23", json!({"historyId":"24"})),
+        ]);
+        let settled = f.sync(None).unwrap();
+        assert_eq!(settled["changed"], 1);
+        assert_eq!(settled["more"], false);
+        assert_eq!(settled["incomplete"], false);
+        f.restart();
+        assert_eq!(f.sync(None).unwrap()["changed"], 0);
+        f.wire.done();
+        let state = f.engine.lock().unwrap();
+        let m = state.store.mailbox(&f.account.id).unwrap();
+        assert_eq!(m.count().unwrap(), 2);
+        assert_eq!(m.message("first").unwrap().subject, "Invoice");
+        assert_eq!(m.message("second").unwrap().subject, "Receipt");
+    }
+}
+
+#[test]
+fn expired_live_history_continuation_relists_if_replay_expires() {
+    for retry_token in [false, true] {
+        let mut f = expired_live_continuation(404);
+        let path = if retry_token {
+            f.wire.expect(first_arrival("fresh"));
+            assert_eq!(f.sync(None).unwrap()["more"], true);
+            f.restart();
+            "history?startHistoryId=20&pageToken=fresh"
+        } else {
+            "history?startHistoryId=20"
+        };
+        f.wire.expect([reply(Method::GET, path, 404, json!({}))]);
+        assert_eq!(f.sync(None).unwrap()["recovering"], true);
+        f.restart();
+        assert_eq!(status(&f)["historyPending"], true);
+        f.wire.expect([
+            get("profile", json!({"historyId":"41"})),
+            get("messages", json!({"messages":[{"id":"first"}]})),
+            get("messages/first?format=metadata", metadata("first")),
+            get("history?startHistoryId=41", json!({"historyId":"42"})),
+        ]);
+        assert_eq!(f.sync(None).unwrap()["more"], false);
+        assert_eq!(f.sync(None).unwrap()["incomplete"], false);
+        f.wire.done();
+    }
+}
+
 #[test]
 fn a_fresh_listing_can_reuse_the_same_anchor_and_tokens_after_expiry() {
     let mut f = Fixture::gmail();

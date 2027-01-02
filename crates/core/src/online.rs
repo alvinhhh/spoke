@@ -1784,15 +1784,22 @@ impl Engine {
         }) {
             Ok(p) => p,
             Err(Remote::Expired)
-                if reading_history && stream.next.is_some() && stream.expirations == 0 =>
+                if stream.cursor.is_some() && stream.next.is_some() && stream.expirations == 0 =>
             {
-                // Retry the last committed history anchor before discarding a
-                // valid listing. Replaying the intervening pages is idempotent.
+                // A page token can expire before its history or folder anchor.
+                // Replay once from the last complete checkpoint. If that also
+                // expires, the normal relist below can verify the local copies.
                 stream.next = None;
                 stream.checkpoint = None;
                 stream.failures = 0;
                 stream.expirations = 1;
-                if let Some(history) = &mut cursor.gmail_history {
+                if !reading_history {
+                    // A reply may be on the missing page. Keep the normal,
+                    // bounded reminder hold until the replay gets a turn.
+                    let clock = now();
+                    stream.change_started = Some(clock);
+                    stream.pending_since = Some(clock);
+                } else if let Some(history) = &mut cursor.gmail_history {
                     history.listed = GMAIL_LIST_PAGES;
                 }
                 self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;

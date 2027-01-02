@@ -4061,6 +4061,62 @@ fn two_page_wakes_resume_after_a_borrowed_listing_times_out() {
 }
 
 #[test]
+fn an_expired_outlook_change_page_replays_the_folder_checkpoint_once() {
+    let existing = mail("kept", DESK, "Saved note", "Already in the Inbox.");
+    let arrived = mail("late", DESK, "New note", "Arrived during the restart.");
+    let mut f = Fixture::new(&[INBOX], &[&existing, &arrived]);
+    f.expect([holds(INBOX, &[&existing])]);
+    f.settle();
+    let stale = skip(INBOX, "first");
+    f.expect([
+        get(delta(INBOX, "1"), partial(&[], stale.clone())),
+        step(Method::GET, stale, error(410, "SyncStateNotFound")),
+    ]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    let earlier = now() - 60;
+    f.tune(|s| {
+        s.inbox_checked_at = Some(earlier);
+        s.inbox_gap = true;
+    });
+    f.restart();
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    f.done();
+    f.restart();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    f.tune(|s| assert!(s.inbox_gap));
+    assert_eq!(f.status()["historyPending"], false);
+    assert_eq!(f.mailbox(|m| m.next_recheck(i64::MAX)).unwrap(), None);
+    f.expect([news(INBOX, "1", &[arrived.state()], "2")]);
+    f.settle();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "2")));
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > earlier);
+    f.tune(|s| assert!(!s.inbox_gap));
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 2);
+
+    // A successful pass restores the replay allowance. Losing both tokens
+    // during one pass still falls back to a single replacement listing.
+    for tag in ["next", "replayed"] {
+        let skip = skip(INBOX, tag);
+        f.expect([
+            get(delta(INBOX, "2"), partial(&[], skip.clone())),
+            step(Method::GET, skip, error(410, "SyncStateNotFound")),
+        ]);
+        assert_eq!(f.sync().unwrap()["more"], true);
+        f.restart();
+        assert_eq!(f.sync().unwrap()["recovering"], true);
+        f.restart();
+        assert_eq!(f.status()["historyPending"], tag == "replayed");
+    }
+    assert_eq!(f.cursor("inbox"), None);
+    f.expect([holds(INBOX, &[&existing, &arrived])]);
+    f.settle();
+    f.done();
+    assert_eq!(f.status()["historyPending"], false);
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 2);
+}
+
+#[test]
 fn a_broken_archive_delta_replays_its_own_anchor_after_retries() {
     let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
     f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);

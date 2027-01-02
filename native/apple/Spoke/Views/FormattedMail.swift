@@ -385,6 +385,21 @@ private extension LetterController {
     tr+tr>td,thead+tbody>tr:first-child>td,tfoot td { border-top:1px solid var(--line) }
     td:only-child,td:has(>table:only-child) { padding:0; border:0 }
     td.gutter { padding:0!important; border:0; width:0 }
+    /* Split the actual space inside the table, including its padding. Two
+       half-viewport pictures would otherwise be wider than their row. */
+    table.pictures { table-layout:fixed }
+    @container (max-width:20rem) {
+      table.products,table.products>tbody { display:block }
+      table.products>tbody>tr {
+        display:grid; grid-template-columns:26% minmax(0,1fr);
+        column-gap:.65rem; padding:.48rem 0; align-items:start
+      }
+      table.products>tbody>tr+tr { border-top:1px solid var(--line) }
+      table.products>tbody>tr>td { padding:0!important; border:0 }
+      table.products>tbody>tr>td:first-child { grid-row:1 / 3 }
+      table.products>tbody>tr>td:last-child { text-align:start!important; font-weight:600 }
+      table.products>tbody>tr>td>.amount { max-width:100%!important }
+    }
     @container (max-width:37rem) {
       table.statement, table.statement>:is(thead,tbody,tfoot), table.statement>:is(thead,tbody,tfoot)>tr { display:block }
       table.statement>*>tr.legend { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
@@ -495,14 +510,31 @@ private extension LetterController {
     function sizeTable(table) {
       const rows = Array.from(table.rows);
       if (!rows.length) return;
+      const simple = !table.querySelector('thead,tfoot,th,caption,[colspan],[rowspan]');
+      // Keep each product, its description and its price together at large
+      // type sizes. Don't move amounts in tables with merged or labelled cells.
+      const products = simple && rows.every(row => {
+        const cells = row.cells;
+        return cells.length === 3 && cells[0].querySelector('.picture') &&
+          cells[1].textContent.trim() && cells[2].querySelector(':scope > .amount') &&
+          !row.querySelector('table');
+      });
+      if (products) table.classList.add('products');
       for (const row of rows) {
         const cells = Array.from(row.cells).filter(cell => {
           if (cell.textContent.trim() || cell.querySelector('.picture,table,hr')) return true;
           cell.classList.add('gutter');
           return false;
         });
+        if (simple && rows.length === 1 && cells.length && cells.length < row.cells.length) {
+          for (const cell of row.cells) if (cell.classList.contains('gutter')) cell.hidden = true;
+        }
         if (cells.length < 2) continue;
         const photoRow = cells.every(cell => cell.querySelector('.picture'));
+        if (simple && rows.length === 1 && photoRow && !row.querySelector('table')) {
+          table.classList.add('pictures');
+          continue;
+        }
         const share = photoRow ? (100 / cells.length) + 'vw' : 'min(' + Math.min(30, 90 / cells.length) + 'vw, 196px)';
         for (const cell of cells) {
           for (const picture of cell.querySelectorAll('.picture')) {

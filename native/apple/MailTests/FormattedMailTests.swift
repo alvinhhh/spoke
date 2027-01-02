@@ -195,15 +195,78 @@ final class FormattedMailTests: XCTestCase {
                                                picture(288, height: 220, index: 1),
                                                picture(288, height: 220, index: 2)], dark: false, pointSize: 16)
         try await page.loaded()
-        try await page.wait {
-            try await page.check("return document.images.length === 3 && [...document.images].every(i => !i.hidden);")
+        for width in [665, 310, 285, 665] {
+            page.window.setContentSize(NSSize(width: width, height: 64))
+            try await page.wait {
+                try await page.check("""
+                    const main = document.querySelector('main');
+                    return innerWidth === \(width) && document.images.length === 3 &&
+                        [...document.images].every(i => !i.hidden && i.naturalWidth > 0) &&
+                        Math.ceil(Math.max(main.scrollHeight, main.getBoundingClientRect().height)) === \(page.height);
+                    """)
+            }
+            let metrics = try await page.view.callAsyncJavaScript("""
+                const [ticket, front, back] = [...document.images].map(i => i.getBoundingClientRect());
+                return { ticket:ticket.width, height:ticket.height, front:front.width, back:back.width,
+                         right:back.right, scroll:document.querySelector('main').scrollWidth };
+                """, contentWorld: .defaultClient)
+            let frame = try XCTUnwrap(metrics as? [String: Double])
+            let context = "width \(width), \(frame)"
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(frame["ticket"]), min(580, Double(width) - 2), context)
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(frame["height"]), min(2900, Double(width) * 5 - 10), context)
+            for side in ["front", "back"] {
+                XCTAssertGreaterThan(try XCTUnwrap(frame[side]), min(240, Double(width) * 0.4), context)
+            }
+            XCTAssertLessThanOrEqual(try XCTUnwrap(frame["right"]), Double(width) + 1, context)
+            XCTAssertLessThanOrEqual(try XCTUnwrap(frame["scroll"]), Double(width), context)
         }
-        let fits = try await page.check("""
-            const [ticket, front, back] = [...document.images].map(i => i.getBoundingClientRect());
-            return ticket.width >= 580 && ticket.height >= 2900 &&
-                front.width > 240 && back.width > 240 && back.right <= innerWidth + 1;
+        page.controller.update(pictures: [], dark: true, pointSize: 17)
+        page.window.setContentSize(NSSize(width: 560, height: 64))
+        try await page.wait { try await page.check("return innerWidth === 560 && !document.images.length;") }
+        let labelsFit = try await page.check("""
+            const main = document.querySelector('main');
+            return main.scrollWidth <= main.clientWidth && main.innerText.includes('Back');
             """)
-        XCTAssertTrue(fits)
+        XCTAssertTrue(labelsFit)
+    }
+
+    @MainActor
+    func testReceiptPricesStayWithTheirProductAtLargeType() async throws {
+        let page = Page(#"""
+            <table><tr><td><img src="spoke-image://local/0" width="88" height="88" alt="Sage notebook"></td>
+              <td><strong>Archival linen notebook, refillable cover and pen loop</strong><br>Quantity: 1</td>
+              <td style="text-align:right">$32.00</td></tr>
+              <tr><td><img src="spoke-image://local/1" width="88" height="88" alt="Refills"></td>
+              <td>Ink cartridges, box of six</td><td>$14.50</td></tr></table>
+            <table><tr><td>Discount</td><td>−$4.00</td></tr><tr><td>Total refunded</td><td>$42.50</td></tr></table>
+            """#)
+        defer { page.close() }
+        page.controller.update(pictures: try [picture(176, height: 176, index: 0),
+                                               picture(176, height: 176, index: 1)], dark: true, pointSize: 24)
+        try await page.loaded()
+        try await page.wait {
+            try await page.check("return document.images.length === 2 && [...document.images].every(i => !i.hidden);")
+        }
+        let narrow = try await page.check("""
+            const [items, totals] = document.querySelectorAll('table');
+            const main = document.querySelector('main');
+            return main.scrollWidth <= main.clientWidth &&
+                [...items.rows].every(row => {
+                    const [photo, name, price] = [...row.cells].map(c => c.getBoundingClientRect());
+                    return photo.width > 56 && name.width > innerWidth * .6 &&
+                        price.top >= name.bottom - 1 && Math.abs(price.left - name.left) < 1;
+                }) && totals.rows[1].cells[1].textContent === '$42.50' &&
+                totals.rows[1].cells[0].offsetTop === totals.rows[1].cells[1].offsetTop;
+            """)
+        XCTAssertTrue(narrow)
+        page.window.setContentSize(NSSize(width: 720, height: 80))
+        try await page.wait { try await page.check("return innerWidth === 720;") }
+        let wide = try await page.check("""
+            return [...document.querySelector('table').rows].every(row =>
+                row.cells[1].offsetTop === row.cells[2].offsetTop &&
+                row.cells[2].getBoundingClientRect().left >= row.cells[1].getBoundingClientRect().right - 1);
+            """)
+        XCTAssertTrue(wide)
     }
 
     @MainActor

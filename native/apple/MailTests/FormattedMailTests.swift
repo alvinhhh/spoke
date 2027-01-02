@@ -271,6 +271,174 @@ final class FormattedMailTests: XCTestCase {
     }
 
     @MainActor
+    func testCompactProductsKeepHeadingsAndTotalsWithoutBreakingLongNamesIntoLetters() async throws {
+        let page = Page(#"""
+            <table>
+              <thead><tr><th></th><th>Description</th><th>Qty</th><th>Total</th></tr></thead>
+              <tbody><tr>
+                <td><img src="spoke-image://local/0" alt="Sage" width="88"></td>
+                <td><a data-spoke-link="1">Archival linen notebook, refillable cover and pen loop</a></td>
+                <td>2</td><td style="text-align:right">CA$32.00</td>
+              </tr></tbody>
+              <tfoot><tr><td colspan="3">Discount</td><td>−CA$2.00</td></tr>
+                <tr><td colspan="3">Total refunded</td><td>CA$1,230.00</td></tr></tfoot>
+            </table>
+            <table><tr><td><img src="spoke-image://local/1" alt="Ink" width="88"></td>
+              <td>Ink cartridge refills</td><td>CA$14.50</td></tr>
+              <tr><td colspan="2">Amount paid</td><td>CA$14.50</td></tr></table>
+            """#, links: [1])
+        defer { page.close() }
+        page.controller.update(pictures: [], dark: true, pointSize: 24)
+        try await page.loaded()
+        let compact = try await page.check("""
+            const [invoice, receipt] = document.querySelectorAll('table');
+            const [,name,qty,cost] = invoice.rows[1].cells;
+            const [label, total] = invoice.rows[3].cells;
+            const [,item,unit] = receipt.rows[0].cells;
+            const main = document.querySelector('main');
+            return main.scrollWidth <= main.clientWidth &&
+                name.offsetWidth >= innerWidth * .6 && name.querySelector('[role=link]')?.tabIndex === 0 &&
+                name.dataset.label === 'Description' && qty.dataset.label === 'Qty' && cost.dataset.label === 'Total' &&
+                qty.getBoundingClientRect().top >= name.getBoundingClientRect().bottom - 1 &&
+                cost.getBoundingClientRect().top >= qty.getBoundingClientRect().bottom - 1 &&
+                total.textContent === 'CA$1,230.00' && label.offsetTop === total.offsetTop &&
+                total.querySelector('span').getBoundingClientRect().right <= innerWidth + 1 &&
+                total.getBoundingClientRect().left >= label.getBoundingClientRect().right &&
+                unit.getBoundingClientRect().top >= item.getBoundingClientRect().bottom - 1 &&
+                receipt.rows[1].cells[0].offsetTop === receipt.rows[1].cells[1].offsetTop;
+            """)
+        XCTAssertTrue(compact)
+        page.window.setContentSize(NSSize(width: 780, height: 100))
+        try await page.wait { try await page.check("return innerWidth === 780;") }
+        let wide = try await page.check("""
+            const t = document.querySelector('table');
+            return t.rows[0].cells[3].offsetLeft === t.rows[1].cells[3].offsetLeft &&
+                t.rows[1].cells[1].offsetTop === t.rows[1].cells[3].offsetTop &&
+                t.rows[3].cells[0].colSpan === 3 && t.rows[3].cells[1].offsetLeft === t.rows[1].cells[3].offsetLeft;
+            """)
+        XCTAssertTrue(wide)
+    }
+
+    @MainActor
+    func testPhotosInSingleCellWrappersKeepTheirColumnAndLink() async throws {
+        let page = Page(#"""
+            <table>
+              <tr><td><table><tr><td><a data-spoke-link="0"><img src="spoke-image://local/0" width="88" alt="Sage notebook"></a></td></tr></table></td>
+                  <td>&nbsp;</td><td>Archival linen notebook with a refillable cover and pen loop</td><td>CA$32.00</td></tr>
+              <tr><td><table><tr><td><img src="spoke-image://local/1" width="88" alt="Blue refills"></td></tr></table></td>
+                  <td> </td><td>Ink cartridges, box of six</td><td>CA$14.50</td></tr>
+            </table>
+            """#, links: [0])
+        defer { page.close() }
+        let photos = try [picture(176, height: 176, index: 0), picture(176, height: 176, index: 1)]
+        try await page.loaded()
+        for loaded in [false, true, false] {
+            page.controller.update(pictures: loaded ? photos : [], dark: loaded, pointSize: 24)
+            try await page.wait {
+                try await page.check("""
+                    return document.images.length === \(loaded ? 2 : 0) &&
+                        [...document.images].every(i => !i.hidden && i.naturalWidth);
+                    """)
+            }
+            for width in [665, 285] {
+                page.window.setContentSize(NSSize(width: width, height: 64))
+                try await page.wait { try await page.check("return innerWidth === \(width);") }
+                let visible = try await page.check("""
+                    const main = document.querySelector('main');
+                    const rows = [...main.querySelector('table').rows];
+                    return main.scrollWidth <= main.clientWidth && main.querySelector('[role=link] .picture') &&
+                        rows.length === 2 && rows.every(row => {
+                            const art = row.querySelector('img, .picture').getBoundingClientRect();
+                            const name = row.cells[row.cells.length - 2].getBoundingClientRect();
+                            const price = row.cells[row.cells.length - 1].getBoundingClientRect();
+                            return art.width >= 56 && art.right <= name.left + 1 &&
+                                (innerWidth > 500 ? price.left >= name.right - 1 :
+                                    price.top >= name.bottom - 1 && name.width > innerWidth * .6);
+                        }) && (document.images.length > 0 || main.innerText.includes('Sage notebook'));
+                    """)
+                XCTAssertTrue(visible, "width \(width), loaded \(loaded)")
+            }
+        }
+    }
+
+    @MainActor
+    func testCatalogPhotosAndCaptionsFitTheSameColumns() async throws {
+        let page = Page(#"""
+            <table>
+              <tr><td><img src="spoke-image://local/0" width="280" alt="Sage"></td>
+                  <td><img src="spoke-image://local/1" width="280" alt="Refills"></td></tr>
+              <tr><td>Sage notebook<br>$32.00</td><td>Ink cartridges, box of six<br>$14.50</td></tr>
+            </table>
+            """#)
+        defer { page.close() }
+        try await page.loaded()
+        let photos = try [picture(280, height: 280, index: 0), picture(280, height: 280, index: 1)]
+        for loaded in [false, true] {
+            page.controller.update(pictures: loaded ? photos : [], dark: loaded, pointSize: 24)
+            try await page.wait {
+                try await page.check("""
+                    return document.images.length === \(loaded ? 2 : 0) &&
+                        [...document.images].every(i => !i.hidden && i.naturalWidth);
+                    """)
+            }
+            for width in [285, 560, 310] {
+                page.window.setContentSize(NSSize(width: width, height: 64))
+                try await page.wait { try await page.check("return innerWidth === \(width);") }
+                let aligned = try await page.check("""
+                    const main = document.querySelector('main');
+                    const [photos, captions] = main.querySelector('table').rows;
+                    return main.scrollWidth <= main.clientWidth && [...photos.cells].every((cell, i) => {
+                        const image = cell.querySelector('.picture').getBoundingClientRect();
+                        const caption = captions.cells[i].getBoundingClientRect();
+                        return image.width >= innerWidth * .4 && image.right <= caption.right + 1 &&
+                            image.left >= caption.left - 1 && image.right <= innerWidth + 1;
+                    });
+                    """)
+                XCTAssertTrue(aligned, "width \(width), loaded \(loaded)")
+            }
+        }
+    }
+
+    @MainActor
+    func testNestedCatalogPhotosUseTheirWholeColumnAndMixedRowsKeepRoomForText() async throws {
+        let page = Page(#"""
+            <table><tr>
+              <td><table><tr><td><img src="spoke-image://local/0" width="280" alt="Sage"></td></tr>
+                         <tr><td>Notebook</td></tr></table></td>
+              <td><table><tr><td><img src="spoke-image://local/1" width="280" alt="Ink"></td></tr>
+                         <tr><td>Refills</td></tr></table></td>
+            </tr></table>
+            <table>
+              <tr><td><img src="spoke-image://local/2" width="62" alt="Case"></td>
+                  <td>Waxed canvas pencil case <img src="spoke-image://local/3" width="20" alt="New"></td></tr>
+              <tr><td><img src="spoke-image://local/4" width="62" alt="Clips"></td><td>Box of clips</td></tr>
+            </table>
+            """#)
+        defer { page.close() }
+        page.window.setContentSize(NSSize(width: 560, height: 64))
+        try await page.loaded()
+        let photos = try [280, 280, 62, 20, 62].enumerated().map {
+            try picture($0.element, height: $0.element, index: $0.offset)
+        }
+        for loaded in [false, true] {
+            page.controller.update(pictures: loaded ? photos : [], dark: loaded, pointSize: 16)
+            try await page.wait {
+                try await page.check("""
+                    return innerWidth === 560 && document.images.length === \(loaded ? 5 : 0) &&
+                        [...document.images].every(i => !i.hidden && i.naturalWidth);
+                    """)
+            }
+            let sized = try await page.check("""
+                const main = document.querySelector('main');
+                const [a,b,thumb,badge] = main.querySelectorAll('.picture');
+                return main.scrollWidth <= main.clientWidth && a.offsetWidth > 220 && b.offsetWidth > 220 &&
+                    thumb.offsetWidth <= \(loaded ? 62 : 96) && badge.closest('td').offsetWidth > innerWidth * .6;
+                """)
+            XCTAssertTrue(sized, "loaded \(loaded)")
+        }
+    }
+
+    @MainActor
     func testStatementKeepsHeadingsWithValuesAtPhoneWidths() async throws {
         let page = Page("""
             <table><tr><th>Item</th><th>Qty</th><th>Unit price</th><th>Total</th></tr>
@@ -292,6 +460,29 @@ final class FormattedMailTests: XCTestCase {
                 return getComputedStyle(cells[0]).display === 'table-cell' && cells[0].offsetTop === cells[3].offsetTop;
                 """)
         }
+    }
+
+    @MainActor
+    func testRegionalPricesStayOnOneLineBesideLongItems() async throws {
+        let page = Page("""
+            <table><tr><td>Archival linen notebook with a refillable cover and pen loop</td><td>CA$32.00</td></tr>
+              <tr><td>Pen case</td><td>R$ 45,00</td></tr>
+              <tr><td>Stationery</td><td>149,00 zł</td></tr>
+              <tr><td>Refills</td><td>149,00 kr</td></tr></table>
+            <table><tr><td>Archival stationery</td><td>100</td><td>CA$120.00</td></tr></table>
+            """)
+        defer { page.close() }
+        page.controller.update(pictures: [], dark: true, pointSize: 24)
+        try await page.loaded()
+        let singleLine = try await page.check("""
+            const main = document.querySelector('main');
+            return main.scrollWidth <= main.clientWidth && [...main.querySelectorAll('td:not(:first-child)')].every(cell => {
+                const range = document.createRange();
+                range.selectNodeContents(cell.querySelector('span') || cell);
+                return range.getClientRects().length === 1;
+            });
+            """)
+        XCTAssertTrue(singleLine)
     }
 
     @MainActor

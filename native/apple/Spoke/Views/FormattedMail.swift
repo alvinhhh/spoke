@@ -391,18 +391,29 @@ private extension LetterController {
     td.gutter { padding:0!important; border:0; width:0 }
     /* Split the actual space inside the table, including its padding. Two
        half-viewport pictures would otherwise be wider than their row. */
-    table.pictures { table-layout:fixed }
-    @container (max-width:20rem) {
-      table.products,table.products>tbody { display:block }
-      table.products>tbody>tr {
+    table.pictures, table.pictures td table { table-layout:fixed }
+    @container (max-width:22rem) {
+      table.products,table.products>:is(thead,tbody,tfoot) { display:block }
+      table.products>*>tr.legend { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+      table.products>*>tr.line {
         display:grid; grid-template-columns:26% minmax(0,1fr);
         column-gap:.65rem; padding:.48rem 0; align-items:start
       }
-      table.products>tbody>tr+tr { border-top:1px solid var(--line) }
-      table.products>tbody>tr>td { padding:0!important; border:0 }
-      table.products>tbody>tr>td:first-child { grid-row:1 / 3 }
-      table.products>tbody>tr>td:last-child { text-align:start!important; font-weight:600 }
-      table.products>tbody>tr>td>.amount { max-width:100%!important }
+      table.products>*>tr+tr { border-top:1px solid var(--line) }
+      table.products>*>tr>td { padding:0!important; border:0 }
+      table.products>*>tr.line>td { grid-column:2; text-align:start!important }
+      table.products>*>tr.line>td:first-child { grid-column:1; grid-row:1 / 4 }
+      table.products>*>tr.line>td:first-child table { table-layout:fixed }
+      table.products>*>tr.line>td:last-child { font-weight:600 }
+      table.products>*>tr.line>td[data-label]::before {
+        content:attr(data-label) ' '; font-size:.9em; color:var(--quiet); font-weight:500
+      }
+      table.products>*>tr.line>td:nth-child(2)[data-label]::before { display:block; font-size:.83em }
+      table.products>*>tr.line>td>.amount { max-width:100%!important }
+      table.products>*>tr.summary {
+        display:flex; gap:.6rem; justify-content:space-between; padding:.26rem 0
+      }
+      table.products>*>tr.summary>td:last-child { flex:none }
     }
     @container (max-width:37rem) {
       table.statement, table.statement>:is(thead,tbody,tfoot), table.statement>:is(thead,tbody,tfoot)>tr { display:block }
@@ -496,6 +507,7 @@ private extension LetterController {
     }
     // Keep short headings, prices and quantities intact without letting them
     // push the description offscreen at large text sizes.
+    const price = /^[-+−(]?(?:(?:[A-Z]{3}|kr)\s|[A-Z]{0,2}\p{Sc}\s?[-+−]?)?\d+(?:[.,]\d+|[\s'’]\d{3})*(?:\s[A-Z]{3}|\s?(?:kr|zł|Kč|[A-Z]{0,2}\p{Sc}))?\)?$/u;
     function sizeAmounts(row) {
       const values = [];
       let total = 0;
@@ -503,50 +515,87 @@ private extension LetterController {
         const text = cell.textContent.trim();
         if (!text || text.length > 14 || cell.querySelector('table, .picture')) continue;
         const heading = cell.localName === 'th' && row.cells.length === 2 && /^\S{1,10}$/.test(text);
-        if (!heading && !/^[-+−(]?(?:[A-Z]{3}\s|\p{Sc}\s?)?\d{1,4}([.,]\d+)*(?:\s[A-Z]{3}|\s?\p{Sc})?\)?$/u.test(text)) continue;
+        if (!heading && !price.test(text)) continue;
         values.push({cell, length:text.length});
         total += text.length;
       }
       for (const {cell, length} of values) {
         const amount = document.createElement('span');
         amount.className = 'amount';
-        amount.style.maxWidth = (60 * length / total) + 'vw';
+        const share = (values.length === 2 ? 66 : 60) * length / total;
+        amount.style.maxWidth = share + 'vw';
         while (cell.firstChild) amount.append(cell.firstChild);
         cell.append(amount);
       }
+    }
+    const wrapped = cell => [...cell.querySelectorAll('table')].every(t =>
+      t.rows.length === 1 && t.rows[0].cells.length === 1);
+    // Only collapse complete item rows. An optional heading names the values
+    // in each row. Totals after the items keep their own label and amount.
+    function sizeProducts(table, rows, grid) {
+      if (table.querySelector('caption,[rowspan]')) return false;
+      const title = grid[0];
+      const labels = title.length > 0 && !title[0].textContent.trim() && title.every(c => c.localName === 'th');
+      const start = labels ? 1 : 0;
+      const width = grid[start]?.length;
+      if (width !== 3 && !(width === 4 && labels)) return false;
+      if (labels && (title.length !== width || rows[0].querySelector('table,.picture,[role=link],[colspan]') ||
+          !title.slice(1).every(c => c.textContent.trim() && c.textContent.length <= 48))) return false;
+      let end = start;
+      for (let i = start; i < rows.length; i++) {
+        const cells = grid[i], art = cells[0], cost = cells.at(-1);
+        if (!cost?.querySelector(':scope > .amount') || rows[i].querySelector('th')) return false;
+        if (i === end && cells.length === width && art.querySelector('.picture') && wrapped(art) &&
+            cells.slice(1, -1).every(c => c.textContent.trim() && !c.querySelector('table,.picture')) &&
+            cells.every(c => c.colSpan === 1)) end++;
+        else if (cells.length !== 2 || !art.textContent.trim() || art.querySelector('.picture,table') ||
+                 art.colSpan >= width || cost.colSpan !== 1) return false;
+      }
+      if (end === start) return false;
+      table.classList.add('products');
+      if (labels) rows[0].classList.add('legend');
+      for (let i = start; i < rows.length; i++) {
+        rows[i].classList.add(i < end ? 'line' : 'summary');
+        if (labels && i < end)
+          grid[i].slice(1).forEach((c, j) => c.dataset.label = title[j + 1].textContent.trim());
+      }
+      return true;
     }
     function sizeTable(table) {
       const rows = Array.from(table.rows);
       if (!rows.length) return;
       const simple = !table.querySelector('thead,tfoot,th,caption,[colspan],[rowspan]');
-      // Keep each product, its description and its price together at large
-      // type sizes. Don't move amounts in tables with merged or labelled cells.
-      const products = simple && rows.every(row => {
-        const cells = row.cells;
-        return cells.length === 3 && cells[0].querySelector('.picture') &&
-          cells[1].textContent.trim() && cells[2].querySelector(':scope > .amount') &&
-          !row.querySelector('table');
-      });
-      if (products) table.classList.add('products');
-      for (const row of rows) {
-        const cells = Array.from(row.cells).filter(cell => {
-          if (cell.textContent.trim() || cell.querySelector('.picture,table,hr')) return true;
-          cell.classList.add('gutter');
-          return false;
-        });
-        if (simple && rows.length === 1 && cells.length && cells.length < row.cells.length) {
-          for (const cell of row.cells) if (cell.classList.contains('gutter')) cell.hidden = true;
+      const allCells = rows.map(row => Array.from(row.cells));
+      const grid = allCells.map(cells => cells.filter(cell => {
+        if (cell.textContent.trim() || cell.querySelector('.picture,table,hr,[role=link]')) return true;
+        cell.classList.add('gutter');
+        return false;
+      }));
+      // A blank value is only a spacer if the same column is empty throughout.
+      const columns = grid[0].length;
+      const aligned = simple && columns > 0 && columns <= 64 && grid.every((cells, i) =>
+        cells.length === columns && rows[i].cells.length === rows[0].cells.length &&
+        cells.every((cell, j) => cell.cellIndex === grid[0][j].cellIndex));
+      const photos = cells => cells.every(cell => cell.querySelector('.picture'));
+      const gallery = aligned && columns > 1 && grid.some(photos) &&
+        grid.every(cells => (photos(cells) || cells.every(c => !c.querySelector('.picture'))) &&
+          cells.every(c => [...c.querySelectorAll('tr')].every(r => r.cells.length === 1)));
+      if (gallery) table.classList.add('pictures');
+      const products = !gallery && table.querySelector('.picture') && sizeProducts(table, rows, aligned ? grid : allCells);
+      for (const [i, cells] of grid.entries()) {
+        const row = rows[i];
+        if (aligned && (rows.length === 1 || gallery || products) && cells.length < row.cells.length) {
+          for (const cell of [...row.cells]) if (cell.classList.contains('gutter')) cell.remove();
         }
-        if (cells.length < 2) continue;
-        const photoRow = cells.every(cell => cell.querySelector('.picture'));
-        if (simple && rows.length === 1 && photoRow && !row.querySelector('table')) {
-          table.classList.add('pictures');
-          continue;
-        }
-        const share = photoRow ? (100 / cells.length) + 'vw' : 'min(' + Math.min(30, 90 / cells.length) + 'vw, 196px)';
+        if (cells.length < 2 || gallery) continue;
+        const share = photos(cells) ? (90 / cells.length) + 'vw' :
+          'min(' + Math.min(30, 90 / cells.length) + 'vw, 196px)';
         for (const cell of cells) {
+          if (!wrapped(cell)) continue;
           for (const picture of cell.querySelectorAll('.picture')) {
-            if (picture.closest('td,th') !== cell) continue;
+            // The first multi-column row sets the width. A one-cell wrapper
+            // around a photo otherwise leaves its outer column at zero width.
+            if (picture.classList.contains('column')) continue;
             picture.classList.add('column');
             picture.style.setProperty('--share', share);
           }
@@ -554,7 +603,7 @@ private extension LetterController {
       }
       // Switch only simple, labelled statements to a single record per row.
       // Layout tables and merged cells keep their original relationships.
-      const headings = Array.from(rows[0].cells);
+      const headings = allCells[0];
       if (headings.length < 4 || rows.length < 2 || table.querySelector('table,[colspan],[rowspan]') ||
           !headings.every(cell => cell.localName === 'th' && cell.textContent.trim() &&
                                   cell.textContent.length <= 60 && !cell.querySelector('[role=link],.picture')) ||

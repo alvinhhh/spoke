@@ -148,13 +148,14 @@ try {
   const guide = 'https://github.com/alvinhhh/spoke/blob/main/docs/build.md#windows';
   const sourceZip = 'https://github.com/alvinhhh/spoke/archive/refs/heads/main.zip';
   const heroHref = () => $('#get-spoke').getAttribute('href');
-  const reviewWindows = async (trigger, tag, target, version = 'v1.0.2') => {
+  const fixtureWindows = {tag: build.tag_name, version: 'v1.0.2'};
+  const reviewWindows = async (trigger, {tag, version}, target) => {
     assert.equal(await trigger.getAttribute('aria-haspopup'), 'dialog');
     assert.equal(await trigger.getAttribute('href'), null);
     await trigger.click();
     assert.ok(await $('#windows-download').isVisible());
     assert.equal(await $('#windows-download button').evaluate(b => b === document.activeElement), true);
-    assert.ok((await $('#windows-file').textContent()).includes(version));
+    assert.equal((await $('#windows-file').textContent()).split(' · ')[1], version);
     assert.equal(await $('#windows-terms a').getAttribute('href'),
       'https://raw.githubusercontent.com/alvinhhh/spoke/refs/tags/' + tag + '/notices/windows/ThirdPartyNotices.txt');
     assert.equal(await $('#windows-download .primary').getAttribute('href'), target);
@@ -172,17 +173,22 @@ try {
     assert.ok(releaseResponse.ok(), 'GitHub release list unavailable');
     const published = selectDownloads(await releaseResponse.json());
     if (published.windows) {
-      await reviewWindows($('#get-spoke'), published.windows.tag, published.windows.links[0].href, published.windows.version);
+      await reviewWindows($('#get-spoke'), published.windows, published.windows.links[0].href);
       await key('Escape');
     } else if (Object.keys(published).length) assert.equal(await heroHref(), guide);
     else await checkSource();
     assert.equal(await $('.package').count(), Object.values(published).flatMap(x => x.links).length);
-    for (const [platform, {tag, links}] of Object.entries(published)) {
+    for (const [platform, release] of Object.entries(published)) {
+      const {tag, version, links} = release;
+      const notes = $('[data-os="' + platform + '"] small a');
+      assert.equal(await notes.textContent(), version);
+      assert.equal(await notes.getAttribute('href'), 'https://github.com/alvinhhh/spoke/releases/tag/' + tag);
+      console.log(platform, version, links.map(file => file.label).join(' / '));
       const controls = $('[data-os="' + platform + '"] .package');
       assert.equal(await controls.count(), links.length);
       for (const [i, file] of links.entries()) {
         if (platform === 'windows') {
-          await reviewWindows(controls.nth(i), tag, file.href);
+          await reviewWindows(controls.nth(i), release, file.href);
           await click('#windows-download button');
         } else assert.equal(await controls.nth(i).getAttribute('href'), file.href);
       }
@@ -227,11 +233,11 @@ try {
     await page.getByRole('link', {name: 'What’s new in Spoke for Windows v1.0.2'}).click({trial: true});
     assert.equal(await $('.package[aria-label*="Unsigned"]').count(), 2);
     assert.equal(await $('#other-builds').getAttribute('href'), '#downloads');
-    await reviewWindows($('#get-spoke'), build.tag_name, build.assets[2].browser_download_url);
+    await reviewWindows($('#get-spoke'), fixtureWindows, build.assets[2].browser_download_url);
     assert.match(await $('#windows-file').textContent(), /Installer.*Unsigned/);
     await key('Escape');
     assert.ok(await $('#get-spoke').evaluate(b => b === document.activeElement));
-    await reviewWindows($('[data-os="windows"] .package').last(), build.tag_name, build.assets[3].browser_download_url);
+    await reviewWindows($('[data-os="windows"] .package').last(), fixtureWindows, build.assets[3].browser_download_url);
     assert.match(await $('#windows-file').textContent(), /Portable ZIP.*Unsigned/);
     await click('#windows-download button');
     await page.waitForFunction(() => !document.querySelector('#windows-download .primary').hasAttribute('href'));
@@ -243,7 +249,7 @@ try {
     for (const [index, target] of destinations.entries()) {
       let action = $('.package').nth(index);
       if (index === 2 || index === 3) {
-        await reviewWindows(action, build.tag_name, target);
+        await reviewWindows(action, fixtureWindows, target);
         action = $('#windows-download .primary');
       }
       await page.route(target, route => route.fulfill({status:204}), {times:1});
@@ -260,7 +266,7 @@ try {
     await click('nav [href="#downloads"]');
     await $('#retry').waitFor();
     assert.match(await $('#release-status').textContent(), /last check/);
-    await reviewWindows($('#get-spoke'), build.tag_name, build.assets[2].browser_download_url);
+    await reviewWindows($('#get-spoke'), fixtureWindows, build.assets[2].browser_download_url);
     await key('Escape');
     assert.equal(await $('.package').count(), 6);
     // An unchanged release keeps the exact choice open. Withdrawal cancels the pending download.
@@ -271,7 +277,7 @@ try {
       if (!releases.length) await page.clock.setFixedTime(new Date(Date.now() + 720_000));
       await Promise.all([page.waitForRequest(releasesURL), click(releases.length ? '#retry' : 'nav [href="#downloads"]')]);
       const route = await waiting;
-      await reviewWindows($('#get-spoke'), build.tag_name, build.assets[2].browser_download_url);
+      await reviewWindows($('#get-spoke'), fixtureWindows, build.assets[2].browser_download_url);
       await route.fulfill({json: releases, headers: {'access-control-allow-origin': '*'}});
       await page.waitForFunction(() => !document.querySelector('#release-status').textContent.startsWith('Checking'));
       if (releases.length) {

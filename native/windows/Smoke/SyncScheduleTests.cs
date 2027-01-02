@@ -814,8 +814,18 @@ internal static class SyncScheduleTests
         await Run();
         That(!pump.CheckingMailbox(outlook) && pump.PausedUntil(outlook.Id) != null &&
             reads.SequenceEqual([gmail.Id]), "Refresh all leaves a paused mailbox idle, including in Settings");
+        // Settings can open with a snapshot that has no retry time while the pump still has a hold.
+        var cached = new MailStatus(0, true, false, false, 0, null, HistoryPending: true);
+        var connection = new SyncPump.MailboxConnection(pump, outlook, cached, reviewingAddress: false);
+        string? History() => connection.Read(pump, [outlook])?.State.HistoryNote(clock.Now,
+            System.Globalization.CultureInfo.InvariantCulture, pump.PausedUntil(outlook.Id) != null);
         retryAfter = null;
+        That(History() == "Older mail paused", "The provider hold applies to the open Settings row.");
         clock.Now += 70;
+        That(History() == "Older mail pending", "Settings leaves the hold at the deadline before another check.");
+        clock.Now--;
+        That(History() == "Older mail paused", "Rolling the clock back restores the hold on the same snapshot.");
+        clock.Now++;
         await Run();
         That(pump.PausedUntil(outlook.Id) == null && reads.Count(id => id == outlook.Id) == 1,
             "The queued refresh runs once when the pause ends");
@@ -858,9 +868,12 @@ internal static class SyncScheduleTests
         var stalled = gap with { HistoryStalled = true };
         var culture = System.Globalization.CultureInfo.InvariantCulture;
         That(gap.HistoryNote(clock.Now, culture) == null &&
-            (checking with { HistoryChecked = null }).HistoryNote(clock.Now, culture) == "Older mail pending · 90 messages on device" &&
-            (checking with { RetryAfter = clock.Now + 30 }).HistoryNote(clock.Now, culture) == "Mail recheck paused · 12 messages checked",
-            "A single missing message never describes an active import and a relist counts verified mail.");
+            (checking with { HistoryChecked = null }).HistoryNote(clock.Now, culture) == "Older mail pending · 90 messages on device",
+            "A single missing message never describes an active import.");
+        var retrying = checking with { RetryAfter = clock.Now + 30 };
+        That(retrying.HistoryNote(clock.Now + 29, culture) == "Mail recheck paused · 12 messages checked" &&
+            retrying.HistoryNote(clock.Now + 30, culture) == "Mail recheck pending · 12 messages checked",
+            "The same snapshot keeps the checked count when the retry deadline passes.");
         Account[] accounts = [gmail, outlook];
         checking = checking with { HistoryResumeAt = clock.Now + 17 };
         var resumes = DateTimeOffset.FromUnixTimeSeconds(clock.Now + 17).LocalDateTime;

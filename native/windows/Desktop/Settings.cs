@@ -13,7 +13,6 @@ internal sealed partial class Workspace
     // Mailboxes the user opened or closed on the page.
     private readonly Dictionary<string, bool> mailboxFolds = [];
     private Action<string?>? refreshMailboxSettings;
-    private long? historySummaryExpiresAt;
     private bool rereadAfterSettings;
 
     private static readonly Uri PrivacyPage = new("https://spoke.alvinhua.ng/privacy");
@@ -160,7 +159,6 @@ internal sealed partial class Workspace
     private async Task CloseSettings()
     {
         refreshMailboxSettings = null;
-        historySummaryExpiresAt = null;
         settings.Visibility = Visibility.Collapsed;
         split.Visibility = Visibility.Visible;
         if (shown == null) detail = false;
@@ -311,8 +309,6 @@ internal sealed partial class Workspace
                 notes.Add(note);
                 long now = Now;
                 if (snapshot.LastSyncNote(account, now, CultureInfo.CurrentCulture) is string synced) notes.Add(synced);
-                if (snapshot.HistoryResumeAt is long at && at > now)
-                    historySummaryExpiresAt = Math.Min(historySummaryExpiresAt ?? at, at);
                 if (snapshot.HistoryNote(now, CultureInfo.CurrentCulture, pump.PausedUntil(account.Id) != null) is string progress)
                     notes.Add(progress);
                 else if (snapshot.Incomplete) notes.Add("Some mail may be missing on this device");
@@ -325,7 +321,12 @@ internal sealed partial class Workspace
 
         var access = new List<UIElement>();
         Button? refresh = account.Sample ? null : Action("Refresh", RefreshMailbox(account), quiet: true);
-        if (refresh != null) access.Add(refresh);
+        if (refresh != null)
+        {
+            refresh.AllowFocusWhenDisabled = true;
+            AutomationProperties.SetName(refresh, "Refresh " + account.Email);
+            access.Add(refresh);
+        }
         Button? signIn = account.Sample || account.Kind == null ? null
             : Action("Sign in again", "Sign in to " + account.Email + " again", () =>
                 connection.IsCurrent(pump, accounts) ? FindAddress(() => SignInAgain(account)) : Task.CompletedTask);
@@ -428,20 +429,26 @@ internal sealed partial class Workspace
             if (refresh != null)
             {
                 var progress = RefreshStatus(account);
-                refresh.Content = progress ?? "Refresh";
-                refresh.AllowFocusWhenDisabled = true;
-                refresh.IsEnabled = progress == null;
-                AutomationProperties.SetName(refresh, "Refresh " + account.Email +
-                    (progress == null ? "" : ", " + progress));
+                var label = progress ?? "Refresh";
+                if (refresh.Content as string != label)
+                {
+                    refresh.Content = label;
+                    refresh.IsEnabled = progress == null;
+                    AutomationProperties.SetName(refresh, "Refresh " + account.Email +
+                        (progress == null ? "" : ", " + progress));
+                }
             }
-            if (next == status && next.State.HistoryResumeAt == null) return;
+            if (next != status)
+            {
+                status = next;
+                summary.FontWeight = change != null || next.State.Failed > 0 || next.State.LostEdits > 0 || next.NeedsSignIn
+                    ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+                signInNeeded.Visibility = Shown(next.NeedsSignIn);
+            }
+            // A pause can end or return after a clock change with the same cached status.
             var text = Summary(next.State, next.Note);
-            if (next == status && summary.Text == text) return;
-            status = next;
+            if (summary.Text == text) return;
             summary.Text = text;
-            summary.FontWeight = change != null || next.State.Failed > 0 || next.State.LostEdits > 0 || next.NeedsSignIn
-                ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-            signInNeeded.Visibility = Shown(next.NeedsSignIn);
             AutomationProperties.SetName(row, $"{account.Email}, {summary.Text}");
         });
         row.Expanding += (_, _) => mailboxFolds[account.Id] = true;

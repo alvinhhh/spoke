@@ -353,7 +353,8 @@ class WindowsSetupTests(unittest.TestCase):
             self.assertIn(name, self.settings)
 
     def test_folded_mailboxes_still_show_their_state(self):
-        self.assertIn('AutomationProperties.SetName(row, $"{account.Email}, {summary.Text}")', self.mailbox)
+        label = 'AutomationProperties.SetName(row, $"{account.Email}, {summary.Text}")'
+        self.assertIn(label, self.mailbox.split("updates.Add(account.Id", 1)[0])
         self.assertRegex(self.mailbox, r"IsExpanded = change != null \|\|")
         self.assertIn("mailboxFolds[account.Id] = true", self.mailbox)
         self.assertIn("mailboxFolds[account.Id] = false", self.mailbox)
@@ -363,12 +364,33 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertIn('if (reviewingAddress) return ("New address to review"', connection)
         self.assertIn("new SyncPump.MailboxConnection(pump, account, state, change != null)", self.mailbox)
         self.assertIn('Summary(state, status?.Note ?? "")', self.mailbox)
-        self.assertIn("summary.Text = Summary(next.State, next.Note)", self.mailbox)
+        # Recheck all open Settings rows even if a sync is still running or the clock moved back.
+        tick = between(self.workspace, "timer.Tick +=", "_ = Run(Poll)")
+        self.assertIn("if (!MailShown) refreshMailboxSettings?.Invoke(null);", tick)
+        self.assertIn("if (id == null) { foreach (var update in updates.Values) update(); }", self.settings)
+        update = between(self.mailbox, "updates.Add(account.Id", "row.Expanding")
+        guard = "if (connection.Read(pump, accounts) is not { } next) return;"
+        self.assertIn(guard, update)
+        # The button can change independently of the summary, even with no history to show.
+        refresh = between(update, guard, "var text = Summary(next.State, next.Note)")
+        self.assertIn("var progress = RefreshStatus(account);", refresh)
+        self.assertIn('var label = progress ?? "Refresh";', refresh)
+        self.assertIn("if (refresh.Content as string != label)", refresh)
+        self.assertIn("refresh.Content = label;", refresh)
+        self.assertIn("refresh.IsEnabled = progress == null;", refresh)
+        self.assertIn('AutomationProperties.SetName(refresh, "Refresh " + account.Email +', refresh)
+        self.assertIn("refresh.AllowFocusWhenDisabled = true;", self.mailbox)
+        # Snapshot equality alone cannot skip the current text or its accessible name.
+        self.assertNotIn("return;", refresh)
+        self.assertIn("var text = Summary(next.State, next.Note); if (summary.Text == text) return; "
+                      "summary.Text = text; " + label, " ".join(update.split()))
+        self.assertNotIn("IsExpanded", update)
         for state in ("notes.Add(note)", "changes waiting", "changes failed"):
             self.assertIn(state, self.mailbox)
         # The same progress text as the inbox takes precedence over the missing-mail fallback.
-        self.assertIn("if (snapshot.HistoryNote(Now, CultureInfo.CurrentCulture) is string progress) notes.Add(progress);",
-                      self.mailbox)
+        self.assertIn("long now = Now;", self.mailbox)
+        self.assertIn("if (snapshot.HistoryNote(now, CultureInfo.CurrentCulture, pump.PausedUntil(account.Id) != null) "
+                      "is string progress) notes.Add(progress);", " ".join(self.mailbox.split()))
         self.assertIn('else if (snapshot.Incomplete) notes.Add("Some mail may be missing on this device");',
                       self.mailbox)
 

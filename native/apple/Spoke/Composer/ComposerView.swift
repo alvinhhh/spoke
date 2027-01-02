@@ -244,10 +244,11 @@ private struct ComposerContent: View {
     private var openEndpoint: EndpointWriter? { host.endpoint.flatMap { $0.isOpen ? $0 : nil } }
     private var openPaired: PairedWriter? { host.paired.flatMap { $0.isOpen ? $0 : nil } }
     private var panelVisible: Bool { suggestionsVisible || openEndpoint != nil || openPaired != nil }
-    // An empty local request needs one input, not a second editor.
+    // Keep the message in place while typing. Full reviews need their own space.
     private var compactPrompt: Bool {
         #if os(macOS)
-        suggestionsVisible && openEndpoint == nil && openPaired == nil
+        if let openEndpoint { return openEndpoint.usesCompactPrompt }
+        return suggestionsVisible && openPaired == nil
             && suggestion.phase == .idle && host.assistance.access.isAllowed
             && host.assistance.tools.contains(host.assistance.tool)
         #else
@@ -334,7 +335,7 @@ private struct ComposerContent: View {
                 }
                 #else
                 if compactPrompt {
-                    review
+                    writingPanel
                         .frame(maxWidth: ComposerColumn.measure)
                         .padding(.horizontal, ComposerColumn.margin)
                         .padding(.vertical, 10)

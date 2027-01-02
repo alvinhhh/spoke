@@ -1471,6 +1471,47 @@ final class EndpointSourceTests: XCTestCase {
         await wait { writer.isLoaded }
     }
 
+    private struct PlanComposer: View {
+        let writer: EndpointWriter
+        let draft: ComposeDraft
+        @FocusState private var focused: Bool
+
+        var body: some View {
+            EndpointPanel(writer: writer, draft: draft, canEdit: true, isInstructionFocused: $focused, onAccept: { _ in })
+        }
+    }
+
+    func testChatGPTPromptStartsWithTheInstructionAndReturnOnlyOpensReview() async throws {
+        await openPlan(.gmail)
+        let original = draft
+        XCTAssertTrue(writer.usesCompactPrompt)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 420),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.contentView = nil; window.close() }
+        let view = NSHostingView(rootView: PlanComposer(writer: writer, draft: draft).padding(16))
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        await wait { window.firstResponder is NSTextView }
+        XCTAssertLessThan(view.fittingSize.height, 145)
+        let field = try XCTUnwrap(window.firstResponder as? NSTextView)
+        field.insertText("Make it shorter.", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await wait { self.writer.instruction == "Make it shorter." }
+        let enter = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        window.sendEvent(enter)
+        await wait { self.writer.step == .preview }
+        XCTAssertFalse(writer.usesCompactPrompt)
+        XCTAssertEqual(script.sent("previewPlan").count, 1)
+        XCTAssertEqual(writer.consent, .init())
+        XCTAssertTrue(script.sent("submitPlan").isEmpty)
+        writer.stop()
+        XCTAssertTrue(writer.usesCompactPrompt)
+        XCTAssertEqual(writer.instruction, "Make it shorter.")
+        XCTAssertEqual(draft, original)
+    }
+
     func testConnectedPlanApprovalDoesNotUseTheAPIKeyOrChangeTheDraft() async throws {
         await openPlan(.imap)
         let original = draft
@@ -1538,9 +1579,11 @@ final class EndpointSourceTests: XCTestCase {
 
     func testPausedOrUntestedPlansNeverFallBack() async {
         await openPlan(verified: false)
+        XCTAssertFalse(writer.usesCompactPrompt)
         writer.prepare()
         XCTAssertNil(writer.planChoice)
         await openPlan(paused: true)
+        XCTAssertFalse(writer.usesCompactPrompt)
         writer.prepare()
         XCTAssertNil(writer.planChoice)
         XCTAssertTrue(script.sent("previewPlan").isEmpty)
@@ -1564,13 +1607,16 @@ final class EndpointSourceTests: XCTestCase {
     }
 
     func testTheReviewKeepsTheExactExcerptsOfItsRequest() async throws {
+        XCTAssertTrue(writer.usesCompactPrompt)
         writer.prepare()
         await wait { writer.step == .preview }
+        XCTAssertFalse(writer.usesCompactPrompt)
         XCTAssertNil(writer.answered)
         let preview = try XCTUnwrap(writer.preview)
         writer.consent = Self.approved
         writer.submit()
         await wait { writer.step == .review }
+        XCTAssertFalse(writer.usesCompactPrompt)
         XCTAssertEqual(writer.answered, preview)
         XCTAssertEqual(writer.answered?.sources, [
             .init(id: "q1", own: true, text: "Is USD 800 for all 400 copies?"),

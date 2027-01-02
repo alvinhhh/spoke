@@ -21,6 +21,25 @@ struct EndpointPanel: View {
     private var hasText: Bool { !message.allSatisfy(\.isWhitespace) }
 
     var body: some View {
+        Group {
+            #if os(macOS)
+            if writer.usesCompactPrompt { prompt } else { detail }
+            #else
+            detail
+            #endif
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+        .onChange(of: draft) { writer.editorChanged() }
+        .onChange(of: canEdit) { writer.editorChanged() }
+        .onChange(of: spoken) { if let spoken { AccessibilityNotification.Announcement(spoken).post() } }
+        .sheet(item: $start, onDismiss: writer.reload) { EndpointSettings(client: writer.client, provider: $0.provider) }
+        #if os(macOS)
+        .sheet(isPresented: $showsPlan, onDismiss: writer.reload) { ChatGPTSettings(account: writer.client.account) }
+        #endif
+    }
+
+    private var detail: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(title).font(.headline).accessibilityAddTraits(.isHeader)
@@ -49,15 +68,6 @@ struct EndpointPanel: View {
             .id(title)
         }
         .background(ComposerStyle.quietSurface)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(title)
-        .onChange(of: draft) { writer.editorChanged() }
-        .onChange(of: canEdit) { writer.editorChanged() }
-        .onChange(of: spoken) { if let spoken { AccessibilityNotification.Announcement(spoken).post() } }
-        .sheet(item: $start, onDismiss: writer.reload) { EndpointSettings(client: writer.client, provider: $0.provider) }
-        #if os(macOS)
-        .sheet(isPresented: $showsPlan, onDismiss: writer.reload) { ChatGPTSettings(account: writer.client.account) }
-        #endif
     }
 
     private var title: String {
@@ -103,12 +113,16 @@ struct EndpointPanel: View {
             planSetup
             #endif
         } else if let route = writer.route {
+            #if os(iOS)
             VStack(alignment: .leading, spacing: 6) {
                 EndpointSummary(account: writer.client.account, route: route)
                 choices(isSetUp: true).buttonStyle(.borderless)
             }
             Divider()
             form
+            #else
+            providerPrompt(route)
+            #endif
         } else {
             Text(verbatim: EndpointSummary.introduction(for: writer.client.account))
                 .fixedSize(horizontal: false, vertical: true)
@@ -117,13 +131,70 @@ struct EndpointPanel: View {
     }
 
     #if os(macOS)
+    private var prompt: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let notice = writer.notice { ComposerNotice(notice) }
+            if !writer.isLoaded {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(writer.title).foregroundStyle(MailColor.secondary)
+                    Spacer()
+                    Button("Cancel", action: writer.close).buttonStyle(.borderless)
+                }
+                .frame(minHeight: 40)
+            } else if writer.usesPlan {
+                writingPrompt(source: "ChatGPT · \(modelName(writer.model))") {
+                    Picker("ChatGPT model", selection: $writer.model) {
+                        ForEach(writer.planModels) { Text(verbatim: $0.name).tag($0.slug) }
+                    }
+                    .pickerStyle(.inline)
+                    Divider()
+                    Button("ChatGPT settings…") { showsPlan = true }
+                }
+            } else if let route = writer.route {
+                providerPrompt(route)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func providerPrompt(_ route: Endpoint.Route) -> some View {
+        writingPrompt(source: "\(route.target.provider.title) · \(route.target.model)") {
+            choices(isSetUp: true)
+        }
+    }
+
+    private func writingPrompt<Settings: View>(source: String, @ViewBuilder settings: () -> Settings) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Menu {
+                settings()
+            } label: {
+                HStack(spacing: 5) {
+                    Text(verbatim: source).lineLimit(1).truncationMode(.middle)
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                }
+                .font(.callout).foregroundStyle(MailColor.secondary).contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden)
+            .fixedSize(horizontal: false, vertical: true)
+            .disabled(writer.step != .task)
+            .accessibilityLabel("Model").accessibilityValue(source)
+            .accessibilityIdentifier("compose.model")
+            WritingPrompt(
+                action: $writer.action, instruction: $writer.instruction, isInstructionFocused: isInstructionFocused,
+                actions: SuggestionAction.allCases, templates: false, source: source, helpText: source,
+                hasText: hasText, warnsAboutQuotes: false, canRequest: canPrepare, checking: writer.step != .task,
+                reviewFirst: true, onRequest: prepare, onClose: writer.close
+            ) { EmptyView() }
+            if writer.client.account.sample {
+                note(EndpointSummary.caution(for: writer.client.account))
+            }
+        }
+    }
+
     @ViewBuilder private var planSetup: some View {
         if let state = writer.planStatus {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(verbatim: writer.client.account.email).fontWeight(.medium).textSelection(.enabled)
-                if let identity = state.identity {
-                    note("ChatGPT · \(identity.label) · \(identity.tag)")
-                }
+            VStack(alignment: .leading, spacing: 6) {
                 if let reason = planIssue(state) { note(reason) }
                 if state.usage?.state == .limitReached, let url = ChatGPT.page(state.usage?.manageUrl, on: "chatgpt.com") {
                     Link("Manage usage", destination: url).buttonStyle(.borderedProminent)
@@ -131,25 +202,11 @@ struct EndpointPanel: View {
                 Button(state.status == .notConnected ? "Connect ChatGPT…" : "ChatGPT settings…") { showsPlan = true }
                     .buttonStyle(.borderless)
             }.disabled(writer.step != .task)
-            if writer.planChoice != nil {
-                Divider()
-                planUsage
-                Picker("Model", selection: $writer.model) {
-                    ForEach(writer.planModels) { Text(verbatim: $0.name).tag($0.slug) }
-                }.disabled(writer.step != .task)
-                form
-            }
         }
     }
 
-    private var planUsage: some View {
-        HStack {
-            Text("Using ChatGPT plan").foregroundStyle(MailColor.secondary)
-            Spacer(minLength: 6)
-            if let url = ChatGPT.page(writer.planStatus?.usage?.manageUrl, on: "chatgpt.com") {
-                Link("Manage usage", destination: url)
-            }
-        }.font(.callout)
+    private func modelName(_ slug: String) -> String {
+        writer.planModels.first { $0.slug == slug }?.name ?? slug
     }
 
     private func planIssue(_ state: ChatGPT.State) -> String? {
@@ -178,6 +235,7 @@ struct EndpointPanel: View {
         }
     }
 
+    #if os(iOS)
     @ViewBuilder private var form: some View {
         Group {
             Picker("Action", selection: $writer.action) {
@@ -194,14 +252,19 @@ struct EndpointPanel: View {
             }
             if !writer.usesPlan { note(EndpointSummary.caution(for: writer.client.account)) }
             if writer.action.needsText, !hasText { Text("Write some text first.").font(.callout) }
-            Button("Review request") {
-                isInstructionFocused.wrappedValue = false
-                writer.prepare()
-            }
+            Button("Review request", action: prepare)
             .buttonStyle(.bordered).largeTouch()
             .disabled(!canPrepare)
         }
         .disabled(writer.step != .task)
+    }
+
+    #endif
+
+    private func prepare() {
+        guard canPrepare, writer.step == .task else { return }
+        isInstructionFocused.wrappedValue = false
+        writer.prepare()
     }
 
     private var canPrepare: Bool {
@@ -214,9 +277,8 @@ struct EndpointPanel: View {
     @ViewBuilder private func request(_ preview: Endpoint.Preview) -> some View {
         destination(preview)
         Divider()
-        note("The request contains this text and nothing else from your mail.")
-        excerpt("Prompt", preview.prompt)
-        excerpt("Instructions", preview.instructions)
+        excerpt("Text to share", preview.prompt)
+        excerpt("Writing instructions", preview.instructions)
         if let scope = scope(of: preview) { note(scope) }
         Divider()
         if preview.plan != nil {
@@ -246,17 +308,35 @@ struct EndpointPanel: View {
     @ViewBuilder private func destination(_ preview: Endpoint.Preview) -> some View {
         if let route = preview.route {
             EndpointSummary(account: writer.client.account, route: route)
-        } else if let plan = preview.plan, let identity = preview.identity, let cost = preview.cost {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: "OpenAI · \(plan.model)").fontWeight(.medium)
-                Text(verbatim: "ChatGPT · \(identity.label) · \(identity.tag)").font(.callout)
-                Text(verbatim: "Mailbox · \(writer.client.account.email)").font(.callout)
+        }
+        #if os(macOS)
+        if let plan = preview.plan, let identity = preview.identity, let cost = preview.cost {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: "OpenAI · \(modelName(plan.model))").fontWeight(.medium)
+                        .help(plan.model)
+                    Spacer(minLength: 0)
+                    if let url = ChatGPT.page(writer.planStatus?.usage?.manageUrl, on: "chatgpt.com") {
+                        Link("Manage usage", destination: url).font(.callout).fixedSize()
+                    }
+                }
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
+                    GridRow {
+                        Text("ChatGPT").foregroundStyle(MailColor.secondary)
+                        Text(verbatim: identity.label)
+                            .help("Connection \(identity.tag)")
+                            .accessibilityHint("Connection \(identity.tag)")
+                    }
+                    GridRow {
+                        Text("Mailbox").foregroundStyle(MailColor.secondary)
+                        Text(verbatim: writer.client.account.email)
+                    }
+                }
+                .font(.callout)
                 note(cost)
-                #if os(macOS)
-                planUsage
-                #endif
             }.textSelection(.enabled)
         }
+        #endif
     }
 
     private func excerpt(_ title: String, _ text: String, spoken: String? = nil) -> some View {
@@ -428,6 +508,14 @@ struct EndpointApproval: View {
 }
 
 extension EndpointWriter {
+    #if os(macOS)
+    var usesCompactPrompt: Bool {
+        guard isOpen, step == .task || step == .preparing else { return false }
+        if !isLoaded { return notice == nil }
+        return usesPlan ? planChoice != nil : route != nil
+    }
+    #endif
+
     var title: String { usesPlan ? "Ask ChatGPT" : "Ask a model" }
     var menuTitle: String { isOpen ? "Hide suggestion panel" : title }
 }

@@ -46,6 +46,7 @@ final class SuggestionAcceptanceTests: XCTestCase {
     private struct Composer: View {
         @Bindable var host: Host
         let input: ComposerInput
+        let prepared: Bool
 
         var body: some View {
             let version = host.version
@@ -55,7 +56,7 @@ final class SuggestionAcceptanceTests: XCTestCase {
                 status: host.status,
                 assistance: ComposerAssistance(
                     access: .allowed(destination: "local templates", sharedContext: nil),
-                    tool: host.tool, tools: [host.tool], threadVersion: version, prepared: true,
+                    tool: host.tool, tools: [host.tool], threadVersion: version, prepared: prepared,
                     request: { try host.request($0) }, check: { _, _, _ in try await host.check() },
                     isCurrent: { host.version == version && host.allowed && host.status.outbox.allowsEditing },
                     dismiss: { host.dismissals += 1 }),
@@ -65,6 +66,7 @@ final class SuggestionAcceptanceTests: XCTestCase {
         }
     }
 
+    private let input = ComposerInput()
     private var host: Host!
     private var window: NSWindow!
 
@@ -73,7 +75,10 @@ final class SuggestionAcceptanceTests: XCTestCase {
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1_000, height: 640), styleMask: [.titled], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: Composer(host: host, input: ComposerInput()))
+    }
+
+    private func showComposer(prepared: Bool) {
+        window.contentView = NSHostingView(rootView: Composer(host: host, input: input, prepared: prepared))
         window.contentView?.layoutSubtreeIfNeeded()
     }
 
@@ -100,6 +105,7 @@ final class SuggestionAcceptanceTests: XCTestCase {
 
     /// Presses the shortcut until the review is on screen and takes it.
     private func acceptAndWaitForCheck(line: UInt = #line) async throws {
+        showComposer(prepared: true)
         let deadline = Date().addingTimeInterval(15)
         while host.checks == 0, Date() < deadline {
             window.contentView?.layoutSubtreeIfNeeded()
@@ -108,6 +114,66 @@ final class SuggestionAcceptanceTests: XCTestCase {
         }
         XCTAssertEqual(host.checks, 1, line: line)
         XCTAssertEqual(host.draft.body, Host.own + Host.kept, "Nothing changes before the check", line: line)
+    }
+
+    func testCommandJStartsTypingInThePromptWithoutEditingOrSubmitting() async throws {
+        showComposer(prepared: false)
+        await settle()
+        let field = try XCTUnwrap(input.body.formatting.view)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let before = host.draft
+        let key = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, characters: "j", charactersIgnoringModifiers: "j", isARepeat: false, keyCode: 38))
+        XCTAssertTrue(window.performKeyEquivalent(with: key))
+        await settle()
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        XCTAssertFalse(editor === field)
+        editor.insertText("Reply yes, Friday works.", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await settle()
+        XCTAssertEqual(editor.string, "Reply yes, Friday works.")
+        XCTAssertEqual(host.draft, before)
+        XCTAssertEqual(host.queued, 0)
+        XCTAssertEqual(host.requests, 0)
+    }
+
+    func testPastingAnImageBeforeTheSignatureUndoesAndRedoesTheAttachmentWithTheText() async throws {
+        showComposer(prepared: false)
+        await settle()
+        let field = try XCTUnwrap(input.body.formatting.view)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let selection = NSRange(location: Host.own.utf16.count, length: 0)
+        field.setSelectedRange(selection)
+        var original = host.draft
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        bitmap.setColor(.systemBlue, atX: 0, y: 0)
+        board.declareTypes([.png], owner: nil)
+        XCTAssertTrue(board.setData(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])), forType: .png))
+        XCTAssertTrue(field.readSelection(from: board))
+        let deadline = Date().addingTimeInterval(5)
+        while input.imports.isLoading && Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        await settle()
+        var pasted = host.draft
+        XCTAssertEqual(pasted.revision, original.revision + 1)
+        XCTAssertEqual(pasted.body, Host.own + "\u{fffc}" + Host.kept)
+        XCTAssertEqual(pasted.formatting, [DraftFormat(start: selection.location, length: 1, image: 0)])
+        XCTAssertEqual(pasted.attachments.count, 1)
+        XCTAssertEqual(host.saved.last?.body, pasted.body)
+        let undo = try XCTUnwrap(field.undoManager)
+        undo.undo()
+        await settle()
+        original.revision = pasted.revision + 1
+        XCTAssertEqual(host.draft, original)
+        undo.redo()
+        await settle()
+        pasted.revision = original.revision + 1
+        XCTAssertEqual(host.draft, pasted)
+        XCTAssertEqual(host.queued, 0)
+        XCTAssertEqual(host.requests, 0)
     }
 
     func testAcceptingChangesTheDraftOnceAndSendsNothing() async throws {

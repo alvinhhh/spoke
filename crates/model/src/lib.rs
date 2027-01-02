@@ -205,10 +205,15 @@ impl Message {
         if self.html_deferred || self.empty_letter() {
             return true;
         }
-        // Versions 2 and 3 omitted some embedded picture formats.
-        // Refresh a working layout only on request.
+        // Version 2 could hide an entire presentation table, leaving only
+        // the text alternative and the image count. Even a regular logo
+        // inside that table counted as a possible tracker.
         if matches!(self.html_version, Some(2 | 3)) {
-            return false;
+            return self.html_version == Some(2)
+                && self.reader_html.is_none()
+                && self.remote_images != 0
+                && self.body_images.is_empty()
+                && self.body_runs.is_empty();
         }
         if self.html_version == Some(1)
             && let Some(layout) = &self.reader_html

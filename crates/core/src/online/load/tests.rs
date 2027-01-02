@@ -492,6 +492,24 @@ fn cached_layouts_allow_manual_repair_without_redownloading_readable_mail() {
         let mut old = case.full.clone();
         old.html_version = Some(version);
         assert!(!old.can_request_html());
+        old.remote_images = 1;
+        old.suspected_trackers = 1;
+        assert!(old.can_request_html());
+        assert_eq!(old.needs_html_refresh(), version == 2);
+        old.body_runs.push(spoke_model::BodyRun {
+            start: 0,
+            length: 7,
+            style: 1,
+        });
+        assert!(!old.needs_html_refresh());
+        old.body_runs.clear();
+        old.body_images.push(spoke_model::BodyImage {
+            offset: 0,
+            alt: "Logo".into(),
+            source: spoke_model::ImageSource::Remote("https://shop.example.org/logo.png".into()),
+        });
+        assert!(!old.needs_html_refresh());
+        old.body_images.clear();
         old.reader_html = Some("<p>Order complete</p>".into());
         assert!(old.can_request_html() && !old.needs_html_refresh());
         old.reader_html = None;
@@ -503,6 +521,89 @@ fn cached_layouts_allow_manual_repair_without_redownloading_readable_mail() {
         ..case.full.clone()
     };
     assert!(!current.can_request_html() && !current.needs_html_refresh());
+}
+
+#[test]
+fn a_saved_receipt_with_a_hidden_table_refreshes_once_when_formatting_is_allowed() {
+    for hidden in ["", " hidden"] {
+        let case = Case::new(Provider::Gmail);
+        let raw = format!(
+            concat!(
+                "From: notice@example.org\r\nSubject: Order 41\r\n",
+                "Content-Type: multipart/alternative; boundary=receipt\r\n\r\n",
+                "--receipt\r\nContent-Type: text/plain\r\n\r\nOrder 41, $18.00\r\n",
+                "--receipt\r\nContent-Type: text/html\r\n\r\n",
+                "<table role='presentation' aria-hidden='true'{}><tr>",
+                "<td><img src='https://shop.example.org/logo.png'>Order 41</td>",
+                "<td>$18.00</td></tr></table>\r\n--receipt--\r\n"
+            ),
+            hidden
+        );
+        let original = Message {
+            id: UID.into(),
+            account_id: case.target.account_id.clone(),
+            thread_id: case.target.thread_id.clone(),
+            revision: REVISION.into(),
+            internet_id: case.full.internet_id.clone(),
+            at: case.full.at,
+            folder: "inbox".into(),
+            ..spoke_sync::parse_mime(raw.as_bytes()).unwrap()
+        };
+        assert_eq!(original.body.trim(), "Order 41, $18.00");
+        assert_eq!(
+            (original.remote_images, original.suspected_trackers),
+            (1, 1)
+        );
+        assert!(original.body_images.is_empty() && original.body_runs.is_empty());
+        if hidden.is_empty() {
+            let html = original.reader_html.as_deref().unwrap();
+            assert!(html.contains("<table") && html.contains("<td"));
+            assert!(html.contains("Order 41") && html.contains("$18.00"));
+            assert!(!html.contains("<img") && !html.contains("https://"));
+        } else {
+            assert!(original.reader_html.is_none());
+        }
+
+        let old = Message {
+            html_version: Some(2),
+            reader_html: None,
+            starred: true,
+            unread: true,
+            folder: "archive".into(),
+            labels: vec!["Orders".into()],
+            ..original.clone()
+        };
+        case.read(&Cancel::default(), || Ok(old.clone())).unwrap();
+        assert!(case.receipt().needs_html_refresh);
+        {
+            let state = case.engine.lock().unwrap();
+            let m = state.store.mailbox(&case.target.account_id).unwrap();
+            m.set_reader_formatted(false).unwrap();
+            m.set_formatted_sender("other@example.org", true).unwrap();
+            let plain = m.reader_thread(&case.target.thread_id).unwrap().remove(0);
+            assert!(!plain.needs_html_refresh && !plain.can_request_html);
+            m.set_formatted_sender(&old.from, true).unwrap();
+        }
+        let allowed = case.receipt();
+        assert!(allowed.needs_html_refresh && allowed.can_request_html);
+        let result = case
+            .read(&Cancel::default(), || Ok(original.clone()))
+            .unwrap();
+        assert_eq!(result["changed"], 1);
+        let saved = case.receipt();
+        assert_eq!(saved.message.body, old.body);
+        assert_eq!(saved.message.reader_html, original.reader_html);
+        assert_eq!(saved.message.html_version, original.html_version);
+        assert!(saved.pictures.is_none());
+        assert!(saved.message.starred && saved.message.unread);
+        assert_eq!(saved.message.folder, old.folder);
+        assert_eq!(saved.message.labels, old.labels);
+        assert!(!saved.needs_html_refresh && !saved.can_request_html);
+        case.read(&Cancel::default(), || {
+            panic!("already checked the original")
+        })
+        .unwrap();
+    }
 }
 
 #[test]

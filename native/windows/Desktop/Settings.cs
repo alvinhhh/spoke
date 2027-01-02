@@ -309,7 +309,7 @@ internal sealed partial class Workspace
                 notes.Add(note);
                 long now = Now;
                 if (snapshot.LastSyncNote(account, now, CultureInfo.CurrentCulture) is string synced) notes.Add(synced);
-                if (snapshot.HistoryNote(now, CultureInfo.CurrentCulture, pump.PausedUntil(account.Id) != null) is string progress)
+                if (snapshot.HistoryNote(now, CultureInfo.CurrentCulture, pump.PausedUntil(account.Id) != null, account.Kind) is string progress)
                     notes.Add(progress);
                 else if (snapshot.Incomplete) notes.Add("Some mail may be missing on this device");
                 if (account.Standard) notes.Add(account.Kind == Provider.Pop3 ? "drafts and changes stay on this device" : "drafts stay on this device");

@@ -27,6 +27,7 @@ internal static class SyncScheduleTests
         await InboxNotice(gmail, outlook);
         HistoryResumeTime();
         await MailboxHistory(gmail, outlook);
+        await GmailHistoryTotals(gmail, outlook);
         await HistoryProgress(gmail, outlook);
         await ReplacedLogin(outlook);
         await ConfirmedAddress(outlook, gmail);
@@ -982,6 +983,75 @@ internal static class SyncScheduleTests
         That(await Combined(downloading with { HistoryStalled = true, HistoryRetryAfter = until }) ==
             ($"{outlook.Email} · Some folders paused until {local:t}.\nOlder mail", single),
             "One mailbox with both waiting and active folders needs its address only once.");
+    }
+
+    private static async Task GmailHistoryTotals(Account gmail, Account outlook)
+    {
+        var clock = new Clock(1_800_000_000);
+        var culture = (System.Globalization.CultureInfo)System.Globalization.CultureInfo.InvariantCulture.Clone();
+        culture.NumberFormat.NumberGroupSeparator = ".";
+        var download = Wire.Decode<MailStatus>("""
+            {"ok":true,"data":{"historyPending":true,"historyMessages":1200,"historyTotal":9100}}
+            """);
+        var check = download with { HistoryChecked = 80 };
+        string? Note(MailStatus status) => status.HistoryNote(clock.Now, culture, provider: Provider.Gmail);
+        const string saved = "Older mail pending · 1.200 messages on device";
+        That(download.HistoryTotal == 9100 && Note(download) == saved + " · 9.100 in Gmail" &&
+            Note(check) == "Mail recheck pending · 80 messages checked · 9.100 in Gmail" &&
+            Note(download with { HistoryChecked = -1 }) == saved &&
+            Note(download with { HistoryPending = false }) == null &&
+            Note(download with { HistoryPending = false, HistoryStalled = true }) == "Some folders couldn’t update",
+            "Only an active Gmail listing with a valid count gets a localized mailbox total.");
+        foreach (var raw in new[] { "null", "\"9100\"", "9100.5", "9223372036854775808", "{}" })
+        {
+            var status = Wire.Decode<MailStatus>($$$"""
+                {"ok":true,"data":{"historyTotal":{{{raw}}},"historyPending":true,"historyMessages":1200}}
+                """);
+            That(status.HistoryTotal == null && Note(status) == saved,
+                "A malformed optional total leaves the rest of the status readable.");
+        }
+
+        var second = gmail with { Id = "other", Email = "other@example.net" };
+        Account[] accounts = [gmail, second, outlook];
+        var first = download;
+        var work = download with { HistoryMessages = 300, HistoryTotal = 1900 };
+        var other = work;
+        var script = new Script()
+            .On("sync", _ => new SyncPage(false, 0, Incomplete: true))
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("status", request => request.GetProperty("accountId").GetString() == gmail.Id ? first : other);
+        await using var mail = new Mail(new Recorder(script));
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fixture"), clock);
+        async Task<(string? Caption, string? Detail)> Read(MailStatus next)
+        {
+            other = next;
+            pump.Request();
+            await pump.Run(accounts, () => Task.CompletedTask, default);
+            return pump.HistoryProgress([gmail, second]);
+        }
+        const string older = "Older mail in 2 accounts", checking = "Mail recheck in 2 accounts";
+        var onDevice = $"{1500:N0} on device";
+        That(await Read(work) == (older, $"{onDevice} · {11000:N0} in Gmail") &&
+            pump.HistoryProgress([gmail]) == ("Older mail", $"{1200:N0} on device · {9100:N0} in Gmail") &&
+            pump.MailboxNote(gmail) == $"Older mail pending\n{1200:N0} messages on device · {9100:N0} in Gmail" &&
+            pump.HistoryProgress([gmail, outlook]) == (older, onDevice) &&
+            pump.MailboxNote(outlook) == $"Older mail pending · {300:N0} messages on device",
+            "Gmail totals belong in the count detail only and cannot cover another provider.");
+        That(await Read(work with { HistoryTotal = 300 }) == (older, $"{onDevice} · {9400:N0} in Gmail"),
+            "A mailbox at its reported size still contributes to an unfinished combined listing.");
+        foreach (long? total in new long?[] { null, -1, 0, 299, long.MaxValue })
+            That(await Read(work with { HistoryTotal = total }) == (older, onDevice),
+                "A missing, invalid or overflowing total keeps the combined count alone.");
+        first = check;
+        var recheck = work with { HistoryChecked = 0, HistoryTotal = 100 };
+        That(await Read(recheck) == (checking, $"{80:N0} checked · {9200:N0} in Gmail") &&
+            await Read(recheck with { HistoryChecked = 100 }) == (checking, $"{180:N0} checked · {9200:N0} in Gmail") &&
+            await Read(recheck with { HistoryChecked = -1 }) == ("Mail history in 2 accounts", null) &&
+            await Read(download) == ("Mail history in 2 accounts", $"{80:N0} checked · {2400:N0} on device"),
+            "Rechecks compare each checked count with its own total. Mixed modes keep their separate counts.");
+        script.On("status", _ => throw new MailException("unavailable"));
+        That(await Read(work) == (null, null) && pump.MailboxNote(gmail) == null,
+            "An unavailable status clears the previous Gmail counts and totals.");
     }
 
     private static async Task HistoryProgress(Account gmail, Account outlook)

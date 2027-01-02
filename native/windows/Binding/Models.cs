@@ -313,10 +313,28 @@ public sealed class GoogleTokens
     public required string RefreshToken { get; init; }
     public required long ExpiresAt { get; init; }
 }
+// A malformed optional snapshot must not hide the rest of the mailbox status.
+internal sealed class HistoryTotalConverter : JsonConverter<long?>
+{
+    public override long? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out long total)) return total;
+        reader.Skip();
+        return null;
+    }
+
+    public override void Write(Utf8JsonWriter writer, long? value, JsonSerializerOptions options)
+    {
+        if (value is long total) writer.WriteNumberValue(total);
+        else writer.WriteNullValue();
+    }
+}
+
 public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool Offline, int Pending, long? RetryAfter, int LostEdits = 0, string? OutgoingError = null,
     AddressChange? AddressChange = null, long? LastSyncedAt = null, long? InboxCheckedAt = null,
     bool HistoryPending = false, long? HistoryMessages = null, long? HistoryChecked = null, bool HistoryStalled = false,
-    long? HistoryRetryAfter = null, long? HistoryResumeAt = null)
+    long? HistoryRetryAfter = null, long? HistoryResumeAt = null,
+    [property: JsonConverter(typeof(HistoryTotalConverter))] long? HistoryTotal = null)
 {
     // A listing delay never blocks a fresh Inbox check or a queued send.
     internal bool HistoryFailure(long now) => HistoryStalled &&
@@ -330,7 +348,12 @@ public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool 
         return $"{title} {local.ToString("t", culture)}";
     }
 
-    public string? HistoryNote(long now, CultureInfo culture, bool providerPaused = false)
+    internal long? GmailTotal(Provider? provider) =>
+        provider == Provider.Gmail && HistoryPending && HistoryTotal is long total &&
+        (HistoryChecked ?? HistoryMessages) is long count && total > 0 && count >= 0 && count <= total ? total : null;
+
+    public string? HistoryNote(long now, CultureInfo culture, bool providerPaused = false, Provider? provider = null,
+        bool menu = false)
     {
         if (!HistoryPending && !HistoryStalled) return null;
         bool paused = Offline || providerPaused || RetryAfter > now;
@@ -346,7 +369,10 @@ public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool 
         {
             var noun = count == 1 ? "message" : "messages";
             var suffix = checking ? "checked" : "on device";
-            note += $" · {count.ToString("N0", culture)} {noun} {suffix}";
+            var total = GmailTotal(provider);
+            note += menu && total > count ? "\n" : " · ";
+            note += $"{count.ToString("N0", culture)} {noun} {suffix}";
+            if (total is long size && size > count) note += $" · {size.ToString("N0", culture)} in Gmail";
         }
         return issue == null ? note : $"{note} · {issue}";
     }

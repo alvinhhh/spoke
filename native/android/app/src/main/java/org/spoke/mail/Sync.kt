@@ -3,6 +3,7 @@ package org.spoke.mail
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.text.NumberFormat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
@@ -86,12 +87,25 @@ internal fun Status.historyNote(now: Long, clock: Clock): String? {
 
 private val Status.rechecking get() = (historyChecked ?: -1) >= 0
 
-private fun Status.historyCount(): String? {
+// Both account settings and the switcher read the saved status without a provider.
+private fun Status.forAccount(account: Account) =
+    if (historyTotal != null && account.provider != Provider.gmail) copy(historyTotal = null) else this
+
+private fun Status.gmailTotal(): Long? {
+    val count = historyChecked ?: historyMessages ?: return null
+    return historyTotal?.takeIf { historyPending && it > 0 && count >= 0 && count <= it }
+}
+
+private fun Status.historyCount(compact: Boolean = false): String? {
     if (!historyPending) return null
     val count = (if (rechecking) historyChecked else historyMessages)?.takeIf { it >= 0 } ?: return null
-    val unit = if (count == 1L) "message" else "messages"
+    val numbers = NumberFormat.getIntegerInstance()
     val detail = if (rechecking) "checked" else "on device"
-    return "${java.text.NumberFormat.getIntegerInstance().format(count)} $unit $detail"
+    val total = gmailTotal()?.takeIf { it > count }
+    val unit = if (count == 1L) "message" else "messages"
+    val formatted = numbers.format(count)
+    val label = if (compact && total != null) "$formatted $detail" else "$formatted $unit $detail"
+    return if (total == null) label else "$label · ${numbers.format(total)} in Gmail"
 }
 
 // A provider failure can affect just one mailbox. Avoid repeating the
@@ -115,7 +129,7 @@ internal fun offlineNotice(accounts: List<Account>, scope: String?, health: Map<
 }
 
 // A missing or invalid count makes only its own total unknown.
-private inline fun historyTotal(group: List<Pair<Account, Status>>, value: (Status) -> Long?): Long? {
+private inline fun historySum(group: List<Pair<Account, Status>>, value: (Status) -> Long?): Long? {
     if (group.isEmpty()) return null
     var total = 0L
     for ((_, status) in group) {
@@ -130,27 +144,30 @@ private fun historyProgress(mailboxes: List<Pair<Account, Status>>, targets: Lis
     val active = mailboxes.filter { it.second.historyPending }
     if (active.isEmpty()) return null
     val checks = active.filter { it.second.historyChecked != null }
-    val checked = historyTotal(checks) { it.historyChecked }
+    val checked = historySum(checks) { it.historyChecked }
     // Rechecking mail does not remove it from the device. In mixed mode
     // count all saved messages separately from the number verified so far.
-    val saved = if (checks.size == active.size) null else historyTotal(active) { it.historyMessages }
+    val saved = if (checks.size == active.size) null else historySum(active) { it.historyMessages }
     if (checked == null && saved == null) return null
     val counted = if (saved == null) checks else active
     val detail = if (active.size == 1) {
-        active.single().second.historyCount() ?: return null
+        active.single().second.historyCount(compact = true) ?: return null
     } else {
-        val numbers = java.text.NumberFormat.getIntegerInstance()
+        val numbers = NumberFormat.getIntegerInstance()
+        // A partial sum or a mix of checks and downloads has no comparable total.
+        val total = if (checks.isEmpty() || checks.size == active.size) historySum(active) { it.gmailTotal() } else null
         listOfNotNull(
             checked?.let { "${numbers.format(it)} checked" },
             saved?.let { "${numbers.format(it)} on device" },
+            total?.takeIf { it != (checked ?: saved) }?.let { "${numbers.format(it)} in Gmail" },
         ).joinToString(" · ")
     }
     // A folder warning can name a different account, or only part of the import.
     return when {
         counted == targets -> detail
         counted.size == 1 -> "${counted.single().first.email} · $detail"
-        counted.none { it in targets } -> "${java.text.NumberFormat.getIntegerInstance().format(counted.size)} other accounts · $detail"
-        else -> "${java.text.NumberFormat.getIntegerInstance().format(counted.size)} accounts · $detail"
+        counted.none { it in targets } -> "${NumberFormat.getIntegerInstance().format(counted.size)} other accounts · $detail"
+        else -> "${NumberFormat.getIntegerInstance().format(counted.size)} accounts · $detail"
     }
 }
 
@@ -163,7 +180,7 @@ internal fun historyNotice(accounts: List<Account>, scope: String?, health: Map<
         val status = state.status ?: return@mapNotNull null
         if (state.refreshProblem != null || account.id in offlineAccounts || (status.retryAfter ?: 0) > now ||
             !status.historyPending && !status.historyStalled) return@mapNotNull null
-        account to status
+        account to status.forAccount(account)
     }
     if (progress.isEmpty()) return null
     val issues = progress.filter { it.second.historyStalled && it.second.historyDeadline(now) == null }
@@ -259,8 +276,8 @@ internal class Sync(
 
     suspend fun reread(id: String) {
         val latest = engine.status(id)
-        if (connected.none { it.id == id }) return
-        applyStatus(id, latest)
+        val account = connected.firstOrNull { it.id == id } ?: return
+        applyStatus(account, latest)
     }
 
     /** The chooser can open before the first refresh finishes. A late read must not replace its result. */
@@ -268,11 +285,12 @@ internal class Sync(
         fun needed() = health[account.id]?.status == null && connected.any { it === account }
         if (!needed()) return
         val latest = engine.status(account.id)
-        if (needed()) applyStatus(account.id, latest)
+        if (needed()) applyStatus(account, latest)
     }
 
-    private fun applyStatus(id: String, latest: Status) {
-        health = health + (id to (health[id] ?: Health()).copy(status = latest))
+    private fun applyStatus(account: Account, latest: Status) {
+        val previous = health[account.id] ?: Health()
+        health = health + (account.id to previous.copy(status = latest.forAccount(account)))
     }
 
     private fun requestInbox(account: Account, retryOnReconnect: Boolean = true) {
@@ -454,7 +472,7 @@ internal class Sync(
             if (saved == null || wait > 0) turn.inboxFirst = null
             if (wait > 0) {
                 turn.blockedUntil = host.elapsed() + wait
-                health = health + (account.id to Health("rateLimited", saved, health[account.id]?.incomplete == true))
+                health = health + (account.id to Health("rateLimited", saved?.forAccount(account), health[account.id]?.incomplete == true))
                 return
             }
         }
@@ -576,6 +594,6 @@ internal class Sync(
         }
         if (problem == null) turn.due = minOf(turn.due, turn.mail.minOrNull() ?: turn.due)
         val incomplete = result?.incomplete ?: (health[account.id]?.incomplete == true)
-        health = health + (account.id to Health(problem, status, incomplete))
+        health = health + (account.id to Health(problem, status?.forAccount(account), incomplete))
     }
 }

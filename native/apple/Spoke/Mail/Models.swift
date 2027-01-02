@@ -617,6 +617,8 @@ struct MailStatus: Decodable, Sendable {
     var historyPending: Bool?
     /// All cached messages in this mailbox, including recent arrivals.
     var historyMessages: Int?
+    /// Gmail's current mailbox size, independent of the local cache.
+    var historyTotal: Int?
     /// An expired checkpoint can require a new pass over existing mail.
     var historyChecked: Int?
     var historyStalled: Bool?
@@ -637,6 +639,7 @@ struct MailStatus: Decodable, Sendable {
         let historyPending: Bool
         let messages: Int?
         let rechecked: Int?
+        let gmailTotal: Int?
         let stalled: Bool
         let historyRetryAfter: Int64?
         let historyResumeAt: Int64?
@@ -644,7 +647,7 @@ struct MailStatus: Decodable, Sendable {
         let retryAfter: Int64?
         let outgoingIssue: String?
 
-        init?(_ status: MailStatus) {
+        init?(_ status: MailStatus, provider: MailProvider? = nil) {
             guard status.incomplete || status.historyPending == true || status.historyStalled == true else { return nil }
             historyPending = status.historyPending == true
             stalled = status.historyStalled == true
@@ -652,6 +655,12 @@ struct MailStatus: Decodable, Sendable {
             historyResumeAt = historyPending ? status.historyResumeAt : nil
             rechecked = status.historyChecked.flatMap { $0 >= 0 ? $0 : nil }
             messages = historyPending ? status.historyMessages.flatMap { $0 >= 0 ? $0 : nil } : nil
+            if provider == .gmail, historyPending, let total = status.historyTotal,
+               let count = status.historyChecked ?? messages, count >= 0, total > 0, count <= total {
+                gmailTotal = total
+            } else {
+                gmailTotal = nil
+            }
             offline = status.offline
             retryAfter = status.retryAfter
             outgoingIssue = status.outgoingError.flatMap { MailFailure(code: $0).errorDescription }

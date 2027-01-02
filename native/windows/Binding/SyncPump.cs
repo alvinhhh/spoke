@@ -173,7 +173,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         var synced = lane.LastStatus?.LastSyncNote(account, now, CultureInfo.CurrentCulture);
         var issue = MailboxIssue(account, lane, now).Issue;
         if (issue == null && Disconnected(account.Id, lane, page, pageRevision)) issue = "Offline";
-        issue ??= lane.LastStatus?.HistoryNote(now, CultureInfo.CurrentCulture, PausedUntil(account.Id) != null);
+        issue ??= lane.LastStatus?.HistoryNote(now, CultureInfo.CurrentCulture, PausedUntil(account.Id) != null, account.Kind, menu: true);
         return issue == null ? synced : synced == null ? issue : issue + "\n" + synced;
     }
 
@@ -273,6 +273,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         // them. Switching modes shouldn't make the combined device count fall.
         var saved = active.Count == verifying.Count ? null : Total(active.Select(x => x.Status.HistoryMessages), "on device");
         var detail = checks == null || saved == null ? checks ?? saved : $"{checks} · {saved}";
+        // A combined total must describe the same work in every contributing mailbox.
+        if (detail != null && (verifying.Count == 0 || verifying.Count == active.Count) &&
+            active.Any(x => x.Status.HistoryTotal != (x.Status.HistoryChecked ?? x.Status.HistoryMessages)) &&
+            Total(active.Select(x => x.Status.GmailTotal(x.Account.Kind)), "in Gmail") is string total)
+            detail += $" · {total}";
         var covered = saved == null ? verifying : active;
         if (detail != null && covered.Count < count)
         {
@@ -949,7 +954,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             if (lane.LastStatus is { } previous && (previous.HistoryPending || previous.HistoryRetryAfter != null))
                 lane.LastStatus = previous with
                 {
-                    HistoryPending = false, HistoryChecked = null, HistoryMessages = null, HistoryResumeAt = null,
+                    HistoryPending = false, HistoryChecked = null, HistoryMessages = null, HistoryTotal = null, HistoryResumeAt = null,
                     HistoryStalled = previous.HistoryFailure(clock.GetUtcNow().ToUnixTimeSeconds()), HistoryRetryAfter = null
                 };
             return null;

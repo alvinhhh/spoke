@@ -369,6 +369,7 @@ final class Workspace {
         var retryTime: String? { retryAt?.formatted(date: .omitted, time: .shortened) }
         let messages: Int?
         let rechecked: Int?
+        let gmailTotal: Int?
 
         init?(coverage: MailStatus.Coverage, blocked: Bool, refreshing: Bool, at now: Date,
               providerPause: Date? = nil) {
@@ -383,6 +384,7 @@ final class Workspace {
             hasListing = coverage.historyPending
             messages = coverage.messages
             rechecked = hasListing ? coverage.rechecked : nil
+            gmailTotal = coverage.gmailTotal
             let hold = max(providerPause ?? .distantPast,
                            Date(timeIntervalSince1970: TimeInterval(coverage.retryAfter ?? 0)))
             heldUntil = !blocked && !coverage.offline && hold > now && hold <= .distantFuture ? hold : nil
@@ -405,12 +407,12 @@ final class Workspace {
         }
 
         var count: String? {
-            if state == .stalled { return nil }
-            if let rechecked {
-                return rechecked == 1 ? "1 message checked" : "\(rechecked.formatted()) messages checked"
-            }
-            guard let messages else { return nil }
-            return messages == 1 ? "1 message on device" : "\(messages.formatted()) messages on device"
+            guard state != .stalled, let count = rechecked ?? messages else { return nil }
+            let unit = count == 1 ? "message" : "messages"
+            let action = rechecked == nil ? "on device" : "checked"
+            let detail = "\(count.formatted()) \(unit) \(action)"
+            guard let gmailTotal, gmailTotal > count else { return detail }
+            return "\(detail) · \(gmailTotal.formatted()) in Gmail"
         }
 
         var title: String {
@@ -579,7 +581,11 @@ final class Workspace {
         let checking = active.filter { $0.progress.rechecked != nil }
         let checked = total(checking.map(\.progress.rechecked), "checked")
         let stored = checking.count == active.count ? nil : total(active.map(\.progress.messages), "on device")
-        let parts = [checked, stored].compactMap { $0 }
+        // A total must cover the same mailboxes and kind of work as the count.
+        let comparable = checking.isEmpty || checking.count == active.count
+        let differs = active.contains { $0.progress.gmailTotal != ($0.progress.rechecked ?? $0.progress.messages) }
+        let gmail = comparable && differs ? total(active.map(\.progress.gmailTotal), "in Gmail") : nil
+        let parts = [checked, stored, gmail].compactMap { $0 }
         guard !parts.isEmpty else { return nil }
         let detail = parts.joined(separator: " · ")
         let covered = stored == nil ? checking : active
@@ -602,7 +608,7 @@ final class Workspace {
     func noteLastCheck(_ status: MailStatus, for account: MailAccount, at now: Date = .now) {
         guard isCurrent(account), !account.sample else { return }
         // A mailbox may have coverage information before its first Inbox check.
-        let coverage = MailStatus.Coverage(status)
+        let coverage = MailStatus.Coverage(status, provider: account.provider)
         if mailboxCoverage[account.id] != coverage { mailboxCoverage[account.id] = coverage }
         guard let check = status.lastSync(for: account, at: now) else { return }
         if let old = lastChecks[account.id], old.inbox && old.date <= now {

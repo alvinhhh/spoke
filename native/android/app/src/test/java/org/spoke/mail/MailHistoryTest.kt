@@ -27,6 +27,7 @@ class MailHistoryTest {
             """{"failed":0,"localAI":false,"historyPending":true,"historyMessages":1234,"historyResumeAt":160}""")
         val saved = "${count.format(1234)} messages on device"
         assertNull(waiting.retryAfter)
+        assertNull(waiting.historyTotal)
         assertEquals("Older mail resumes after 00:02:40 · $saved", waiting.historyNote(100, clock))
         val local = Clock(ZoneOffset.ofHours(-5), Locale.US, false) { if (it == "hms") "h:mm:ss a" else it }
         assertEquals("Mail recheck resumes after 7:02:40 PM · 1 message checked",
@@ -38,6 +39,62 @@ class MailHistoryTest {
         assertEquals("Older mail paused · $saved", waiting.copy(retryAfter = 200).historyNote(100, clock))
         assertEquals("Older mail resumes after 00:02:40 · $saved · Some folders couldn’t update",
             waiting.copy(historyStalled = true).historyNote(100, clock))
+    }
+
+    @Test fun gmailProfileCountFollowsTheCurrentListingInAccountAndInbox() {
+        val saved = Json.decodeFromString<Status>(
+            """{"failed":0,"localAI":false,"historyPending":true,"historyMessages":1200,"historyTotal":9100}""")
+        assertEquals(9100L, saved.historyTotal)
+        fun progress(status: Status, account: Account = home) = historyNotice(listOf(account), null,
+            mapOf(account.id to Health(status = status)), 100, clock)?.progress
+        val total = "${count.format(9100)} in Gmail"
+        val download = "${count.format(1200)} on device · $total"
+        assertEquals("Older mail pending · ${count.format(1200)} messages on device · $total", saved.historyNote(100, clock))
+        assertEquals(download, progress(saved))
+        val check = saved.copy(historyChecked = 80, historyMessages = null)
+        assertEquals("Mail recheck pending · 80 messages checked · $total", check.historyNote(100, clock))
+        assertEquals("80 checked · $total", progress(check))
+        assertEquals("0 checked · $total", progress(check.copy(historyChecked = 0)))
+        val fallback = "${count.format(1200)} messages on device"
+        for (invalid in listOf(null, -1L, 0L, 1199L, 1200L)) {
+            val status = saved.copy(historyTotal = invalid)
+            assertEquals("Older mail pending · $fallback", status.historyNote(100, clock))
+            assertEquals(fallback, progress(status))
+        }
+        assertEquals(fallback, progress(saved, work))
+        assertEquals("80 messages checked", progress(check.copy(historyTotal = 80)))
+        assertEquals("Older mail pending · $fallback", saved.copy(historyChecked = -1).historyNote(100, clock))
+        assertNull(progress(saved.copy(historyMessages = null)))
+        assertNull(progress(saved.copy(historyPending = false, historyStalled = true)))
+        assertNull(saved.copy(historyPending = false).historyNote(100, clock))
+    }
+
+    @Test fun combinedGmailTotalsRequireComparableCountsInEveryActiveMailbox() {
+        val gmail = work.copy(provider = Provider.gmail)
+        val first = listing.copy(historyTotal = 4000)
+        val second = listing.copy(historyTotal = 5100)
+        fun progress(a: Status, b: Status, other: Account = gmail) = historyNotice(listOf(home, other), null,
+            mapOf(home.id to Health(status = a), other.id to Health(status = b)), 100, clock)?.progress
+        val total = "${count.format(9100)} in Gmail"
+        assertEquals("10 on device · $total", progress(first, second))
+        val check = first.copy(historyChecked = 0)
+        assertEquals("80 checked · $total", progress(check, second.copy(historyChecked = 80, historyMessages = null)))
+        assertEquals("0 checked · 10 on device", progress(check, second))
+        assertEquals("home@example.test · 0 checked", progress(check, second.copy(historyMessages = null)))
+        assertEquals("10 on device", progress(first, second, work))
+        assertEquals("10 on device · ${count.format(4005)} in Gmail", progress(first, second.copy(historyTotal = 5)))
+        assertEquals("10 on device", progress(first.copy(historyTotal = 5), second.copy(historyTotal = 5)))
+        assertEquals("5 checked · ${count.format(4005)} in Gmail", progress(check, second.copy(historyChecked = 5, historyTotal = 5)))
+        for (invalid in listOf(null, -1L, 4L, Long.MAX_VALUE)) {
+            assertEquals("10 on device", progress(first, second.copy(historyTotal = invalid)))
+            assertEquals("5 checked", progress(check, second.copy(historyChecked = 5, historyTotal = invalid)))
+        }
+        assertEquals("10 on device · ${count.format(Long.MAX_VALUE)} in Gmail",
+            progress(first, second.copy(historyTotal = Long.MAX_VALUE - 4000)))
+        assertNull(progress(first, second.copy(historyMessages = -1)))
+        assertNull(progress(check, second.copy(historyChecked = -1)))
+        val stalled = second.copy(historyPending = false, historyStalled = true)
+        assertEquals("home@example.test · 5 on device · ${count.format(4000)} in Gmail", progress(first, stalled, work))
     }
 
     @Test fun inboxProgressKeepsSingleMailboxCountsDuringFolderWarnings() {

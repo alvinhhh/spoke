@@ -26,6 +26,15 @@ final class ConversationTableHistoryTests: XCTestCase {
         }
     }
 
+    func testMailboxTotalCanWrapAtLargerTextSizes() {
+        let count = "123,456 on device · 1,234,567 in Gmail"
+        let title = "Older mail in 2 accounts"
+        for size: CGFloat in [12, 22] {
+            XCTAssertGreaterThan(height(title, count: count, size: size),
+                                 height(title, count: count, width: 900, size: size))
+        }
+    }
+
     private func height(_ title: String, name: String? = nil, count: String? = nil,
                         width: CGFloat = 210, size: CGFloat = 12) -> CGFloat {
         let label = HistoryProgressLabel(title: title, name: name, count: count)

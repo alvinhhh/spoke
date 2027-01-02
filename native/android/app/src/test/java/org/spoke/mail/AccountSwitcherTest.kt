@@ -12,6 +12,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
+import java.text.NumberFormat
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -61,7 +62,7 @@ class AccountSwitcherTest {
         val fake = host.fake
         fake.messages.removeAll { it.threadId != "quote" }
         fake.incomplete = true
-        val listing = Status(0, false, historyPending = true, historyMessages = 5)
+        val listing = Status(0, false, historyPending = true, historyMessages = 5, historyTotal = 90)
         fake.answers["status"] = Json.encodeToJsonElement(listing)
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
             rule.waitForIdle()
@@ -81,12 +82,13 @@ class AccountSwitcherTest {
                 .assertIsDisplayed().assert(hasStateDescription("3 checked · 10 on device"))
             fake.answers["status"] = Json.encodeToJsonElement(Status(0, false))
             runBlocking { vm.sync.reread("work") }
-            rule.onNodeWithText("$personal · Older mail").assert(hasStateDescription("5 messages on device"))
+            rule.onNodeWithText("$personal · Older mail").assert(hasStateDescription("5 on device · 90 in Gmail"))
             fake.answers["status"] = Json.encodeToJsonElement(listing)
             runBlocking { vm.sync.reread("work") }
             caption.performTouchInput { click() }
             row("All accounts").assertIsSelected()
-            row(personal).assertIsDisplayed().assert(hasText("Older mail pending · 5 messages on device"))
+            row(personal).assertIsDisplayed().assert(hasText("Older mail pending · 5 messages on device · 90 in Gmail"))
+            row(work).assert(hasText("Older mail pending · 5 messages on device"))
             fake.answers["status"] = Json.encodeToJsonElement(listing.copy(historyResumeAt = NOW + 45))
             runBlocking { vm.sync.reread("personal") }
             row(personal).assert(hasText("Older mail resumes after", substring = true))
@@ -109,6 +111,35 @@ class AccountSwitcherTest {
             assertNull(vm.filter)
             assertEquals(Place.Mail, vm.place)
             assertEquals(Folder.inbox, vm.folder)
+        }
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-night-mdpi")
+    @Test fun gmailProgressWrapsAtLargeTextAndOpensAccountDetails() {
+        RuntimeEnvironment.setFontScale(2f)
+        val personal = "alex@harbor.example"
+        connect("alex@northwind.example", personal)
+        val fake = host.fake
+        fake.accounts.replaceAll { it.copy(provider = Provider.gmail) }
+        fake.messages.removeAll { it.threadId != "quote" }
+        fake.incomplete = true
+        fake.answers["status"] = Json.encodeToJsonElement(
+            Status(0, false, historyPending = true, historyMessages = 1200, historyTotal = 9100))
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val count = NumberFormat.getIntegerInstance()
+            val title = "Older mail in 2 accounts"
+            val progress = "${count.format(2400)} on device · ${count.format(18200)} in Gmail"
+            rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(title))
+            rule.onNodeWithText(title).performScrollTo().assertIsDisplayed()
+                .assert(hasStateDescription(progress)).assertHeightIsAtLeast(48.dp).performClick()
+            val detail = "Older mail pending · ${count.format(1200)} messages on device · ${count.format(9100)} in Gmail"
+            row(personal).assert(hasText(detail))
+            val layout = mutableListOf<TextLayoutResult>()
+            rule.onAllNodes(sheet and hasText(detail), useUnmergedTree = true).assertCountEquals(2)[0]
+                .performScrollTo().assertIsDisplayed()
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layout) }
+            assertTrue(layout.single().lineCount > 1)
+            assertFalse(layout.single().hasVisualOverflow)
         }
     }
 

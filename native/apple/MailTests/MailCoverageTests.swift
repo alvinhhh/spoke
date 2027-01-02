@@ -3,8 +3,8 @@ import XCTest
 
 @MainActor
 final class MailCoverageTests: XCTestCase {
-    private func account(_ id: String) -> MailAccount {
-        MailAccount(id: id, provider: .gmail, email: "\(id)@example.test", name: "", aliases: [],
+    private func account(_ id: String, provider: MailProvider = .gmail) -> MailAccount {
+        MailAccount(id: id, provider: provider, email: "\(id)@example.test", name: "", aliases: [],
                     signature: "", sample: false)
     }
 
@@ -170,6 +170,64 @@ final class MailCoverageTests: XCTestCase {
         XCTAssertNil(mail.sheet)
         mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
         XCTAssertEqual(mail.syncSettingsAccount, home.id)
+    }
+
+    func testGmailReferenceCountFollowsTheMailboxesBeingChecked() throws {
+        let mail = Workspace(), work = account("work"), home = account("home")
+        mail.accounts = [work, home]
+        mail.incomplete = true
+        let wire = #"{"incomplete":true,"offline":false,"localAI":false,"pending":0,"failed":0,"conflicts":[],"historyPending":true,"historyMessages":1200,"historyTotal":9100}"#
+        var a = try JSONDecoder().decode(MailStatus.self, from: Data(wire.utf8))
+        var b = status(true, messages: 15)
+        mail.noteLastCheck(a, for: work)
+        XCTAssertEqual(mail.historyRows(at: .now).first?.count, "\(1200.formatted()) on device · \(9100.formatted()) in Gmail")
+        XCTAssertEqual(mail.coverageNote(work), "Older mail pending · \(1200.formatted()) messages on device · \(9100.formatted()) in Gmail")
+        mail.noteLastCheck(b, for: home)
+        XCTAssertEqual(mail.historyRows(at: .now).first?.count, "\(1215.formatted()) on device")
+        b.historyTotal = 15
+        mail.noteLastCheck(b, for: home)
+        XCTAssertEqual(mail.historyRows(at: .now).first?.count, "\(1215.formatted()) on device · \(9115.formatted()) in Gmail")
+        XCTAssertEqual(mail.historyProgress(home)?.count, "15 messages on device")
+        b.historyTotal = 100
+        mail.noteLastCheck(b, for: home)
+        XCTAssertEqual(mail.historyRows(at: .now).first?.count, "\(1215.formatted()) on device · \(9200.formatted()) in Gmail")
+        a.historyChecked = 7
+        mail.noteLastCheck(a, for: work)
+        XCTAssertEqual(mail.historyRows(at: .now).first?.count, "7 checked · \(1215.formatted()) on device")
+        b.historyChecked = 9
+        mail.noteLastCheck(b, for: home)
+        XCTAssertEqual(mail.historyRows(at: .now).first?.count, "16 checked · \(9200.formatted()) in Gmail")
+        b.historyTotal = .max
+        mail.noteLastCheck(b, for: home)
+        XCTAssertEqual(mail.historyRows(at: .now).first?.count, "16 checked")
+        mail.accountId = work.id
+        XCTAssertEqual(mail.historyRows(at: .now).first?.count, "7 checked · \(9100.formatted()) in Gmail")
+        a.historyPending = false
+        mail.noteLastCheck(a, for: work)
+        XCTAssertTrue(mail.historyRows(at: .now).isEmpty)
+    }
+
+    func testOnlyPendingGmailListingsWithComparableCountsShowTotals() {
+        let mail = Workspace(), work = account("work"), home = account("home", provider: .graph)
+        mail.accounts = [work, home]
+        mail.incomplete = true
+        var a = status(true, messages: 14)
+        for invalid in [-1, 0, 12, 14] {
+            a.historyTotal = invalid
+            mail.noteLastCheck(a, for: work)
+            XCTAssertEqual(mail.historyRows(at: .now).first?.count, "14 on device")
+        }
+        a.historyTotal = 100
+        mail.noteLastCheck(a, for: work)
+        mail.noteLastCheck(a, for: home)
+        XCTAssertEqual(mail.historyRows(at: .now).first?.count, "28 on device")
+        XCTAssertEqual(mail.coverageNote(home), "Older mail pending · 14 messages on device")
+        a.historyChecked = -1
+        mail.noteLastCheck(a, for: work)
+        XCTAssertNil(mail.historyProgress(work)?.gmailTotal)
+        a.historyChecked = 100
+        mail.noteLastCheck(a, for: work)
+        XCTAssertEqual(mail.historyProgress(work)?.count, "100 messages checked")
     }
 
     func testCountsStayWithTheirMailboxAndNeverCombineImportsWithRechecks() throws {

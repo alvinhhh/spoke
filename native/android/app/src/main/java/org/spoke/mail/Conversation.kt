@@ -139,10 +139,13 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     var backToMatch by rememberSaveable(visit, matchId, earlier) { mutableStateOf(false) }
     var revealId by remember(visit, matchId, earlier) { mutableStateOf<String?>(null) }
     fun reveal(destination: Int) {
+        val target = thread[destination]
+        if (vm.visit !== visit || vm.messages.singleOrNull { it.id == target.id } != target) return
+        if (visit != null && visit.openBody(target) == null) visit.openedBody(target)
         val unfold = destination < hidden
         if (unfold) unfolded = true
         // Only a tap requests a scroll. Keep the destination fixed across mail arrivals.
-        revealId = thread[destination].id
+        revealId = target.id
         list.requestScrollToItem(firstMessage + destination - if (unfold) 0 else hidden)
     }
     // A refused reply was also a tap. Take it to the mail that has to be read first.
@@ -717,6 +720,7 @@ private class ReaderParse(val document: ReaderDocument?)
     }
     // Measure the destination open even if LazyColumn restores a collapsed, offscreen row.
     val expanded = reveal || showBody
+    val body = visit?.openBody(message)
     val quoted = showQuote || (reveal && hitInQuote)
     if (reveal) SideEffect {
         showBody = true
@@ -754,8 +758,11 @@ private class ReaderParse(val document: ReaderDocument?)
     var showDetails by rememberSaveable(message.id, message.at) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(bottom = if (expanded) 12.dp else 0.dp)) {
         BoxWithConstraints(Modifier.fillMaxWidth().threadTarget(onClickLabel = if (expanded) "Collapse" else "Expand") {
-            if (expanded) visit?.closedBody(message) else visit?.openedBody(message)
-            showBody = !expanded
+            if (visit == null || vm.visit === visit && vm.messages.singleOrNull { it.id == message.id } == message &&
+                visit.openBody(message) === body) {
+                if (expanded) visit?.closedBody(message) else visit?.openedBody(message)
+                showBody = !expanded
+            }
         }
             .semantics {
                 val state = if (expanded) "Expanded" else "Collapsed"
@@ -802,12 +809,12 @@ private class ReaderParse(val document: ReaderDocument?)
             }
         }
         if (expanded && highlighted != null) {
-            if (canFormat && canLoad && message.autoRefreshHtml() &&
+            if (canFormat && canLoad && body != null && message.autoRefreshHtml() &&
                 images.current() && inView() && showBody) {
                 // Claiming the attempt updates the retry action. Keep the effect alive until the row leaves.
-                LaunchedEffect(visit, images, source, message.revision) {
+                LaunchedEffect(visit, images, source, message.revision, body) {
                     vm.refreshReaderHtml(visit, message) {
-                        images.current() && inView() && showBody && showQuote == quoted
+                        images.current() && inView() && showBody && showQuote == quoted && visit.openBody(message) === body
                     }
                 }
             }
@@ -826,9 +833,9 @@ private class ReaderParse(val document: ReaderDocument?)
                 LoadMessage(vm, visit, message, partial, issue, manualFormat, reading)
             }
             val sender = message.formattingOffer()
-            if (sender != null && images != null && !images.owner.sample && !folded) {
+            if (sender != null && body != null && images != null && !images.owner.sample && !folded) {
                 TextButton(enabled = !images.busy && images.current(), onClick = {
-                    if (reading()) vm.allowFormattedSender(images, message, reading)
+                    if (reading()) vm.allowFormattedSender(images, message, body, reading)
                 }, modifier = Modifier.padding(horizontal = Edge - 12.dp)) {
                     Text("Always format mail from $sender", style = type.labelMedium)
                 }
@@ -867,9 +874,9 @@ private class ReaderParse(val document: ReaderDocument?)
             val plainPictures = message.pictures != null && (!parsing || plain)
             if (images == null || partial || message.isUnsent || layout == null && !plainPictures) {
                 MessageText(content, Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp))
-            } else key(images, source, document) {
-                IllustratedBody(images, message, content, folded, layout) {
-                    inView() && showBody && showQuote == quoted && showPlain == plain &&
+            } else key(images, source, document, body) {
+                IllustratedBody(vm, images, message, content, folded, layout) {
+                    inView() && showBody && showQuote == quoted && showPlain == plain && visit?.openBody(message) === body &&
                         vm.messages.singleOrNull { it.id == message.id }?.readerContent() == source
                 }
             }

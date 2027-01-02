@@ -4,13 +4,23 @@ import android.graphics.Bitmap
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.text.AnnotatedString
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import java.io.ByteArrayOutputStream
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.*
@@ -96,6 +106,67 @@ class ReaderFallbackScreenTest {
         assertEquals(listOf("setMailbox", "setFormatted"), writes.map { it.getValue("action").jsonPrimitive.content })
     }
 
+    @Test fun earlierSearchKeepsDisplayChoicesOnTheLatestAndBothJumpDestinations() {
+        host.settings = Settings(sample = false, markReadOnOpen = false)
+        fake.install(sample = false)
+        fake.accounts.replaceAll { if (it.id == "work") it.copy(provider = Provider.gmail) else it }
+        val key = ThreadKey("work", "quote")
+        val thread = fake.thread(key)
+        val match = thread.first().copy(body = "Estimate 800", unread = false, senderName = "Estimate",
+            from = "estimate@example.org", formatSender = "estimate@example.org", imagesScanned = true)
+        val latest = thread.last().copy(body = "Revised price", unread = false, senderName = "Store",
+            from = "store@example.org", formatSender = "store@example.org", imagesScanned = true,
+            attachments = emptyList(), pictures = ReaderPictures("price", "store@example.org",
+                listOf(ReaderPicture(0, "Price chart", remote = true))))
+        fake.deliver(match)
+        fake.deliver(latest)
+        val hit = SearchMatch(match.id, match.at, match.folder, true, "body", match.body,
+            listOf(SearchHighlight(9, 3)), SearchHighlight(9, 3))
+        val row = Row(key.accountId, key.threadId, latest.sender, latest.subject, latest.body, latest.at,
+            false, false, thread.size, false, "other", "", latest.folder, searchMatch = hit)
+        fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(row), false, false, false, 1))
+        fake.answers["readerImages"] = Json.parseToJsonElement(
+            """{"allowed":false,"onceOnly":false,"always":false,"senders":[],"formatted":false}""")
+        activity = ActivityScenario.launch(MainActivity::class.java)
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("Search").performClick()
+        rule.onNode(hasSetTextAction()).performTextInput("800")
+        ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+        rule.onNode(hasText(match.body, substring = true) and hasClickAction()).performClick()
+        fun header(sender: String) = rule.onNode(hasText(sender) and hasStateDescription("Expanded") and hasClickAction())
+        fun format(sender: String) = rule.onNodeWithText("Always format mail from $sender")
+        fun jump(label: String) = rule.onNodeWithContentDescription(label).performClick()
+
+        // Scrolling alone must expose usable choices on the initially expanded latest row.
+        format(latest.from).performScrollTo().assertIsEnabled().performClick()
+        rule.waitForIdle()
+        assertEquals(JsonPrimitive(latest.from), fake.operations("readerImages").single {
+            it["action"] == JsonPrimitive("setFormattedSender")
+        }["sender"])
+        val always = "Always load…"
+        awaitText(always)
+        rule.onNodeWithText(always).assertIsEnabled()
+        header(match.sender).performScrollTo().performClick()
+        header(latest.sender).performScrollTo().performClick()
+        jump("Go to latest message")
+        header(latest.sender).assertIsDisplayed()
+        awaitText(always)
+        rule.onNodeWithText(always).performScrollTo().performClick()
+        rule.onNodeWithText("Always load from ${latest.from}", substring = true).performClick()
+        rule.waitForIdle()
+        val allow = fake.operations("readerImages").single { it["action"] == JsonPrimitive("allowSender") }
+        assertEquals(JsonPrimitive(latest.id), allow["messageId"])
+        assertEquals(JsonPrimitive("price"), allow["version"])
+        jump("Back to earlier match")
+        header(match.sender).assertIsDisplayed()
+        format(match.from).performScrollTo().performClick()
+        rule.waitForIdle()
+        assertEquals(listOf(latest.from, match.from).map { JsonPrimitive(it) },
+            fake.operations("readerImages").filter { it["action"] == JsonPrimitive("setFormattedSender") }.map { it["sender"] })
+        assertTrue(fake.operations("loadMessage").isEmpty())
+        assertFalse(fake.operations("readerImages").any { it["action"] == JsonPrimitive("load") })
+    }
+
     @Test fun invalidFragmentKeepsTheNativePictureAndPermissionControl() {
         open {
             copy(readerHtml = "<p>Unclosed", pictures = ReaderPictures("v1", items = listOf(
@@ -108,18 +179,316 @@ class ReaderFallbackScreenTest {
         assertFalse(fake.operations("readerImages").any { it["action"] == JsonPrimitive("load") })
     }
 
-    @Test fun flagChangesKeepDecodedPicturesButAReplacementDropsTheOneTimeChoice() {
-        val manifest = ReaderPictures("layout", items = listOf(ReaderPicture(0, "Tea photo", remote = true)))
-        val saved = open { copy(readerHtml = """<p>Tea</p><img src="spoke-image://local/0">""", pictures = manifest) }
-        awaitText("Load images once")
+    private fun providePicture(width: Int, height: Int) {
         val bytes = ByteArrayOutputStream()
-        Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply {
+        Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
             eraseColor(android.graphics.Color.BLUE)
             assertTrue(compress(Bitmap.CompressFormat.PNG, 100, bytes))
             recycle()
         }
         val png = Base64.getEncoder().encodeToString(bytes.toByteArray())
         fake.answers["readerImages"] = Json.parseToJsonElement("""{"allowed":false,"onceOnly":false,"data":"$png"}""")
+    }
+
+    @Test fun stoppingDuringPolicyAndQueuedPicturesResumesOnlyUnfinishedRequests() {
+        val message = open { copy(pictures = null) }.copy(pictures = ReaderPictures("menu", items = listOf(
+            ReaderPicture(0, "Tea", remote = true), ReaderPicture(0, "Coffee", remote = true))))
+        providePicture(8, 8)
+        // Hold the first policy and first load inside the bridge. The second picture
+        // waits for the first, so stopping must also cancel work that hasn't dispatched.
+        class Pending {
+            val id = AtomicLong()
+            val entered = CountDownLatch(1)
+            val cancelled = CountDownLatch(1)
+        }
+        val pending = mapOf("policy" to Pending(), "load" to Pending())
+        val bridge = fake
+        val engine = Engine(object : Bridge by bridge {
+            override fun call(handle: Long, requestId: Long, json: String): String {
+                val answer = bridge.call(handle, requestId, json)
+                val action = Json.parseToJsonElement(json).jsonObject.getValue("action").jsonPrimitive.content
+                val held = pending.getValue(action)
+                if (held.id.compareAndSet(0L, requestId)) {
+                    held.entered.countDown()
+                    held.cancelled.await(5, TimeUnit.SECONDS)
+                }
+                return answer
+            }
+            override fun cancel(handle: Long, requestId: Long) {
+                pending.values.firstOrNull { it.id.get() == requestId }?.cancelled?.countDown()
+            }
+        }, 1)
+        fun calls(action: String) = fake.operations("readerImages").filter { it["action"] == JsonPrimitive(action) }
+        fun stopAndResume(action: String) {
+            val held = pending.getValue(action)
+            rule.waitForIdle()
+            rule.waitUntil(5_000) { held.entered.count == 0L }
+            activity.moveToState(Lifecycle.State.CREATED)
+            ShadowLooper.idleMainLooper()
+            activity.onActivity { assertFalse(requireNotNull(ViewModelProvider(it)[Shell::class.java].mailbox).visible) }
+            assertTrue(held.cancelled.await(5, TimeUnit.SECONDS))
+            assertEquals(1, calls(action).size)
+            activity.moveToState(Lifecycle.State.RESUMED)
+        }
+        try {
+            activity.onActivity {
+                val vm = requireNotNull(ViewModelProvider(it)[Shell::class.java].mailbox)
+                val prefs = ImagePreferences(engine, requireNotNull(vm.account("work"))) { vm.visible }
+                it.setContent {
+                    SpokeTheme { IllustratedBody(vm, prefs, message, AnnotatedString(message.body), false, null) { true } }
+                }
+            }
+            stopAndResume("policy")
+            awaitText("Load images once")
+            assertEquals(2, calls("policy").size)
+            assertTrue(calls("load").isEmpty())
+            rule.onNodeWithText("Load images once").performClick()
+            stopAndResume("load")
+            for (label in listOf("Tea", "Coffee")) {
+                rule.waitUntil(5_000) { rule.onAllNodesWithContentDescription(label).fetchSemanticsNodes().isNotEmpty() }
+            }
+            rule.onNodeWithText("Retry image").assertDoesNotExist()
+            val loads = calls("load")
+            assertEquals(3, loads.size)
+            assertEquals(setOf(JsonPrimitive(0), JsonPrimitive(1)), loads.drop(1).map { it["index"] }.toSet())
+            assertTrue(loads.all { it["once"] == JsonPrimitive(true) && it["version"] == JsonPrimitive("menu") })
+        } finally {
+            pending.values.forEach { it.cancelled.countDown() }
+            runBlocking { engine.close() }
+        }
+    }
+
+    @Test fun realPictureFailureWaitsForManualRetryAcrossStop() {
+        open { copy(pictures = ReaderPictures("menu", items = listOf(ReaderPicture(0, "Tea", remote = true)))) }
+        awaitText("Load images once")
+        fake.failures["readerImages"] = "storage"
+        rule.onNodeWithText("Load images once").performClick()
+        awaitText("Retry image")
+        activity.moveToState(Lifecycle.State.CREATED)
+        fake.failures.remove("readerImages")
+        providePicture(8, 8)
+        activity.moveToState(Lifecycle.State.RESUMED)
+        rule.onNodeWithText("Retry image").assertIsEnabled().performClick()
+        rule.waitUntil(5_000) { rule.onAllNodesWithContentDescription("Tea").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(2, fake.operations("readerImages").count { it["action"] == JsonPrimitive("load") })
+    }
+
+    @Test fun scaledProductIconAndFullColumnTicketKeepTheirPixelsAndOriginalDimensions() = runBlocking {
+        fake.install(sample = false)
+        val owner = fake.accounts.first { it.id == "work" }
+        val prefs = ImagePreferences(Engine(fake, 1), owner) { true }
+        val html = """<img src="spoke-image://local/0" width="96"><img src="spoke-image://local/1">"""
+        val manifest = ReaderPictures("layout", items = listOf(
+            ReaderPicture(0, "Product", remote = false), ReaderPicture(0, "Ticket", remote = false)))
+        val message = fake.thread(ThreadKey(owner.id, "quote")).last().copy(
+            body = "Receipt", readerHtml = html, pictures = manifest, attachments = emptyList(), imagesScanned = true)
+        val document = requireNotNull(parseReaderHtml(html, setOf(0, 1)))
+        val layout = PictureLayout(manifest.items.withIndex().toList(), document)
+        providePicture(800, 800)
+        val icon = requireNotNull(prefs.load(message, 0, ImageAccess.Normal, layout = layout) { true })
+        assertEquals(192 to 192, icon.bitmap.width to icon.bitmap.height)
+        assertEquals(800 to 800, icon.sourceWidth to icon.sourceHeight)
+        providePicture(600, 3000)
+        val ticket = requireNotNull(prefs.load(message, 1, ImageAccess.Normal, layout = layout) { true })
+        assertEquals(457 to 2289, ticket.bitmap.width to ticket.bitmap.height)
+        assertEquals(600 to 3000, ticket.sourceWidth to ticket.sourceHeight)
+        assertEquals(PictureSize(318f, 1590f), pictureSize(318f, null, ticket.sourceWidth, ticket.sourceHeight))
+        for (picture in listOf(icon, ticket)) {
+            assertFalse(picture.bitmap.isRecycled)
+            assertEquals(android.graphics.Color.BLUE, picture.bitmap.getPixel(1, 1))
+            prefs.release(picture)
+        }
+    }
+
+    @Test fun thirdExpandedMessageWaitsForSpaceAndRechecksVisibilityBeforeLoading() = runBlocking {
+        fake.install(sample = false)
+        val owner = fake.accounts.first { it.id == "work" }
+        val prefs = ImagePreferences(Engine(fake, 1), owner) { true }
+        val base = fake.thread(ThreadKey(owner.id, "quote")).last()
+        fun receipt(id: String, count: Int) = base.copy(id = id, body = "Order", imagesScanned = true,
+            pictures = ReaderPictures("v1", items = List(count) { ReaderPicture(0, "Product", remote = false) }))
+        providePicture(1024, 1024)
+        val first = receipt("first", 3)
+        val held = List(3) { requireNotNull(prefs.load(first, it, ImageAccess.Normal) { true }) }
+        val second = requireNotNull(prefs.load(receipt("second", 1), 0, ImageAccess.Normal) { true })
+        var visible = true
+        val closed = async(start = CoroutineStart.UNDISPATCHED) {
+            prefs.load(receipt("closed", 1), 0, ImageAccess.Normal) { visible }
+        }
+        val next = async(start = CoroutineStart.UNDISPATCHED) {
+            prefs.load(receipt("third", 1), 0, ImageAccess.Normal) { true }
+        }
+        assertFalse(next.isCompleted)
+        assertFalse(closed.isCompleted)
+        assertEquals(4, fake.operations("readerImages").size)
+        visible = false
+        prefs.release(held.first())
+        withTimeout(5_000) {
+            assertNull(closed.await())
+            val third = requireNotNull(next.await())
+            assertTrue(third.bitmap.width >= 900)
+            assertEquals(5, fake.operations("readerImages").size)
+            prefs.release(third)
+        }
+        held.drop(1).forEach(prefs::release)
+        prefs.release(second)
+    }
+
+    @Test fun lateApprovalKeepsSpaceForBlockedPhotosAndRetryDoesNotRefetchInlinePictures() = runBlocking {
+        fake.install(sample = false)
+        val owner = fake.accounts.first { it.id == "work" }
+        val prefs = ImagePreferences(Engine(fake, 1), owner) { true }
+        val pictures = List(5) { ReaderPicture(0, "Photo $it", remote = it >= 3) }
+        val layout = PictureLayout(pictures.withIndex().toList(), null)
+        val message = fake.thread(ThreadKey(owner.id, "quote")).last().copy(
+            pictures = ReaderPictures("v1", items = pictures), imagesScanned = true)
+        layout.setUnavailable(3, true)
+        layout.setUnavailable(4, true)
+        providePicture(1600, 1000)
+        val inline = List(3) { requireNotNull(prefs.load(message, it, ImageAccess.Normal, layout = layout) { true }) }
+        assertEquals(3, fake.operations("readerImages").size)
+        // The first remote picture can finish while the second is still blocked or failed.
+        layout.setUnavailable(3, false)
+        providePicture(1200, 600)
+        val banner = requireNotNull(prefs.load(message, 3, ImageAccess.Once, layout = layout) { true })
+        layout.setUnavailable(4, false)
+        providePicture(420, 200)
+        val logo = requireNotNull(prefs.load(message, 4, ImageAccess.Once, layout = layout) { true })
+        assertTrue("Banner ${banner.bitmap.width}px", banner.bitmap.width >= 320)
+        assertTrue("Logo ${logo.bitmap.width}px", logo.bitmap.width >= 192)
+        val all = inline + banner + logo
+        assertTrue(all.sumOf { it.bitmap.allocationByteCount } <= 10 * 1024 * 1024)
+        assertEquals(5, fake.operations("readerImages").size)
+        all.forEach(prefs::release)
+    }
+
+    @Test fun scrollingPastAnExpandedMatchSharpensTheReplyWithoutLoadingItsImagesAgain() = runBlocking {
+        fake.install(sample = false)
+        val owner = fake.accounts.first { it.id == "work" }
+        val prefs = ImagePreferences(Engine(fake, 1), owner) { true }
+        val base = fake.thread(ThreadKey(owner.id, "quote")).last()
+        fun receipt(id: String, count: Int) = base.copy(id = id, body = "Order", imagesScanned = true,
+            pictures = ReaderPictures("v1", items = List(count) { ReaderPicture(0, "Order", remote = true) }))
+        val match = receipt("match", 3)
+        providePicture(1600, 1000)
+        val held = List(3) { requireNotNull(prefs.load(match, it, ImageAccess.Once) { true }) }
+        val reply = receipt("reply", 5)
+        val layout = PictureLayout(requireNotNull(reply.pictures).items.withIndex().toList(), null)
+        suspend fun load(index: Int) = requireNotNull(prefs.load(reply, index, ImageAccess.Once, layout = layout) { true })
+        providePicture(1200, 600)
+        val photos = List(4) { load(it) }
+        providePicture(600, 3000)
+        val ticket = load(4)
+        assertTrue(ticket.bitmap.width < 240)
+        val redraw = async(start = CoroutineStart.UNDISPATCHED) { prefs.sharpen(ticket) { true } }
+        assertFalse(redraw.isCompleted)
+        var visible = true
+        val covered = async(start = CoroutineStart.UNDISPATCHED) { prefs.sharpen(photos.first()) { visible } }
+        assertFalse(covered.isCompleted)
+        visible = false
+        held.forEach(prefs::release)
+        val sharp = withTimeout(5_000) { requireNotNull(redraw.await()) }
+        assertTrue("Ticket ${sharp.bitmap.width}px", sharp.bitmap.width >= 318)
+        assertNull(withTimeout(5_000) { covered.await() })
+        assertFalse(ticket.bitmap.isRecycled)
+        assertFalse(prefs.canSharpen(sharp))
+        assertNull(prefs.sharpen(ticket) { true })
+        val loaded = withTimeout(5_000) { photos.map { requireNotNull(prefs.sharpen(it) { true }) } } + sharp
+        assertTrue(loaded.sumOf { it.bitmap.allocationByteCount } <= 10 * 1024 * 1024)
+        assertEquals(8, fake.operations("readerImages").size)
+        loaded.forEach(prefs::release)
+    }
+
+    @Test fun aSecondExpandedMessageCannotTakeThePixelsForALateImageGrant() = runBlocking {
+        fake.install(sample = false)
+        val owner = fake.accounts.first { it.id == "work" }
+        val prefs = ImagePreferences(Engine(fake, 1), owner) { true }
+        val base = fake.thread(ThreadKey(owner.id, "quote")).last()
+        val items = List(5) { ReaderPicture(0, "Product $it", remote = it >= 3) }
+        val layout = PictureLayout(items.withIndex().toList(), null)
+        val first = base.copy(id = "match", body = "Receipt", imagesScanned = true,
+            pictures = ReaderPictures("v1", items = items))
+        val second = first.copy(id = "reply", pictures = ReaderPictures("v2", items = items.take(1)))
+        layout.setUnavailable(3, true)
+        layout.setUnavailable(4, true)
+        providePicture(1600, 1000)
+        val held = List(3) { requireNotNull(prefs.load(first, it, ImageAccess.Normal, layout = layout) { true }) } +
+            requireNotNull(prefs.load(second, 0, ImageAccess.Normal) { true })
+        assertEquals(4, fake.operations("readerImages").size)
+        layout.setUnavailable(3, false)
+        layout.setUnavailable(4, false)
+        providePicture(1200, 600)
+        val allowed = withTimeout(5_000) {
+            (3..4).map { requireNotNull(prefs.load(first, it, ImageAccess.Once, layout = layout) { true }) }
+        }
+        assertTrue(layout.waiting.isEmpty())
+        assertTrue(allowed.all { it.bitmap.width >= 320 })
+        assertEquals(6, fake.operations("readerImages").size)
+        assertTrue((held + allowed).sumOf { it.bitmap.allocationByteCount } <= 12 * 1024 * 1024)
+        (held + allowed).forEach(prefs::release)
+    }
+
+    @Test fun allEightPhotosCanSharpenAfterAnotherLetterScrollsAway() = runBlocking {
+        fake.install(sample = false)
+        val owner = fake.accounts.first { it.id == "work" }
+        val prefs = ImagePreferences(Engine(fake, 1), owner) { true }
+        val base = fake.thread(ThreadKey(owner.id, "quote")).last()
+        fun letter(id: String, count: Int) = base.copy(id = id, body = "Order", imagesScanned = true,
+            pictures = ReaderPictures("v1", items = List(count) { ReaderPicture(0, "Photo", remote = false) }))
+        val a = letter("earlier", 3)
+        val b = letter("latest", 8)
+        providePicture(1600, 1000)
+        val held = List(3) { requireNotNull(prefs.load(a, it, ImageAccess.Normal) { true }) }
+        val small = List(8) { requireNotNull(prefs.load(b, it, ImageAccess.Normal) { true }) }
+        held.forEach(prefs::release)
+        val sharp = withTimeout(5_000) { small.map { requireNotNull(prefs.sharpen(it) { true }) } }
+        assertTrue(sharp.all { it.bitmap.width >= 640 })
+        assertTrue(sharp.sumOf { it.bitmap.allocationByteCount } <= 10 * 1024 * 1024)
+        assertEquals(11, fake.operations("readerImages").size)
+        sharp.forEach(prefs::release)
+    }
+
+    @Test fun aPartlyFullReaderWaitsInsteadOfPermanentlyBlurringTheNextReceipt() = runBlocking {
+        fake.install(sample = false)
+        val owner = fake.accounts.first { it.id == "work" }
+        val prefs = ImagePreferences(Engine(fake, 1), owner) { true }
+        val base = fake.thread(ThreadKey(owner.id, "quote")).last()
+        fun receipt(id: String, count: Int) = base.copy(id = id, body = "Order", imagesScanned = true,
+            pictures = ReaderPictures("v1", items = List(count) { ReaderPicture(0, "Order", remote = false) }))
+        providePicture(1600, 1000)
+        val first = receipt("first", 3)
+        val held = List(3) { requireNotNull(prefs.load(first, it, ImageAccess.Normal) { true }) }
+        providePicture(900, 500)
+        val second = requireNotNull(prefs.load(receipt("second", 1), 0, ImageAccess.Normal) { true })
+        val remaining = 12 * 1024 * 1024 - (held + second).sumOf { it.bitmap.allocationByteCount }
+        assertTrue("Remaining bytes: $remaining", remaining in 96 * 96 * 4 until 2 * 1024 * 1024)
+        providePicture(600, 3000)
+        val third = receipt("third", 1)
+        val layout = PictureLayout(requireNotNull(third.pictures).items.withIndex().toList(), null)
+        fun start() = async(start = CoroutineStart.UNDISPATCHED) {
+            prefs.load(third, 0, ImageAccess.Normal, layout = layout) { true }
+        }
+        val cancelled = start()
+        assertEquals(setOf(0), layout.waiting)
+        cancelled.cancel()
+        cancelled.join()
+        assertTrue(layout.waiting.isEmpty())
+        val pending = start()
+        assertEquals(setOf(0), layout.waiting)
+        assertEquals(4, fake.operations("readerImages").size)
+        prefs.release(held.first())
+        val scan = withTimeout(5_000) { requireNotNull(pending.await()) }
+        assertTrue(layout.waiting.isEmpty())
+        assertTrue(scan.bitmap.width >= 318)
+        assertEquals(5, fake.operations("readerImages").size)
+        (held.drop(1) + second + scan).forEach(prefs::release)
+    }
+
+    @Test fun flagChangesKeepDecodedPicturesButAReplacementDropsTheOneTimeChoice() {
+        val manifest = ReaderPictures("layout", items = listOf(ReaderPicture(0, "Tea photo", remote = true)))
+        val saved = open { copy(readerHtml = """<p>Tea</p><img src="spoke-image://local/0">""", pictures = manifest) }
+        awaitText("Load images once")
+        providePicture(8, 8)
         rule.onNodeWithText("Load images once").performClick()
         rule.waitUntil(5_000) { rule.onAllNodesWithContentDescription("Tea photo").fetchSemanticsNodes().isNotEmpty() }
         fun refresh(next: Message) {

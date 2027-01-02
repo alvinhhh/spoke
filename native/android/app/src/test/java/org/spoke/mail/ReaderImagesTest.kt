@@ -87,14 +87,14 @@ class ReaderImagesTest {
     }
 
     @Test fun largeImagesAreRejectedOrSubsampledBeforeAllocation() {
-        assertNull(imageSample(Int.MAX_VALUE, Int.MAX_VALUE))
-        assertNull(imageSample(0, 40))
-        assertNull(imageSample(8000, 8000))
-        assertNull(imageSample(1, 1, available = 3))
-        assertEquals(1, imageSample(1024, 1024))
-        assertEquals(4, imageSample(4096, 4096))
-        assertEquals(2, imageSample(1280, 1280, available = Int.MAX_VALUE))
-        assertEquals(16, imageSample(16384, 1))
+        assertNull(imagePlan(Int.MAX_VALUE, Int.MAX_VALUE))
+        assertNull(imagePlan(0, 40))
+        assertNull(imagePlan(8000, 8000))
+        assertNull(imagePlan(1, 1, available = 3))
+        assertEquals(ImagePlan(1024, 1024), imagePlan(1024, 1024))
+        assertEquals(ImagePlan(1024, 1024), imagePlan(4096, 4096))
+        assertEquals(ImagePlan(1024, 1024), imagePlan(1280, 1280, available = Int.MAX_VALUE))
+        assertEquals(ImagePlan(1280, 1), imagePlan(16384, 1))
     }
 
     @Test fun headingPhotoKeepsFullResolutionBeforeOrAfterTinyIcons() {
@@ -102,7 +102,7 @@ class ReaderImagesTest {
             var available = 12 * 1024 * 1024
             repeat(40) { i ->
                 val (w, h) = if (i == photo) 1200 to 600 else if (i % 2 == 0) 32 to 32 else 1 to 1
-                assertEquals(1, imageSample(w, h, 40 - i, available))
+                assertEquals(ImagePlan(w, h), imagePlan(w, h, 40 - i, available))
                 available -= 4 * w * h
             }
             assertTrue(available > 0)
@@ -110,34 +110,167 @@ class ReaderImagesTest {
     }
 
     @Test fun tallTicketsKeepDetailWithinThePixelAndHeightLimits() {
-        assertEquals(1, imageSample(480, 2100))
-        assertEquals(2, imageSample(960, 4200))
-        assertEquals(1, imageSample(256, 4096))
-        assertEquals(2, imageSample(200, 4097))
-        assertEquals(2, imageSample(512, 2049))
+        assertEquals(ImagePlan(480, 2100), imagePlan(480, 2100))
+        assertEquals(ImagePlan(256, 4096), imagePlan(256, 4096))
+        assertEquals(ImagePlan(199, 4096), imagePlan(200, 4097))
+        assertEquals(ImagePlan(511, 2048), imagePlan(512, 2049))
+        assertTrue(requireNotNull(imagePlan(960, 4200)).width >= 480)
+        assertTrue(requireNotNull(imagePlan(600, 1750)).width >= 590)
+        assertEquals(ImagePlan(457, 2289), imagePlan(600, 3000))
+        assertEquals(ImagePlan(457, 2289), imagePlan(1080, 5400))
+    }
+
+    @Test fun tallReceiptAfterABannerKeepsItsDetailAmongIcons() {
+        var available = 12 * 1024 * 1024
+        val images = listOf(1200 to 600, 800 to 3000) + List(11) { 64 to 64 }
+        images.forEachIndexed { i, (width, height) ->
+            val plan = requireNotNull(imagePlan(width, height, images.size - i, available))
+            if (i == 1) assertTrue(plan.width >= 318)
+            else assertEquals(ImagePlan(width, height), plan)
+            available -= 4 * plan.width * plan.height
+            assertTrue(available >= 0)
+        }
+        assertTrue(requireNotNull(imagePlan(600, 3000, 12, 6 * 1024 * 1024)).width >= 318)
+        assertTrue(requireNotNull(imagePlan(750, 4000, 42)).width >= 318)
+        val afterBanners = 12 * 1024 * 1024 - 2 * 1200 * 600 * 4
+        for (height in listOf(1200, 1500, 1600, 2200, 3000)) {
+            assertTrue(requireNotNull(imagePlan(800, height, 12, afterBanners)).width >= 225)
+        }
+    }
+
+    @Test fun consecutiveTallPanelsDoNotSpendTheLastPanelsShare() {
+        for ((count, height) in listOf(7 to 3000, 10 to 2000, 5 to 4000)) {
+            var used = 0
+            for (i in 0 until count) {
+                val plan = requireNotNull(imagePlan(600, height, count - i, imageSpace(used, used), firstTicket = i == 0))
+                assertTrue("Panel ${i + 1} of $count: $plan", plan.width >= 250)
+                used += 4 * plan.width * plan.height
+            }
+            assertTrue(used <= 10 * 1024 * 1024)
+        }
+    }
+
+    @Test fun firstPortraitReceiptStaysLegibleAmongUnsizedIcons() {
+        for (count in listOf(21, 41, 64)) {
+            for (height in listOf(1200, 1600, 2299, 2300, 2399, 2400)) {
+                val plan = requireNotNull(imagePlan(800, height, count, imageSpace(0, 0)))
+                // At the 64-picture limit, reserving 63 thumbnails leaves
+                // 299,008 pixels, enough for a 315-pixel wide 3:1 receipt.
+                val target = if (count == 64) 315 else 318
+                assertTrue("$height among $count: $plan", plan.width >= target)
+                assertTrue(plan.width * plan.height * 4 <= imageByteLimit(count, imageSpace(0, 0)))
+            }
+        }
+        val layout = PictureLayout(List(41) { local }.withIndex().toList(), null)
+        repeat(40) { layout.setUnavailable(it, true) }
+        assertEquals(setOf(40), layout.pending())
+        assertEquals(1, layout.pictureCount)
+        assertEquals(PictureSize(318f, 3180f), pictureSize(318f, null, 600, 6000, layout.pictureCount))
+        layout.measured(0, null, 32, 32)
+        assertEquals(0, layout.thumbnailCount)
+        layout.setUnavailable(0, false)
+        assertEquals(setOf(0, 40), layout.pending())
+        assertEquals(1, layout.thumbnailCount)
+    }
+
+    @Test fun foldedImagesAndSmallTableIconsLeaveRoomForTheReceipt() {
+        val html = """<img src="spoke-image://local/0"><table><tr><td><img src="spoke-image://local/1" width="60" height="32"></td>
+            <td><img src="spoke-image://local/2" width="42" height="42"></td></tr></table>"""
+        val doc = requireNotNull(parseReaderHtml(html, setOf(0, 1, 2)))
+        val entries = listOf(local, local.copy(offset = 3), remote.copy(offset = 10))
+        val mail = illustrated.copy(pictures = pictures.copy(items = entries))
+        val layout = PictureLayout(mail.visiblePictures(AnnotatedString(mail.body.take(5)), true), doc)
+        assertEquals(setOf(0, 1), layout.indices)
+        assertEquals(setOf(1), layout.thumbnails)
+        assertEquals(ImagePlan(900, 700), imagePlan(900, 700, 13, 8 * 1024 * 1024, thumbnails = 12))
+        val ticket = requireNotNull(pictureSize(318f, null, 600, 3000, pictures = 64, thumbnails = 63))
+        assertEquals(318f, ticket.width, 0.01f)
+        assertTrue(ticket.height + 63 * 192 <= 32768f)
     }
 
     @Test fun laterPicturesShareSpaceLeftByOtherMessages() {
         val available = 4 * 128 * 128 * 40
         assertEquals(4 * 128 * 128, imageByteLimit(40, available))
-        assertEquals(8, imageSample(1024, 1024, 40, available))
-        assertEquals(1, imageSample(1024, 1024, 40))
-        assertNull(imageSample(1, 1, available = 0))
+        assertEquals(ImagePlan(128, 128), imagePlan(1024, 1024, 40, available))
+        assertEquals(ImagePlan(1024, 1024), imagePlan(1024, 1024, 40))
+        assertNull(imagePlan(1, 1, available = 0))
+        assertEquals(ImagePlan(1, 1), imagePlan(1, 1, count = 4, available = 10))
+    }
+
+    @Test fun pictureNewslettersKeepTheLastPanelReadableWithinTheSameBudget() {
+        for ((count, width, height) in listOf(Triple(10, 600, 800), Triple(12, 620, 750),
+            Triple(20, 700, 480), Triple(6, 800, 1100), Triple(4, 480, 2100), Triple(12, 800, 1100),
+            Triple(15, 600, 1200), Triple(19, 640, 900), Triple(21, 600, 800), Triple(22, 620, 750), Triple(30, 600, 800))) {
+            var held = 0
+            for (remaining in count downTo 1) {
+                val plan = requireNotNull(imagePlan(width, height, remaining, imageSpace(held, held), firstTicket = remaining == count))
+                val minWidth = if (count == 30) 250 else 290
+                assertTrue("Panel ${count - remaining + 1} of $count ${width}x$height $plan", plan.width >= minWidth)
+                held += plan.width * plan.height * 4
+            }
+            val next = imageSpace(held, 0)
+            assertTrue(next >= 2 * 1024 * 1024)
+            val banner = requireNotNull(imagePlan(1200, 400, 2, next))
+            val used = banner.width * banner.height * 4
+            val receipt = requireNotNull(imagePlan(800, 3000, 1, imageSpace(held + used, used)))
+            assertTrue("A second open message can still show a receipt $receipt", receipt.width >= 250)
+            assertTrue(held + used + receipt.width * receipt.height * 4 <= 12 * 1024 * 1024)
+        }
+    }
+
+    @Test fun widthOnlyIconsAndLargeThumbnailSourcesLeaveTheTicketReadable() {
+        val html = """<img src="spoke-image://local/0" width="96"><img src="spoke-image://local/1" width="600">"""
+        val doc = requireNotNull(parseReaderHtml(html, setOf(0, 1)))
+        val layout = PictureLayout(illustrated.visiblePictures(AnnotatedString(illustrated.body), false), doc)
+        assertEquals(setOf(0), layout.thumbnails)
+        for ((count, source) in listOf(12 to 800, 16 to 600, 24 to 600, 42 to 900)) {
+            var used = 0
+            for (remaining in count downTo 1) {
+                val plan = requireNotNull(imagePlan(source, source, remaining + 1, imageSpace(used, used),
+                    thumbnails = remaining - 1, thumbnail = true))
+                assertTrue(plan.width in 96..192)
+                used += plan.width * plan.height * 4
+            }
+            val ticket = requireNotNull(imagePlan(600, 3000, 1, imageSpace(used, used)))
+            assertTrue(ticket.width >= 300)
+            val size = requireNotNull(pictureSize(318f, null, 600, 3000, count + 1, count))
+            assertEquals(318f, size.width, 0.01f)
+            assertTrue(size.height + count * 192 <= 32768f)
+        }
+    }
+
+    @Test fun iconSizesLearnedAfterLoadingFreeTheColumnForTheReceipt() {
+        val layout = PictureLayout(List(46) { local }.withIndex().toList(), null)
+        for (i in 1..45) layout.measured(i, null, 48, 48)
+        assertEquals(45, layout.thumbnails.size)
+        val size = requireNotNull(pictureSize(318f, null, 600, 3000, layout.indices.size, layout.thumbnails.size))
+        assertEquals(318f, size.width, 0.01f)
+        val html = """<img src="spoke-image://local/1" width="160"><img src="spoke-image://local/2" height="72">"""
+        val document = requireNotNull(parseReaderHtml(html, setOf(1, 2)))
+        val declared = PictureLayout(List(3) { local }.withIndex().toList(), document)
+        assertEquals(setOf(1, 2), declared.thumbnails)
+        val portrait = document.blocks.first() as ReaderBlock.Picture
+        declared.measured(1, portrait, 800, 1200)
+        assertEquals(setOf(2), declared.thumbnails)
+        assertEquals(PictureSize(160f, 240f), pictureSize(318f, portrait, 800, 1200))
     }
 
     @Test fun thumbnailsShareTheRetainedBudgetWithoutExceedingTheDecodeCeiling() {
         for (count in 1..64) {
-            for ((width, height) in listOf(192 to 192, 600 to 200, 777 to 333, 1280 to 1280, 3001 to 2001, 4096 to 8192)) {
+            for ((width, height) in listOf(192 to 192, 600 to 200, 777 to 333, 1280 to 1280, 3001 to 2001,
+                800 to 1500, 600 to 3000, 4096 to 8192)) {
                 var available = 12 * 1024 * 1024
                 for (remaining in count downTo 1) {
                     val limit = imageByteLimit(remaining, available)
-                    val sample = requireNotNull(imageSample(width, height, remaining, available))
-                    val w = (width + sample - 1) / sample
-                    val h = (height + sample - 1) / sample
-                    if (width == 192 || width == 600 && count <= 24) assertEquals(1, sample)
-                    assertTrue(w <= 1280 && h <= 4096 && w * h <= 1024 * 1024)
-                    assertTrue(4 * w * h <= limit)
-                    available -= 4 * w * h
+                    val plan = requireNotNull(imagePlan(width, height, remaining, available))
+                    if (width == 192 || width == 600 && height == 200 && count <= 24) {
+                        assertEquals(ImagePlan(width, height), plan)
+                    }
+                    if (width == 600 && height == 3000 && count == 1) assertTrue(plan.width >= 450)
+                    assertTrue(plan.width in 1..minOf(width, 1280) && plan.height in 1..minOf(height, 4096))
+                    assertTrue(plan.width * plan.height <= 1024 * 1024)
+                    assertTrue(4 * plan.width * plan.height <= limit)
+                    available -= 4 * plan.width * plan.height
                     assertTrue(available >= (remaining - 1) * 192 * 192 * 4)
                 }
             }
@@ -155,7 +288,20 @@ class ReaderImagesTest {
         assertNull(pictureSize(318f, thumbnail, null, null))
         assertEquals(PictureSize(84f, 56f), pictureSize(318f, thumbnail, 75, 50))
         assertEquals(PictureSize(20f, 20f), pictureSize(318f, null, 20, 20))
-        assertEquals(PictureSize(105f, 420f), pictureSize(318f, logo, 200, 800))
+        assertEquals(PictureSize(318f, 1272f), pictureSize(318f, logo, 200, 800))
+    }
+
+    @Test fun tallTicketsUseTheReadingColumnAndLongImageListsStayBounded() {
+        val ticket = requireNotNull(pictureSize(318f, null, 600, 3000))
+        assertEquals(318f, ticket.width, 0.01f)
+        assertEquals(1590f, ticket.height, 0.01f)
+        assertEquals(PictureSize(600f, 2400f), pictureSize(700f, null, 600, 2400))
+        assertEquals(PictureSize(318f, 3180f), pictureSize(318f, null, 600, 6000))
+        val scan = requireNotNull(pictureSize(318f, null, 600, 9000))
+        assertTrue(scan.width > 270f && scan.height <= 4096f)
+        assertEquals(PictureSize(128f, 512f), pictureSize(318f, null, 600, 2400, pictures = 64))
+        assertNull(pictureSize(318f, null, 100, 0))
+        assertNull(pictureSize(0f, null, 600, 3000))
     }
 
     @Test fun versionedRequestsNeverSendImageSourcesOrTrustAnArbitrarySender() = runBlocking {

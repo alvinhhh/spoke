@@ -1,11 +1,28 @@
 package org.spoke.mail
 
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.text.AnnotatedString
+import androidx.test.core.app.ActivityScenario
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -13,7 +30,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReaderDisplayTest {
@@ -51,11 +73,14 @@ class ReaderDisplayTest {
     @Test fun changingFormatRereadsTheCoveredThreadAndPreservesImageChoices() = runTest {
         val host = testHost()
         host.fake.accounts += owner
-        host.fake.deliver(old.copy(readerHtml = "<p>Tea</p>", needsHtmlRefresh = false))
+        val formatted = hydrated.copy(contentVersion = "cached")
+        val plain = formatted.copy(readerHtml = null)
+        host.fake.deliver(formatted)
         val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(owner)) {}
         vm.open(key)
         runCurrent()
         val visit = requireNotNull(vm.visit)
+        val original = requireNotNull(visit.openBody(formatted))
         assertNotNull(vm.messages.single().readerHtml)
         vm.show(Place.Settings)
         val prefs = vm.imagePreferences(owner)
@@ -66,7 +91,7 @@ class ReaderDisplayTest {
         assertTrue(requireNotNull(prefs.settings).formatted)
         host.fake.answers["readerImages"] = Json.parseToJsonElement(
             """{"always":false,"formatted":false,"senders":["store@example.org"]}""")
-        host.fake.deliver(old.copy(needsHtmlRefresh = false))
+        host.fake.deliver(plain)
         vm.setFormatted(prefs, false)
         runCurrent()
         assertEquals(buildJsonObject {
@@ -78,7 +103,39 @@ class ReaderDisplayTest {
         assertEquals(listOf(old.from), status.senders)
         assertSame(visit, vm.visit)
         assertNull(vm.messages.single().readerHtml)
+        assertTrue(visit.openedWith(vm.messages.single()))
+        assertNull(visit.openBody(formatted))
+        host.fake.deliver(formatted)
+        host.fake.answers["readerImages"] = Json.parseToJsonElement(
+            """{"always":false,"formatted":true,"senders":["store@example.org"]}""")
+        vm.setFormatted(prefs, true)
+        runCurrent()
+        assertEquals(formatted.readerHtml, vm.messages.single().readerHtml)
+        assertTrue(visit.openedWith(vm.messages.single()))
+        assertNotSame(original, visit.openBody(formatted))
         assertTrue(host.fake.operations("loadMessage").isEmpty())
+    }
+
+    @Test fun displayingHtmlCannotRestoreLostPictureEvidenceOrAdmitAnArrival() {
+        val formatted = hydrated.copy(contentVersion = "cached")
+        val plain = formatted.copy(readerHtml = null)
+        for (changed in listOf(plain.copy(contentVersion = "changed"), plain.copy(body = "Coffee"),
+            plain.copy(from = "other@example.org"), plain.copy(internetId = "different"), plain.copy(folder = "trash"),
+            plain.copy(accountId = "other"), plain.copy(threadId = "other"), plain.copy(pictures = layout.copy(version = "new")),
+            plain.copy(pictures = layout.copy(items = emptyList())), formatted.copy(readerHtml = "<p>Other</p>"))) {
+            val visit = ThreadVisit(key, false, null)
+            visit.checkNewMessages(listOf(formatted))
+            visit.checkNewMessages(listOf(changed))
+            assertFalse(visit.openedWith(changed))
+            visit.checkNewMessages(listOf(formatted))
+            assertFalse(visit.openedWith(formatted))
+        }
+        val visit = ThreadVisit(key, false, null)
+        visit.checkNewMessages(emptyList())
+        visit.checkNewMessages(listOf(plain))
+        visit.openedBody(plain)
+        visit.checkNewMessages(listOf(formatted))
+        assertFalse(visit.openedWith(formatted))
     }
 
     @Test fun remoteImageChangesSurviveDismissalAndImmediateReopen() = runTest {
@@ -228,6 +285,483 @@ class ReaderDisplayTest {
         return vm
     }
 
+    private suspend fun checkBlocked(host: TestHost, prefs: ImagePreferences, message: Message, onceOnly: Boolean = false) {
+        host.fake.answers["readerImages"] = buildJsonObject {
+            put("allowed", false); put("onceOnly", onceOnly)
+        }
+        assertTrue(prefs.check(message) { true })
+    }
+
+    @Test fun explicitImageChoicesSurviveLeavingWithoutLoadingPictures() = runTest {
+        for (forAccount in listOf(false, true)) {
+            val host = testHost()
+            val vm = reader(host, hydrated)
+            val visit = requireNotNull(vm.visit)
+            val message = vm.messages.single()
+            val body = requireNotNull(visit.openBody(message))
+            val prefs = vm.imagePreferences(owner, visit)
+            checkBlocked(host, prefs, message)
+            host.fake.answers["readerImages"] = Json.parseToJsonElement(if (forAccount)
+                """{"always":true,"senders":[]}""" else """{"always":false,"senders":["store@example.org"]}""")
+            val screen = launch(start = CoroutineStart.UNDISPATCHED) {
+                vm.allowRemoteImages(prefs, message, body, prefs.revocation, forAccount) { true }
+                awaitCancellation()
+            }
+            assertTrue(prefs.busy)
+            screen.cancel()
+            vm.closeThread()
+            runCurrent()
+            assertFalse(prefs.busy)
+            assertNull(prefs.settings)
+            assertNull(vm.notice)
+            val calls = host.fake.operations("readerImages")
+            assertEquals(2, calls.size)
+            assertEquals(buildJsonObject {
+                put("op", "readerImages"); put("accountId", owner.id)
+                if (forAccount) {
+                    put("action", "setMailbox"); put("always", true)
+                } else {
+                    put("action", "allowSender"); put("messageId", message.id); put("version", layout.version)
+                }
+            }, calls.last())
+            assertTrue(host.fake.operations("loadMessage").isEmpty())
+        }
+    }
+
+    @Test fun dismissedReaderReportsImageWriteFailureAndKeepsSavedState() = runTest {
+        val host = testHost()
+        val vm = reader(host, hydrated)
+        val visit = requireNotNull(vm.visit)
+        val message = vm.messages.single()
+        val body = requireNotNull(visit.openBody(message))
+        val prefs = vm.imagePreferences(owner, visit)
+        prefs.status()
+        val saved = requireNotNull(prefs.settings)
+        checkBlocked(host, prefs, message)
+        host.fake.failures["readerImages"] = "storage"
+        vm.allowRemoteImages(prefs, message, body, prefs.revocation, forAccount = false) { true }
+        runCurrent()
+        assertTrue(prefs.imageChangeFailed(message))
+        assertFalse(prefs.imageChangeFailed(message.copy(id = "other")))
+        assertFalse(prefs.imageChangeFailed(message.copy(pictures = message.pictures?.copy(version = "replacement"))))
+        assertSame(saved, prefs.settings)
+        assertNull(vm.notice)
+        vm.allowRemoteImages(prefs, message, body, prefs.revocation, forAccount = true) { true }
+        vm.closeThread()
+        runCurrent()
+        assertSame(saved, prefs.settings)
+        assertEquals("Couldn’t update remote image settings.", vm.notice?.text)
+    }
+
+    @Test fun imageMenuRequiresTheSameExpansionVisitMessageAndPolicy() = runTest {
+        val host = testHost()
+        val vm = reader(host, hydrated)
+        val visit = requireNotNull(vm.visit)
+        val message = vm.messages.single()
+        val body = requireNotNull(visit.openBody(message))
+        val prefs = vm.imagePreferences(owner, visit)
+        val version = prefs.revocation
+        fun tap(shown: Message = message, visible: Boolean = true) {
+            for (forAccount in listOf(false, true)) {
+                vm.allowRemoteImages(prefs, shown, body, version, forAccount) { visible }
+                assertFalse(prefs.busy)
+            }
+        }
+        tap()
+        checkBlocked(host, prefs, message, onceOnly = true)
+        tap()
+        checkBlocked(host, prefs, message)
+        tap(visible = false)
+        tap(message.copy(revision = "replacement"))
+        tap(message.copy(pictures = layout.copy(sender = "other@example.org")))
+        tap(message.copy(accountId = "other"))
+        vm.show(Place.Settings)
+        tap()
+        val settings = vm.imagePreferences(owner)
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":true,"senders":[]}""")
+        settings.status()
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":false,"senders":[]}""")
+        vm.setMailboxImages(settings, false)
+        vm.back()
+        assertTrue(prefs.revoking)
+        tap()
+        runCurrent()
+        checkBlocked(host, prefs, message)
+        tap() // The policy was rechecked but this menu predates the revocation.
+        visit.closedBody(message)
+        visit.openedBody(message)
+        vm.allowRemoteImages(prefs, message, body, prefs.revocation, true) { true }
+        val reopened = requireNotNull(visit.openBody(message))
+        vm.open(key)
+        runCurrent()
+        vm.allowRemoteImages(prefs, message, reopened, prefs.revocation, false) { true }
+        runCurrent()
+        val writes = host.fake.operations("readerImages").filter {
+            it["action"] != JsonPrimitive("status") && it["action"] != JsonPrimitive("policy")
+        }
+        assertEquals(JsonPrimitive(false), writes.single()["always"])
+    }
+
+    @Test fun newArrivalAndChangedMailboxCannotUseTheReaderMenu() = runTest {
+        val host = testHost()
+        val vm = reader(host, hydrated)
+        val visit = requireNotNull(vm.visit)
+        val prefs = vm.imagePreferences(owner, visit)
+        val original = vm.messages.single()
+        val body = requireNotNull(visit.openBody(original))
+        checkBlocked(host, prefs, original)
+        val other = vm.imagePreferences(owner.copy(email = "other@example.org"), visit)
+        vm.allowRemoteImages(other, original, body, other.revocation, true) { true }
+        host.fake.deliver(hydrated.copy(id = "arrival", at = NOW + 1))
+        vm.show(Place.Settings)
+        val settings = vm.imagePreferences(owner)
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":false,"senders":[]}""")
+        settings.status()
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":false,"formatted":false,"senders":[]}""")
+        vm.setFormatted(settings, false)
+        vm.back()
+        runCurrent()
+        val arrival = vm.messages.single { it.id == "arrival" }
+        visit.openedBody(arrival)
+        assertTrue(prefs.arrivedLater(arrival))
+        val expansion = requireNotNull(visit.openBody(arrival))
+        for (forAccount in listOf(false, true)) {
+            vm.allowRemoteImages(prefs, arrival, expansion, prefs.revocation, forAccount) { true }
+        }
+        runCurrent()
+        assertEquals(listOf("policy", "status", "setFormatted").map { JsonPrimitive(it) },
+            host.fake.operations("readerImages").map { it["action"] })
+    }
+
+    @Test fun formattingFailuresStayInlineUntilDismissedAndNeverReloadTheThread() = runTest {
+        val host = testHost()
+        val vm = reader(host, hydrated)
+        vm.show(Place.Settings)
+        val prefs = vm.imagePreferences(owner)
+        prefs.status()
+        val saved = requireNotNull(prefs.settings)
+        val reads = host.fake.operations("thread").size
+        host.fake.failures["readerImages"] = "storage"
+        vm.setFormatted(prefs, true)
+        runCurrent()
+        assertTrue(prefs.failed)
+        assertNull(vm.notice)
+        assertSame(saved, prefs.settings)
+        vm.setFormatted(prefs, true)
+        prefs.dialogClosed = true
+        runCurrent()
+        assertEquals("Couldn’t update formatting settings.", vm.notice?.text)
+        vm.notice = null
+        prefs.dialogClosed = false
+        vm.removeFormattedSender(prefs, old.from)
+        vm.back()
+        runCurrent()
+        assertFalse(prefs.busy)
+        assertSame(saved, prefs.settings)
+        assertEquals("Couldn’t update formatting settings.", vm.notice?.text)
+        assertEquals(reads, host.fake.operations("thread").size)
+    }
+
+    // Hold one dispatch, letting other work (including the foreground poll) proceed.
+    private class HeldEdit : CoroutineDispatcher() {
+        var holdNext = false
+        var holdWhen: (() -> Boolean)? = null
+        private var edit: Runnable? = null
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (holdNext || holdWhen?.invoke() == true) {
+                holdNext = false
+                holdWhen = null
+                edit = block
+            } else block.run()
+        }
+        fun release() = checkNotNull(edit).also { edit = null }.run()
+    }
+
+    @Test fun watchCanReadBeforeTheReceiptOrReplaceItsRereadOnlyForTheSameExpansion() = runTest {
+        for (beforeReceipt in listOf(true, false)) for (collapse in listOf(false, true)) {
+            val main = HeldEdit()
+            val host = TestHost(backgroundScope + main, StandardTestDispatcher(testScheduler)) { 0 }
+            val vm = reader(host)
+            val visit = requireNotNull(vm.visit)
+            val original = requireNotNull(visit.openBody(old))
+            val reads = host.fake.operations("thread").size
+            val formatted = hydrated.copy(contentVersion = "stored")
+            host.fake.deliver(formatted)
+            main.holdWhen = {
+                if (beforeReceipt) host.fake.operations("loadMessage").isNotEmpty()
+                else host.fake.operations("thread").size > reads
+            }
+            val refresh = launch { vm.refreshReaderHtml(visit, old) { visit.openBody(old) === original } }
+            runCurrent()
+            assertNull(main.holdWhen)
+            assertFalse(refresh.isCompleted)
+            assertNull(vm.messages.single().readerHtml)
+            if (collapse) {
+                visit.closedBody(old)
+                visit.openedBody(old)
+            }
+            val watchReads = host.fake.operations("thread").size
+            advanceTimeBy(2500)
+            runCurrent()
+            assertTrue(host.fake.operations("thread").size > watchReads)
+            if (beforeReceipt) assertNull(vm.messages.single().readerHtml)
+            else assertEquals(hydrated.readerHtml, vm.messages.single().readerHtml)
+            main.release()
+            runCurrent()
+            assertTrue(refresh.isCompleted)
+            assertNull(vm.messageLoad)
+            assertEquals(hydrated.readerHtml, vm.messages.single().readerHtml)
+            assertEquals(!collapse, visit.openedWith(vm.messages.single()))
+            assertEquals(1, host.fake.operations("loadMessage").size)
+            val plain = formatted.copy(readerHtml = null)
+            visit.checkNewMessages(listOf(plain))
+            assertEquals(!collapse, visit.openedWith(plain))
+            visit.closedBody(plain)
+            visit.openedBody(plain)
+            assertFalse(visit.openedWith(plain))
+        }
+    }
+
+    @Test fun queuedFormattingWaitsForTheImageSaveAndRechecksTheExpansion() = runTest {
+        val second = old.copy(id = "second", at = NOW - 1)
+        for (collapse in listOf(null, old, second)) {
+            val io = HeldEdit()
+            val host = TestHost(backgroundScope, io) { 0 }
+            val picture = hydrated.copy(id = "picture", at = NOW - 2)
+            host.fake.deliver(picture)
+            host.fake.deliver(second)
+            val vm = reader(host)
+            val visit = requireNotNull(vm.visit)
+            visit.openedBody(second)
+            visit.openedBody(picture)
+            val prefs = vm.imagePreferences(owner, visit)
+            checkBlocked(host, prefs, picture)
+            host.fake.answers["readerImages"] = Json.parseToJsonElement(
+                """{"always":true,"formatted":true,"senders":[]}""")
+            val gate = CompletableDeferred<Unit>()
+            host.google.beforeSilent = { gate.await() }
+            val first = launch { vm.refreshReaderHtml(visit, old) { true } }
+            runCurrent()
+            assertNotNull(vm.messageLoad)
+            val waiting = launch { vm.refreshReaderHtml(visit, second) { true } }
+            runCurrent()
+            assertFalse(waiting.isCompleted)
+            io.holdNext = true
+            vm.allowRemoteImages(prefs, vm.messages.first { it.id == picture.id },
+                requireNotNull(visit.openBody(picture)), prefs.revocation, true) { true }
+            assertTrue(prefs.busy)
+            // If the first row closes before authorization, the queued row must still wait for the save.
+            if (collapse == old) visit.closedBody(old)
+            gate.complete(Unit)
+            runCurrent()
+            Snapshot.sendApplyNotifications()
+            runCurrent()
+            assertEquals(collapse == old, first.isCompleted)
+            if (collapse == old) assertNull(vm.messageLoad)
+            assertTrue(visit.triedHtml(old))
+            assertTrue(host.fake.operations("loadMessage").isEmpty())
+            assertFalse(waiting.isCompleted)
+            assertFalse(visit.triedHtml(second))
+            if (collapse == second) {
+                visit.closedBody(second)
+                visit.openedBody(second)
+            }
+            io.release()
+            runCurrent()
+            Snapshot.sendApplyNotifications()
+            runCurrent()
+            assertTrue(first.isCompleted)
+            assertTrue(waiting.isCompleted)
+            assertFalse(prefs.busy)
+            val loads = host.fake.operations("loadMessage")
+            assertEquals(listOf(old, second).filterNot { it == collapse }.map { JsonPrimitive(it.id) },
+                loads.map { it["messageId"] })
+            assertEquals(collapse != second, visit.triedHtml(second))
+            assertNull(vm.messageLoad)
+        }
+    }
+
+    @Test fun claimedRefreshRechecksFormattingAfterAnotherSendersSave() = runTest {
+        for (allowed in listOf(false, true)) {
+            val io = HeldEdit()
+            val host = TestHost(backgroundScope, io) { 0 }
+            val plain = old.copy(id = "earlier", at = NOW - 1, from = "other@example.org",
+                formatSender = "other@example.org", needsHtmlRefresh = false)
+            host.fake.deliver(plain)
+            val vm = reader(host)
+            val visit = requireNotNull(vm.visit)
+            visit.openedBody(plain)
+            val gate = CompletableDeferred<Unit>()
+            host.google.beforeSilent = { gate.await() }
+            val refresh = launch { vm.refreshReaderHtml(visit, old) { true } }
+            runCurrent()
+            assertTrue(visit.triedHtml(old))
+            val prefs = vm.imagePreferences(owner, visit)
+            io.holdNext = true
+            vm.allowFormattedSender(prefs, vm.messages.first())
+            assertTrue(prefs.busy)
+            gate.complete(Unit)
+            runCurrent()
+            assertFalse(refresh.isCompleted)
+            assertTrue(host.fake.operations("loadMessage").isEmpty())
+            host.fake.deliver(plain.copy(formatSender = null, canRequestHtml = true))
+            host.fake.answers["readerImages"] = Json.parseToJsonElement(
+                """{"always":false,"formatted":$allowed,"formattedSenders":["other@example.org"],"senders":[]}""")
+            io.release()
+            runCurrent()
+            assertTrue(refresh.isCompleted)
+            assertNull(vm.messageLoad)
+            val expected = if (allowed) listOf(old.id, plain.id) else listOf(plain.id)
+            assertEquals(expected.map { JsonPrimitive(it) }, host.fake.operations("loadMessage").map { it["messageId"] })
+        }
+    }
+
+    @Test fun newVisitWaitsForOptOutWithoutBlockingOtherMailboxesOrReloadingTheOldVisit() = runTest {
+        val io = HeldEdit()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val other = owner.copy(id = "personal", email = "personal@example.org")
+        val next = hydrated.copy(id = "next", threadId = "next")
+        val otherMail = hydrated.copy(id = "other", accountId = other.id)
+        host.fake.accounts += listOf(owner, other)
+        listOf(hydrated, next, otherMail).forEach(host.fake::deliver)
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(owner, other)) {}
+        vm.open(key)
+        runCurrent()
+        vm.show(Place.Settings)
+        val prefs = vm.imagePreferences(owner)
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":false,"formatted":true,"senders":[]}""")
+        prefs.status()
+        runCurrent()
+        io.holdNext = true
+        vm.setFormatted(prefs, false)
+        assertTrue(prefs.busy)
+        assertFalse(io.holdNext)
+        prefs.dialogClosed = true
+        vm.back()
+        vm.open(key)
+        runCurrent()
+        assertTrue(vm.messages.isEmpty())
+        vm.open(ThreadKey(other.id, otherMail.threadId))
+        runCurrent()
+        assertEquals(otherMail.id, vm.messages.single().id)
+        vm.open(ThreadKey(owner.id, next.threadId))
+        runCurrent()
+        assertTrue(vm.messages.isEmpty())
+        assertEquals(2, host.fake.operations("thread").size)
+        assertEquals(1, host.fake.operations("readerImages").size)
+
+        host.fake.deliver(next.copy(readerHtml = null, formatSender = old.from))
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":false,"formatted":false,"senders":[]}""")
+        io.release()
+        runCurrent()
+        assertFalse(prefs.busy)
+        assertEquals(next.id, vm.messages.single().id)
+        assertNull(vm.messages.single().readerHtml)
+        assertEquals(old.from, vm.messages.single().formattingOffer())
+        assertEquals(3, host.fake.operations("thread").size)
+        assertEquals(JsonPrimitive(false), host.fake.operations("readerImages").last()["formatted"])
+        assertTrue(host.fake.operations("loadMessage").isEmpty())
+    }
+
+    @Test fun readerSavePrecedesBothSettingsStatusAndTheReopenedThread() = runTest {
+        val io = HeldEdit()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val vm = reader(host, old.copy(needsHtmlRefresh = false, formatSender = old.from))
+        val visit = requireNotNull(vm.visit)
+        val shown = vm.messages.single()
+        val prefs = vm.imagePreferences(owner, visit)
+        io.holdNext = true
+        vm.allowFormattedSender(prefs, shown)
+        assertTrue(prefs.busy)
+        vm.show(Place.Settings)
+        val dialog = vm.imagePreferences(owner)
+        assertNotSame(prefs, dialog)
+        val status = launch { vm.readDisplay(dialog) }
+        runCurrent()
+        assertFalse(status.isCompleted)
+        assertTrue(host.fake.operations("readerImages").isEmpty())
+        host.fake.deliver(hydrated)
+        io.release()
+        runCurrent()
+        assertTrue(status.isCompleted)
+        assertEquals(listOf(old.from), dialog.settings?.formattedSenders)
+        assertEquals(listOf("setFormattedSender", "status").map { JsonPrimitive(it) },
+            host.fake.operations("readerImages").map { it["action"] })
+        assertEquals(hydrated.readerHtml, vm.messages.single().readerHtml)
+        assertTrue(host.fake.operations("loadMessage").isEmpty())
+    }
+
+    @Test fun formattingSaveDoesNotReloadAReopenedVisit() = runTest {
+        val host = testHost()
+        val vm = reader(host, hydrated)
+        vm.show(Place.Settings)
+        val prefs = vm.imagePreferences(owner)
+        prefs.status()
+        val reads = host.fake.operations("thread").size
+        host.fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":false,"formatted":true,"senders":[]}""")
+        vm.setFormatted(prefs, true)
+        vm.back()
+        vm.open(key)
+        runCurrent()
+        assertEquals(JsonPrimitive("setFormatted"), host.fake.operations("readerImages").last()["action"])
+        assertEquals(reads + 1, host.fake.operations("thread").size)
+        assertNull(vm.notice)
+    }
+
+    @Test fun earlierSearchOpensBothRowsWithoutDelegatingAutomaticRefreshToTheLatestOrAnArrival() {
+        val match = old.copy(id = "match", at = NOW - 1)
+        val latest = old.copy(pictures = layout)
+        val hit = SearchMatch(match.id, match.at, match.folder, true, "subject", match.subject)
+        val visit = ThreadVisit(key, true, hit)
+        visit.checkNewMessages(listOf(match, latest))
+        assertTrue(visit.canAutoRefresh(match))
+        val first = requireNotNull(visit.openBody(latest))
+        assertTrue(visit.openedWith(latest))
+        assertFalse(visit.canAutoRefresh(latest))
+        visit.closedBody(latest)
+        assertFalse(visit.openedWith(latest))
+        visit.openedBody(latest)
+        assertNotSame(first, visit.openBody(latest))
+        assertTrue(visit.openedWith(latest))
+
+        val arrival = latest.copy(id = "later", at = NOW + 1)
+        val changed = latest.copy(contentVersion = "replacement")
+        visit.checkNewMessages(listOf(match, changed, arrival))
+        assertNull(visit.openBody(latest))
+        assertFalse(visit.openedWith(changed))
+        assertFalse(visit.canAutoRefresh(changed))
+        assertNull(visit.openBody(arrival))
+        visit.openedBody(arrival)
+        assertNotNull(visit.openBody(arrival))
+        assertFalse(visit.canAutoRefresh(arrival))
+        assertFalse(visit.openedWith(arrival))
+        visit.checkNewMessages(listOf(match, latest))
+        assertFalse(visit.openedWith(latest))
+        assertFalse(visit.canAutoRefresh(latest))
+    }
+
+    @Test fun formattingTapIsBoundToItsExpansionAndVisit() = runTest {
+        val host = testHost()
+        val vm = reader(host, old.copy(needsHtmlRefresh = false, formatSender = old.from))
+        val visit = requireNotNull(vm.visit)
+        val message = vm.messages.single()
+        val body = requireNotNull(visit.openBody(message))
+        val prefs = vm.imagePreferences(owner, visit)
+        visit.closedBody(message)
+        vm.allowFormattedSender(prefs, message, body)
+        visit.openedBody(message)
+        vm.allowFormattedSender(prefs, message, body)
+        val reopened = requireNotNull(visit.openBody(message))
+        vm.allowFormattedSender(prefs, message.copy(revision = "other"), reopened)
+        vm.allowFormattedSender(vm.imagePreferences(owner.copy(email = "other@example.org"), visit), message, reopened)
+        vm.open(key)
+        runCurrent()
+        vm.allowFormattedSender(prefs, message, reopened)
+        runCurrent()
+        assertTrue(host.fake.operations("readerImages").isEmpty())
+        assertTrue(host.fake.operations("loadMessage").isEmpty())
+    }
+
     @Test fun flagsKeepTheSameRenderingButNeverRetargetAProviderRequest() {
         val flagged = hydrated.copy(revision = "flagged", starred = true, unread = true)
         assertEquals(hydrated.readerContent(), flagged.readerContent())
@@ -295,6 +829,39 @@ class ReaderDisplayTest {
             assertEquals(JsonPrimitive("updated"), request["messageRevision"])
             assertFalse(visit.canAutoRefresh(saved))
             assertEquals(0, prefs.changes)
+        }
+    }
+
+    @Test fun watchReplacingSenderRereadRequestsOnlyTheTappedExpansionOnce() = runTest {
+        val plain = old.copy(formatSender = old.from, needsHtmlRefresh = false)
+        val saved = old.copy(revision = "updated", needsHtmlRefresh = false, canRequestHtml = true)
+        for (replacement in listOf(saved, saved.copy(from = "other@example.org"), null)) {
+            val main = HeldEdit()
+            val host = TestHost(backgroundScope + main, StandardTestDispatcher(testScheduler)) { 0 }
+            val vm = reader(host, plain)
+            val visit = requireNotNull(vm.visit)
+            val reads = host.fake.operations("thread").size
+            host.fake.deliver(saved)
+            main.holdWhen = { host.fake.operations("thread").size > reads }
+            vm.allowFormattedSender(vm.imagePreferences(owner, visit), vm.messages.single())
+            runCurrent()
+            assertNull(main.holdWhen)
+            assertTrue(requireNotNull(visit.openBody(plain)).manualOnly)
+            assertTrue(host.fake.operations("loadMessage").isEmpty())
+            if (replacement == null) {
+                visit.closedBody(plain)
+                visit.openedBody(plain)
+            } else host.fake.deliver(replacement)
+            advanceTimeBy(2500)
+            runCurrent()
+            assertTrue(host.fake.operations("thread").size > reads + 1)
+            main.release()
+            runCurrent()
+            val loads = host.fake.operations("loadMessage")
+            if (replacement == saved) {
+                assertEquals(JsonPrimitive(saved.id), loads.single()["messageId"])
+                assertEquals(JsonPrimitive(saved.revision), loads.single()["messageRevision"])
+            } else assertTrue(loads.isEmpty())
         }
     }
 
@@ -428,7 +995,8 @@ class ReaderDisplayTest {
     @Test fun exactFormattingExceptionCanBeAddedAndRemovedWithoutAllowingImages() = runTest {
         val host = testHost()
         val sender = "Store+orders@example.org"
-        val plain = old.copy(from = sender, needsHtmlRefresh = false, formatSender = sender)
+        val plain = old.copy(from = sender, needsHtmlRefresh = false, formatSender = sender,
+            contentVersion = "cached", pictures = layout.copy(sender = sender))
         val vm = reader(host, plain)
         val visit = requireNotNull(vm.visit)
         val prefs = vm.imagePreferences(owner, visit)
@@ -446,6 +1014,9 @@ class ReaderDisplayTest {
         vm.allowFormattedSender(prefs, shown)
         runCurrent()
         assertNotNull(vm.messages.single().readerHtml)
+        assertTrue(visit.openedWith(vm.messages.single()))
+        assertNull(visit.openBody(shown))
+        assertNull(prefs.policy(vm.messages.single()))
         assertEquals(0, prefs.changes)
         assertEquals(listOf("images@example.org"), prefs.settings?.senders)
         assertFalse(requireNotNull(prefs.settings).always)
@@ -462,11 +1033,84 @@ class ReaderDisplayTest {
         assertEquals(listOf("images@example.org"), settings.settings?.senders)
         assertSame(visit, vm.visit)
         assertEquals(sender, vm.messages.single().formattingOffer())
+        assertTrue(visit.openedWith(vm.messages.single()))
         val writes = host.fake.operations("readerImages").filter { it["action"] != JsonPrimitive("status") }
         assertEquals(listOf(true, false).map { allowed -> buildJsonObject {
             put("op", "readerImages"); put("action", "setFormattedSender"); put("accountId", owner.id)
             put("sender", sender); put("allowed", allowed)
         } }, writes)
         assertTrue(host.fake.operations("loadMessage").isEmpty())
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = TestApp::class)
+class ReaderDisplayEffectTest {
+    @get:Rule val rule = createEmptyComposeRule()
+
+    @Test fun policyAndQueuedPicturesResumeWhenVisibilityReturnsBeforeTheNextFrame() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = FakeEngine().install(sample = false)
+        val owner = fake.accounts.first { it.id == "work" }
+        val message = fake.thread(ThreadKey(owner.id, "quote")).last().copy(body = "Menu",
+            pictures = ReaderPictures("menu", items = listOf(
+                ReaderPicture(0, "Tea", remote = true), ReaderPicture(0, "Coffee", remote = true))))
+        val io = StandardTestDispatcher(TestCoroutineScheduler())
+        val engine = Engine(fake, 1, io)
+        val current = mutableStateOf(true)
+        val reading = mutableStateOf(true)
+        val prefs = ImagePreferences(engine, owner) { current.value }
+        val vm = Mailbox(host, engine, host.scope, Settings(sample = false), listOf(owner)) {}
+        fun calls(action: String) = fake.operations("readerImages").filter { it["action"] == JsonPrimitive(action) }
+        fun interruptBeforeFrame(visible: MutableState<Boolean>) {
+            rule.waitForIdle()
+            rule.mainClock.autoAdvance = false
+            try {
+                rule.runOnUiThread {
+                    visible.value = false
+                    io.scheduler.runCurrent()
+                }
+                // Drain continuations without letting recomposition dispose the old effects.
+                rule.mainClock.advanceTimeBy(1, ignoreFrameDuration = true)
+                rule.runOnUiThread { visible.value = true }
+            } finally {
+                rule.mainClock.autoAdvance = true
+            }
+            rule.waitForIdle()
+        }
+        fake.answers["readerImages"] = Json.parseToJsonElement("""{"allowed":false,"onceOnly":true}""")
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { activity ->
+                activity.onActivity {
+                    it.setContent {
+                        SpokeTheme {
+                            IllustratedBody(vm, prefs, message, AnnotatedString(message.body), false, null) { reading.value }
+                        }
+                    }
+                }
+                interruptBeforeFrame(current)
+                assertEquals(1, calls("policy").size)
+                assertNull(prefs.policy(message))
+                io.scheduler.runCurrent()
+                rule.onNodeWithText("Load images once").performClick()
+                assertEquals(2, calls("policy").size)
+                interruptBeforeFrame(reading)
+                assertTrue(calls("load").isEmpty())
+                // The first load was refused at dispatch and the other waited behind it.
+                // Real failures on their return must stop both until an explicit retry.
+                fake.failures["readerImages"] = "storage"
+                repeat(2) {
+                    io.scheduler.runCurrent()
+                    rule.waitForIdle()
+                }
+                rule.onAllNodesWithText("Retry image").assertCountEquals(2)
+                val loads = calls("load")
+                assertEquals(2, loads.size)
+                assertEquals(setOf(JsonPrimitive(0), JsonPrimitive(1)), loads.map { it["index"] }.toSet())
+                assertTrue(loads.all { it["once"] == JsonPrimitive(true) && it["version"] == JsonPrimitive("menu") })
+            }
+        } finally {
+            runTest(io) { engine.close() }
+        }
     }
 }

@@ -1,6 +1,5 @@
 package org.spoke.mail
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -30,6 +29,11 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 private const val ImageDisclosure = "Remote images can reveal when you open a message. Tracker filtering can miss some."
@@ -48,17 +52,21 @@ private const val ImageDisclosure = "Remote images can reveal when you open a me
     TextButton(enabled = ready, onClick = { open = true }) { Text("Email display") }
     if (!open) return
     val prefs = remember(vm, owner) { vm.imagePreferences(owner) }
+    DisposableEffect(prefs) {
+        prefs.dialogClosed = false
+        onDispose { prefs.dialogClosed = true }
+    }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(prefs) { prefs.status() }
+    LaunchedEffect(prefs) { vm.readDisplay(prefs) }
     val settings = prefs.settings
     val enabled = !prefs.busy && prefs.current()
-    val dismiss = { open = false }
+    val dismiss = { prefs.dialogClosed = true; open = false }
     AlertDialog(onDismissRequest = dismiss, title = { Text("Email display") }, text = {
         LazyColumn {
             item {
                 Text(owner.email, style = MaterialTheme.typography.titleSmall)
                 if (prefs.failed) Problem("Couldn’t update display settings.", action = "Try again") {
-                    scope.launch { prefs.status() }
+                    scope.launch { vm.readDisplay(prefs) }
                 }
                 if (settings == null && prefs.busy) Waiting()
             }
@@ -106,13 +114,26 @@ private const val ImageDisclosure = "Remote images can reveal when you open a me
     }, confirmButton = { TextButton(onClick = dismiss) { Text("Close") } })
 }
 
+// A window can stop, or a sheet can cover the reader, before Compose removes the
+// effect. Only an interruption leaves the request unfinished, even on the same frame.
+private suspend fun Lifecycle.readerRequest(visible: () -> Boolean, request: suspend () -> Boolean) {
+    var finished = false
+    repeatOnLifecycle(Lifecycle.State.STARTED) {
+        while (!finished) {
+            snapshotFlow(visible).first { it }
+            finished = request()
+        }
+    }
+}
+
 @Composable internal fun IllustratedBody(
-    prefs: ImagePreferences, message: Message, content: AnnotatedString, folded: Boolean,
+    vm: Mailbox, prefs: ImagePreferences, message: Message, content: AnnotatedString, folded: Boolean,
     document: ReaderDocument?, reading: () -> Boolean,
 ) {
     val visible = remember(content, message, folded, document) {
         message.visiblePictures(content, folded).filter { document == null || it.index in document.ordinals }
     }
+    val layout = remember(visible, document) { PictureLayout(visible, document) }
     val sections = remember(content, visible, document) {
         if (document != null) return@remember emptyList<AnnotatedString?>()
         val cuts = listOf(0) + visible.map { it.value.offset.coerceAtMost(content.length) } + content.length
@@ -132,41 +153,53 @@ private const val ImageDisclosure = "Remote images can reveal when you open a me
     // Only an open message on screen asks, and again if it changes, such as when it is marked read.
     // Embedded pictures need no permission.
     if (active && !later && !prefs.owner.sample && !prefs.revoking && visible.any { it.value.remote }) {
-        LaunchedEffect(message, prefs.changes, version, attempt) {
-            unchecked = !prefs.check(message) { currentReading() }
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        val changes = prefs.changes
+        LaunchedEffect(lifecycle, message, changes, version, attempt) {
+            val open = { prefs.current() && currentReading() && prefs.changes == changes &&
+                prefs.revocation == version && !prefs.revoking && !prefs.arrivedLater(message) }
+            lifecycle.readerRequest(open) {
+                val checked = prefs.check(message) { currentReading() }
+                if (!open()) return@readerRequest false
+                unchecked = !checked
+                true
+            }
         }
     }
     val blocked = visible.filter { (index, image) -> image.access(policy, index in once) == ImageAccess.Blocked }
-    val scope = rememberCoroutineScope()
+    val body = prefs.visit?.openBody(message)
     Column(Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp)) {
+        if (active && layout.waiting.isNotEmpty()) {
+            Text("Collapse another message to load images.", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
+        }
         // Wait for the answer, so choices never flash above images that are already allowed.
         if (blocked.isNotEmpty() && !prefs.owner.sample && (later || policy != null || unchecked)) {
             Text(ImageDisclosure, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             if (policy?.onceOnly == true) Text("Images in Spam and Trash never load automatically.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             if (unchecked) Problem("Couldn’t check image settings.", action = "Try again") { attempt++ }
-            else if (prefs.imageChangeFailed) Problem("Couldn’t update image settings.")
+            else if (prefs.imageChangeFailed(message)) Problem("Couldn’t update image settings.")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(enabled = active, onClick = {
-                    if (prefs.current() && reading()) once = once + blocked.map { it.index }
+                TextButton(enabled = active && !prefs.revoking, onClick = {
+                    if (prefs.current() && reading() && !prefs.revoking && prefs.revocation == version &&
+                        prefs.visit?.openBody(message) === body) once = once + blocked.map { it.index }
                 }) { Text("Load images once") }
-                if (policy?.onceOnly == false) Box {
-                    var choosing by remember(version, active) { mutableStateOf(false) }
+                if (policy?.onceOnly == false && body != null) Box {
+                    var choosing by remember(body, version, active) { mutableStateOf(false) }
                     TextButton(enabled = active && !prefs.busy, onClick = { choosing = true }) { Text("Always load…") }
                     DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
                         if (!sender.isNullOrBlank()) DropdownMenuItem(enabled = !prefs.busy, text = {
                             Text("Always load from $sender\nOnly images from sites in this message")
                         }, onClick = {
                             choosing = false
-                            scope.launch { if (currentReading()) prefs.allow(message) }
+                            vm.allowRemoteImages(prefs, message, body, version, forAccount = false, reading = reading)
                         })
                         DropdownMenuItem(enabled = !prefs.busy, text = {
                             Text("Always load in this account\nAll senders in ${prefs.owner.email} except Spam and Trash")
                         }, onClick = {
                             choosing = false
-                            scope.launch {
-                                if (currentReading() && prefs.policy(message)?.onceOnly == false) prefs.setAlways(true)
-                            }
+                            vm.allowRemoteImages(prefs, message, body, version, forAccount = true, reading = reading)
                         })
                     }
                 }
@@ -179,7 +212,7 @@ private const val ImageDisclosure = "Remote images can reveal when you open a me
                 // Forget both the pixels and the pending request when permission is withdrawn.
                 val permission = if (image.remote) version else 0
                 key(index, permission, access == ImageAccess.Blocked) {
-                    InlinePicture(prefs, message, index, image, access, permission, active, reading, hint)
+                    InlinePicture(prefs, message, index, image, access, permission, active, reading, hint, layout)
                 }
             }
         }
@@ -362,36 +395,72 @@ internal data class PictureSize(val width: Float, val height: Float)
 
 // HTML dimensions are logical pixels. Decoded pixels only supply the aspect
 // ratio and a natural size for images with no declared dimensions.
-internal fun pictureSize(available: Float, hint: ReaderBlock.Picture?, pixelsWide: Int?, pixelsHigh: Int?): PictureSize? {
+internal fun pictureSize(available: Float, hint: ReaderBlock.Picture?, pixelsWide: Int?, pixelsHigh: Int?,
+                         pictures: Int = 1, thumbnails: Int = 0): PictureSize? {
     val w = pixelsWide ?: hint?.width ?: return null
     val h = pixelsHigh ?: hint?.height ?: return null
+    if (w <= 0 || h <= 0 || available <= 0f) return null
     val ratio = w.toFloat() / h
     val natural = hint?.width?.toFloat() ?: hint?.height?.let { it * ratio } ?: w.toFloat()
-    val width = minOf(natural, available, 600f, 420f * ratio)
+    // Tickets can be several screens tall. Keep the column readable while
+    // bounding the total height of pictures in one composed message.
+    val count = pictures.coerceIn(1, 64)
+    val small = thumbnails.coerceIn(0, count - 1)
+    val maxHeight = if (natural <= 192f && natural <= 192f * ratio) 192f
+        else minOf(4096f, (32768f - 192f * small) / (count - small))
+    val width = minOf(natural, available, 600f, maxHeight * ratio)
     return PictureSize(width.coerceAtLeast(1f), (width / ratio).coerceAtLeast(1f))
 }
 
 @Composable private fun InlinePicture(
     prefs: ImagePreferences, message: Message, index: Int, image: ReaderPicture, access: ImageAccess,
-    permission: Int, active: Boolean, reading: () -> Boolean, hint: ReaderBlock.Picture?,
+    permission: Int, active: Boolean, reading: () -> Boolean, hint: ReaderBlock.Picture?, layout: PictureLayout,
 ) {
     val alt = image.alt.take(240).trim().ifEmpty { hint?.alt.orEmpty() }
-    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var bitmap by remember { mutableStateOf<ReaderBitmap?>(null) }
     // A refusal belongs to the permission that was tried, not to a later choice.
     var failed by remember(access) { mutableStateOf(false) }
     val currentReading by rememberUpdatedState(reading)
     DisposableEffect(Unit) { onDispose { bitmap?.let(prefs::release) } }
     val shown = bitmap
     val blocked = access == ImageAccess.Blocked || image.remote && prefs.owner.sample
-    if (shown == null && !blocked && active && !failed) LaunchedEffect(access) {
-        bitmap = prefs.load(message, index, access, permission) { currentReading() }
-        // Folding a quote can invalidate a load but leave this row composed. Keep retry available.
-        if (bitmap == null) failed = true
+    // Leave room while a permission check is in flight. Once a picture has
+    // been declined or failed, its label doesn't need a share of the pixels.
+    val unavailable = failed || blocked && (prefs.owner.sample || prefs.arrivedLater(message) || prefs.policy(message) != null)
+    SideEffect {
+        layout.setUnavailable(index, unavailable)
+        if (shown != null) layout.measured(index, hint, shown.sourceWidth, shown.sourceHeight)
+    }
+    if (!blocked && active && !failed) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        val open = { prefs.current() && currentReading() && (!image.remote ||
+            prefs.revocation == permission && !prefs.revoking &&
+                image.access(prefs.policy(message), access == ImageAccess.Once) == access) }
+        if (shown == null) LaunchedEffect(lifecycle, access, layout) {
+            lifecycle.readerRequest(open) {
+                // The worker can reject a queued load before the reader becomes
+                // visible again on the main thread. Remember that refusal for this attempt.
+                val interrupted = AtomicBoolean()
+                bitmap = prefs.load(message, index, access, permission, layout) {
+                    open().also { if (!it) interrupted.set(true) }
+                }
+                if (bitmap == null) {
+                    if (interrupted.get() || !open()) return@readerRequest false
+                    failed = true
+                }
+                true
+            }
+        } else if (prefs.canSharpen(shown)) LaunchedEffect(lifecycle, shown, access) {
+            lifecycle.readerRequest(open) {
+                prefs.sharpen(shown, open)?.let { bitmap = it }
+                true
+            }
+        }
     }
     BoxWithConstraints(Modifier.padding(vertical = 4.dp)) {
-        val size = pictureSize(maxWidth.value, hint, shown?.width, shown?.height)
+        val size = pictureSize(maxWidth.value, hint, shown?.sourceWidth, shown?.sourceHeight, layout.pictureCount, layout.thumbnailCount)
         if (shown != null && size != null) {
-            Image(shown.asImageBitmap(), alt.ifEmpty { "Message image" },
+            Image(shown.bitmap.asImageBitmap(), alt.ifEmpty { "Message image" },
                 Modifier.size(size.width.dp, size.height.dp), contentScale = ContentScale.Fit)
         } else {
             val label = alt.ifEmpty { when {

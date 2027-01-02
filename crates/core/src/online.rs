@@ -10,7 +10,7 @@ use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use spoke_model::{Account, Provider};
-use spoke_sync::{Client, Error as Remote, RemoteDraft, Transport};
+use spoke_sync::{Client, Error as Remote, PageCheckpoint, RemoteDraft, Transport};
 use std::cmp::Reverse;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -49,15 +49,6 @@ struct Stream {
     retry_listing: bool,
 }
 
-/// Detect a repeating sequence of continuation links across restarts without
-/// keeping a copy of every URL. Sample pages 1, 3, 7, 15, ... so the interval
-/// eventually spans any cycle. A fresh listing starts its own sequence.
-#[derive(Clone, Serialize, Deserialize)]
-struct PageCheckpoint {
-    pages: u64,
-    link: [u8; 16],
-}
-
 impl Stream {
     // The fifth attempt lets even a page full of unreadable bodies defer
     // their IDs individually. A protocol failure after that can be the
@@ -67,30 +58,16 @@ impl Stream {
     }
 
     fn advance(&mut self, next: Option<&str>) -> spoke_sync::Result<()> {
-        let Some(next) = next else {
-            self.checkpoint = None;
-            return Ok(());
-        };
-        let mut link = [0; 16];
-        link.copy_from_slice(&Sha256::digest(next.as_bytes())[..16]);
-        let previous = self.checkpoint.as_mut().filter(|_| self.next.is_some());
-        if self.next.as_deref() == Some(next) || previous.as_ref().is_some_and(|p| p.link == link) {
-            // A stale listing can restart with backoff. Keep a committed
-            // changes anchor intact on a malformed incremental feed.
-            return Err(if self.cursor.is_none() {
-                Remote::Expired
-            } else {
-                Remote::Protocol
-            });
-        }
-        if let Some(p) = previous {
-            p.pages = p.pages.saturating_add(1);
-            if p.pages.saturating_add(1).is_power_of_two() {
-                p.link = link;
-            }
-        } else {
-            self.checkpoint = Some(PageCheckpoint { pages: 1, link });
-        }
+        // Restart a stale listing with backoff, but keep the committed
+        // changes anchor intact on a malformed incremental feed.
+        self.checkpoint = PageCheckpoint::advance(self.checkpoint, self.next.as_deref(), next)
+            .map_err(|error| {
+                if self.cursor.is_none() {
+                    Remote::Expired
+                } else {
+                    error
+                }
+            })?;
         Ok(())
     }
 

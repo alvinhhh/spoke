@@ -1,7 +1,43 @@
 //! Mail whose content cannot be loaded, and what a result leaves out.
 use crate::{Client, ContentRetry, Error, Result, Transport};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use spoke_model::{Message, Page};
+
+/// One sample per listing, including when a saved walk spans app launches.
+/// Sampling links 1, 3, 7, 15, ... eventually spans any cycle, without
+/// keeping a growing history of provider URLs.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct PageCheckpoint {
+    pages: u64,
+    link: [u8; 16],
+}
+
+impl PageCheckpoint {
+    /// Call when following a link, not when draining another batch of
+    /// messages on the current page. A new walk begins with no current link.
+    pub fn advance(
+        previous: Option<Self>,
+        current: Option<&str>,
+        next: Option<&str>,
+    ) -> Result<Option<Self>> {
+        let Some(next) = next else { return Ok(None) };
+        let mut link = [0; 16];
+        link.copy_from_slice(&Sha256::digest(next.as_bytes())[..16]);
+        let previous = previous.filter(|_| current.is_some());
+        if current == Some(next) || previous.is_some_and(|p| p.link == link) {
+            return Err(Error::Protocol);
+        }
+        let Some(mut sample) = previous else {
+            return Ok(Some(Self { pages: 1, link }));
+        };
+        sample.pages = sample.pages.saturating_add(1);
+        if sample.pages.saturating_add(1).is_power_of_two() {
+            sample.link = link;
+        }
+        Ok(Some(sample))
+    }
+}
 
 /// Marks a message that has headers and state but no body or attachments.
 /// A Graph category with this name is ignored.

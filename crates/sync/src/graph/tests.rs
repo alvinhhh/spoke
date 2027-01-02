@@ -34,6 +34,17 @@ impl Transport for Mailbox {
             });
         }
         let body = match req.url().path() {
+            "/v1.0/me/mailFolders" if self.more => {
+                let page = self.requests.lock().unwrap().len();
+                assert!(page <= 3, "followed a repeated folder link");
+                let next = format!(
+                    "https://graph.microsoft.com/v1.0/me/mailFolders?$skiptoken={}",
+                    page % 2
+                );
+                json!({"value":[], "@odata.nextLink":next})
+                    .to_string()
+                    .into_bytes()
+            }
             "/v1.0/me/messages"
             | "/v1.0/me/mailFolders/inbox/messages"
             | "/v1.0/me/mailFolders/archive/messages" => {
@@ -519,6 +530,39 @@ fn a_short_or_duplicated_page_ends_on_the_real_tie_and_keeps_the_old_cutoff() {
         assert_eq!(requests[1].path(), "/v1.0/me/messages/probe-tie");
         assert_eq!(requests[2].path(), "/v1.0/me/messages/probe-tie/$value");
     }
+}
+
+#[test]
+fn folder_discovery_stops_at_a_cycle_instead_of_fetching_the_same_pages_again() {
+    let client = mailbox(json!([]), None, true);
+    assert!(matches!(client.graph_folders(), Err(Error::Protocol)));
+    assert_eq!(client.transport.requests.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn inbox_arrivals_and_the_older_walk_track_their_own_links() {
+    let client = mailbox(json!([]), None, true);
+    let (_, mut scan) = client.graph_inbox_batch(&[], Some(1), None, 12).unwrap();
+    // Two separate listings may legitimately return the same continuation.
+    (_, scan) = client.graph_inbox_arrivals(&scan, true, 12).unwrap();
+    (_, scan) = client
+        .graph_inbox_batch(&[], Some(1), Some(&scan), 12)
+        .unwrap();
+    (_, scan) = client.graph_inbox_arrivals(&scan, false, 12).unwrap();
+    let saved: InboxScan = serde_json::from_slice(&serde_json::to_vec(&scan).unwrap()).unwrap();
+    assert!(matches!(
+        client.graph_inbox_arrivals(&saved, false, 12),
+        Err(Error::Protocol)
+    ));
+    assert!(matches!(
+        client.graph_inbox_batch(&[], Some(1), Some(&saved), 12),
+        Err(Error::Protocol)
+    ));
+    // A new listing can use the earlier link again after expiry.
+    scan.restart();
+    client
+        .graph_inbox_batch(&[], Some(1), Some(&scan), 12)
+        .unwrap();
 }
 
 #[test]

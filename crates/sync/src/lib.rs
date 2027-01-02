@@ -13,7 +13,7 @@ mod search;
 pub mod standard;
 mod transport;
 
-pub use coverage::{BODY_UNAVAILABLE, Coverage, body_unavailable};
+pub use coverage::{BODY_UNAVAILABLE, Coverage, PageCheckpoint, body_unavailable};
 pub use drafts::{reply_stamp, same_draft, same_envelope};
 pub use graph::{InboxScan, MessageFilter};
 pub use mime::{

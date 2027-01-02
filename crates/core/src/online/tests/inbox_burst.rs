@@ -658,6 +658,80 @@ fn expired_link_keeps_the_import_and_last_check() {
 }
 
 #[test]
+fn a_looping_inbox_gap_restarts_without_losing_history_or_the_last_check() {
+    let known = mail("known", DESK, "Yesterday", "Already here.");
+    let mut fresh = mail("fresh", DESK, "Fresh arrival", "This morning.");
+    fresh.at = "2026-12-02T08:00:00Z";
+    let missed = mail("missed", DESK, "Missed arrival", "Inside the gap.");
+    let mut f = Fixture::new(&[INBOX], &[&known, &fresh, &missed]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[known.state()], skip(INBOX, "past0")),
+    )]);
+    f.sync().unwrap();
+    let earlier = now() - 60;
+    f.tune(|s| s.inbox_checked_at = Some(earlier));
+    check_and_advance(
+        &f,
+        0,
+        get(listing(INBOX), partial(&[fresh.state()], skip(INBOX, "a"))),
+        true,
+    );
+    f.restart();
+    assert_eq!(f.places("fresh"), ["inbox"]);
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    check_and_advance(
+        &f,
+        1,
+        get(skip(INBOX, "a"), partial(&[], skip(INBOX, "b"))),
+        false,
+    );
+
+    // Neither empty page proves that the walk reached yesterday's mail.
+    for attempt in 1..=3 {
+        f.restart();
+        if attempt > 1 {
+            f.tune(|s| s.last_inbox_check -= 60);
+        }
+        let past = skip(INBOX, &format!("past{}", attempt + 2));
+        f.expect([
+            get(skip(INBOX, "b"), partial(&[], skip(INBOX, "a"))),
+            get(
+                skip(INBOX, &format!("past{}", attempt + 1)),
+                partial(&[], past.clone()),
+            ),
+        ]);
+        assert_eq!(f.sync().unwrap()["partial"], true);
+        f.sync().unwrap();
+        f.done();
+        assert_eq!(f.status()["inboxCheckedAt"], earlier);
+        f.tune(|s| {
+            assert_eq!(s.head_failures, attempt);
+            assert_eq!(s.inbox_scan.as_ref().unwrap().1.at_front(), attempt == 3);
+            assert_eq!(s.streams[0].next, Some(past));
+        });
+    }
+
+    f.restart();
+    f.expect([get(
+        listing(INBOX),
+        partial(
+            &[fresh.state(), missed.state(), known.state(), history_row()],
+            skip(INBOX, "unused"),
+        ),
+    )]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.places("missed"), ["inbox"]);
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > earlier);
+    f.tune(|s| {
+        assert!(s.inbox_scan.is_none());
+        assert_eq!(s.head_failures, 0);
+        assert_eq!(s.streams[0].next, Some(skip(INBOX, "past5")));
+    });
+}
+
+#[test]
 fn stops_at_older_mail_when_the_last_front_was_archived() {
     let mut known = mail("filed", DESK, "Filed", "Yesterday.");
     known.at = "2026-12-02T08:00:00Z";

@@ -204,6 +204,7 @@ impl InboxScan {
         self.current.replay_through = self.current.replay_through.max(covered);
         self.current.pages = 0;
         self.current.next = None;
+        self.current.checkpoint = None;
         self.rechecked = false;
     }
 }
@@ -233,6 +234,8 @@ struct InboxWindow {
     replay_through: u32,
     read: Vec<String>,
     next: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<PageCheckpoint>,
 }
 
 /// Cached bodies are an optimization, not a boundary for the listing.
@@ -301,7 +304,7 @@ impl InboxWindow {
         next: Option<&str>,
         limit: usize,
         cached: InboxCache<'_>,
-    ) {
+    ) -> Result<()> {
         let previous: HashSet<_> = known.iter().map(String::as_str).collect();
         let date = |id: &str| listed[id].and_then(received_at);
         let width = usize::from(INBOX_HEAD_ROWS);
@@ -393,11 +396,10 @@ impl InboxWindow {
             self.read.clear();
             // A fresh scan without a prior boundary can still have unseen
             // arrivals on the next page. Only an actual overlap ends the walk.
-            self.next = if overlap {
-                None
-            } else {
-                next.map(str::to_owned)
-            };
+            let follow = if overlap { None } else { next };
+            self.checkpoint =
+                PageCheckpoint::advance(self.checkpoint, self.next.as_deref(), follow)?;
+            self.next = follow.map(str::to_owned);
             if self.next.is_some() {
                 self.pages = self.pages.saturating_add(1);
             }
@@ -413,6 +415,7 @@ impl InboxWindow {
                 self.front_oldest = Some(previous.min(front));
             }
         }
+        Ok(())
     }
 }
 
@@ -742,6 +745,7 @@ impl<T: Transport> Client<T> {
             .query("$select", "id,displayName,childFolderCount")
             .query("$top", "100");
             let expected = req.url.clone();
+            let mut checkpoint = None;
             loop {
                 pages += 1;
                 if pages > 10000 {
@@ -770,6 +774,11 @@ impl<T: Transport> Client<T> {
                 let Some(link) = next_link(&v, &current, &expected)? else {
                     break;
                 };
+                checkpoint = PageCheckpoint::advance(
+                    checkpoint,
+                    Some(current.as_str()),
+                    Some(link.as_str()),
+                )?;
                 req = Request::from_url(Method::GET, link);
             }
         }
@@ -1180,7 +1189,7 @@ impl<T: Transport> Client<T> {
                 page.next.as_deref(),
                 usize::from(limit),
                 cache.cached,
-            );
+            )?;
         }
         let current_item = |id: &str| {
             // A delta removal is scoped to a folder. A move may already have

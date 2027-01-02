@@ -140,7 +140,17 @@ internal static class PictureTests
         That(PictureFit.For(100, 50, 2) == new PictureFit(100, 50, 100, 50), "A small picture is not enlarged");
         That(PictureFit.For(3040, 1000, 1) == new PictureFit(760, 250, 760, 250), "A wide one fits the page");
         That(PictureFit.For(3040, 1000, 2) == new PictureFit(760, 250, 1520, 500), "A dense screen gets more detail");
-        That(PictureFit.For(1000, 4000, 5) is { Width: 250, Height: 1000, PixelWidth: 500, PixelHeight: 2000 }, "Height and detail have a limit");
+        That(PictureFit.For(1000, 8000, 5) == new PictureFit(500, 4000, 250, 2000), "Scrolling height and bitmap detail have separate limits");
+        var receipt = Read(Layout((0, "Receipt", false), (1, "Ticket", false))) with
+        {
+            ReaderHtml = """<img src="spoke-image://local/0"><img src="spoke-image://local/1" width="80">"""
+        };
+        That(Desktop.FormattedBody.Read(receipt)?.Blocks is [Desktop.FormattedBody.Picture full, Desktop.FormattedBody.Picture narrow] &&
+            PictureFit.For(600, 3000, 1, full.Width, full.Height) == new PictureFit(600, 3000, 400, 2000) &&
+            PictureFit.For(600, 3000, 2, narrow.Width, narrow.Height) == new PictureFit(80, 400, 160, 800),
+            "Without a declared height a receipt keeps its width and a narrow ticket stays narrow");
+        That(PictureFit.For(600, 3000, 2, maxHeight: 1024) == new PictureFit(200, 1000, 400, 2000),
+            "An explicit height still limits the image");
         That(PictureFit.For(16384, 1, 1) is { Height: 1, PixelHeight: 1 }, "A thin line keeps one pixel");
         That(PictureFit.For(0, 5, 1) == null && PictureFit.For(16385, 1, 1) == null && PictureFit.For(uint.MaxValue, uint.MaxValue, 1) == null &&
             PictureFit.For(6000, 6000, 1) == null, "Refuse a picture that is too large to decode");

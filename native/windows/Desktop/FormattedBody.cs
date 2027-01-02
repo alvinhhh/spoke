@@ -14,7 +14,7 @@ internal sealed class FormattedBody
     internal abstract record Block;
     internal sealed record Span(string Text, Style Style);
     internal sealed record Paragraph(List<Span> Parts, Style Style) : Block;
-    internal sealed record Picture(int Index, int Width, int Height, string Align, int? LinkIndex) : Block;
+    internal sealed record Picture(int Index, int Width, int? Height, string Align, int? LinkIndex) : Block;
     internal sealed record Rule : Block;
     internal sealed record Blank : Block;
     internal sealed record Cell(int Row, int Column, int Rows, int Columns, List<Block> Content);
@@ -266,7 +266,8 @@ internal sealed class FormattedBody
                             !int.TryParse(source.AsSpan(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out int index) ||
                             index >= pictures || source != prefix + index.ToString(CultureInfo.InvariantCulture) || !placed.Add(index))
                             throw new InvalidDataException();
-                        blocks.Add(new Picture(index, Number(element, "width", 1024, 1024), Number(element, "height", 1024, 1024), style.Align, style.LinkIndex));
+                        int? height = element.Attribute("height") == null ? null : Number(element, "height", 1024, 1024);
+                        blocks.Add(new Picture(index, Number(element, "width", 1024, 1024), height, style.Align, style.LinkIndex));
                         visible = true;
                         break;
                     case "table":

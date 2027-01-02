@@ -70,7 +70,7 @@ internal sealed partial class Workspace
         }
 
         public MessagePicture Item { get; }
-        public (int Width, int Height) DeclaredSize { get; set; } = (1024, 1024);
+        public (int Width, int? Height) DeclaredSize { get; set; } = (1024, null);
         public Grid Host { get; } = new();
         public bool Shown => image != null;
         public bool Failed { get; set; }
@@ -381,7 +381,7 @@ internal sealed partial class Workspace
 
     // Shows the first frame only. The header is checked before anything is decoded.
     private async Task<(SoftwareBitmap Bitmap, PictureFit Fit)> DecodePicture(byte[] data, double scale,
-        (int Width, int Height) declared, CancellationToken ct)
+        (int Width, int? Height) declared, CancellationToken ct)
     {
         await pictureDecodes.WaitAsync(ct);
         try

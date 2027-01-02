@@ -132,17 +132,19 @@ public static class PictureLayout
 // How large a picture is shown and how much of it is kept in memory. Sizes on screen are in effective pixels.
 public readonly record struct PictureFit(int Width, int Height, int PixelWidth, int PixelHeight)
 {
-    internal const int MostWidth = 760, MostHeight = 1000, MostSide = 16384;
+    internal const int MostWidth = 760, MostHeight = 1000, MostAutoHeight = 4000, MostSide = 16384;
     internal const long MostPixels = 25_000_000;
     public long Bytes => 4L * PixelWidth * PixelHeight;
 
     // Null for a picture that is too large to decode, however small its file is.
-    public static PictureFit? For(uint width, uint height, double scale, int maxWidth = MostWidth, int maxHeight = MostHeight)
+    public static PictureFit? For(uint width, uint height, double scale, int maxWidth = MostWidth, int? maxHeight = null)
     {
         if (width is 0 or > MostSide || height is 0 or > MostSide || (long)width * height > MostPixels) return null;
-        double shrink = Math.Min(1, Math.Min((double)Math.Clamp(maxWidth, 1, MostWidth) / width,
-            (double)Math.Clamp(maxHeight, 1, MostHeight) / height));
+        int limit = maxHeight is int declared ? Math.Clamp(declared, 1, MostHeight) : MostAutoHeight;
+        double shrink = Math.Min(1, Math.Min((double)Math.Clamp(maxWidth, 1, MostWidth) / width, (double)limit / height));
+        // Tall receipts scroll with the message. Keep the same 2x bitmap ceiling even when they display taller.
         double detail = Math.Min(1, shrink * (double.IsFinite(scale) ? Math.Clamp(scale, 1, 2) : 1));
+        detail = Math.Min(detail, 2.0 * MostHeight / height);
         static int Side(uint side, double by) => Math.Max(1, (int)Math.Round(side * by));
         return new(Side(width, shrink), Side(height, shrink), Side(width, detail), Side(height, detail));
     }

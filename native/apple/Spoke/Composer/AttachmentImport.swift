@@ -5,7 +5,8 @@ import Observation
 @MainActor
 @Observable
 final class AttachmentImport {
-    typealias Loader = @Sendable (_ url: URL, _ remaining: Int, _ limit: Int) async throws -> ComposeAttachment
+    typealias Reader<Input> = @Sendable (_ input: Input, _ remaining: Int, _ limit: Int) async throws -> ComposeAttachment
+    typealias Loader = Reader<URL>
 
     private struct Batch {
         let task: Task<Void, Never>
@@ -22,16 +23,23 @@ final class AttachmentImport {
         into editor: DraftEditor,
         limit: Int,
         load: @escaping Loader = AttachmentLoader.loadInBackground,
-        insertInline: (@MainActor (ComposeAttachment, Int) -> Bool)? = nil,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) {
+        read(urls, into: editor, limit: limit, load: load, insertInline: nil, onFailure: onFailure)
+    }
+
+    func read<Input: Sendable>(
+        _ inputs: [Input], into editor: DraftEditor, limit: Int, load: @escaping Reader<Input>,
+        insertInline: (@MainActor (ComposeAttachment, Int) -> Bool)?,
         onFailure: @escaping @MainActor (String) -> Void
     ) {
         let id = UUID()
         let task = Task { [weak self] in
-            for url in urls {
+            for input in inputs {
                 guard !Task.isCancelled, let draft = editor.current else { break }
                 let remaining = limit - draft.attachments.reduce(0) { $0 + $1.byteCount }
                 do {
-                    let attachment = try await load(url, remaining, limit)
+                    let attachment = try await load(input, remaining, limit)
                     // The user may have left this draft while the file was read.
                     guard !Task.isCancelled, let current = editor.current else { break }
                     // A different batch may have finished during the read.

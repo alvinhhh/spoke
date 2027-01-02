@@ -133,6 +133,27 @@ final class BodyFormattingTests: XCTestCase {
         }
     }
 
+    func testInsertingANumberedItemRenumbersOnlyTheFollowingSequenceInOneEdit() throws {
+        let original = "8. Mon\n9. Tue\n10. Wed\n2027. Report\n\n-- \nSam"
+        try withEditor(original) { view, editor, saved in
+            view.setSelectedRange((original as NSString).range(of: "Tue"))
+            editor.toggle(.bold)
+            view.setSelectedRange(NSRange(location: 6, length: 0))
+            view.insertNewline(nil)
+            XCTAssertEqual(saved().body, "8. Mon\n9. \n10. Tue\n11. Wed\n2027. Report\n\n-- \nSam")
+            XCTAssertEqual(view.selectedRange(), NSRange(location: 10, length: 0))
+            let range = (saved().body as NSString).range(of: "Tue")
+            XCTAssertEqual(saved().formatting?.first(where: { $0.contains(.bold) })?.range, range)
+            let undo = try XCTUnwrap(view.undoManager)
+            undo.undo()
+            XCTAssertEqual(saved().body, original)
+            undo.redo()
+            view.setSelectedRange(NSRange(location: 10, length: 0))
+            view.insertNewline(nil)
+            XCTAssertEqual(saved().body, "8. Mon\n\n9. Tue\n10. Wed\n2027. Report\n\n-- \nSam")
+        }
+    }
+
     func testSignatureReplacementAndSuggestionCannotExtendLinksIntoNewText() {
         var draft = ComposeDraft(id: "test", accountId: "work", body: "Read here\n\n-- \nSam",
                                  formatting: [DraftFormat(start: 5, length: 4, link: "https://example.test/")])
@@ -177,12 +198,62 @@ final class BodyFormattingTests: XCTestCase {
         XCTAssertEqual(draft.formatting, [DraftFormat(start: 2, length: 1, image: 0), DraftFormat(start: 3, length: 1, style: 2)])
     }
 
-    func testPhotoInsertionAndRemovalUndoWithTheFile() throws {
+    private func imageData(_ type: NSBitmapImageRep.FileType) throws -> Data {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
             bytesPerRow: 0, bitsPerPixel: 0))
         bitmap.setColor(.systemBlue, atX: 0, y: 0)
-        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        return try XCTUnwrap(bitmap.representation(using: type, properties: [:]))
+    }
+
+    func testPastedScreenshotPrefersPNGAndDoesNotReplacePlainTextOrReadFiles() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let png = try imageData(.png)
+        board.declareTypes([.tiff, .png], owner: nil)
+        XCTAssertTrue(board.setData(try imageData(.tiff), forType: .tiff))
+        XCTAssertTrue(board.setData(png, forType: .png))
+        try withEditor("A") { view, _, saved in
+            XCTAssertFalse(view.readablePasteboardTypes.contains(.png))
+            var photos: [Data] = []
+            view.onPastePhoto = { photos.append($0) }
+            XCTAssertFalse(view.readablePasteboardTypes.contains(.fileURL))
+            let type = try XCTUnwrap(board.availableType(from: view.readablePasteboardTypes))
+            XCTAssertEqual(type, .png)
+            XCTAssertTrue(view.readSelection(from: board, type: type))
+            XCTAssertEqual(photos, [png])
+            XCTAssertEqual(saved().body, "A")
+            view.isEditable = false
+            XCTAssertFalse(view.readSelection(from: board, type: type))
+            XCTAssertEqual(photos.count, 1)
+        }
+    }
+
+    func testClipboardKeepsPNGAndConvertsTIFFToAnEmbeddedPictureWithinTheBudget() async throws {
+        let png = try imageData(.png)
+        let untouched = try await AttachmentLoader.clipboardPicture(png, remaining: png.count, limit: png.count)
+        XCTAssertEqual(untouched.data, png.base64EncodedString())
+        let tiff = try imageData(.tiff)
+        let converted = try await AttachmentLoader.clipboardPicture(tiff, remaining: 20_000, limit: 20_000)
+        XCTAssertEqual(converted.mime, "image/png")
+        XCTAssertEqual(converted.name, "Image.png")
+        XCTAssertNotNil(BodyTypography.preview(converted))
+        do {
+            _ = try await AttachmentLoader.clipboardPicture(tiff, remaining: 1, limit: 100)
+            XCTFail("A converted photo has to fit with the other attachments")
+        } catch let error as AttachmentError {
+            XCTAssertEqual(error, .tooLarge(name: "Image.png", limit: 100))
+        }
+        do {
+            _ = try await AttachmentLoader.clipboardPicture(Data("No image".utf8), remaining: 100, limit: 100)
+            XCTFail("Text cannot be pasted as a picture")
+        } catch let error as AttachmentError {
+            XCTAssertEqual(error, .unreadable(name: "Pasted image"))
+        }
+    }
+
+    func testPhotoInsertionAndRemovalUndoWithTheFile() throws {
+        let png = try imageData(.png)
         let file = ComposeAttachment(name: "spot.png", mime: "image/png", data: png.base64EncodedString())
         try withEditor("AB") { view, editor, saved in
             let preview = try XCTUnwrap(BodyTypography.preview(file))

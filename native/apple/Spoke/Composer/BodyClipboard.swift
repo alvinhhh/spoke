@@ -1,5 +1,7 @@
 #if os(macOS)
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 
 /// A cut and paste inside one editor keeps its inline photos. Only a ticket
 /// goes on the pasteboard for that representation, never the original files.
@@ -7,6 +9,9 @@ import AppKit
 final class BodyClipboard {
     private static let local = NSPasteboard.PasteboardType("org.spoke.mail.composer-selection")
     static let types: [NSPasteboard.PasteboardType] = [local, .rtf, .string]
+    static let pictures: [NSPasteboard.PasteboardType] = [
+        .png, .init(UTType.jpeg.identifier), .init(UTType.gif.identifier), .tiff
+    ]
     private var last: (ticket: String, text: NSAttributedString)?
 
     func write(_ text: NSAttributedString, to board: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
@@ -93,6 +98,43 @@ final class BodyClipboard {
         guard let color = (value as? NSColor)?.usingColorSpace(.sRGB), color.alphaComponent > 0 else { return nil }
         func byte(_ v: CGFloat) -> Int { Int((min(1, max(0, v)) * 255).rounded()) }
         return byte(color.redComponent) << 16 | byte(color.greenComponent) << 8 | byte(color.blueComponent)
+    }
+}
+
+extension AttachmentLoader {
+    /// Screenshot utilities can offer both PNG and TIFF. Prefer the PNG
+    /// bytes. Convert TIFF-only clipboard images to a mail-friendly PNG.
+    @Sendable static func clipboardPicture(_ bytes: Data, remaining: Int, limit: Int) async throws -> ComposeAttachment {
+        try await Task.detached {
+            let failure = AttachmentError.unreadable(name: "Pasted image")
+            guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+                  let type = CGImageSourceGetType(source) as String?,
+                  let imageType = UTType(type) else { throw failure }
+            let data: Data, output: UTType
+            if imageType == .tiff {
+                guard let fields = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                      let width = fields[kCGImagePropertyPixelWidth] as? Int,
+                      let height = fields[kCGImagePropertyPixelHeight] as? Int,
+                      height > 0, width > 0, width <= 32_000_000 / height,
+                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw failure }
+                let converted = NSMutableData()
+                guard let target = CGImageDestinationCreateWithData(converted, UTType.png.identifier as CFString, 1, nil)
+                    else { throw failure }
+                CGImageDestinationAddImage(target, image, nil)
+                guard CGImageDestinationFinalize(target) else { throw failure }
+                data = converted as Data
+                output = .png
+            } else {
+                guard [UTType.png, .jpeg, .gif].contains(imageType),
+                      CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { throw failure }
+                data = bytes
+                output = imageType
+            }
+            guard let ext = output.preferredFilenameExtension, let mime = output.preferredMIMEType else { throw failure }
+            let name = "Image.\(ext)"
+            guard data.count <= remaining else { throw AttachmentError.tooLarge(name: name, limit: limit) }
+            return ComposeAttachment(name: name, mime: mime, data: data.base64EncodedString())
+        }.value
     }
 }
 #endif

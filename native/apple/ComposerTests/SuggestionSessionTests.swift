@@ -496,19 +496,20 @@ final class SuggestionEditingTests: XCTestCase {
     }
 
     func testUndoSuggestionRestoresLinkAndPhotoWithoutRevertingOtherEdits() throws {
-        var current = reply("Map \u{fffc}\n\n-- \nJo")
+        var current = reply("Map \u{fffc}")
+        let signature = "Sam\u{308}"
         let file = ComposeAttachment(name: "spot.png", mime: "image/png", data: "YQ==")
         current.attachments = [file]
         current.formatting = [
             DraftFormat(start: 0, length: 3, link: "https://example.test/"),
             DraftFormat(start: 4, length: 1, image: 0),
-            DraftFormat(start: 10, length: 2, style: 1),
+            DraftFormat(style: 1).at((current.body as NSString).range(of: signature)),
         ]
         let original = current
-        let newBody = "Go north\n\n-- \nJo"
+        let newBody = "Go north" + Self.kept
         session.accepted(newBody, into: current)
         current.body = newBody
-        XCTAssertEqual(current.formatting, [DraftFormat(start: 13, length: 2, style: 1)])
+        XCTAssertEqual(current.formatting, [DraftFormat(style: 1).at((newBody as NSString).range(of: signature))])
         XCTAssertEqual(current.attachments, [file])
         current.subject = "Route"
         var changed = current

@@ -110,6 +110,7 @@ enum BodySignature {
 final class MessageTextView: NSTextView {
     weak var formatting: BodyFormatting?
     private let clipboard = BodyClipboard()
+    var onPastePhoto: ((Data) -> Void)?
     var onFocus: (() -> Void)?
     var onAttach: (() -> Void)?
     var onBacktab: (() -> Void)?
@@ -182,7 +183,8 @@ final class MessageTextView: NSTextView {
     }
 
     override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
-        isRichText ? BodyClipboard.types : [.string]
+        guard isRichText else { return [.string] }
+        return onPastePhoto == nil ? BodyClipboard.types : BodyClipboard.types + BodyClipboard.pictures
     }
 
     override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
@@ -192,6 +194,11 @@ final class MessageTextView: NSTextView {
 
     override func readSelection(from pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
         guard isEditable, !hasMarkedText(), readablePasteboardTypes.contains(type) else { return false }
+        if BodyClipboard.pictures.contains(type), let onPastePhoto {
+            guard let data = pasteboard.data(forType: type), !data.isEmpty else { return false }
+            onPastePhoto(data)
+            return true
+        }
         if type != .string, let rich = clipboard.read(from: pasteboard, type: type) {
             return formatting?.paste(rich) == true
         }
@@ -241,6 +248,7 @@ struct BodyEditor: NSViewRepresentable {
     var runs: [DraftFormat] = []
     var files: [ComposeAttachment] = []
     var onFormattedEdit: ((String, [DraftFormat], [Int: ComposeAttachment]) -> Void)?
+    var onPastePhoto: ((Data) -> Void)?
 
     static let fontSize = max(15, NSFont.preferredFont(forTextStyle: .body).pointSize)
 
@@ -250,6 +258,7 @@ struct BodyEditor: NSViewRepresentable {
         let view = MessageTextView(usingTextLayoutManager: false)
         view.delegate = context.coordinator
         view.isRichText = onFormattedEdit != nil
+        view.onPastePhoto = onPastePhoto
         view.usesFontPanel = false
         view.isAutomaticLinkDetectionEnabled = false
         view.formatting = view.isRichText ? handle.formatting : nil
@@ -304,6 +313,7 @@ struct BodyEditor: NSViewRepresentable {
         view.setMargins(leading: leading, trailing: trailing)
         context.coordinator.onEdit = onEdit
         context.coordinator.onFormattedEdit = onFormattedEdit
+        view.onPastePhoto = onPastePhoto
         context.coordinator.apply(text, to: view, runs: runs, files: files)
         handle.formatting.view = view
         view.formatting = handle.formatting

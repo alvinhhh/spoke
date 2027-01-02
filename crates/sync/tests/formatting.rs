@@ -1,7 +1,7 @@
 //! Outgoing styled messages use the same editable draft and envelope as plain mail.
 use mail_parser::{MessageParser, MimeHeaders};
 use spoke_model::{Account, Attachment, Draft, DraftAlignment, DraftFont, DraftFormat, Provider};
-use spoke_sync::{DeliveryOptions, Error, outgoing_with_options, same_draft};
+use spoke_sync::{DeliveryOptions, Error, outgoing_with_options, parse_mime, same_draft};
 
 fn draft(text: &str) -> Draft {
     Draft {
@@ -87,6 +87,12 @@ fn emphasis_inside_a_link_does_not_repeat_its_destination_or_style_the_signature
     ] {
         assert!(html.contains(piece), "missing {piece} in {html}");
     }
+    let received = parse_mime(&raw).unwrap();
+    assert_eq!(received.body.matches(url).count(), 1);
+    assert_eq!(received.html_targets, [url, "https://spoke.alvinhua.ng/"]);
+    let fragment = received.reader_html.unwrap();
+    assert!(fragment.contains("font-weight:bold;"));
+    assert!(fragment.contains("font-style:italic;"));
 }
 
 #[test]
@@ -187,6 +193,18 @@ fn an_embedded_photo_is_a_related_part_not_an_external_load_or_a_second_copy() {
         2
     );
     assert!(String::from_utf8_lossy(&raw).contains("multipart/related"));
+    let received = parse_mime(&raw).unwrap();
+    assert_eq!(received.body_images.len(), 1);
+    let spoke_model::ImageSource::Attachment(index) = received.body_images[0].source else {
+        panic!("An embedded picture must never need a network request");
+    };
+    assert_eq!(received.attachments[index].data, d.attachments[0].data);
+    assert!(
+        received
+            .reader_html
+            .unwrap()
+            .contains("spoke-image://local/0")
+    );
 }
 
 #[test]

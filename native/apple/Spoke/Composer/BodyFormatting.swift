@@ -201,22 +201,40 @@ final class BodyFormatting {
     }
 
     func continueList() -> Bool {
-        guard let view = editor, view.selectedRange().length == 0 else { return false }
+        guard let view = editor, let storage = view.textStorage, view.selectedRange().length == 0 else { return false }
         let text = view.string as NSString
         let range = text.paragraphRange(for: view.selectedRange())
         let line = text.substring(with: range)
-        guard let prefix = Self.prefix(in: line), view.selectedRange().location >= range.location + prefix.length else { return false }
-        if line.dropFirst(prefix.length).allSatisfy(\.isWhitespace) {
-            return replace(NSRange(location: range.location, length: prefix.length),
-                with: NSAttributedString(string: ""), selection: NSRange(location: range.location, length: 0))
-        }
-        let marker = prefix.kind == .bullet ? "• " : "\(prefix.number + 1). "
+        guard let item = Self.prefix(in: line), view.selectedRange().location >= range.location + item.length else { return false }
+        let exiting = line.dropFirst(item.length).allSatisfy(\.isWhitespace)
+        let edit = exiting ? NSRange(location: range.location, length: item.length) : view.selectedRange()
+        let marker = item.kind == .bullet ? "• " : "\(item.number + 1). "
         var format = current
         format.image = nil
         format.link = nil
-        let insertion = NSAttributedString(string: "\n" + marker, attributes: BodyTypography.attributes(format))
-        let end = view.selectedRange().location + insertion.length
-        return replace(view.selectedRange(), with: insertion, selection: NSRange(location: end, length: 0))
+        let insertion = NSMutableAttributedString(string: exiting ? "" : "\n" + marker, attributes: BodyTypography.attributes(format))
+        let caret = NSRange(location: edit.location + insertion.length, length: 0)
+        var tail = NSMaxRange(edit)
+        if item.kind == .number {
+            // Update only successive numbers in this list. Keep all intervening
+            // styles and attachments in the same undo operation as Return.
+            let indent = BodyTypography.style(storage.attributes(at: range.location, effectiveRange: nil)).indent
+            var pos = NSMaxRange(range), expected = item.number + 1
+            while pos < text.length {
+                let next = text.paragraphRange(for: NSRange(location: pos, length: 0))
+                guard let old = Self.prefix(in: text.substring(with: next)), old.kind == .number,
+                      old.number == expected else { break }
+                let style = BodyTypography.style(storage.attributes(at: pos, effectiveRange: nil))
+                guard style.indent == indent, style.link == nil else { break }
+                insertion.append(storage.attributedSubstring(from: NSRange(location: tail, length: pos - tail)))
+                let number = expected + (exiting ? -1 : 1)
+                insertion.append(NSAttributedString(string: "\(number). ", attributes: BodyTypography.attributes(style)))
+                tail = pos + old.length
+                pos = NSMaxRange(next)
+                expected += 1
+            }
+        }
+        return replace(NSRange(location: edit.location, length: tail - edit.location), with: insertion, selection: caret)
     }
 
     @discardableResult

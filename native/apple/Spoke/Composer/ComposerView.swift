@@ -1270,6 +1270,7 @@ private struct ComposerContent: View {
         editor.onFormattedEdit = { text, runs, photos in
             edit { $0.applyEditorContent(text, runs: runs, photos: photos) }
         }
+        editor.onPastePhoto = { bytes in addPhoto(bytes, load: AttachmentLoader.clipboardPicture) }
         #endif
         return editor
     }
@@ -1678,24 +1679,28 @@ private struct ComposerContent: View {
 
     #if os(macOS)
     private func insertPhoto(_ result: Result<URL, Error>) {
-        guard canEdit, bodyReady() else { return }
         switch result {
         case .failure:
             reportImportProblem("Couldn’t open the photo. Choose a PNG, JPEG or GIF.")
         case .success(let url):
-            let selection = bodyHandle.formatting.view?.selectedRange()
-            let original = draft.body
-            imports.start([url], into: editor, limit: host.attachmentLimit, insertInline: { file, index in
-                let format = bodyHandle.formatting
-                guard format.view?.selectedRange() == selection, format.view?.string.utf8.elementsEqual(original.utf8) == true,
-                      let preview = BodyTypography.preview(file),
-                      format.insertPicture(index: index, preview: preview) else {
-                    reportImportProblem("The photo was attached as a file.")
-                    return false
-                }
-                return true
-            }, onFailure: reportImportProblem)
+            addPhoto(url, load: AttachmentLoader.loadInBackground)
         }
+    }
+
+    private func addPhoto<Input: Sendable>(_ input: Input, load: @escaping AttachmentImport.Reader<Input>) {
+        guard canEdit, bodyReady() else { return }
+        let selection = bodyHandle.formatting.view?.selectedRange()
+        let original = draft.body
+        imports.read([input], into: editor, limit: host.attachmentLimit, load: load, insertInline: { file, index in
+            let format = bodyHandle.formatting
+            guard format.view?.selectedRange() == selection, format.view?.string.utf8.elementsEqual(original.utf8) == true,
+                  let preview = BodyTypography.preview(file),
+                  format.insertPicture(index: index, preview: preview) else {
+                reportImportProblem("The photo was attached as a file.")
+                return false
+            }
+            return true
+        }, onFailure: reportImportProblem)
     }
 
     private var formatButton: some View {
@@ -1735,7 +1740,7 @@ private struct ComposerContent: View {
         #if os(macOS)
         // The last menu ends in 6 pt of its own space.
         .padding(.trailing, insets.trailing - 6).padding(.vertical, short ? 5 : 8)
-        .padding(.bottom, inline == nil ? 0 : 9)
+        .padding(.bottom, inline == nil ? 0 : (short ? 5 : 9))
         #else
         .padding(.trailing, 8).padding(.vertical, 10)
         #endif

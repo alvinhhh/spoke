@@ -68,6 +68,116 @@ final class ForegroundCatchUpTests: XCTestCase {
         try await checkStalledMailbox(requestInbox: false, anotherTick: true, refreshWork: true)
     }
 
+    func testForegroundTickCanResumeImportsDuringLaunchAndWake() async throws {
+        enum Start: CaseIterable { case launch, wake, background, backgroundThenActivate }
+        for start in Start.allCases {
+            let mail = try await combined()
+            let personal = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+            let (held, release) = AsyncStream<Void>.makeStream()
+            defer { release.finish() }
+            var workPages = 0
+            var pages = [Workspace.PageMode]()
+            let pull: Workspace.MailPull = { _, account, mode, _ in
+                if account.id == "work" {
+                    workPages += 1
+                    for await _ in held {}
+                    return ProviderResult(more: false, changed: 0, incomplete: false)
+                }
+                pages.append(mode)
+                let limit = start == .backgroundThenActivate ? 5 : 4
+                return pages.count < limit ? self.progress : ProviderResult(more: false, changed: 1, incomplete: false)
+            }
+            @MainActor func expect(_ expected: [Workspace.PageMode]) async {
+                let timeout = ContinuousClock.now.advanced(by: .seconds(3))
+                while mail.syncing, pages.count < expected.count || mail.checkingInbox(personal) || workPages == 0,
+                      ContinuousClock.now < timeout { await Task.yield() }
+                XCTAssertEqual(pages, expected, "\(start)")
+                XCTAssertEqual(workPages, 1)
+            }
+            var expected: [Workspace.PageMode]
+            switch start {
+            case .launch:
+                mail.refresh(pull: pull)
+                expected = [.inboxFirst]
+            case .wake:
+                mail.checkForMail(background: false, returning: true, pull: pull)
+                expected = [.foreground]
+            case .background, .backgroundThenActivate:
+                mail.checkForMail(background: true, returning: true, pull: pull)
+                expected = [.background]
+            }
+            await expect(expected)
+            if start == .backgroundThenActivate {
+                mail.checkForMail(background: false, returning: true, now: .now.addingTimeInterval(4))
+                expected.append(.foreground)
+                await expect(expected)
+            }
+            let tick = ContinuousClock.now
+            mail.checkForMail(background: false, now: .now.addingTimeInterval(9), clock: .init(instant: { tick }))
+            expected += [.foreground, .foreground, .foreground]
+            await expect(expected)
+            release.finish()
+            await mail.waitForRefresh()
+            XCTAssertEqual(pages, expected, "The outer launch pass must not repeat a finished mailbox")
+            XCTAssertEqual(workPages, 1)
+        }
+    }
+
+    func testBackgroundTickDuringLaunchCompletesTheReadyMailboxForAlerts() async throws {
+        let mail = try await combined()
+        let personal = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        let (held, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var pages = [Workspace.PageMode]()
+        mail.refresh { _, account, mode, _ in
+            if account.id == "work" {
+                for await _ in held {}
+                return ProviderResult(more: false, changed: 0, incomplete: false)
+            }
+            pages.append(mode)
+            return pages.count <= 2 ? self.progress : ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        let first = ContinuousClock.now.advanced(by: .seconds(3))
+        while mail.syncing, pages.isEmpty || mail.checkingInbox(personal),
+              ContinuousClock.now < first { await Task.yield() }
+        XCTAssertEqual(pages, [.inboxFirst])
+        mail.syncsForAlerts = true
+        mail.checkForMail(background: true, now: .now.addingTimeInterval(5))
+        let timeout = ContinuousClock.now.advanced(by: .seconds(3))
+        while mail.syncing, pages.count < 2 || mail.checkingInbox(personal),
+              ContinuousClock.now < timeout { await Task.yield() }
+        XCTAssertEqual(pages, [.inboxFirst, .background])
+        XCTAssertEqual(mail.freshen(due: ["work", "personal"], shown: []), ["work"])
+        release.finish()
+        await mail.waitForRefresh()
+        XCTAssertEqual(pages.count, 2)
+    }
+
+    func testSlowCompletedPageFreesAlertsWhileAnotherMailboxIsHeld() async throws {
+        let mail = try await combined()
+        let personal = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        let (held, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var instant = ContinuousClock.now
+        var personalPages = 0
+        mail.checkForMail(background: false, clock: .init(instant: { instant })) { _, account, _, _ in
+            if account.id == "work" { for await _ in held {} }
+            else { personalPages += 1; instant = instant.advanced(by: .seconds(3)) }
+            return self.progress
+        }
+        let timeout = ContinuousClock.now.advanced(by: .seconds(3))
+        while mail.syncing, personalPages == 0 || mail.checkingInbox(personal),
+              ContinuousClock.now < timeout { await Task.yield() }
+        XCTAssertEqual(personalPages, 1)
+        XCTAssertEqual(mail.freshen(due: ["work", "personal"], shown: []), ["work"])
+        release.finish()
+        await mail.waitForRefresh()
+    }
+
+    func testDueSendOnHeldMailboxDoesNotBlockOtherImports() async throws {
+        try await checkStalledMailbox(requestInbox: false, anotherTick: true, sendDuringStall: true)
+    }
+
     func testTwoImportsShareTheRemainingSlotAfterEveryMailboxGetsItsFirstTurn() async throws {
         let mail = try await combined()
         let active = mail.accounts.map(\.id)
@@ -99,10 +209,12 @@ final class ForegroundCatchUpTests: XCTestCase {
         XCTAssertTrue(running.isEmpty)
     }
 
-    private func checkStalledMailbox(requestInbox: Bool, anotherTick: Bool = false, refreshWork: Bool = false) async throws {
+    private func checkStalledMailbox(requestInbox: Bool, anotherTick: Bool = false, refreshWork: Bool = false,
+                                     sendDuringStall: Bool = false) async throws {
         let mail = try await combined()
         let personal = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
         let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        let queued = sendDuringStall ? try await queueSend(in: mail, from: work) : nil
         let now = Date.now
         var instant = ContinuousClock.now
         let clock = Workspace.CatchUpClock(instant: { instant }, date: { now })
@@ -153,7 +265,7 @@ final class ForegroundCatchUpTests: XCTestCase {
                 XCTAssertTrue(mail.checkingInbox(work))
             }
             instant = instant.advanced(by: .seconds(5))
-            mail.checkForMail(background: false, now: .now.addingTimeInterval(5), clock: clock)
+            mail.checkForMail(background: false, now: queued?.date ?? .now.addingTimeInterval(5), clock: clock)
             let next = ContinuousClock.now.advanced(by: .seconds(5))
             while mail.syncing, personalPages.count < 6 || mail.checkingInbox(personal),
                   ContinuousClock.now < next { await Task.yield() }
@@ -173,6 +285,10 @@ final class ForegroundCatchUpTests: XCTestCase {
         XCTAssertEqual(workPages, refreshWork ? 2 : 1)
         XCTAssertFalse(mail.checkingInbox(work))
         XCTAssertEqual(personalPages, expected)
+        if let queued {
+            let due = try await mail.dueForDelivery(at: queued.date)
+            XCTAssertEqual(due, [work.id])
+        }
     }
 
     func testVerifiedCachedMailAdvancesWhileAQuietMailboxWaits() async throws {
@@ -297,17 +413,21 @@ final class ForegroundCatchUpTests: XCTestCase {
         XCTAssertEqual(pages, ["personal", "work"])
     }
 
-    func testSendOutsideTheOriginalBatchTakesTheNextTurn() async throws {
-        let mail = try await combined()
+    private func queueSend(in mail: Workspace, from work: MailAccount) async throws -> MailQueue {
         let engine = try XCTUnwrap(mail.engine)
-        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
         var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: work.id, mode: .new), lane: .write)
         draft.to = "reader@example.test"
         draft.subject = "Agenda"
         draft.body = "Thursday at noon"
         draft.sendAt = Date.now.unixSeconds + 120
         draft.revision += 1
-        let item: MailQueue = try await engine.call(.init(op: "queue", draft: draft), lane: .write)
+        return try await engine.call(.init(op: "queue", draft: draft), lane: .write)
+    }
+
+    func testSendOutsideTheOriginalBatchTakesTheNextTurn() async throws {
+        let mail = try await combined()
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        let item = try await queueSend(in: mail, from: work)
         let now = item.date.addingTimeInterval(-1)
         let early = try await mail.dueForDelivery(at: now)
         XCTAssertTrue(early.isEmpty)

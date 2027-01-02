@@ -3896,7 +3896,7 @@ extension Workspace {
         offlineAccounts.remove(account.id)
         syncIssues[account.id] = data.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
         syncRecovery.succeeded(account, more: data.more, resumeAt: data.resumeAt, at: now,
-                               advancing: PageContinuation.productive.accepts(data))
+                               advancing: Self.importAdvanced(data))
     }
 
     func syncFailed(_ account: MailAccount, _ error: Error, status: MailStatus? = nil, now: Date = .now,
@@ -3956,7 +3956,7 @@ extension Workspace {
             return
         }
         if syncTask != nil {
-            if !pullingForAlerts { enqueue(.tick(now, background: background, returning: returning)) }
+            if !pullingForAlerts { enqueue(.tick(now, background: background, returning: returning, clock: clock)) }
             return
         }
         var due = syncRecovery.due(accounts, at: now, background: background, returning: returning)
@@ -4074,21 +4074,11 @@ extension Workspace {
         case inboxes(Set<String>)
     }
 
-    private enum PageContinuation {
-        case stop, full, productive
-
-        func accepts(_ page: ProviderResult) -> Bool {
-            guard page.more else { return false }
-            switch self {
-            case .stop: return false
-            case .full: return true
-            case .productive:
-                // "more" can also mean pending writes or a routine folder rotation.
-                let progress = page.changed > 0 || (page.checked ?? 0) > 0 || page.historyReady == true
-                return page.incomplete == true && progress && page.resumeAt == nil
-                    && page.limited != true && page.outgoingError == nil
-            }
-        }
+    private static func importAdvanced(_ page: ProviderResult) -> Bool {
+        // "more" can also mean pending writes or a routine folder rotation.
+        let progress = page.changed > 0 || (page.checked ?? 0) > 0 || page.historyReady == true
+        return page.more && page.incomplete == true && progress && page.resumeAt == nil
+            && page.limited != true && page.outgoingError == nil
     }
 
     private static let concurrentPulls = 4
@@ -4196,7 +4186,7 @@ extension Workspace {
                     switch last {
                     case .request(let paused):
                         refresh(except: paused.subtracting(requested), intent: intent, pull: pull)
-                    case .tick(let now, let inactive, true):
+                    case .tick(let now, let inactive, true, _):
                         var due = syncRecovery.due(accounts, at: now, background: inactive, returning: true)
                         due.formUnion(dueForRecovery(at: now))
                         due.formUnion(requested)
@@ -4208,8 +4198,7 @@ extension Workspace {
                 trimRefreshProgress()
             }
             if case .timer(let clock) = intent, !background {
-                _ = await refreshPages(initial, engine: engine, background: false,
-                                       continuation: .productive, clock: clock, pull: pull)
+                _ = await refreshPages(initial, engine: engine, background: false, clock: clock, pull: pull)
             } else {
                 var todo = initial
                 // Core already batches background reads. A targeted refresh
@@ -4219,7 +4208,7 @@ extension Workspace {
                     if Task.isCancelled { return }
                     if !singlePass { todo = await refreshBatch(todo, active: active, at: .now) }
                     todo = await refreshPages(todo, engine: engine, background: background,
-                                              continuation: singlePass ? .stop : .full, pull: pull)
+                                              repeatBatch: !singlePass, pull: pull)
                     guard !Task.isCancelled, self.engine === engine else { return }
                     guard !todo.isEmpty else { break }
                     try? await Task.sleep(for: .milliseconds(350))
@@ -4235,7 +4224,7 @@ extension Workspace {
     }
 
     private enum RefreshTrigger {
-        case tick(Date, background: Bool, returning: Bool)
+        case tick(Date, background: Bool, returning: Bool, clock: CatchUpClock)
         case request(Set<String>)
     }
 
@@ -4243,7 +4232,7 @@ extension Workspace {
     // never replace a user request or an event that brought us back online.
     private func enqueue(_ trigger: RefreshTrigger) {
         switch (pendingRefresh, trigger) {
-        case (.request?, .tick), (.tick(_, _, true)?, .tick(_, _, false)): return
+        case (.request?, .tick), (.tick(_, _, true, _)?, .tick(_, _, false, _)): return
         case (nil, _): refreshEvents?.yield(.check)
         default: break
         }
@@ -4259,7 +4248,7 @@ extension Workspace {
     // Network waits can overlap. Apply completed pages one at a time so the inbox,
     // delivery queue and reminder checks see the same order of changes.
     private func refreshPages(
-        _ batch: [MailAccount], engine: MailEngine, background: Bool, continuation: PageContinuation,
+        _ batch: [MailAccount], engine: MailEngine, background: Bool, repeatBatch: Bool = false,
         clock: CatchUpClock? = nil, pull: @escaping MailPull
     ) async -> [MailAccount] {
         let (events, sink) = AsyncStream<RefreshEvent>.makeStream()
@@ -4272,8 +4261,14 @@ extension Workspace {
             var running = Set<String>()
             var reconnected = Set<String>()
             var dueWhileRunning = Set<String>()
+            // A manual Inbox refresh can rejoin the launch import. A timer
+            // check of an idle mailbox takes over its remaining work.
+            var importing = repeatBatch ? Set(batch.map(\.id)) : []
+            var nextRound = Set<String>()
+            var useBackgroundBudget = background
+            var clock = clock
             var deadline = clock?.instant().advanced(by: .seconds(2))
-            var participants = batch
+            var participants = clock == nil ? [] : batch
             var more = Set<String>()
             var pages = [String: Int]()
             var advanceQueued = false
@@ -4294,9 +4289,9 @@ extension Workspace {
                         interrupted = true
                         mode = account.provider == .graph ? .inboxFirst : .foreground
                     } else if syncRecovery.retryInbox(account) {
-                        mode = background ? .backgroundInboxFirst : .inboxFirst
+                        mode = useBackgroundBudget ? .backgroundInboxFirst : .inboxFirst
                     } else {
-                        mode = background ? .background : .foreground
+                        mode = useBackgroundBudget ? .background : .foreground
                     }
                     running.insert(account.id)
                     if clock != nil { pages[account.id, default: 0] += 1 }
@@ -4312,6 +4307,11 @@ extension Workspace {
                     }
                 }
                 trimRefreshProgress()
+                if interrupted, !more.isEmpty {
+                    for id in more { alertSync.finished(id) }
+                    more.removeAll()
+                    checkAlerts()
+                }
                 // Give every due mailbox a first turn. Queue behind results
                 // already here, without waiting for a slow mailbox to finish.
                 if clock != nil, !interrupted, !advanceQueued, waiting.isEmpty, !more.isEmpty,
@@ -4332,10 +4332,11 @@ extension Workspace {
                     // Even a mailbox outside the initial batch can have
                     // a newly due send or Inbox check. Give it one pass.
                     dueWhileRunning.formUnion(due.intersection(running))
+                    due.subtract(running)
                     let idle = accounts.filter { !$0.sample && !running.contains($0.id) }
                     if due.isEmpty {
                         due = syncRecovery.due(idle, at: now, background: false, returning: false)
-                        due.formUnion(syncRecovery.takeDue(at: now))
+                        due.formUnion(syncRecovery.takeDue(at: now).subtracting(running))
                     }
                     if !due.isEmpty {
                         waiting = idle.filter { due.contains($0.id) }
@@ -4362,14 +4363,21 @@ extension Workspace {
                     guard !removingAccount, !changingAddress else { continue }
                     var due = Set<String>()
                     var sends = Set<String>()
+                    // A pull already running keeps its budget. Queued pages
+                    // follow the latest foreground or background transition.
+                    useBackgroundBudget = false
                     switch trigger {
-                    case .tick(let now, let inactive, let returning):
+                    case .tick(let now, let inactive, let returning, _):
+                        // A background timer can arrive just as the user
+                        // returns. Keep a foreground check responsive.
+                        useBackgroundBudget = inactive && requested.isEmpty && (background || syncsForAlerts)
                         if returning { reconnected.formUnion(running) }
                         let idle = accounts.filter { !running.contains($0.id) }
                         due = syncRecovery.due(idle, at: now, background: inactive, returning: returning)
                         due.formUnion(syncRecovery.takeDue(at: now))
                         sends = (try? await dueForDelivery(at: now, duringRefresh: true)) ?? []
                         dueWhileRunning.formUnion(sends.intersection(running))
+                        sends.subtract(running)
                     case .request(let paused):
                         due = Set(accounts.map(\.id)).subtracting(paused)
                         reconnected.formUnion(running.intersection(due))
@@ -4381,17 +4389,23 @@ extension Workspace {
                     waiting.removeAll { sends.contains($0.id) }
                     waiting.insert(contentsOf: idle.filter { sends.contains($0.id) }, at: 0)
                     waiting += idle.filter { due.contains($0.id) && !queued.contains($0.id) && !sends.contains($0.id) }
+                    if case .tick = trigger {
+                        for account in waiting where !queued.contains(account.id) {
+                            importing.remove(account.id)
+                        }
+                    }
                     // A slow connection can span several ticks. Only a new
                     // foreground timer interval can renew the idle accounts'
                     // allowance. Requests, reconnects and sends stay single-pass.
-                    if case .tick(_, false, false) = trigger, let clock, let previous = deadline,
-                       clock.instant() >= previous, requested.isEmpty, sends.isEmpty,
+                    if case .tick(_, false, false, let timer) = trigger,
+                       deadline.map({ timer.instant() >= $0 }) ?? true, requested.isEmpty, sends.isEmpty,
                        queued.isEmpty, !waiting.isEmpty, canContinueImport {
                         for id in more { alertSync.finished(id) }
                         more.removeAll()
                         participants = waiting
                         pages.removeAll()
-                        deadline = clock.instant().advanced(by: .seconds(2))
+                        clock = timer
+                        deadline = timer.instant().advanced(by: .seconds(2))
                         interrupted = false
                     }
                     refreshingMailboxes.formUnion(waiting.map(\.id))
@@ -4410,10 +4424,14 @@ extension Workspace {
                     alerts?.endChecking(account.id)
                 }
                 guard !Task.isCancelled, self.engine === engine, isCurrent(account) else { continue }
+                nextRound.remove(account.id)
                 do {
                     let data = try result.get()
-                    if continuation.accepts(data), pages[account.id, default: 0] < 3,
-                       participants.contains(where: { $0.id == account.id }) {
+                    if importing.contains(account.id), !mode.usesBackgroundBudget, data.more {
+                        nextRound.insert(account.id)
+                    } else if !interrupted, let clock, let deadline, clock.instant() < deadline,
+                              pages[account.id, default: 0] < 3, Self.importAdvanced(data),
+                              participants.contains(where: { $0.id == account.id }) {
                         more.insert(account.id)
                     } else { more.remove(account.id); alertSync.finished(account.id) }
                     syncSucceeded(account, data)
@@ -4424,6 +4442,7 @@ extension Workspace {
                 } catch {
                     guard !Task.isCancelled else { continue }
                     more.remove(account.id)
+                    nextRound.remove(account.id)
                     let code = (error as? MailFailure)?.code
                     // Wake can start on the old route just before Wi-Fi returns. Give
                     // that mailbox one fresh attempt without repeating a submission.
@@ -4447,16 +4466,13 @@ extension Workspace {
                     }
                     refreshVisiblePage()
                 }
-                if !more.contains(account.id), !waiting.isEmpty || !running.isEmpty || !more.isEmpty {
-                    let alerts = alerts
-                    Task { await alerts?.reconcile() }
+                if !more.contains(account.id), !nextRound.contains(account.id),
+                   !waiting.isEmpty || !running.isEmpty || !more.isEmpty || !nextRound.isEmpty {
+                    checkAlerts()
                 }
             }
-            if continuation == .productive {
-                for id in more { alertSync.finished(id) }
-                return []
-            }
-            return batch.filter { more.contains($0.id) }
+            for id in more { alertSync.finished(id) }
+            return batch.filter { nextRound.contains($0.id) }
         }
     }
 

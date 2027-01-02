@@ -1,6 +1,6 @@
 //! Message IDs, and how a message is built from what the server returns.
 use super::{
-    session::{Item, Session},
+    session::{Item, Session, accept},
     wire::Status,
 };
 use crate::{BODY_UNAVAILABLE, Error, Result, coverage::placeholder};
@@ -136,20 +136,83 @@ impl Source<'_> {
         }
     }
 
+    /// A size request can disconnect even when the header is readable. Only
+    /// trust one complete answer, with flags and header for the same UID.
+    pub fn probe<S: Read + Write>(session: &mut Session<S>, uid: u32) -> Result<Option<Item>> {
+        let exists = session.exists;
+        let mut found = None;
+        let mut ambiguous = false;
+        let query = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])";
+        let status = session.fetch(&uid.to_string(), query, MAX_HEADER, |item| {
+            if item.uid == uid {
+                ambiguous |= found.is_some();
+                found = Some(item);
+            } else {
+                // Unsolicited flag changes for other UIDs are allowed.
+                ambiguous |= item.body.is_some();
+            }
+            Ok(())
+        })?;
+        if ambiguous
+            || session.exists != exists
+            || session.rest.is_some()
+            || status.code("MESSAGELIMIT").is_some()
+            || status.code("UIDVALIDITY").is_some()
+            || status.code("CLOSED").is_some()
+            || accept(status, Error::Server).is_err()
+        {
+            return Ok(None);
+        }
+        Ok(found.filter(|item| {
+            item.flags.is_some()
+                && item
+                    .body
+                    .as_ref()
+                    .is_some_and(|raw| raw.len() <= MAX_HEADER && !raw.trim_ascii().is_empty())
+        }))
+    }
+
     /// Fetches flags, dates and sizes. Messages that no longer exist are left out.
     pub fn items<S: Read + Write>(
         session: &mut Session<S>,
         set: &str,
     ) -> Result<(Status, HashMap<u32, Item>)> {
+        Self::items_with_probe(session, set, &mut None)
+    }
+
+    pub fn items_with_probe<S: Read + Write>(
+        session: &mut Session<S>,
+        set: &str,
+        probe: &mut Option<Item>,
+    ) -> Result<(Status, HashMap<u32, Item>)> {
+        let exists = session.exists;
         let mut items = HashMap::new();
         let query = "(UID FLAGS INTERNALDATE RFC822.SIZE)";
         let status = session.fetch(set, query, 0, |item| {
+            // Even a partial reply can contradict the earlier flags or date.
+            if let Some(earlier) = probe.as_ref()
+                && earlier.uid == item.uid
+                && ((item.flags.is_some() && item.flags != earlier.flags)
+                    || item.date.zip(earlier.date).is_some_and(|(a, b)| a != b))
+            {
+                *probe = None;
+            }
             // Flags alone can also come from a change made elsewhere.
             if item.flags.is_some() && (item.size.is_some() || item.date.is_some()) {
                 items.insert(item.uid, item);
             }
             Ok(())
-        })?;
+        });
+        if session.exists != exists {
+            *probe = None;
+        }
+        let status = status?;
+        if let Some(earlier) = probe
+            && let Some(item) = items.get_mut(&earlier.uid)
+        {
+            item.body = earlier.body.take();
+            item.date = item.date.or(earlier.date);
+        }
         Ok((status, items))
     }
 
@@ -185,6 +248,9 @@ impl Source<'_> {
         session: &mut Session<S>,
         item: &Item,
     ) -> Result<Message> {
+        if let Some(raw) = &item.body {
+            return Ok(self.message(item, raw, false));
+        }
         let mut raw = Vec::new();
         let set = item.uid.to_string();
         // A refusal leaves out the header too. The message is still listed.

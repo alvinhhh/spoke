@@ -19,6 +19,9 @@ pub(super) struct State {
     /// A batched STATUS lost the connection. Ask separately to find the folder.
     #[serde(rename = "p", default, skip_serializing_if = "is_default")]
     pub isolate: bool,
+    /// Newly deferred messages since the last verified UID, across pages and folders.
+    #[serde(rename = "holds", default, skip_serializing_if = "is_default")]
+    pub consecutive_holds: u8,
     #[serde(rename = "f")]
     pub folders: Vec<Folder>,
     #[serde(rename = "g", default, skip_serializing_if = "is_default")]
@@ -60,6 +63,19 @@ pub(super) struct Folder {
     /// Successful pages left on which to visit this folder last.
     #[serde(rename = "b", default, skip_serializing_if = "is_default")]
     pub cooldown: u8,
+    /// An interrupted group FETCH needs a few individual probes.
+    #[serde(rename = "split", default, skip_serializing_if = "is_default")]
+    pub isolate_fetch: bool,
+    /// Try peers before this interrupted UID. If that also failed (split),
+    /// probe its header separately before resuming the split.
+    #[serde(rename = "last", default, skip_serializing_if = "Option::is_none")]
+    pub retry_last: Option<u32>,
+    /// Even the individual header requests failed. These UIDs remain in
+    /// want or stale. Try them separately after other mail on the next pass.
+    #[serde(rename = "hold", default, skip_serializing_if = "Uids::is_empty")]
+    pub defer_fetch: Uids,
+    #[serde(rename = "retry", default, skip_serializing_if = "Uids::is_empty")]
+    pub retry_fetch: Uids,
     /// STATUS broke the connection. Retry on the next round.
     #[serde(rename = "q", default, skip_serializing_if = "is_default")]
     pub defer_status: bool,
@@ -144,6 +160,9 @@ impl Folder {
 
     /// Forgets a message that the server no longer has.
     pub fn forget(&mut self, uid: u32) {
+        if self.retry_last == Some(uid) {
+            self.retry_last = None;
+        }
         if let Some(keywords) = &mut self.keywords {
             keywords.remove(&uid);
         }
@@ -151,6 +170,8 @@ impl Folder {
             &mut self.have,
             &mut self.want,
             &mut self.stale,
+            &mut self.defer_fetch,
+            &mut self.retry_fetch,
             &mut self.unseen,
             &mut self.flagged,
             &mut self.deleted,

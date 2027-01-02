@@ -18,6 +18,8 @@ const CALL_BYTES: u64 = MAX_MESSAGE as u64;
 /// Messages loaded by one command. Those that arrived are kept if it is cut off.
 const BATCH: usize = 20;
 const BATCH_BYTES: u64 = 4 * 1024 * 1024;
+/// Extra individual FETCHes on the next visit after a group disconnect.
+const PROBES: usize = 4;
 /// Messages taken from a folder when it is opened for the first time.
 const FIRST: usize = 16;
 /// Folders opened for the first time by one call, unless nothing else is left.
@@ -26,6 +28,8 @@ const STARTS: usize = 3;
 const VISITS: usize = 20;
 /// A long backlog should not postpone recovery indefinitely.
 const COOLDOWN: u8 = 3;
+/// Stop rotating past failures if the server drops every single FETCH.
+const MAX_HELD: u8 = 4;
 const MAX_FOLDERS: usize = 400;
 const MAX_REMOVED: usize = 2000;
 
@@ -43,6 +47,8 @@ struct Now {
     mark: Option<Mark>,
     /// Its state differs from the last visit.
     due: bool,
+    /// The previous IDs no longer identify the server's messages.
+    renumbered: bool,
     /// It cannot be opened at the moment.
     shut: bool,
     /// Messages that could not be loaded.
@@ -206,12 +212,97 @@ impl<S: Read + Write> Run<'_, S> {
     }
 
     fn visit(&mut self, i: usize, first: bool) -> Result<()> {
+        let folder = &self.state.folders[i];
+        let validity = folder.validity;
+        let pending = folder.want.max().max(folder.stale.max());
         if (self.now[i].due || self.open != Some(i)) && !self.refresh(i)? {
             return Ok(());
         }
-        let count = if first { FIRST } else { self.room };
-        let picks = self.picks(i, count.min(self.room));
-        self.deliver(i, &picks)
+        let count = if first {
+            self.room.min(FIRST)
+        } else {
+            self.room
+        };
+        // Several adjacent messages can be broken. Before treating that as
+        // an outage, try the far end of one batch. A failed probe here leaves
+        // the cursor unchanged, while a real reply lets the import continue.
+        if self.skip_failing
+            && !self.progress
+            && self.state.consecutive_holds >= MAX_HELD
+            && let Some(&uid) = self.picks(i, BATCH).last()
+        {
+            return self.deliver(i, &[uid], 0);
+        }
+        let folder = &mut self.state.folders[i];
+        let last = folder.retry_last.take();
+        let split = std::mem::take(&mut folder.isolate_fetch);
+        // A partial FETCH can leave holes above have.min(), so news() can
+        // include the broken UID too. If a previous attempt already discovered
+        // the arrivals, use the highest delivered UID to separate them.
+        let boundary = match pending {
+            None => 0,
+            Some(_) if folder.validity != validity => 0,
+            Some(last) if folder.want.max() > Some(last) => last,
+            Some(_) => folder.have.max().unwrap_or_default(),
+        };
+        // Keep a slot for the retry, except on a one-message page where we
+        // alternate by letting a peer go first once. Only reorder pending UIDs.
+        let mut picks = self.picks(i, if last.is_some() { count.max(2) } else { count });
+        if picks.is_empty()
+            && let Some(uid) = self.state.folders[i]
+                .retry_fetch
+                .minus(&self.now[i].failed)
+                .max()
+        {
+            return self.deliver(i, &[uid], 0);
+        }
+        let retry = last
+            .and_then(|uid| picks.iter().position(|&pick| pick == uid))
+            .map(|at| picks.remove(at));
+        // Keep the UID if its peers also disconnect. Other folders can fill
+        // every intervening page, so the caller may never set skip_failing.
+        self.state.folders[i].retry_last = retry;
+        picks.truncate(count);
+        let mut rest = picks.as_slice();
+        // A disconnect before any progress cannot update the saved hints.
+        // On the skip retry even the first group of peers may be at fault.
+        let exhausted = self.skip_failing && !self.progress;
+        if exhausted || split {
+            // On an ordinary split, save the probes for the interrupted group.
+            if !exhausted && let Some(top) = pending {
+                let fresh = rest.partition_point(|&uid| uid > top);
+                self.deliver(i, &rest[..fresh], 0)?;
+                rest = &rest[fresh..];
+            }
+            if split && let Some(uid) = retry {
+                // Leave the split for the peers, even if the header fails.
+                self.state.folders[i].isolate_fetch = true;
+                if self.room > 0 && self.bytes > 0 {
+                    self.deliver(i, &[uid], 0)?;
+                    self.state.folders[i].retry_last = None;
+                }
+                return Ok(());
+            }
+            for _ in 0..PROBES.min(rest.len().saturating_sub(1)) {
+                if self.bytes == 0 {
+                    return Ok(());
+                }
+                self.deliver(i, &rest[..1], 0)?;
+                rest = &rest[1..];
+            }
+        }
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        self.deliver(i, rest, boundary)?;
+        if let Some(uid) = retry
+            && self.room > 0
+            && self.bytes > 0
+        {
+            self.deliver(i, &[uid], 0)?;
+        }
+        self.state.folders[i].retry_last = None;
+        Ok(())
     }
 
     /// Lists the folders and finds those that changed since the last call.
@@ -268,6 +359,7 @@ impl<S: Read + Write> Run<'_, S> {
         let turn = self.state.turn as usize % count;
         for (i, mark) in marks.into_iter().enumerate() {
             let (folder, now) = (&mut self.state.folders[i], &mut self.now[i]);
+            now.failed = folder.defer_fetch.clone();
             now.mark = mark.ok();
             let Some(mark) = now.mark else {
                 self.limited = true;
@@ -364,16 +456,19 @@ impl<S: Read + Write> Run<'_, S> {
             .filter_map(|(i, (folder, now))| {
                 let new = folder.mark.is_none();
                 let older = folder.front.map_or(i64::MIN, i64::saturating_neg);
+                let later = now.failed.or(&folder.retry_fetch);
                 let rank = if now.due && (i == 0 || !new) {
                     (0, 0)
-                } else if !folder.news().minus(&now.failed).is_empty() {
+                } else if !folder.news().minus(&later).is_empty() {
                     (1, 0)
                 } else if now.due && start {
                     (2, 0)
-                } else if !folder.want.minus(&now.failed).is_empty() {
+                } else if !folder.want.minus(&later).is_empty() {
                     (3, older)
                 } else if now.due {
                     (4, 0)
+                } else if !folder.retry_fetch.minus(&now.failed).is_empty() {
+                    (5, 0)
                 } else {
                     return None;
                 };
@@ -384,10 +479,11 @@ impl<S: Read + Write> Run<'_, S> {
     }
 
     fn picks(&self, i: usize, count: usize) -> Vec<u32> {
-        let (folder, failed) = (&self.state.folders[i], &self.now[i].failed);
+        let folder = &self.state.folders[i];
+        let later = self.now[i].failed.or(&folder.retry_fetch);
         let news = folder.news();
-        let older = folder.want.minus(&news).minus(failed);
-        let news = news.minus(failed);
+        let older = folder.want.minus(&news).minus(&later);
+        let news = news.minus(&later);
         news.newest().chain(older.newest()).take(count).collect()
     }
 
@@ -426,6 +522,8 @@ impl<S: Read + Write> Run<'_, S> {
                 ..Folder::named(&name)
             };
             let old = std::mem::replace(&mut self.state.folders[i], new);
+            self.now[i].renumbered = old.validity != 0;
+            self.now[i].failed = Uids::default();
             self.lose(&name, old.validity, old.have);
         }
         let folder = &self.state.folders[i];
@@ -441,6 +539,12 @@ impl<S: Read + Write> Run<'_, S> {
         self.now[i].due = false;
         let folder = &mut self.state.folders[i];
         folder.check = false;
+        if !folder.defer_fetch.is_empty() || !folder.retry_fetch.is_empty() {
+            let pending = folder.want.or(&folder.stale);
+            folder.retry_fetch = folder.retry_fetch.and(&pending);
+            folder.defer_fetch = folder.defer_fetch.and(&pending);
+            self.now[i].failed = folder.defer_fetch.clone();
+        }
         if whole {
             folder.next = now.next;
             folder.mark = self.now[i].mark.or(folder.mark);
@@ -659,29 +763,60 @@ impl<S: Read + Write> Run<'_, S> {
     }
 
     /// Returns the given messages of the open folder, as far as the limits allow.
-    fn deliver(&mut self, i: usize, picks: &[u32]) -> Result<()> {
+    fn deliver(&mut self, i: usize, picks: &[u32], boundary: u32) -> Result<()> {
         if picks.is_empty() {
             return Ok(());
         }
         let set: Uids = picks.iter().copied().collect();
-        let (status, mut items) = Source::items(&mut self.session, &set.to_string())?;
+        let mut probe = match picks {
+            [uid] if self.probe_header(i, *uid) => Source::probe(&mut self.session, *uid)
+                .inspect_err(|&e| self.interrupted_fetch(i, picks, e))?,
+            _ => None,
+        };
+        let metadata = Source::items_with_probe(&mut self.session, &set.to_string(), &mut probe);
+        let (status, mut items) = match metadata {
+            Ok(result) => result,
+            Err(e) => {
+                if self.session.lost
+                    && matches!(e, Error::Offline | Error::Server | Error::WindowClosed)
+                    && let Some(item) = probe
+                {
+                    // Keep the header but end this page on the lost connection.
+                    self.outline(i, item)?;
+                } else {
+                    self.interrupted_fetch(i, picks, e);
+                }
+                return Err(e);
+            }
+        };
         let rest = self.session.rest.unwrap_or_default();
         let refused = accept(status, Error::Server).err();
         let mut batch: Vec<Item> = Vec::new();
         let mut bytes = 0;
         for &uid in picks {
+            // Keep one metadata request. The server can send bodies oldest
+            // first and disconnect before returning any of the new mail.
+            if uid <= boundary && batch.first().is_some_and(|item| item.uid > boundary) {
+                self.load(i, std::mem::take(&mut batch))?;
+                bytes = 0;
+            }
             let Some(item) = items.remove(&uid) else {
-                match refused {
+                if uid <= rest {
                     // The server did not get to it, so the next visit asks again.
-                    _ if uid <= rest => {}
+                    continue;
+                }
+                // A confirmation or individual retry can lose the connection.
+                self.load(i, std::mem::take(&mut batch))?;
+                bytes = 0;
+                match refused {
                     None => self.missing(i, uid)?,
                     // One message can make the server refuse all others with it.
-                    Some(_) if picks.len() > 1 => self.deliver(i, &[uid])?,
+                    Some(_) if picks.len() > 1 => self.deliver(i, &[uid], 0)?,
                     Some(_) if self.skip_failing => {
-                        let item = Item {
+                        let item = probe.take().unwrap_or_else(|| Item {
                             uid,
                             ..Item::default()
-                        };
+                        });
                         self.outline(i, item)?;
                     }
                     Some(e) => self.fail(i, uid, e),
@@ -721,9 +856,11 @@ impl<S: Read + Write> Run<'_, S> {
         self.load(i, batch)
     }
 
-    /// Whether the caller gave up on the first message that is still to come.
-    fn stuck(&self) -> bool {
-        self.skip_failing && self.page.messages.is_empty()
+    fn probe_header(&self, i: usize, uid: u32) -> bool {
+        let folder = &self.state.folders[i];
+        (self.skip_failing && self.page.messages.is_empty())
+            || folder.retry_fetch.contains(uid)
+            || (folder.isolate_fetch && folder.retry_last == Some(uid))
     }
 
     fn source<'a>(account: &'a str, folder: &'a Folder, now: &'a Now) -> Source<'a> {
@@ -743,9 +880,13 @@ impl<S: Read + Write> Run<'_, S> {
         // The stream may fail for the third time in the content that comes next. Then
         // the header, which is loaded before, still lets the sync get past it.
         let mut outline = None;
-        if self.stuck() {
+        if self.probe_header(i, batch[0].uid) {
             let source = Self::source(self.account, &self.state.folders[i], &self.now[i]);
-            outline = Some(source.outline(&mut self.session, &batch[0])?);
+            outline = Some(
+                source
+                    .outline(&mut self.session, &batch[0])
+                    .inspect_err(|&e| self.interrupted_fetch(i, &order[..1], e))?,
+            );
         }
         let mut waiting: HashMap<u32, (Item, bool)> = batch
             .into_iter()
@@ -760,10 +901,21 @@ impl<S: Read + Write> Run<'_, S> {
         let status = match status {
             Ok(status) => status,
             Err(e) => {
-                if let Some(message) = outline
+                if e != Error::Protocol
+                    && let Some(message) = outline
                     && let Some((item, _)) = waiting.remove(&order[0])
                 {
                     self.give(i, &item, message);
+                }
+                if waiting.len() > 1 {
+                    self.interrupted_fetch(i, &order, e);
+                } else if let Some(&uid) = waiting.keys().next() {
+                    // A lone remainder can block every batch of older mail.
+                    // Without that backlog, keep sharing metadata with arrivals.
+                    let oldest = self.state.folders[i].want.min();
+                    if order.len() == 1 || oldest.is_some_and(|low| low < uid) {
+                        self.interrupted_fetch(i, &[uid], e);
+                    }
                 }
                 return Err(e);
             }
@@ -784,9 +936,67 @@ impl<S: Read + Write> Run<'_, S> {
         Ok(())
     }
 
+    fn interrupted_fetch(&mut self, i: usize, picks: &[u32], error: Error) {
+        if !self.session.lost {
+            return;
+        }
+        // A failing header has no safe placeholder. Keep its UID pending
+        // without blocking its peers. Don't manufacture progress from a
+        // lone interrupted request or a server-wide outage.
+        if let [uid] = picks
+            && matches!(
+                error,
+                Error::Offline | Error::Server | Error::WindowClosed | Error::Protocol
+            )
+            && self.probe_header(i, *uid)
+        {
+            // Each known retry can only move back to defer_fetch once this pass.
+            let known = self.state.folders[i].retry_fetch.contains(*uid);
+            if known || self.state.consecutive_holds < MAX_HELD {
+                self.now[i].failed.insert(*uid);
+                if known
+                    || self.state.folders[i].retry_last == Some(*uid)
+                    || self.choose(true).is_some()
+                    || (self.state.folders.iter().any(|f| !f.defer_fetch.is_empty())
+                        && self.state.folders.iter().any(|f| !f.have.is_empty()))
+                {
+                    self.state.consecutive_holds += u8::from(!known);
+                    let folder = &mut self.state.folders[i];
+                    if folder.retry_last == Some(*uid) {
+                        folder.retry_last = None;
+                    }
+                    folder.retry_fetch.remove(*uid);
+                    folder.defer_fetch.insert(*uid);
+                    self.progress = true;
+                    return;
+                }
+            }
+        }
+        if !retryable(error) {
+            return;
+        }
+        let folder = &mut self.state.folders[i];
+        // Retry the newest replacement first if the UID namespace changed
+        // and we have not yet received anything under the new numbering.
+        if let [uid] = picks
+            && folder.retry_last.is_none()
+            && !(self.now[i].renumbered && folder.have.is_empty())
+        {
+            folder.retry_last = Some(*uid);
+        } else {
+            folder.isolate_fetch = true;
+        }
+    }
+
     fn outline(&mut self, i: usize, item: Item) -> Result<()> {
+        if item.has("\\Deleted") {
+            self.hide(i, &item);
+            return Ok(());
+        }
         let source = Self::source(self.account, &self.state.folders[i], &self.now[i]);
-        let message = source.outline(&mut self.session, &item)?;
+        let message = source
+            .outline(&mut self.session, &item)
+            .inspect_err(|&e| self.interrupted_fetch(i, &[item.uid], e))?;
         self.give(i, &item, message);
         Ok(())
     }
@@ -824,9 +1034,15 @@ impl<S: Read + Write> Run<'_, S> {
 
     /// Remembers that a message was dealt with, and with which flags.
     fn note(&mut self, i: usize, item: &Item) {
+        // A verified deletion also proves the server is answering FETCH.
+        self.state.consecutive_holds = 0;
         let folder = &mut self.state.folders[i];
+        if folder.retry_last == Some(item.uid) {
+            folder.retry_last = None;
+        }
         folder.want.remove(item.uid);
         folder.stale.remove(item.uid);
+        folder.retry_fetch.remove(item.uid);
         folder.have.insert(item.uid);
         if folder.have.min() == Some(item.uid) {
             folder.front = item.date.or(folder.front);
@@ -858,7 +1074,11 @@ impl<S: Read + Write> Run<'_, S> {
     /// A successful FETCH can omit metadata or content. Check the UID alone
     /// before forgetting it or releasing a copy from a previous UIDVALIDITY.
     fn missing(&mut self, i: usize, uid: u32) -> Result<()> {
-        let found = match self.session.source(uid, false) {
+        let found = match self
+            .session
+            .source(uid, false)
+            .inspect_err(|&e| self.interrupted_fetch(i, &[uid], e))
+        {
             Ok(found) => found,
             // A refusal for one UID is not evidence that the message is
             // gone. Leave it pending without discarding the other replies.
@@ -878,6 +1098,7 @@ impl<S: Read + Write> Run<'_, S> {
             }
             return Ok(());
         }
+        self.state.consecutive_holds = 0;
         let folder = &mut self.state.folders[i];
         let had = folder.have.contains(uid);
         folder.forget(uid);
@@ -968,19 +1189,33 @@ impl<S: Read + Write> Run<'_, S> {
     }
 
     fn finish(mut self, healthy: bool) -> Result<(Page, Coverage)> {
+        self.limited |= self
+            .state
+            .folders
+            .iter()
+            .any(|folder| !folder.defer_fetch.is_empty());
         // An interrupted pass may have seen the expunge but not its destination.
         let removals = healthy && self.release();
         // The caller may apply both lists in any order.
         let removed: HashSet<&String> = self.page.removed.iter().collect();
         self.page.messages.retain(|m| !removed.contains(&m.id));
         let open = self.state.folders.iter().zip(&self.now);
-        let left = open
-            .filter(|(_, now)| !now.shut)
-            .any(|(folder, now)| now.due || !folder.want.is_empty() || !folder.stale.is_empty());
+        let left = open.filter(|(_, now)| !now.shut).any(|(folder, now)| {
+            now.due
+                || folder
+                    .want
+                    .newest()
+                    .chain(folder.stale.newest())
+                    .any(|uid| !now.failed.contains(uid))
+        });
         // After a failure there can be more that this call did not get to see.
         let more = left || !healthy || removals;
         self.limited |= !more && !self.state.gone.is_empty();
         self.state.idle = !more;
+        if !more {
+            // Any remaining holds become known retries on the next pass.
+            self.state.consecutive_holds = 0;
+        }
         self.state.covered.clear();
         for (folder, now) in self.state.folders.iter_mut().zip(&self.now) {
             folder.seen = None;
@@ -1002,6 +1237,11 @@ impl<S: Read + Write> Run<'_, S> {
             }
             folder.cooldown = folder.cooldown.saturating_sub(1);
             folder.defer_visit &= more;
+            if !more && !folder.defer_fetch.is_empty() {
+                folder.retry_fetch = folder
+                    .retry_fetch
+                    .or(&std::mem::take(&mut folder.defer_fetch));
+            }
             if !now.shut
                 && !now.due
                 && !now.title.is_empty()

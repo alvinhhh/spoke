@@ -22,6 +22,8 @@ pub enum Trouble {
     Everything,
     /// The connection ends within the content.
     Crash,
+    /// Even asking for the size or header ends the connection.
+    Disconnect,
 }
 
 #[derive(Clone, Debug)]
@@ -551,6 +553,12 @@ impl Connection {
                 let mut refused = false;
                 for m in mail {
                     match m.trouble {
+                        Trouble::Disconnect
+                            if items.contains("RFC822.SIZE") || items.contains("BODY.PEEK") =>
+                        {
+                            self.end();
+                            return "OK never sent".into();
+                        }
                         Trouble::Content if items.contains("BODY.PEEK[]") => refused = true,
                         Trouble::Everything => refused = true,
                         _ => {

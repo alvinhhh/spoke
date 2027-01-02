@@ -18,6 +18,7 @@ struct Fake {
     second_delivery: bool,
     interrupt: Option<Cancel>,
     limited: bool,
+    receive_failure: Option<Remote>,
     write_failure: Option<Remote>,
     send_failure: Option<Remote>,
     checked: Arc<AtomicUsize>,
@@ -42,6 +43,7 @@ fn fake(provider: Provider) -> Fake {
         second_delivery: false,
         interrupt: None,
         limited: false,
+        receive_failure: None,
         write_failure: None,
         send_failure: Some(Remote::Ambiguous),
         checked: Arc::default(),
@@ -68,6 +70,9 @@ impl MailProtocol for Fake {
     ) -> spoke_sync::Result<(Page, Coverage)> {
         self.pages.fetch_add(1, Ordering::Relaxed);
         self.probe()?;
+        if let Some(failure) = self.receive_failure {
+            return Err(failure);
+        }
         assert_eq!(limit, if cursor.is_none() { 16 } else { 100 });
         if let Some(stop) = &self.interrupt {
             stop.store(true, Ordering::Release);
@@ -297,6 +302,38 @@ fn incoming_encryption_is_bound_to_the_stored_account_before_sign_in() {
         server.refresh(&app, &id).unwrap();
         assert_eq!(server.pages.load(Ordering::Relaxed), 1);
     }
+}
+
+#[test]
+fn a_busy_pop3_maildrop_resumes_its_next_page_after_restart_without_a_new_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = [83; 32];
+    let app = Engine::open(dir.path(), &key).unwrap();
+    let mut server = fake(Provider::Pop3);
+    let id = server.register(&app);
+    assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+    server.receive_failure = Some(Remote::RateLimited { retry_after: 30 });
+    let before = now();
+    assert_eq!(server.refresh(&app, &id), Err(Error::RateLimited));
+    drop(app);
+
+    let app = Engine::open(dir.path(), &key).unwrap();
+    server.receive_failure = None;
+    assert_eq!(server.refresh(&app, &id), Err(Error::RateLimited));
+    assert_eq!(server.pages.load(Ordering::Relaxed), 2);
+    {
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox(&id).unwrap();
+        assert!(m.get::<bool>("loginRequired").unwrap().is_none());
+        assert!(m.get::<i64>("retryAfter").unwrap().unwrap() >= before + 30);
+        let saved = m.get::<Checkpoint>("sync").unwrap().unwrap();
+        assert_eq!(saved.next.as_deref(), Some("older"));
+        m.set("retryAfter", &(now() - 1)).unwrap();
+    }
+    let finished = server.refresh(&app, &id).unwrap();
+    assert_eq!(finished["more"], false);
+    assert_eq!(finished["incomplete"], false);
+    assert_eq!(server.pages.load(Ordering::Relaxed), 3);
 }
 
 #[test]

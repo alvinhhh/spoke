@@ -494,6 +494,18 @@ fn sign_in_errors_tell_what_to_do() {
         ("-ERR invalid password\r\n", Err(Error::Unauthorized)),
         ("-ERR\r\n", Err(Error::Unauthorized)),
         ("-ERR [AUTH] expired\r\n", Err(Error::Unauthorized)),
+        ("-ERR maildrop already locked\r\n", busy),
+        ("-ERR Unable to lock maildrop.\r\n", busy),
+        ("-ERR  MAILDROP ALREADY LOCKED  \r\n", busy),
+        (
+            "-ERR [AUTH] maildrop already locked\r\n",
+            Err(Error::Unauthorized),
+        ),
+        ("-ERR account locked\r\n", Err(Error::Unauthorized)),
+        (
+            "-ERR invalid password, unable to lock maildrop\r\n",
+            Err(Error::Unauthorized),
+        ),
         ("-ERR [IN-USE] locked\r\n", busy),
         ("-ERR [in-use/other] \u{fc}\r\n", busy),
         (

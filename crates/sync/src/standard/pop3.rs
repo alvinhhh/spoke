@@ -585,7 +585,7 @@ impl<S: Read + Write> Session<S> {
         let (io, greeting) = io.into().begin();
         let mut session = Self::new(io, limits);
         if greeting {
-            session.status(Error::Server)?;
+            session.status(Error::Server, false)?;
         }
         session.ask("USER", username, Error::Unauthorized)?;
         session.ask("PASS", secret, Error::Unauthorized)?;
@@ -761,10 +761,10 @@ impl<S: Read + Write> Session<S> {
         io.write_all(line.as_bytes())
             .and_then(|()| io.flush())
             .map_err(|_| Error::Offline)?;
-        self.status(refused)
+        self.status(refused, command == "PASS")
     }
 
-    fn status(&mut self, refused: Error) -> Result<Vec<u8>> {
+    fn status(&mut self, refused: Error, password_reply: bool) -> Result<Vec<u8>> {
         let mut line = Vec::new();
         self.line(&mut line, MAX_STATUS).map_err(|e| match e {
             Error::TooLarge => Error::Protocol,
@@ -773,6 +773,7 @@ impl<S: Read + Write> Session<S> {
         let (status, text) = word(line.strip_suffix(b"\r\n").ok_or(Error::Protocol)?);
         match status {
             b"+OK" => Ok(text.to_vec()),
+            b"-ERR" if password_reply && maildrop_locked(text) => Err(IN_USE),
             b"-ERR" => Err(reason(text).unwrap_or(refused)),
             _ => Err(Error::Protocol),
         }
@@ -824,7 +825,19 @@ impl<S: Read + Write> Session<S> {
     }
 }
 
-/// Reads the response codes of RFC 2449 and RFC 3206. Other text is for people.
+// A server can still hold the previous page's session open on reconnect.
+const IN_USE: Error = Error::RateLimited { retry_after: 30 };
+
+/// RFC 1939 gives these two uncoded PASS failures for a busy maildrop.
+/// Don't infer a transient failure from "locked" in an account error.
+fn maildrop_locked(text: &[u8]) -> bool {
+    let text = text.trim_ascii();
+    let text = text.strip_suffix(b".").unwrap_or(text);
+    text.eq_ignore_ascii_case(b"maildrop already locked")
+        || text.eq_ignore_ascii_case(b"unable to lock maildrop")
+}
+
+/// Reads the response codes of RFC 2449 and RFC 3206.
 fn reason(text: &[u8]) -> Option<Error> {
     let end = text.iter().position(|&b| b == b']')?;
     let code = text[..end].strip_prefix(b"[")?.to_ascii_uppercase();
@@ -833,8 +846,7 @@ fn reason(text: &[u8]) -> Option<Error> {
         (b"AUTH", _) => Some(Error::Unauthorized),
         (b"SYS", Some(b"PERM")) => Some(Error::Forbidden),
         (b"SYS", _) => Some(Error::Server),
-        // Often the page before, until the server notices that its session ended.
-        (b"IN-USE", _) => Some(Error::RateLimited { retry_after: 30 }),
+        (b"IN-USE", _) => Some(IN_USE),
         // The reply does not say how long to wait.
         (b"LOGIN-DELAY", _) => Some(Error::RateLimited { retry_after: 300 }),
         _ => None,

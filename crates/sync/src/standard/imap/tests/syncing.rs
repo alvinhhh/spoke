@@ -858,6 +858,1080 @@ fn mail_that_cannot_be_loaded_becomes_a_placeholder_and_stops_nothing_else() {
 }
 
 #[test]
+fn new_mail_survives_an_older_body_disconnect_during_an_archive_import() {
+    for caps in [MODERN, BASIC] {
+        for interrupted in [false, true] {
+            let server = shared(caps);
+            fill(&server, "INBOX", 30);
+            let mut store = Store::default();
+            store.call(Connection::new(&server), 18, false).unwrap();
+            server.borrow_mut().mail("INBOX", 12).trouble = Trouble::Crash;
+            // The server sends 1..11 before cutting off 12, leaving a
+            // hole between delivered UIDs.
+            let (ids, coverage) = store.call(Connection::new(&server), 12, false).unwrap();
+            assert_eq!(ids.len(), 11);
+            assert!(coverage.limited && !store.done);
+            let fresh = server.borrow_mut().deliver("INBOX", "New arrival");
+            if interrupted {
+                // The next cursor already knows both UIDs but has neither body.
+                let mut io = Connection::new(&server);
+                io.cut_after = Some("UID FETCH 12,31 (UID FLAGS INTERNALDATE RFC822.SIZE)");
+                let (ids, coverage) = store.call(io, 8, false).unwrap();
+                assert!(ids.is_empty() && coverage.limited && !store.done);
+            }
+            fill(&server, "Archive", 128);
+            // Let the existing cooldown run out while Archive makes progress.
+            for newest in [128, 120, 112] {
+                let (ids, _) = store.call(Connection::new(&server), 8, false).unwrap();
+                assert_eq!(ids.len(), 8);
+                assert_eq!(ids[0], id("Archive", 13, newest));
+            }
+            server.borrow_mut().log.clear();
+            let (ids, coverage) = store.call(Connection::new(&server), 8, false).unwrap();
+            assert_eq!(ids, [id("INBOX", 11, fresh)]);
+            assert!(coverage.limited && !store.done);
+            assert_eq!(store.mail[&ids[0]].subject, "New arrival");
+            assert!(!store.mail.contains_key(&id("INBOX", 11, 12)));
+            let log = std::mem::take(&mut server.borrow_mut().log);
+            let bodies: Vec<_> = log
+                .iter()
+                .filter(|c| c.contains("BODY.PEEK[]"))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                bodies,
+                [
+                    "UID FETCH 31 (UID BODY.PEEK[])",
+                    "UID FETCH 12 (UID BODY.PEEK[])",
+                ]
+            );
+
+            let (ids, _) = store.call(Connection::new(&server), 8, false).unwrap();
+            assert_eq!(ids[0], id("Archive", 13, 104));
+            server.borrow_mut().mail("INBOX", 12).trouble = Trouble::None;
+            store.sync(&server, 100);
+            assert_eq!(store.received, 31 + 128);
+            assert_same(&store, &server);
+            assert_harmless(&server);
+        }
+    }
+}
+
+#[test]
+fn newest_arrival_survives_a_disconnect_in_the_same_fetch_after_cooldown() {
+    for caps in [MODERN, BASIC] {
+        for metadata in [false, true] {
+            let server = shared(caps);
+            fill(&server, "INBOX", 30);
+            let mut store = Store::default();
+            store.sync(&server, 100);
+            fill(&server, "Archive", 128);
+            store.call(Connection::new(&server), 8, false).unwrap();
+
+            let bad = server.borrow_mut().deliver("INBOX", "Interrupted");
+            let fresh = server.borrow_mut().deliver("INBOX", "New arrival");
+            if !metadata {
+                server.borrow_mut().mail("INBOX", bad).trouble = Trouble::Crash;
+            }
+            let interrupted = || {
+                let mut io = Connection::new(&server);
+                if metadata {
+                    // Matches both 31:32 and 31 alone, on every connection.
+                    io.cut_after = Some("UID FETCH 31");
+                }
+                io
+            };
+            server.borrow_mut().log.clear();
+            let (ids, coverage) = store.call(interrupted(), 8, false).unwrap();
+            assert!(ids.is_empty() && coverage.limited && !store.done);
+            let combined = if metadata {
+                "UID FETCH 31:32 (UID FLAGS INTERNALDATE RFC822.SIZE)"
+            } else {
+                "UID FETCH 31:32 (UID BODY.PEEK[])"
+            };
+            assert!(server.borrow().log.iter().any(|c| c == combined));
+
+            for newest in [120, 112, 104] {
+                let (ids, _) = store.call(interrupted(), 8, false).unwrap();
+                assert_eq!(ids.len(), 8);
+                assert_eq!(ids[0], id("Archive", 13, newest));
+            }
+            let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+            let inbox = &state.folders[0];
+            assert_eq!(inbox.cooldown, 0);
+            assert_eq!(inbox.have.max(), Some(30));
+            assert_eq!(inbox.want.to_string(), "31:32");
+
+            let (ids, coverage) = store.call(interrupted(), 8, false).unwrap();
+            assert_eq!(ids, [id("INBOX", 11, fresh)]);
+            assert_eq!(store.mail[&ids[0]].subject, "New arrival");
+            assert!(coverage.limited && !store.done);
+            let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+            assert_eq!(state.folders[0].want.to_string(), "31");
+            assert!(!store.mail.contains_key(&id("INBOX", 11, bad)));
+
+            server.borrow_mut().mail("INBOX", bad).trouble = Trouble::None;
+            store.sync(&server, 100);
+            assert_eq!(store.received, 32 + 128);
+            assert_same(&store, &server);
+            assert_harmless(&server);
+        }
+    }
+}
+
+#[test]
+fn a_crashing_arrival_leaves_room_for_inbox_history_during_archive_import() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 30);
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 8, false).unwrap();
+        fill(&server, "Archive", 128);
+        let bad = server.borrow_mut().deliver("INBOX", "Interrupted");
+        server.borrow_mut().mail("INBOX", bad).trouble = Trouble::Crash;
+        let (ids, coverage) = store.call(Connection::new(&server), 8, false).unwrap();
+        assert!(ids.is_empty() && coverage.limited && !store.done);
+
+        for newest in [128, 120, 112] {
+            let (ids, _) = store.call(Connection::new(&server), 8, false).unwrap();
+            assert_eq!(ids.len(), 8);
+            assert_eq!(ids[0], id("Archive", 13, newest));
+        }
+        // The same cursor must also make progress when only one UID fits.
+        let mut small = store.clone();
+        let (ids, _) = small.call(Connection::new(&server), 1, false).unwrap();
+        assert_eq!(ids, [id("INBOX", 11, 22)]);
+        assert!(!small.done);
+        server.borrow_mut().log.clear();
+        let (ids, coverage) = store.call(Connection::new(&server), 8, false).unwrap();
+        let history = (16..=22).rev().map(|uid| id("INBOX", 11, uid));
+        assert_eq!(ids, history.collect::<Vec<_>>());
+        assert!(coverage.limited && !store.done);
+        let log = std::mem::take(&mut server.borrow_mut().log);
+        let bodies: Vec<_> = log
+            .iter()
+            .filter(|c| c.contains("BODY.PEEK[]"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            bodies,
+            [
+                "UID FETCH 16:22 (UID BODY.PEEK[])",
+                "UID FETCH 31 (UID BODY.PEEK[])"
+            ]
+        );
+        let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert_eq!(state.folders[0].want.to_string(), "1:15,31");
+
+        server.borrow_mut().mail("INBOX", bad).trouble = Trouble::None;
+        store.sync(&server, 100);
+        assert_eq!(store.received, 31 + 128);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_failed_group_retries_healthy_peers_even_as_more_mail_arrives() {
+    for caps in [MODERN, BASIC] {
+        for metadata in [false, true] {
+            let server = shared(caps);
+            fill(&server, "INBOX", 30);
+            let mut store = Store::default();
+            store.sync(&server, 100);
+            fill(&server, "Archive", 128);
+            store.call(Connection::new(&server), 8, false).unwrap();
+            fill(&server, "INBOX", 3);
+            if !metadata {
+                server.borrow_mut().mail("INBOX", 31).trouble = Trouble::Crash;
+            }
+            let interrupted = || {
+                let mut io = Connection::new(&server);
+                if metadata {
+                    io.cut_after = Some("UID FETCH 31");
+                }
+                io
+            };
+            let (ids, coverage) = store.call(interrupted(), 8, false).unwrap();
+            assert!(ids.is_empty() && coverage.limited && !store.done);
+            for newest in [120, 112, 104] {
+                let (ids, _) = store.call(interrupted(), 8, false).unwrap();
+                assert_eq!(ids.len(), 8);
+                assert_eq!(ids[0], id("Archive", 13, newest));
+            }
+            let mut quiet = store.clone();
+            let (ids, coverage) = quiet.call(interrupted(), 8, false).unwrap();
+            assert_eq!(ids, [33, 32].map(|uid| id("INBOX", 11, uid)));
+            assert!(coverage.limited && !quiet.done);
+
+            server.borrow_mut().deliver("INBOX", "Another arrival");
+            let (ids, coverage) = store.call(interrupted(), 8, false).unwrap();
+            assert_eq!(ids, [34, 33, 32].map(|uid| id("INBOX", 11, uid)));
+            assert!(coverage.limited && !store.done);
+            let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+            assert_eq!(state.folders[0].want.to_string(), "31");
+
+            server.borrow_mut().mail("INBOX", 31).trouble = Trouble::None;
+            store.sync(&server, 100);
+            assert_eq!(store.received, 34 + 128);
+            assert_same(&store, &server);
+            assert_harmless(&server);
+        }
+    }
+}
+
+#[test]
+fn a_missing_metadata_probe_cannot_discard_a_queued_body() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 30);
+        let mut store = Store::default();
+        store.sync(&server, 100);
+        fill(&server, "INBOX", 2);
+        let mut io = Connection::new(&server);
+        io.replace_reply = Some((
+            "UID FETCH 31:32 (UID FLAGS INTERNALDATE RFC822.SIZE)",
+            "* 32 FETCH (UID 32 FLAGS () RFC822.SIZE 200)\r\n{tag} OK done",
+        ));
+        io.cut_after = Some("UID FETCH 31 (UID FLAGS)");
+        let (ids, coverage) = store.call(io, 8, false).unwrap();
+        assert_eq!(ids, [id("INBOX", 11, 32)]);
+        assert!(coverage.limited && !store.done);
+        let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert_eq!(state.folders[0].want.to_string(), "31");
+        assert!(store.mail.contains_key(&id("INBOX", 11, 32)));
+
+        store.sync(&server, 8);
+        assert_eq!(store.received, 32);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn an_unreadable_header_does_not_hide_older_mail_or_the_next_arrival() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 40);
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 16, false).unwrap();
+        server.borrow_mut().mail("INBOX", 24).trouble = Trouble::Disconnect;
+        let saved = store.cursor.clone();
+        for _ in 0..2 {
+            assert_eq!(
+                store.call(Connection::new(&server), 100, false),
+                Err(Error::Offline)
+            );
+            assert_eq!(store.cursor, saved);
+        }
+        let (ids, coverage) = store.call(Connection::new(&server), 100, true).unwrap();
+        assert!(ids.is_empty() && coverage.limited && !store.done);
+        let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert_eq!(state.folders[0].want.to_string(), "1:24");
+        fill(&server, "INBOX", 1);
+        let (ids, coverage) = store.call(Connection::new(&server), 1, false).unwrap();
+        assert_eq!(ids, [id("INBOX", 11, 41)]);
+        assert!(coverage.limited && !store.done);
+        let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert_eq!(
+            ids,
+            (1..24)
+                .rev()
+                .map(|uid| id("INBOX", 11, uid))
+                .collect::<Vec<_>>()
+        );
+        assert!(coverage.limited && store.done);
+        let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert_eq!(state.folders[0].want.to_string(), "24");
+        assert!(!store.mail.contains_key(&id("INBOX", 11, 24)));
+        assert!(!state.covered.iter().any(|name| name == "inbox"));
+        server.borrow_mut().mail("INBOX", 24).trouble = Trouble::None;
+        let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert_eq!(ids, [id("INBOX", 11, 24)]);
+        assert!(coverage.is_complete() && store.done);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn unreadable_headers_retry_after_their_peers_even_when_the_last_uid_fails() {
+    for caps in [MODERN, BASIC] {
+        for bad in [&[14][..], &[24, 23], &[1, 14, 24]] {
+            let server = shared(caps);
+            fill(&server, "INBOX", 40);
+            let mut store = Store::default();
+            store.call(Connection::new(&server), 16, false).unwrap();
+            for &uid in bad {
+                server.borrow_mut().mail("INBOX", uid).trouble = Trouble::Disconnect;
+            }
+            assert!(persist(&server, &mut store) < 25);
+            let expected = 40 - bad.len();
+            assert_eq!(store.received, expected);
+            let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+            assert_eq!(state.folders[0].want, bad.iter().copied().collect());
+            // Still broken on the next round. Try each once, after new mail.
+            let new = server.borrow_mut().deliver("INBOX", "Next receipt");
+            server.borrow_mut().log.clear();
+            let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+            assert_eq!(ids, [id("INBOX", 11, new)]);
+            assert!(coverage.limited);
+            assert!(store.sync(&server, 100) <= bad.len() + 1);
+            let probes = server
+                .borrow()
+                .log
+                .iter()
+                .filter(|c| c.contains("BODY.PEEK[HEADER]"))
+                .count();
+            assert_eq!(probes, bad.len());
+            assert_eq!(store.received, expected + 1);
+            // A connection drop is never authority to discard mail.
+            server.borrow_mut().expunge("INBOX", 40);
+            store.sync(&server, 100);
+            assert!(store.mail.contains_key(&id("INBOX", 11, 40)));
+            for &uid in bad {
+                server.borrow_mut().mail("INBOX", uid).trouble = Trouble::None;
+            }
+            store.sync(&server, 100);
+            assert_eq!(store.received, 41);
+            assert_same(&store, &server);
+            assert_harmless(&server);
+        }
+    }
+}
+
+#[test]
+fn two_bad_inbox_headers_do_not_wait_for_a_large_archive() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 40);
+        fill(&server, "Archive", 5000);
+        for mail in &mut server.borrow_mut().folder("Archive").mail {
+            mail.date -= 5000 * 60;
+        }
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 16, false).unwrap();
+        for uid in [24, 20] {
+            server.borrow_mut().mail("INBOX", uid).trouble = Trouble::Disconnect;
+        }
+        server.borrow_mut().log.clear();
+        // Even the interrupted pages return cursors, so no call gets a skip retry.
+        let mut inbox = Vec::new();
+        for _ in 0..21 {
+            let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+            assert!(!store.done && coverage.unavailable == 0);
+            inbox.extend(
+                ids.into_iter()
+                    .filter(|id| store.mail[id].folder == "inbox"),
+            );
+            if inbox.len() == 22 {
+                break;
+            }
+        }
+        let expected = (1..24)
+            .rev()
+            .filter(|&uid| uid != 20)
+            .map(|uid| id("INBOX", 11, uid));
+        assert_eq!(inbox, expected.collect::<Vec<_>>());
+        let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert_eq!(state.folders[0].want.to_string(), "20,24");
+        assert_eq!(state.folders[0].defer_fetch.to_string(), "24");
+        assert!(
+            state
+                .folders
+                .iter()
+                .any(|f| f.name == "Archive" && f.want.len() > 3000)
+        );
+        let log = std::mem::take(&mut server.borrow_mut().log);
+        assert_eq!(
+            log.iter()
+                .filter(|c| c.contains("BODY.PEEK[HEADER]"))
+                .count(),
+            1
+        );
+        assert!(
+            log.iter()
+                .any(|c| c == "UID FETCH 24 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER])")
+        );
+        assert!(log.iter().filter(|c| c.starts_with("UID FETCH ")).count() <= 120);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn deliveries_reset_the_outage_limit_and_known_retries_do_not_consume_it() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 40);
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 16, false).unwrap();
+        let bad = [24, 20, 15, 10, 5];
+        for uid in bad {
+            server.borrow_mut().mail("INBOX", uid).trouble = Trouble::Disconnect;
+        }
+        assert!(persist(&server, &mut store) <= 26);
+        let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert_eq!(state.folders[0].retry_fetch, bad.into_iter().collect());
+        assert_eq!(state.folders[0].want, state.folders[0].retry_fetch);
+        assert_eq!(store.received, 35);
+        for uid in 1..=4 {
+            assert!(store.mail.contains_key(&id("INBOX", 11, uid)));
+        }
+
+        // Another unreadable arrival joins the old ones. Retry each old UID
+        // just once, even though they all fail without an intervening delivery.
+        let new = server.borrow_mut().deliver("INBOX", "Interrupted");
+        server.borrow_mut().mail("INBOX", new).trouble = Trouble::Disconnect;
+        server.borrow_mut().log.clear();
+        assert!(persist(&server, &mut store) <= 10);
+        let log = std::mem::take(&mut server.borrow_mut().log);
+        for uid in bad {
+            let probe = format!("UID FETCH {uid} (UID FLAGS INTERNALDATE BODY.PEEK[HEADER])");
+            assert_eq!(log.iter().filter(|&c| c == &probe).count(), 1);
+        }
+        assert_eq!(store.received, 35);
+        for uid in bad.into_iter().chain([new]) {
+            server.borrow_mut().mail("INBOX", uid).trouble = Trouble::None;
+        }
+        store.sync(&server, 100);
+        assert_eq!(store.received, 41);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_run_of_adjacent_disconnects_does_not_mask_the_rest_of_the_inbox() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 40);
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 16, false).unwrap();
+        for uid in 19..=24 {
+            server.borrow_mut().mail("INBOX", uid).trouble = Trouble::Disconnect;
+        }
+        assert!(persist(&server, &mut store) <= 30);
+        let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert_eq!(state.folders[0].retry_fetch.to_string(), "19:24");
+        assert_eq!(store.received, 34);
+        for uid in 1..=18 {
+            assert!(store.mail.contains_key(&id("INBOX", 11, uid)));
+        }
+        for uid in 19..=24 {
+            server.borrow_mut().mail("INBOX", uid).trouble = Trouble::None;
+        }
+        store.sync(&server, 100);
+        assert_eq!(store.received, 40);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_server_wide_fetch_outage_stops_at_the_same_cursor() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 40);
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 16, false).unwrap();
+        for uid in 1..=24 {
+            server.borrow_mut().mail("INBOX", uid).trouble = Trouble::Disconnect;
+        }
+        for _ in 0..4 {
+            let (ids, coverage) = store.call(Connection::new(&server), 100, true).unwrap();
+            assert!(ids.is_empty() && coverage.limited && !store.done);
+        }
+        let cursor = store.cursor.clone();
+        for _ in 0..2 {
+            let page = store.call(Connection::new(&server), 100, true);
+            assert!(matches!(page, Err(Error::Offline)));
+            assert_eq!(store.cursor, cursor);
+        }
+        assert_eq!(store.received, 16);
+        for uid in 1..=24 {
+            server.borrow_mut().mail("INBOX", uid).trouble = Trouble::None;
+        }
+        store.sync(&server, 100);
+        store.sync(&server, 100);
+        assert_eq!(store.received, 40);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_verified_deleted_message_breaks_a_streak_of_disconnects() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 40);
+        server.borrow_mut().flag("INBOX", 22, "\\Deleted", true);
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 16, false).unwrap();
+        let bad = [24, 23, 21, 20, 19];
+        for uid in bad {
+            server.borrow_mut().mail("INBOX", uid).trouble = Trouble::Disconnect;
+        }
+        // The server answered for UID 22. Don't treat the next three
+        // broken headers as part of a mailbox-wide outage.
+        assert!(persist(&server, &mut store) <= 26);
+        let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert_eq!(state.folders[0].retry_fetch, bad.into_iter().collect());
+        assert_eq!(store.received, 34);
+        assert!(!store.mail.contains_key(&id("INBOX", 11, 22)));
+        for uid in 1..=18 {
+            assert!(store.mail.contains_key(&id("INBOX", 11, uid)));
+        }
+        for uid in bad {
+            server.borrow_mut().mail("INBOX", uid).trouble = Trouble::None;
+        }
+        store.sync(&server, 100);
+        assert_eq!(store.received, 39);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_protocol_failure_on_one_fetch_never_substitutes_a_header_or_releases_a_move() {
+    for caps in [MODERN, BASIC] {
+        for cut in [
+            "UID FETCH 2 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER])",
+            "UID FETCH 2 (UID FLAGS INTERNALDATE RFC822.SIZE)",
+            "UID FETCH 2 (UID BODY.PEEK[])",
+        ] {
+            let server = shared(caps);
+            fill(&server, "INBOX", 1);
+            let mut store = Store::default();
+            store.sync(&server, 100);
+            fill(&server, "Sent", 1);
+            assert_eq!(server.borrow_mut().shift("INBOX", 1, "Sent"), 2);
+            let mut group = Connection::new(&server);
+            group.cut_after = Some("UID FETCH 1:2 (UID FLAGS INTERNALDATE RFC822.SIZE)");
+            group.error = Some(Error::Protocol);
+            let (ids, coverage) = store.call(group, 100, false).unwrap();
+            assert!(ids.is_empty() && coverage.limited && !store.done);
+            let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+            assert!(state.folders.iter().all(|f| f.defer_fetch.is_empty()));
+            let mut io = Connection::new(&server);
+            io.cut_after = Some(cut);
+            io.error = Some(Error::Protocol);
+            let (ids, coverage) = store.call(io, 100, true).unwrap();
+            assert!(ids.is_empty() && coverage.limited && !store.done, "{cut}");
+            assert_eq!(coverage.unavailable, 0);
+            let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+            assert_eq!(ids, [id("Sent", 12, 1)]);
+            assert!(coverage.limited && store.done);
+            assert!(store.mail.contains_key(&id("INBOX", 11, 1)));
+            assert!(!store.mail.contains_key(&id("Sent", 12, 2)));
+            store.sync(&server, 100);
+            assert_same(&store, &server);
+            assert_harmless(&server);
+        }
+    }
+}
+
+#[test]
+fn a_bad_header_in_each_of_two_folders_does_not_block_the_other_mail() {
+    let server = shared(MODERN);
+    for name in ["INBOX", "Archive"] {
+        fill(&server, name, 23);
+        server.borrow_mut().mail(name, 12).trouble = Trouble::Disconnect;
+    }
+    let mut store = Store::default();
+    assert!(persist(&server, &mut store) < 25);
+    assert_eq!(store.received, 44);
+    for name in ["INBOX", "Archive"] {
+        server.borrow_mut().mail(name, 12).trouble = Trouble::None;
+    }
+    store.sync(&server, 100);
+    assert_eq!(store.received, 46);
+    assert_same(&store, &server);
+    assert_harmless(&server);
+}
+
+#[test]
+fn a_header_disconnect_in_a_cooling_inbox_does_not_starve_a_cooling_archive() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 17);
+        fill(&server, "Archive", 7);
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 16, false).unwrap();
+        let mut state = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert_eq!(state.folders[0].want.to_string(), "1");
+        state.folders[0].cooldown = 2;
+        state
+            .folders
+            .iter_mut()
+            .find(|f| f.name == "Archive")
+            .unwrap()
+            .cooldown = 3;
+        store.cursor = Some(state.write().unwrap());
+        server.borrow_mut().mail("INBOX", 1).trouble = Trouble::Disconnect;
+        assert!(persist(&server, &mut store) <= 5);
+        assert_eq!(store.mail.len(), 23);
+        let state = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert_eq!(state.folders[0].want.to_string(), "1");
+        assert!(!state.covered.iter().any(|name| name == "inbox"));
+        assert!(state.covered.iter().any(|name| name == "archive"));
+        server.borrow_mut().mail("INBOX", 1).trouble = Trouble::None;
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_header_deferral_does_not_apply_to_a_replacement_uid() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 18);
+    let mut store = Store::default();
+    store.call(Connection::new(&server), 16, false).unwrap();
+    server.borrow_mut().mail("INBOX", 2).trouble = Trouble::Disconnect;
+    store.call(Connection::new(&server), 100, true).unwrap();
+    server.borrow_mut().mail("INBOX", 2).trouble = Trouble::None;
+    server.borrow_mut().renumber("INBOX");
+    let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert!(ids.contains(&id("INBOX", 111, 2)));
+    assert!(store.done && coverage.is_complete());
+    assert_same(&store, &server);
+}
+
+#[test]
+fn a_backlog_metadata_disconnect_can_be_split_without_a_saved_hint() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 40);
+    let mut store = Store::default();
+    store.call(Connection::new(&server), 16, false).unwrap();
+    let saved = store.cursor.clone();
+    let interrupted = || {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("UID FETCH 1:24 (UID FLAGS INTERNALDATE RFC822.SIZE)");
+        io
+    };
+    for _ in 0..2 {
+        assert_eq!(store.call(interrupted(), 100, false), Err(Error::Offline));
+        assert_eq!(store.cursor, saved);
+    }
+    // A complete outage must stop after a bounded number of attempts,
+    // without walking past the whole backlog or manufacturing a header.
+    let mut offline = store.clone();
+    let disconnected = || {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("UID FETCH");
+        io
+    };
+    for _ in 0..4 {
+        let (ids, coverage) = offline.call(disconnected(), 100, true).unwrap();
+        assert!(ids.is_empty() && coverage.limited && !offline.done);
+    }
+    let held = offline.cursor.clone();
+    let state = cursor::State::read(held.as_deref()).unwrap();
+    assert_eq!(state.folders[0].want.to_string(), "1:24");
+    for skip in [false, false, true, true] {
+        assert_eq!(offline.call(disconnected(), 100, skip), Err(Error::Offline));
+        assert_eq!(offline.cursor, held);
+    }
+
+    server.borrow_mut().log.clear();
+    let (ids, coverage) = store.call(interrupted(), 100, true).unwrap();
+    let history = (1..=24).rev().map(|uid| id("INBOX", 11, uid));
+    assert_eq!(ids, history.collect::<Vec<_>>());
+    assert!(store.done && coverage.is_complete());
+    let log = std::mem::take(&mut server.borrow_mut().log);
+    assert!(log.iter().filter(|c| c.contains("RFC822.SIZE")).count() <= 5);
+    assert!(store.call(interrupted(), 100, true).unwrap().0.is_empty());
+    assert_eq!(store.received, 40);
+    assert_same(&store, &server);
+    assert_harmless(&server);
+}
+
+#[test]
+fn a_skip_retry_probes_peers_before_a_saved_single_retry() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 31);
+    let mut store = Store::default();
+    store.call(Connection::new(&server), 16, false).unwrap();
+    let mut state = cursor::State::read(store.cursor.as_deref()).unwrap();
+    assert_eq!(state.folders[0].want.to_string(), "1:15");
+    state.folders[0].retry_last = Some(15);
+    store.cursor = Some(state.write().unwrap());
+    let saved = store.cursor.clone();
+    for _ in 0..2 {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("UID FETCH 1:14 (UID FLAGS INTERNALDATE RFC822.SIZE)");
+        assert_eq!(store.call(io, 100, false), Err(Error::Offline));
+        assert_eq!(store.cursor, saved);
+    }
+
+    let mut small = store.clone();
+    let (ids, _) = small.call(Connection::new(&server), 1, true).unwrap();
+    assert_eq!(ids, [id("INBOX", 11, 14)]);
+    let (ids, _) = small.call(Connection::new(&server), 1, false).unwrap();
+    assert_eq!(ids, [id("INBOX", 11, 15)]);
+
+    // UID 10 still breaks the size request after the single probes.
+    let mut interrupted = store.clone();
+    let mut io = Connection::new(&server);
+    io.cut_after = Some("UID FETCH 1:10 (UID FLAGS INTERNALDATE RFC822.SIZE)");
+    let (ids, coverage) = interrupted.call(io, 100, true).unwrap();
+    assert_eq!(ids, [14, 13, 12, 11].map(|uid| id("INBOX", 11, uid)));
+    assert!(coverage.limited && !interrupted.done);
+    let state = cursor::State::read(interrupted.cursor.as_deref()).unwrap();
+    assert_eq!(state.folders[0].want.to_string(), "1:10,15");
+
+    server.borrow_mut().log.clear();
+    let (ids, _) = store.call(Connection::new(&server), 100, true).unwrap();
+    let order = (1..=14).rev().chain([15]).map(|uid| id("INBOX", 11, uid));
+    assert_eq!(ids, order.collect::<Vec<_>>());
+    let log = std::mem::take(&mut server.borrow_mut().log);
+    assert_eq!(log.iter().filter(|c| c.contains("RFC822.SIZE")).count(), 6);
+    assert_same(&store, &server);
+}
+
+#[test]
+fn a_skip_retry_probes_changed_flags_above_a_saved_split() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 31);
+    let mut store = Store::default();
+    store.call(Connection::new(&server), 16, false).unwrap();
+    let mut state = cursor::State::read(store.cursor.as_deref()).unwrap();
+    state.folders[0].isolate_fetch = true;
+    store.cursor = Some(state.write().unwrap());
+    let saved = store.cursor.clone();
+    for uid in [30, 31] {
+        server.borrow_mut().flag("INBOX", uid, "\\Flagged", true);
+    }
+    let interrupted = || {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("UID FETCH 30:31 (UID FLAGS INTERNALDATE RFC822.SIZE)");
+        io
+    };
+    for _ in 0..2 {
+        assert_eq!(store.call(interrupted(), 100, false), Err(Error::Offline));
+        assert_eq!(store.cursor, saved);
+    }
+    server.borrow_mut().log.clear();
+    let (ids, _) = store.call(interrupted(), 100, true).unwrap();
+    assert_eq!(ids[..2], [31, 30].map(|uid| id("INBOX", 11, uid)));
+    let log = std::mem::take(&mut server.borrow_mut().log);
+    let mut sizes = log.iter().filter(|c| c.contains("RFC822.SIZE"));
+    assert_eq!(
+        sizes.next().unwrap(),
+        "UID FETCH 31 (UID FLAGS INTERNALDATE RFC822.SIZE)"
+    );
+    assert!(sizes.count() <= 4);
+    assert_same(&store, &server);
+}
+
+#[test]
+fn a_single_backlog_metadata_disconnect_keeps_a_verified_header() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 17);
+        for flag in ["\\Seen", "\\Flagged", "Work"] {
+            server.borrow_mut().flag("INBOX", 1, flag, true);
+        }
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 16, false).unwrap();
+        let saved = store.cursor.clone();
+        let before = cursor::State::read(saved.as_deref()).unwrap();
+        assert_eq!(before.folders[0].want.to_string(), "1");
+        let interrupted = || {
+            let mut io = Connection::new(&server);
+            io.cut_after = Some("UID FETCH 1 (UID FLAGS INTERNALDATE RFC822.SIZE)");
+            io
+        };
+        server.borrow_mut().log.clear();
+        for _ in 0..2 {
+            assert_eq!(store.call(interrupted(), 100, false), Err(Error::Offline));
+            assert_eq!(store.cursor, saved);
+        }
+        assert!(!server.borrow().log.iter().any(|c| c.contains("BODY.PEEK")));
+
+        server.borrow_mut().log.clear();
+        let (ids, coverage) = store.call(interrupted(), 100, true).unwrap();
+        let stuck = id("INBOX", 11, 1);
+        assert_eq!(ids, std::slice::from_ref(&stuck));
+        assert!(coverage.limited && !store.done);
+        assert_eq!(coverage.unavailable, 1);
+        let header = &store.mail[&stuck];
+        assert_eq!(header.subject, "INBOX 001");
+        assert!(!header.unread && header.starred);
+        assert!(header.labels.iter().any(|label| label == "Work"));
+        assert!(body_unavailable(header) && header.body.is_empty());
+        let after = cursor::State::read(store.cursor.as_deref()).unwrap();
+        assert!(after.folders[0].want.is_empty());
+        assert_eq!(after.folders[0].have.to_string(), "1:17");
+        assert_eq!(after.folders[0].retry_last, None);
+        let log = std::mem::take(&mut server.borrow_mut().log);
+        let fetches: Vec<_> = log
+            .iter()
+            .filter(|c| c.starts_with("UID FETCH "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            fetches,
+            [
+                "UID FETCH 1 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER])",
+                "UID FETCH 1 (UID FLAGS INTERNALDATE RFC822.SIZE)",
+            ]
+        );
+
+        let (ids, coverage) = store.call(interrupted(), 100, false).unwrap();
+        assert!(ids.is_empty() && store.done && coverage.is_complete());
+        assert_eq!(store.received, 17);
+        let repaired = message(Connection::new(&server), "ada", "pw", "acct", &stuck).unwrap();
+        assert!(!body_unavailable(&repaired));
+        store.mail.insert(stuck, repaired);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_size_deadline_keeps_the_verified_header_and_server_date() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 2);
+    let mut store = Store::default();
+    store.call(Connection::new(&server), 1, false).unwrap();
+    let saved = store.cursor.clone();
+    let interrupted = || {
+        let mut io = Connection::new(&server);
+        io.replace_reply = Some((
+            "UID FETCH 1 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER])",
+            "* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" BODY[HEADER] {65}\r\n\
+             Date: Fri, 1 Jan 2021 00:00:00 +0000\r\nSubject: Delayed report\r\n\r\n)\r\n{tag} OK done",
+        ));
+        io.cut_after = Some("UID FETCH 1 (UID FLAGS INTERNALDATE RFC822.SIZE)");
+        io.error = Some(Error::WindowClosed);
+        io
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            store.call(interrupted(), 100, false),
+            Err(Error::WindowClosed)
+        );
+        assert_eq!(store.cursor, saved);
+    }
+    for partial in [
+        "* 1 FETCH (UID 1 FLAGS (\\Deleted))",
+        "* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"02-Jan-2020 00:00:00 +0000\")",
+    ] {
+        let mut io = interrupted();
+        io.cut_reply = Some(partial);
+        assert_eq!(store.call(io, 100, true), Err(Error::WindowClosed));
+        assert_eq!(store.cursor, saved);
+    }
+    let (ids, coverage) = store.call(interrupted(), 100, true).unwrap();
+    assert_eq!(ids, [id("INBOX", 11, 1)]);
+    assert!(coverage.limited && !store.done);
+    assert_eq!(coverage.unavailable, 1);
+    let header = &store.mail[&ids[0]];
+    assert!(body_unavailable(header) && header.body.is_empty());
+    assert_eq!(header.subject, "Delayed report");
+    let server_date = crate::parse_mime(b"Date: Wed, 1 Jan 2020 00:00:00 +0000\r\n\r\n")
+        .unwrap()
+        .at;
+    assert_eq!(header.at, server_date);
+    let after = cursor::State::read(store.cursor.as_deref()).unwrap();
+    assert_eq!(after.folders[0].front, Some(server_date));
+    assert!(after.folders[0].want.is_empty());
+    let (ids, _) = store.call(interrupted(), 100, false).unwrap();
+    assert!(ids.is_empty() && store.done);
+}
+
+#[test]
+fn a_metadata_disconnect_without_unambiguous_header_proof_keeps_the_cursor() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 2);
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 1, false).unwrap();
+        let saved = store.cursor.clone();
+        let probe = "UID FETCH 1 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER])";
+        let size = "UID FETCH 1 (UID FLAGS INTERNALDATE RFC822.SIZE)";
+        for reply in [
+            "{tag} OK omitted",
+            "* 1 FETCH (UID 2 FLAGS () BODY[HEADER] \"Subject: other\")\r\n{tag} OK done",
+            "* 1 FETCH (UID 1 BODY[HEADER] \"Subject: missing flags\")\r\n{tag} OK done",
+            "* 1 FETCH (UID 1 FLAGS () BODY[HEADER] NIL)\r\n{tag} OK done",
+            "* 1 FETCH (UID 1 FLAGS () BODY[HEADER] {0}\r\n)\r\n{tag} OK done",
+            "* 1 FETCH (UID 1 FLAGS () BODY[HEADER] {2}\r\n\r\n)\r\n{tag} OK done",
+            "* 1 FETCH (UID 1 FLAGS () BODY[HEADER] \"Subject: refused\")\r\n{tag} NO refused",
+            "* 1 FETCH (UID 1 FLAGS () BODY[HEADER] \"Subject: limited\")\r\n\
+             {tag} OK [MESSAGELIMIT 1 1] limited",
+            "* 1 FETCH (UID 1 FLAGS () BODY[HEADER] \"Subject: changed\")\r\n\
+             {tag} OK [UIDVALIDITY 99] changed",
+            "* 1 FETCH (UID 1 FLAGS () BODY[HEADER] \"Subject: first\")\r\n\
+             * 1 FETCH (UID 1 FLAGS (\\Deleted))\r\n{tag} OK done",
+        ] {
+            let mut io = Connection::new(&server);
+            io.replace_reply = Some((probe, reply));
+            io.cut_after = Some(size);
+            assert_eq!(store.call(io, 100, true), Err(Error::Offline), "{reply}");
+            assert_eq!(store.cursor, saved);
+        }
+        for (cut, partial) in [
+            (
+                probe,
+                "* 1 FETCH (UID 1 FLAGS () BODY[HEADER] \"Subject: unconfirmed\")",
+            ),
+            (size, "* 1 FETCH (UID 1 FLAGS (\\Deleted))"),
+            (size, "* 1 EXPUNGE"),
+        ] {
+            let mut io = Connection::new(&server);
+            io.cut_after = Some(cut);
+            io.cut_reply = Some(partial);
+            assert_eq!(store.call(io, 100, true), Err(Error::Offline), "{partial}");
+            assert_eq!(store.cursor, saved);
+        }
+        for (cut, error) in [(probe, Error::WindowClosed), (size, Error::Protocol)] {
+            let mut io = Connection::new(&server);
+            io.cut_after = Some(cut);
+            io.error = Some(error);
+            assert_eq!(store.call(io, 100, true), Err(error));
+            assert_eq!(store.cursor, saved);
+        }
+        assert_eq!(store.received, 1);
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn a_single_retry_respects_deleted_flags_and_the_normal_size_limit() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 2);
+        let mut store = Store::default();
+        store.call(Connection::new(&server), 1, false).unwrap();
+        let mut repaired = store.clone();
+        let (_, coverage) = repaired.call(Connection::new(&server), 100, true).unwrap();
+        assert!(coverage.is_complete() && repaired.done);
+        assert_same(&repaired, &server);
+
+        server.borrow_mut().mail("INBOX", 1).size = Some(37 << 20);
+        server.borrow_mut().log.clear();
+        let mut large = store.clone();
+        let (_, coverage) = large.call(Connection::new(&server), 100, true).unwrap();
+        assert_eq!(coverage.unavailable, 1);
+        assert_eq!(large.mail[&id("INBOX", 11, 1)].subject, "INBOX 001");
+        let log = std::mem::take(&mut server.borrow_mut().log);
+        assert_eq!(
+            log.iter()
+                .filter(|c| c.contains("BODY.PEEK[HEADER]"))
+                .count(),
+            1
+        );
+        assert!(!log.iter().any(|c| c.contains("BODY.PEEK[]")));
+
+        server.borrow_mut().mail("INBOX", 1).size = None;
+        server.borrow_mut().flag("INBOX", 1, "\\Deleted", true);
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("UID FETCH 1 (UID FLAGS INTERNALDATE RFC822.SIZE)");
+        let (ids, coverage) = store.call(io, 100, true).unwrap();
+        assert!(ids.is_empty() && coverage.limited && !store.done);
+        assert_eq!(coverage.unavailable, 0);
+        store.sync(&server, 100);
+        assert_eq!(store.received, 1);
+        assert_same(&store, &server);
+        server.borrow_mut().flag("INBOX", 1, "\\Deleted", false);
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_single_missing_body_does_not_limit_history_to_one_batch_per_page() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 160);
+    server.borrow_mut().mail("INBOX", 140).trouble = Trouble::Crash;
+    let mut store = Store::default();
+    store.call(Connection::new(&server), 16, false).unwrap();
+    // First the server cuts off 140..144. After probing 144..141,
+    // only 140 is missing from the interrupted body request.
+    for expected in [15, 23] {
+        let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert_eq!(ids.len(), expected);
+        assert!(coverage.limited && !store.done);
+    }
+    server.borrow_mut().log.clear();
+    let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+    let history = (7..=105).rev().map(|uid| id("INBOX", 11, uid));
+    assert_eq!(ids, history.collect::<Vec<_>>());
+    assert!(coverage.limited && !store.done);
+    assert!(!store.mail.contains_key(&id("INBOX", 11, 140)));
+    let log = std::mem::take(&mut server.borrow_mut().log);
+    assert_eq!(log.iter().filter(|c| c.contains("BODY.PEEK[]")).count(), 6);
+    assert!(log.iter().any(|c| c == "UID FETCH 140 (UID BODY.PEEK[])"));
+
+    server.borrow_mut().mail("INBOX", 140).trouble = Trouble::None;
+    store.sync(&server, 100);
+    assert_eq!(store.received, 160);
+    assert_same(&store, &server);
+    assert_harmless(&server);
+}
+
+#[test]
+fn a_large_interrupted_fetch_resumes_in_batches_after_bounded_probes() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 16);
+    let mut store = Store::default();
+    store.sync(&server, 100);
+    fill(&server, "INBOX", 100);
+    let mut io = Connection::new(&server);
+    io.cut_after = Some("UID FETCH 17:116 (UID FLAGS INTERNALDATE RFC822.SIZE)");
+    let (ids, coverage) = store.call(io, 100, false).unwrap();
+    assert!(ids.is_empty() && coverage.limited && !store.done);
+
+    server.borrow_mut().log.clear();
+    let (ids, _) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert_eq!(ids.len(), 100);
+    assert!(store.done);
+    let log = std::mem::take(&mut server.borrow_mut().log);
+    assert!(log.iter().filter(|c| c.contains("RFC822.SIZE")).count() <= 5);
+    assert!(log.iter().filter(|c| c.contains("BODY.PEEK[]")).count() <= 9);
+    assert_eq!(store.received, 116);
+    assert_same(&store, &server);
+    assert_harmless(&server);
+}
+
+#[test]
+fn new_mail_shares_metadata_but_keeps_its_own_body_batch() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 12);
+    server.borrow_mut().mail("INBOX", 12).trouble = Trouble::Crash;
+    let mut store = Store::default();
+    store.call(Connection::new(&server), 100, false).unwrap();
+    // The pending UID is above every delivered UID. It recovers just as
+    // two new messages arrive, all three fitting in a single page.
+    server.borrow_mut().mail("INBOX", 12).trouble = Trouble::None;
+    fill(&server, "INBOX", 2);
+    server.borrow_mut().log.clear();
+    let (ids, _) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert_eq!(ids, [14, 13, 12].map(|uid| id("INBOX", 11, uid)));
+    assert!(store.done);
+    let log = std::mem::take(&mut server.borrow_mut().log);
+    let fetches: Vec<_> = log
+        .iter()
+        .filter(|c| c.contains("RFC822.SIZE") || c.contains("BODY.PEEK[]"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        fetches,
+        [
+            "UID FETCH 12:14 (UID FLAGS INTERNALDATE RFC822.SIZE)",
+            "UID FETCH 13:14 (UID BODY.PEEK[])",
+            "UID FETCH 12 (UID BODY.PEEK[])",
+        ]
+    );
+    assert_eq!(store.received, 14);
+    assert_same(&store, &server);
+}
+
+#[test]
 fn imap_deadlines_keep_the_header_and_resume_past_the_interrupted_body() {
     let server = shared(MODERN);
     fill(&server, "INBOX", 3);

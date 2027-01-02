@@ -314,6 +314,11 @@ fn load<S: Read + Write>(
         }
         let error = match session.retrieve(entry.number, size) {
             Ok((raw, whole)) => {
+                // A recovered retry ends the full-list scan. Its next UIDL
+                // has not used a transfer attempt on this connection.
+                if known {
+                    state.scan = None;
+                }
                 bytes += raw.len();
                 page.messages.push(message(&raw, whole, account_id, entry));
                 state.done.insert(entry.key);
@@ -552,6 +557,11 @@ impl State {
         self.retry.truncate(MAX_RETRY);
         let find = |key: &Key| listed.iter().find(|entry| entry.key == *key);
         let failed: Vec<Entry> = self.retry.iter().filter_map(find).copied().collect();
+        // A full list saves the next untried UIDL. Once a deletion ends
+        // that scan, it must not count as a previous transfer attempt.
+        if !self.first && self.retry.len() == MAX_RETRY && failed.len() < MAX_RETRY {
+            self.scan = None;
+        }
         self.retry = failed.iter().map(|entry| entry.key).collect();
         self.tried_top.retain(|key| self.retry.contains(key));
         let new =

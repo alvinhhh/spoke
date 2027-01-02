@@ -1245,6 +1245,72 @@ fn a_single_new_delivery_gets_a_fresh_connection_before_permanent_retries() {
 }
 
 #[test]
+fn a_recovered_retry_frees_a_fresh_attempt_for_the_next_untried_key() {
+    let mut server = Maildrop::new("abcdefghijklmnopABCDEFGHIJKLMNOP");
+    server.refused = server.mail.clone();
+    let (full, _) = server.page(None, MAX_RETRY as u16);
+
+    // After a window of refusals, the first saved retry recovers. Z is
+    // next in the scan but hasn't had a connection of its own yet.
+    server.mail.push("Z".into());
+    server.refused.retain(|uid| uid != "P");
+    let (recovered, _) = server.page(Some(&full.next.unwrap()), 1);
+    assert_eq!(subjects(&recovered), "P");
+    assert!(!server.commands.iter().any(|cmd| cmd == "RETR 33"));
+    server.broken.push("Z".into());
+    let (cut, _) = server.page(Some(&recovered.next.unwrap()), 1);
+    assert_eq!(server.commands[5..], ["RETR 33"]);
+    let fresh = cut.next.unwrap();
+    let state = State::decode(&fresh).unwrap();
+    assert!(state.first && state.scan == Some(key("acct", b"Z").unwrap()));
+    assert_eq!(state.retry.len(), MAX_RETRY - 1);
+    server.broken.clear();
+    let (delivered, _) = server.page(Some(&fresh), 1);
+    assert_eq!(subjects(&delivered), "Z");
+}
+
+#[test]
+fn an_untried_scan_key_gets_one_fresh_attempt_after_a_retry_disappears() {
+    let mut server = Maildrop::new("abcdefghijklmnop");
+    server.refused = server.mail.clone();
+    let (full, _) = server.page(None, MAX_RETRY as u16);
+    server.mail.extend(["Y", "X"].map(String::from));
+    server.broken = vec!["X".into(), "Y".into()];
+    let (paused, coverage) = server.page(full.cursor.as_deref(), 1);
+    assert_eq!(server.commands[5..], ["RETR 18"]);
+    assert!(coverage.interrupted && coverage.limited && paused.pop_overflow);
+    let cursor = paused.cursor.unwrap();
+    let y = key("acct", b"Y").unwrap();
+    assert_eq!(State::decode(&cursor).unwrap().scan, Some(y));
+
+    // X evicted p. Removing a opens a slot before Y's first transfer.
+    server.mail.remove(0);
+    let (cut, coverage) = server.page(Some(&cursor), 1);
+    assert_eq!(server.commands[5..], ["RETR 16"]);
+    assert!(cut.messages.is_empty() && coverage.interrupted && !coverage.limited);
+    let fresh = cut.next.unwrap();
+    let state = State::decode(&fresh).unwrap();
+    assert!(state.first && state.scan == Some(y));
+    assert_eq!(state.retry.len(), MAX_RETRY - 1);
+
+    server.mail.push("Z".into());
+    server.broken.pop();
+    let (delivered, _) = server.page(Some(&fresh), 1);
+    assert_eq!(subjects(&delivered), "Y");
+
+    // If the fresh connection also drops, defer Y and let Z through.
+    server.broken.push("Y".into());
+    let (again, _) = server.page(Some(&fresh), 1);
+    assert_eq!(server.commands[5..], ["RETR 16"]);
+    let next = again.next.unwrap();
+    let state = State::decode(&next).unwrap();
+    assert_eq!(state.retry.len(), MAX_RETRY);
+    assert_eq!(state.retry.last(), Some(&y));
+    let (arrival, _) = server.page(Some(&next), 1);
+    assert_eq!(subjects(&arrival), "Z");
+}
+
+#[test]
 fn ordinary_page_timeouts_do_not_park_recent_mail_behind_the_backlog() {
     let mut server = Maildrop::new("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
     let mut cursor = None;

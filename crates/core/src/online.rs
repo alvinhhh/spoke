@@ -27,8 +27,8 @@ struct Stream {
     rounds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     change_started: Option<i64>,
-    // This count belongs to one replacement listing. New arrivals and
-    // other folders can advance independently.
+    // Keep this listing's final count while another folder is still being
+    // rechecked. Ordinary changes never increase the count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rechecked: Option<u64>,
     #[serde(default)]
@@ -258,6 +258,18 @@ impl Poll {
 }
 
 impl SyncState {
+    fn finish_rechecks(&mut self) {
+        if !self
+            .streams
+            .iter()
+            .any(|s| s.cursor.is_none() && (s.rechecked.is_some() || s.change_started.is_some()))
+        {
+            for stream in &mut self.streams {
+                stream.rechecked = None;
+            }
+        }
+    }
+
     // A partial first listing may still contain more messages at its
     // oldest timestamp. It only establishes a strict boundary.
     fn inbox_boundary(&self) -> impl Fn(i64) -> bool + use<> {
@@ -964,15 +976,19 @@ pub(super) fn mailbox_progress(m: &Mailbox, clock: i64) -> Result<MailboxProgres
         )
     } else {
         let active = |s: &Feed| s.cursor.is_none() && s.failures < 2 && s.retry_after <= clock;
-        let rechecked = check
+        // Only a running recheck can show a count, but finishing or pausing
+        // one folder must not undo the progress of the whole mailbox.
+        let checking = check
             .streams
             .iter()
-            .filter(|s| active(s))
-            .filter_map(|s| {
-                s.rechecked
-                    .or_else(|| s.change_started.is_some().then_some(0))
-            })
-            .reduce(u64::saturating_add);
+            .any(|s| active(s) && (s.rechecked.is_some() || s.change_started.is_some()));
+        let rechecked = checking.then(|| {
+            check
+                .streams
+                .iter()
+                .filter_map(|s| s.rechecked)
+                .fold(0, u64::saturating_add)
+        });
         (
             check.inbox_checked_at.filter(|at| *at > 0 && *at <= clock),
             check.streams.iter().any(active),
@@ -1967,6 +1983,7 @@ impl Engine {
                 } else {
                     cursor.gmail_history = None;
                 }
+                cursor.finish_rechecks();
                 m.mark_gap(scope.as_deref())?;
                 m.set("sync", &cursor)?;
                 if cursor.listings_paused(clock) {
@@ -1978,6 +1995,7 @@ impl Engine {
                 // A deleted folder has no continuation. Other folders must
                 // continue, even if a mailbox move is still propagating.
                 let gone = cursor.streams.remove(i);
+                cursor.finish_rechecks();
                 // A newly discovered folder can return 404 before it is
                 // available on this server. Verify the folder list again
                 // before certifying coverage of a folder we have never read.
@@ -2117,7 +2135,6 @@ impl Engine {
         stream.next = page.next.clone();
         if stream.next.is_none() {
             stream.cursor = Some(page.cursor.clone().ok_or(Error::Unavailable)?);
-            stream.rechecked = None;
             stream.expirations = 0;
             stream.retry_after = 0;
             if stream.folder == "inbox" {
@@ -2131,6 +2148,9 @@ impl Engine {
             stream.rounds = stream.rounds.saturating_add(1);
             if graph {
                 stream.checked_at = Some(now());
+            }
+            if stream.rechecked.is_some() {
+                cursor.finish_rechecks();
             }
         }
         if a.provider == Provider::Gmail && !reading_history {

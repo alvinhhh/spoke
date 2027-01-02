@@ -2937,6 +2937,136 @@ fn parallel_listings() -> Fixture {
 }
 
 #[test]
+fn overlapping_rechecks_include_the_finished_folder_until_the_last_page() {
+    let item = mail("paper", DESK, "Notebook", "A new cover.").moved(ARCHIVE);
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT], &[&item]);
+    f.expect([
+        holds(INBOX, &[]),
+        holds(ARCHIVE, &[&item]),
+        holds(SENT, &[]),
+    ]);
+    f.settle();
+    f.tune(|sync| {
+        sync.turn = 1;
+        sync.last_inbox_check = now();
+        for (stream, (folder, count)) in sync.streams[1..]
+            .iter_mut()
+            .zip([(ARCHIVE, 4000), (SENT, 200)])
+        {
+            stream.cursor = None;
+            stream.change_started = Some(now());
+            stream.next = Some(skip(folder, "last"));
+            stream.rechecked = Some(count);
+        }
+    });
+    assert_eq!(f.status()["historyChecked"], 4200);
+    // The saved count is separate from which folder can run this turn.
+    f.tune(|sync| sync.streams[1].failures = 2);
+    assert_eq!(f.status()["historyChecked"], 4200);
+    assert_eq!(f.status()["historyStalled"], true);
+    f.tune(|sync| sync.streams[1].failures = 0);
+    f.server().lookups = true;
+    f.expect([get(
+        skip(ARCHIVE, "last"),
+        complete(&[item.state()], delta(ARCHIVE, "2")),
+    )]);
+    f.sync().unwrap();
+    f.done();
+    f.restart();
+    assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "2")));
+    assert_eq!(f.status()["historyChecked"], 4201);
+    // Changes in a finished folder belong to its normal feed.
+    f.tune(|sync| {
+        sync.turn = 1;
+        sync.listings.borrowed = 3;
+    });
+    f.expect([news(ARCHIVE, "2", &[item.state()], "3")]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "3")));
+    assert_eq!(f.status()["historyChecked"], 4201);
+    f.tune(|sync| sync.streams[2].retry_after = now() + 300);
+    assert_eq!(f.status()["historyPending"], false);
+    assert!(f.status()["historyChecked"].is_null());
+    f.tune(|sync| sync.streams[2].retry_after = 0);
+    assert_eq!(f.status()["historyChecked"], 4201);
+
+    f.expect([get(skip(SENT, "last"), complete(&[], delta(SENT, "2")))]);
+    f.settle();
+    f.done();
+    f.restart();
+    assert_eq!(f.status()["historyPending"], false);
+    assert!(f.status()["historyChecked"].is_null());
+    f.tune(|sync| {
+        assert!(sync.streams.iter().all(|s| s.rechecked.is_none()));
+        let inbox = &mut sync.streams[0];
+        inbox.cursor = None;
+        inbox.change_started = Some(now());
+        inbox.rechecked = Some(3);
+    });
+    assert_eq!(f.status()["historyChecked"], 3);
+}
+
+#[test]
+fn an_empty_mailbox_retires_old_counts_when_the_last_initial_listing_expires() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    f.settle();
+    // Archive started over with some mail still present. The mailbox
+    // emptied before its next page, without ever gaining a live anchor.
+    f.tune(|sync| {
+        sync.turn = 1;
+        sync.last_inbox_check = now();
+        sync.streams[0].rechecked = Some(8);
+        let archive = &mut sync.streams[1];
+        archive.cursor = None;
+        archive.next = Some(skip(ARCHIVE, "lost"));
+        archive.rechecked = Some(1);
+    });
+    assert_eq!(f.status()["historyChecked"], 9);
+    f.expect([step(
+        Method::GET,
+        skip(ARCHIVE, "lost"),
+        error(410, "SyncStateNotFound"),
+    )]);
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    f.done();
+    f.restart();
+    assert!(f.status()["historyChecked"].is_null());
+    f.tune(|sync| assert!(sync.streams.iter().all(|s| s.rechecked.is_none())));
+}
+
+#[test]
+fn removing_the_last_rechecking_folder_retires_the_finished_counts() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    f.settle();
+    f.tune(|sync| {
+        sync.turn = 1;
+        sync.last_inbox_check = now();
+        sync.streams[0].rechecked = Some(8);
+        let archive = &mut sync.streams[1];
+        archive.cursor = None;
+        archive.change_started = Some(now());
+        archive.rechecked = Some(1);
+    });
+    assert_eq!(f.status()["historyChecked"], 9);
+    f.expect([step(
+        Method::GET,
+        listing(ARCHIVE),
+        error(404, "ErrorFolderNotFound"),
+    )]);
+    f.sync().unwrap();
+    f.done();
+    f.restart();
+    f.tune(|sync| {
+        assert_eq!(sync.streams.len(), 1);
+        assert!(sync.streams[0].rechecked.is_none());
+    });
+    assert!(f.status()["historyChecked"].is_null());
+}
+
+#[test]
 fn a_quiet_foreground_check_only_hands_off_to_ready_mail_history() {
     let mut f = Fixture::new(&[INBOX], &[]);
     let older = skip(INBOX, "older");

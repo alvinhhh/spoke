@@ -119,6 +119,8 @@ For a binding smoke test, use `spoke_open` in an isolated directory. Call sample
 
 Use each account’s `status` to explain older mail in a combined inbox. `historyPending` marks an unfinished listing. `historyMessages` counts messages on this device while it runs. After a listing restarts, `historyChecked` counts messages checked even when the local total stays the same. `historyStalled` reports repeated failures to list mail, check a folder or discover folders. One account can have both flags when another folder is making progress. A single failed request or a cancelled background check does not trigger a stall.
 
+When Outlook rechecks several folders together, `historyChecked` includes work already finished in the other folders. A pause can hide the count until a folder resumes. The count clears when the last recheck finishes. A new listing for an expired folder starts its own count over.
+
 When available, `historyTotal` is the mailbox size Gmail reported at the account check for the last saved page. Display it as a separate count, such as “1,200 on device · 9,100 in Gmail”. Show a combined total only when every contributing mailbox has a size and all are importing or all are rechecking. Omit the extra number when the displayed counts match. Messages can arrive, move or disappear during a listing. Only the provider cursor determines completion.
 
 When a listing repeatedly expires or loops through the same pages, the engine pauses that listing and keeps checking for recent mail. If a page of Gmail or Outlook changes expires, the engine retries once from the last complete checkpoint. An expired checkpoint or a second expiry during that replay starts a fresh listing.

@@ -11,17 +11,28 @@ enum AccountAttention {
     }
 }
 
+extension Workspace {
+    func settingsAttention(_ account: MailAccount, at now: Date = .now) -> String? {
+        AccountAttention.summary(for: account, offer: addressChanges[account.id], issue: accountSyncStatus(account, at: now)?.attentionMessage,
+                                 status: mailFailures[account.id], now: now)
+            ?? historyProgress(account, at: now)?.folderIssue
+    }
+}
+
 /// A later history download doesn't tell us when new mail was checked.
 struct AccountChoiceStatus {
     let checked: String?
     let warning: String?
+    let pause: String?
     let spoken: String
     let checking: Bool
     let retrying: Bool
     let needsSignIn: Bool
 
-    init(check: MailStatus.Check? = nil, issue: String? = nil, checking: Bool = false, at now: Date = .now) {
+    init(check: MailStatus.Check? = nil, issue: String? = nil, pause: String? = nil,
+         checking: Bool = false, at now: Date = .now) {
         self.checking = checking
+        self.pause = issue == nil ? pause : nil
         retrying = checking && issue == MailFailure(code: "offline").errorDescription
         checked = check?.inbox == true ? check?.note(at: now) : nil
         needsSignIn = issue == MailFailure(code: "unauthorized").errorDescription || issue == "Sign in again to resume syncing."
@@ -33,7 +44,8 @@ struct AccountChoiceStatus {
         case "Review the address change.": warning = "Review address"
         default: warning = "Check account"
         }
-        spoken = [checking ? "Checking inbox." : nil, retrying ? nil : issue, checked].compactMap { $0 }.joined(separator: " ")
+        spoken = [checking ? "Checking inbox." : nil, retrying ? nil : issue, self.pause, checked]
+            .compactMap { $0 }.joined(separator: " ")
     }
 }
 
@@ -108,6 +120,8 @@ struct AccountChoiceLabel: View {
                     Text(verbatim: showsRecovery ? "Sign-in expired" : warning).foregroundStyle(MailColor.ink)
                 }
                 .font(.caption)
+            } else if let pause = status.pause {
+                Label(pause, systemImage: "clock").font(.caption).foregroundStyle(MailColor.secondary)
             }
         }
         .mailAddressLayout().multilineTextAlignment(.leading)
@@ -143,40 +157,43 @@ struct AttentionText: View {
     }
 }
 
-private struct AccountCoverageNote: View {
+struct AccountSummary: View {
     @Environment(Workspace.self) private var model
     @State private var lastWake = Date.distantPast
     let account: MailAccount
+    var showingDetails = false
 
     var body: some View {
-        if let summary = model.coverageSummary(account, at: max(.now, lastWake)) {
-            Text(verbatim: summary.note).foregroundStyle(MailColor.secondary)
-                .redrawHistory(at: summary.retryAt, lastWake: $lastWake)
-        }
-    }
-}
-
-struct AccountSummary: View {
-    @Environment(Workspace.self) private var model
-    let account: MailAccount
-
-    var body: some View {
+        let now = max(.now, lastWake)
+        let coverage = model.coverageSummary(account, at: now)
+        let sync = model.accountSyncStatus(account, at: now)
+        let attention = model.settingsAttention(account, at: now)
+        let markedFolder = showingDetails && attention != nil && attention == coverage?.folderIssue
         HStack(spacing: 11) {
             ContactPortrait(name: account.shortName, address: account.email, size: 34)
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: account.shortName).mailAddressLayout().fontWeight(.medium).foregroundStyle(MailColor.ink)
-                Text(verbatim: account.sample ? "Sample · \(account.email)" : account.provider.title)
-                    .mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
-                AccountCoverageNote(account: account).font(.caption)
-                if let message = AccountAttention.summary(for: account, offer: model.addressChanges[account.id],
-                                                          issue: model.syncIssues[account.id],
-                                                          status: model.mailFailures[account.id]) {
+                HStack(spacing: 6) {
+                    Text(verbatim: account.sample ? "Sample · \(account.email)" : account.provider.title)
+                        .mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
+                    if markedFolder, let attention {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.caption)
+                            .foregroundStyle(MailColor.flag).accessibilityLabel(Text(verbatim: attention))
+                    }
+                }
+                if let note = coverage?.note {
+                    Text(verbatim: note).font(.caption).foregroundStyle(MailColor.secondary)
+                }
+                if let message = attention, !markedFolder {
                     AttentionText(message).font(.callout)
+                } else if let label = sync?.pauseLabel {
+                    Text(verbatim: label).font(.caption).foregroundStyle(MailColor.secondary)
                 }
             }
             .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .combine)
+        .redrawHistory(at: sync?.pause ?? coverage?.retryAt, lastWake: $lastWake)
     }
 }
 
@@ -219,6 +236,7 @@ struct AccountSettings: View {
     /// Held by Settings because removing the account also removes this page.
     @Binding var progress: String?
     @State private var panel: Panel?
+    @State private var lastWake = Date.distantPast
     @State private var reviewing: AddressChange?
     @State private var removing: MailAccount?
 
@@ -289,7 +307,10 @@ struct AccountSettings: View {
     }
 
     private var status: some View {
-        Section {
+        let now = max(.now, lastWake)
+        let coverage = model.coverageSummary(account, at: now)
+        let sync = model.accountSyncStatus(account, at: now)
+        return Section {
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: account.email)
                     .mailAddressLayout().font(.headline).textSelection(.enabled)
@@ -299,13 +320,17 @@ struct AccountSettings: View {
                 if let note = model.lastSyncNote(account) {
                     Text(verbatim: note).font(.footnote).foregroundStyle(MailColor.secondary)
                 }
-                AccountCoverageNote(account: account).font(.footnote)
+                if let note = coverage?.note {
+                    Text(verbatim: note).font(.footnote).foregroundStyle(MailColor.secondary)
+                }
             }.fixedSize(horizontal: false, vertical: true)
-            if let offer = model.addressChanges[account.id], offer.matches(account) {
+            if let offer = model.addressChanges[account.id], offer.matches(account, at: now) {
                 AttentionText("This account’s address changed.")
                 action("Review address change…") { reviewing = offer }
-            } else if let message = model.syncIssues[account.id] {
+            } else if let message = sync?.attentionMessage {
                 AttentionText(message)
+            } else if let label = sync?.pauseLabel {
+                Text(verbatim: label).font(.footnote).foregroundStyle(MailColor.secondary)
             }
             if let failures = model.mailFailures[account.id] {
                 if let lost = failures.lostEdits, lost > 0 {
@@ -318,11 +343,13 @@ struct AccountSettings: View {
                 }
             }
             if !account.sample {
+                if let message = coverage?.folderIssue { AttentionText(message) }
                 action("Refresh") { model.refresh(only: [account.id]) }
                     .disabled(!model.canRefresh(account))
                 action("Sign in again") { model.signIn(account.provider, existing: account) }
             }
         }
+        .redrawHistory(at: sync?.pause ?? coverage?.retryAt, lastWake: $lastWake)
     }
 
     private func action(_ title: String, role: ButtonRole? = nil, perform: @escaping () -> Void) -> some View {

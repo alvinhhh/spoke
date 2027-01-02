@@ -80,9 +80,75 @@ final class AccountSettingsTests: XCTestCase {
                       challenge: "challenge", expiresAt: expiresAt)
     }
 
-    private func status(failed: Int) -> MailStatus {
+    private func status(failed: Int, retryAfter: Int64? = nil) -> MailStatus {
         MailStatus(incomplete: false, offline: false, localAI: false, deviceModel: nil, pending: 0, failed: failed,
-                   conflicts: [], retryAfter: nil)
+                   conflicts: [], retryAfter: retryAfter)
+    }
+
+    @MainActor
+    func testTimedRefreshWithoutHistoryShowsTheInboxDeadlineInsteadOfAnAccountWarning() throws {
+        let mail = Workspace(), work = account(), home = account("home")
+        mail.accounts = [home, work]
+        let limit = MailFailure(code: "rateLimited")
+        let due = now.addingTimeInterval(30)
+        mail.syncFailed(work, limit, status: status(failed: 0, retryAfter: 1_030), now: now)
+        XCTAssertEqual(mail.syncIssues[work.id], limit.errorDescription)
+        let inbox = try XCTUnwrap(mail.syncIssuesInScope(at: now).first)
+        XCTAssertEqual(inbox.symbol, "clock")
+        XCTAssertEqual(inbox.pause, due)
+        let label = try XCTUnwrap(inbox.pauseLabel)
+        XCTAssertNil(mail.settingsAttention(work, at: now))
+        XCTAssertNil(mail.accountChoiceStatus(work, at: now).warning)
+        XCTAssertEqual(mail.accountChoiceStatus(work, at: now).spoken, label)
+        XCTAssertNil(mail.accountChoiceStatus(home, at: now).pause)
+        XCTAssertNil(mail.accountChoiceStatus(work, at: due).pause)
+        XCTAssertNil(mail.settingsAttention(work, at: due))
+        XCTAssertTrue(mail.syncIssuesInScope(at: due).isEmpty)
+
+        mail.syncFailed(work, MailFailure(code: "unauthorized"), now: due)
+        XCTAssertEqual(mail.settingsAttention(work, at: due), MailFailure(code: "unauthorized").errorDescription)
+        XCTAssertEqual(mail.accountChoiceStatus(work, at: due).warning, "Sign in again")
+        let retry = due.addingTimeInterval(1)
+        mail.syncFailed(work, limit, now: retry)
+        XCTAssertNil(mail.settingsAttention(work, at: retry))
+        XCTAssertEqual(mail.accountSyncStatus(work, at: retry)?.pause, retry.addingTimeInterval(SyncRecovery.fallback))
+    }
+
+    @MainActor
+    func testCombinedInboxShowsActionableChangesBeforeScheduledRetries() {
+        let mail = Workspace(), held = account(), work = account("work"), home = account("home")
+        mail.accounts = [held, work, home]
+        mail.syncFailed(held, MailFailure(code: "rateLimited"), status: status(failed: 0, retryAfter: 1_030), now: now)
+        mail.mailFailures[work.id] = status(failed: 1)
+        mail.syncFailed(home, MailFailure(code: "unauthorized"), now: now)
+        XCTAssertEqual(mail.syncIssuesInScope(at: now).map(\.account), [home, work, held])
+        XCTAssertEqual(mail.syncIssuesInScope(at: now.addingTimeInterval(30)).map(\.account), [home, work])
+        for status in [nil, status(failed: 0, retryAfter: 999)] {
+            mail.syncFailed(held, MailFailure(code: "rateLimited"), status: status, now: now)
+            XCTAssertNil(mail.settingsAttention(held, at: now))
+            XCTAssertEqual(mail.syncIssuesInScope(at: now).map(\.account), [home, work, held])
+            XCTAssertEqual(mail.syncIssuesInScope(at: now).last?.symbol, "clock")
+            XCTAssertEqual(mail.syncIssuesInScope(at: now.addingTimeInterval(SyncRecovery.fallback)).map(\.account), [home, work])
+        }
+    }
+
+    @MainActor
+    func testTimedRefreshDoesNotHideChangesAddressReviewOrFailedSending() {
+        let mail = Workspace(), work = account()
+        mail.accounts = [work]
+        var held = status(failed: 1, retryAfter: 1_030)
+        mail.syncFailed(work, MailFailure(code: "rateLimited"), status: held, now: now)
+        XCTAssertEqual(mail.settingsAttention(work, at: now), "One change needs attention.")
+        XCTAssertEqual(mail.syncIssuesInScope(at: now).first?.message, "One change needs attention.")
+        mail.addressChanges[work.id] = offer()
+        XCTAssertEqual(mail.settingsAttention(work, at: now), "Review the address change.")
+        XCTAssertEqual(mail.accountChoiceStatus(work, at: now).warning, "Review address")
+        XCTAssertNil(mail.accountChoiceStatus(work, at: now).pause)
+        mail.addressChanges[work.id] = nil
+        held.outgoingError = "smtpLogin"
+        mail.syncFailed(work, MailFailure(code: "rateLimited"), status: held, now: now)
+        XCTAssertEqual(mail.settingsAttention(work, at: now), MailFailure(code: "smtpLogin").errorDescription)
+        XCTAssertEqual(mail.settingsAttention(work, at: now.addingTimeInterval(31)), MailFailure(code: "smtpLogin").errorDescription)
     }
 
     @MainActor
@@ -122,7 +188,8 @@ final class AccountSettingsTests: XCTestCase {
         progress.lastSyncedAt = 990
         mail.syncFailed(work, MailFailure(code: "rateLimited"), status: progress, now: now)
         XCTAssertEqual(mail.accountChoiceStatus(work, at: now).checked, time)
-        XCTAssertEqual(mail.accountChoiceStatus(work, at: now).warning, "Refresh paused")
+        XCTAssertNil(mail.accountChoiceStatus(work, at: now).warning)
+        XCTAssertNotNil(mail.accountChoiceStatus(work, at: now).pause)
         XCTAssertNil(mail.accountChoiceStatus(work, at: now.addingTimeInterval(-150)).checked)
     }
 
@@ -199,6 +266,42 @@ final class AccountSettingsTests: XCTestCase {
         XCTAssertEqual(AccountAttention.summary(for: account(), offer: nil, issue: nil, status: status(failed: 2), now: now),
                        "2 changes need attention.")
         XCTAssertNil(AccountAttention.summary(for: account(), offer: nil, issue: nil, status: status(failed: 0), now: now))
+    }
+
+    @MainActor
+    func testFolderAttentionPreservesAccountActionsAndClearsAfterRecovery() {
+        let mail = Workspace()
+        let work = account()
+        mail.accounts = [work]
+        var stalled = MailStatus(incomplete: true, offline: false, localAI: false, historyPending: true,
+                                 historyMessages: 12, deviceModel: nil, pending: 0, failed: 0,
+                                 conflicts: [], retryAfter: nil)
+        stalled.historyStalled = true
+        mail.noteLastCheck(stalled, for: work, at: now)
+        let warning = "Some folders couldn’t update"
+        XCTAssertEqual(mail.settingsAttention(work, at: now), warning)
+        XCTAssertNil(mail.visibleSyncIssue)
+        XCTAssertNil(mail.accountChoiceStatus(work, at: now).warning)
+
+        mail.mailFailures[work.id] = status(failed: 1)
+        XCTAssertEqual(mail.settingsAttention(work, at: now), "One change needs attention.")
+        XCTAssertEqual(mail.coverageSummary(work, at: now)?.folderIssue, warning)
+        let signIn = "Sign in again to resume syncing."
+        mail.syncIssues[work.id] = signIn
+        XCTAssertEqual(mail.settingsAttention(work, at: now), signIn)
+        XCTAssertNil(mail.coverageSummary(work, at: now)?.folderIssue)
+        mail.addressChanges[work.id] = offer()
+        XCTAssertEqual(mail.settingsAttention(work, at: now), "Review the address change.")
+        mail.addressChanges[work.id] = nil
+        mail.syncIssues[work.id] = nil
+        mail.mailFailures[work.id] = nil
+        XCTAssertEqual(mail.settingsAttention(work, at: now), warning)
+
+        stalled.historyStalled = false
+        mail.noteLastCheck(stalled, for: work, at: now)
+        XCTAssertNil(mail.settingsAttention(work, at: now))
+        XCTAssertNil(mail.coverageSummary(work, at: now)?.folderIssue)
+        XCTAssertEqual(mail.coverageSummary(work, at: now)?.note, "Older mail pending · 12 messages on device")
     }
 
     func testAnUnusableAddressOfferNeverHidesTheSyncIssue() {

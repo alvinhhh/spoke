@@ -112,6 +112,7 @@ final class Workspace {
                 invalidateSavedSearches()
                 lastChecks.removeAll()
                 mailboxCoverage.removeAll()
+                timedRateLimits.removeAll()
                 offlineAccounts.removeAll()
                 activePulls.removeAll()
                 visibleRefreshes.removeAll()
@@ -180,6 +181,7 @@ final class Workspace {
                     activePulls.removeValue(forKey: previous.id)
                     visibleRefreshes.removeValue(forKey: previous.id)
                     syncIssues.removeValue(forKey: previous.id)
+                    timedRateLimits.remove(previous.id)
                     pendingInboxChecks.removeValue(forKey: previous.id)
                 }
                 #if os(macOS)
@@ -352,6 +354,10 @@ final class Workspace {
     }
     private enum ReplyChoice { case check, resume(ComposeDraft), fresh }
     var syncIssues = [String: String]()
+    // Remember which failures came with a deadline. The recovery timer can
+    // expire before the next pull replaces the last failure message.
+    private var timedRateLimits = Set<String>()
+
     var mailFailures = [String: MailStatus]()
     private var lastChecks = [String: MailStatus.Check]()
     private var mailboxCoverage = [String: MailStatus.Coverage]()
@@ -442,17 +448,28 @@ final class Workspace {
             }
         }
 
-        var note: String {
+        var folderIssue: String? {
+            stalled && retryAt == nil && state != .paused ? folderNote : nil
+        }
+
+        // Settings shows the warning separately, beside the recovery action.
+        var progressNote: String? {
+            if state == .stalled && folderIssue != nil { return nil }
             let summary = [title, count].compactMap { $0 }.joined(separator: " · ")
-            guard stalled, state != .stalled, state != .paused || retryAt == nil else { return summary }
+            guard retryAt != nil, state != .stalled, state != .paused else { return summary }
             return "\(summary) · \(folderNote)"
+        }
+
+        var note: String {
+            [progressNote, folderIssue].compactMap { $0 }.joined(separator: " · ")
         }
     }
 
     func historyProgress(_ account: MailAccount, at now: Date = .now) -> HistoryProgress? {
         guard let coverage = mailboxCoverage[account.id], isCurrent(account) else { return nil }
         // A sending error alone doesn't stop incoming mail.
-        let blocked = syncIssues[account.id].map { $0 != coverage.outgoingIssue } ?? false
+        let issue = accountSyncStatus(account, at: now)?.attentionMessage
+        let blocked = issue.map { $0 != coverage.outgoingIssue } ?? false
         return HistoryProgress(coverage: coverage, blocked: blocked || offlineAccounts.contains(account.id)
             || addressChanges[account.id]?.matches(account, at: now) == true,
             refreshing: activePulls[account.id] == RefreshTarget(account), at: now,
@@ -463,12 +480,13 @@ final class Workspace {
         coverageSummary(account, at: .now)?.note
     }
 
-    func coverageSummary(_ account: MailAccount, at now: Date) -> (note: String, retryAt: Date?)? {
+    func coverageSummary(_ account: MailAccount, at now: Date) -> (note: String?, folderIssue: String?, retryAt: Date?)? {
         if let progress = historyProgress(account, at: now) {
-            return (progress.note, progress.state == .paused ? progress.heldUntil : progress.retryAt ?? progress.resumeAt)
+            return (progress.progressNote, progress.folderIssue,
+                    progress.state == .paused ? progress.heldUntil : progress.retryAt ?? progress.resumeAt)
         }
         guard mailboxCoverage[account.id] != nil, isCurrent(account) else { return nil }
-        return ("Some mail may be missing on this device.", nil)
+        return ("Some mail may be missing on this device.", nil, nil)
     }
 
     private typealias HistoryItem = (account: MailAccount, progress: HistoryProgress)
@@ -488,7 +506,7 @@ final class Workspace {
         let accounts: [MailAccount]
         let retryAt: Date?
 
-        var destination: String? { accounts.count == 1 ? accounts.first?.id : nil }
+        var destination: String? { needsAttention || accounts.count == 1 ? accounts.first?.id : nil }
     }
 
     // Counts can change between a press and its release. Only the mailbox
@@ -516,7 +534,7 @@ final class Workspace {
         let items = historyItems(at: now)
         let visible = items.filter { $0.progress.state != .paused }
         let stalled = visible.filter { $0.progress.stalled }
-        let issues = stalled.filter { $0.progress.retryAt == nil }
+        let issues = stalled.filter { $0.progress.folderIssue != nil }
         // One folder can be waiting while another in the same mailbox is
         // still making progress. Only a wholly stalled mailbox drops out.
         let active = visible.filter { $0.progress.state != .stalled }
@@ -540,7 +558,7 @@ final class Workspace {
                             nextChange: Date? = nil) -> HistoryRow? {
         guard let first = targets.first else { return nil }
         let count = targets.count
-        let needsAttention = warning && first.progress.retryAt == nil
+        let needsAttention = warning && first.progress.folderIssue != nil
         let title: String
         if needsAttention {
             title = count == 1 ? first.progress.folderNote : "Folder sync issues in \(count) accounts"
@@ -621,9 +639,11 @@ final class Workspace {
 
     func accountChoiceStatus(_ account: MailAccount?, at now: Date = .now) -> AccountChoiceStatus {
         guard let account, !account.sample, isCurrent(account) else { return AccountChoiceStatus() }
+        let sync = accountSyncStatus(account, at: now)
         let issue = AccountAttention.summary(for: account, offer: addressChanges[account.id],
-                                             issue: syncIssues[account.id], status: nil, now: now)
-        return AccountChoiceStatus(check: lastChecks[account.id], issue: issue, checking: checkingInbox(account), at: now)
+                                             issue: sync?.attentionMessage, status: nil, now: now)
+        return AccountChoiceStatus(check: lastChecks[account.id], issue: issue, pause: sync?.pauseLabel,
+                                   checking: checkingInbox(account), at: now)
     }
 
     var addressChanges = [String: AddressChange]()
@@ -633,6 +653,7 @@ final class Workspace {
         let message: String
         var pause: Date?
         var isProviderPause: Bool { message == MailFailure(code: "rateLimited").errorDescription }
+        var attentionMessage: String? { isProviderPause && pause != nil ? nil : message }
         var symbol: String {
             if message == MailFailure(code: "offline").errorDescription { return "wifi.slash" }
             return isProviderPause ? "clock" : "exclamationmark.triangle"
@@ -645,26 +666,42 @@ final class Workspace {
         var displayMessage: String { isProviderPause ? pauseLabel ?? message : message }
     }
 
+    func accountSyncStatus(_ account: MailAccount, at now: Date) -> SyncIssue? {
+        guard let message = syncIssues[account.id] else { return nil }
+        let issue = SyncIssue(account: account, message: message, pause: nil)
+        guard issue.isProviderPause, timedRateLimits.contains(account.id) else { return issue }
+        if offlineAccounts.contains(account.id) || mailboxCoverage[account.id]?.offline == true,
+           let offline = MailFailure(code: "offline").errorDescription {
+            return SyncIssue(account: account, message: offline, pause: nil)
+        }
+        guard let until = syncRecovery.providerPause(account, at: now), until > now else { return nil }
+        return SyncIssue(account: account, message: message, pause: until)
+    }
+
     var visibleSyncIssues: [SyncIssue] { syncIssuesInScope(at: .now) }
 
     func syncIssuesInScope(at now: Date) -> [SyncIssue] {
         var blocked = [SyncIssue]()
         var changes = [SyncIssue]()
+        var pauses = [SyncIssue]()
         for account in accounts where accountId == nil || accountId == account.id {
-            let issue = syncIssues[account.id] ?? (offlineAccounts.contains(account.id)
+            let sync = accountSyncStatus(account, at: now)
+            let issue = sync?.attentionMessage ?? (offlineAccounts.contains(account.id)
                 ? MailFailure(code: "offline").errorDescription : nil)
             let offer = addressChanges[account.id]
             guard let message = AccountAttention.summary(for: account, offer: offer, issue: issue,
-                                                          status: mailFailures[account.id], now: now) else { continue }
+                                                          status: mailFailures[account.id], now: now) ?? sync?.message else { continue }
             let warning = SyncIssue(account: account, message: message, pause: syncRecovery.providerPause(account, at: now))
             // A failed change in another mailbox must not hide a stopped inbox.
             if issue != nil || offer?.matches(account, at: now) == true {
                 blocked.append(warning)
+            } else if warning.attentionMessage == nil {
+                pauses.append(warning)
             } else {
                 changes.append(warning)
             }
         }
-        return blocked + changes
+        return blocked + changes + pauses
     }
 
     var visibleSyncIssue: SyncIssue? { visibleSyncIssues.first }
@@ -1592,7 +1629,10 @@ final class Workspace {
             noteLastCheck(status, for: a)
             if status.failed > 0 { failures[a.id] = status }
             if let offer = status.addressChange, offer.matches(a) { changes[a.id] = offer }
-            if let issue = status.outgoingError { syncIssues[a.id] = MailFailure(code: issue).errorDescription }
+            if let issue = status.outgoingError {
+                timedRateLimits.remove(a.id)
+                syncIssues[a.id] = MailFailure(code: issue).errorDescription
+            }
             if status.deviceModel == true { devices.insert(a.id) }
             if status.localAI {
                 consent.insert(a.id)
@@ -1730,6 +1770,7 @@ final class Workspace {
         catch let error as MailFailure where error.code == "cleanup" { cleanupFailure = error }
         undoEntries.removeAll { $0.accounts.contains(account.id) }
         syncIssues.removeValue(forKey: account.id)
+        timedRateLimits.remove(account.id)
         lastChecks.removeValue(forKey: account.id)
         mailboxCoverage.removeValue(forKey: account.id)
         mailFailures.removeValue(forKey: account.id)
@@ -3938,6 +3979,7 @@ extension Workspace {
         // The list can wait for another batch of changes. Don't keep showing
         // a disconnected warning or suppress pictures until that snapshot.
         offlineAccounts.remove(account.id)
+        timedRateLimits.remove(account.id)
         syncIssues[account.id] = data.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
         syncRecovery.succeeded(account, more: data.more, resumeAt: data.resumeAt, at: now,
                                advancing: Self.importAdvanced(data))
@@ -3948,11 +3990,21 @@ extension Workspace {
         guard isCurrent(account) else { return }
         let failure = error as? MailFailure
         // The limit ends by itself. A problem with sending may need the user, so it stays visible.
-        if let status { noteLastCheck(status, for: account, at: now) }
+        if let status {
+            noteLastCheck(status, for: account, at: now)
+            if status.failed > 0 { mailFailures[account.id] = status }
+            if let offer = status.addressChange, offer.matches(account, at: now) { addressChanges[account.id] = offer }
+        }
         let outgoing = failure?.code == "rateLimited" ? status?.outgoingError : nil
         syncIssues[account.id] = outgoing.flatMap { MailFailure(code: $0).errorDescription }
             ?? failure?.errorDescription ?? "Couldn’t refresh this account. Try again."
         syncRecovery.failed(account, code: failure?.code, retryAfter: status?.retryAfter, at: now, inboxFirst: inboxFirst)
+        if failure?.code == "rateLimited", outgoing == nil,
+           syncRecovery.providerPause(account, at: now) != nil {
+            timedRateLimits.insert(account.id)
+        } else {
+            timedRateLimits.remove(account.id)
+        }
     }
 
     func repliesCheckFailed(_ account: MailAccount, _ error: Error, status: MailStatus?, now: Date = .now) {
@@ -3974,6 +4026,7 @@ extension Workspace {
             // Without the status, the scheduled refresh settles the notice instead.
             guard let status else { return }
             noteLastCheck(status, for: account, at: now)
+            timedRateLimits.remove(account.id)
             syncIssues[account.id] = status.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
         }
         syncRecovery.repliesChecked(account, resumeAt: data.resumeAt, at: now)

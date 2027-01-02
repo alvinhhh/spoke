@@ -46,6 +46,14 @@ enum SettingsPage: String, CaseIterable, Identifiable {
                        showAccounts: model.sheet == .accounts)
     }
 
+    @MainActor
+    static func detailsToReveal(_ model: Workspace, at now: Date) -> String? {
+        guard let id = model.syncSettingsAccount, let account = model.accounts.first(where: { $0.id == id }),
+              model.settingsAttention(account, at: now) != nil || model.accountSyncStatus(account, at: now)?.pause != nil
+        else { return nil }
+        return id
+    }
+
     /// An address change that needs review takes priority over the requested page.
     static func opening(_ accounts: [MailAccount], offers: [String: AddressChange], preferred: String?,
                         showAccounts: Bool = false, now: Date = Date()) -> (page: Self, account: String?) {
@@ -119,6 +127,8 @@ struct DesktopSettings: View {
     @Binding var progress: String?
     @State private var page = SettingsPage.general
     @State private var accountId: String?
+    @State private var revealAccount: String?
+    @State private var lastWake = Date.distantPast
     @State private var editingDelivery = false
     @State private var query = ""
     @FocusState private var searching: Bool
@@ -137,15 +147,15 @@ struct DesktopSettings: View {
     private var account: MailAccount? { SettingsPage.account(accountId, in: model.accounts) }
     private var busy: Bool { progress != nil || model.working }
 
-    private var needsAttention: Bool {
-        model.accounts.contains {
-            AccountAttention.summary(for: $0, offer: model.addressChanges[$0.id], issue: model.syncIssues[$0.id],
-                                     status: model.mailFailures[$0.id]) != nil
-        }
-    }
+    private var now: Date { max(.now, lastWake) }
 
     var body: some View {
         let matches = results
+        let now = self.now
+        let needsAttention = model.accounts.contains { model.settingsAttention($0, at: now) != nil }
+        let nextHold = model.accounts.compactMap {
+            model.accountSyncStatus($0, at: now)?.pause ?? model.historyProgress($0, at: now)?.heldUntil
+        }.min()
         HStack(spacing: 0) {
             SettingsColumn(page: Binding(get: { page }, set: open), filtering: matches != nil,
                            needsAttention: needsAttention)
@@ -178,22 +188,26 @@ struct DesktopSettings: View {
                     DeliveryOptionsSheet(engine: engine, account: account, navigationLocked: $editingDelivery)
                         .id(account.id).disabled(busy)
                 } else {
-                    ScrollView {
-                        content
-                            .frame(maxWidth: 480, alignment: .leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 24).padding(.vertical, 20)
-                    }.id(page)
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            content(reader)
+                                .frame(maxWidth: 480, alignment: .leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 24).padding(.vertical, 20)
+                        }.id(page)
+                    }
                 }
             }
         }
         .background(MailColor.paper)
+        .redrawHistory(at: nextHold, lastWake: $lastWake)
         .interactiveDismissDisabled(editingDelivery)
         .onChange(of: account?.id) { _, _ in editingDelivery = false }
         .onChange(of: model.engine == nil) { _, missing in if missing { editingDelivery = false } }
         .onAppear {
             guard accountId == nil else { return }
             (page, accountId) = SettingsPage.opening(model)
+            revealAccount = SettingsPage.detailsToReveal(model, at: now)
             if model.sheet == .shortcuts && page == .general { open(.shortcuts) }
         }
     }
@@ -260,7 +274,7 @@ struct DesktopSettings: View {
         }
     }
 
-    @ViewBuilder private var content: some View {
+    @ViewBuilder private func content(_ reader: ScrollViewProxy) -> some View {
         switch page {
         case .general: GeneralSettings(activity: activity, busy: busy)
         case .mail: if let account { MailSettings(account: account, busy: busy).id(account.id) }
@@ -272,9 +286,17 @@ struct DesktopSettings: View {
             }
         case .delivery: Text("Choose an account to edit delivery options.").foregroundStyle(MailColor.secondary)
         case .shortcuts: ShortcutSettings(sections: ShortcutGuide.sections)
-        case .accounts: accounts
+        case .accounts:
+            accounts.onAppear {
+                guard let id = revealAccount else { return }
+                revealAccount = nil
+                if account?.id == id { reader.scrollTo(DetailsID(account: id), anchor: .top) }
+            }
         }
     }
+
+    // ForEach already uses the raw account ID for the button above the details.
+    private struct DetailsID: Hashable { let account: String }
 
     private var accounts: some View {
         VStack(alignment: .leading, spacing: 24) {
@@ -282,7 +304,7 @@ struct DesktopSettings: View {
                 ForEach(model.accounts) { item in
                     Button { accountId = item.id } label: {
                         HStack(spacing: 10) {
-                            AccountSummary(account: item)
+                            AccountSummary(account: item, showingDetails: item.id == account?.id)
                             Spacer(minLength: 0)
                             if item.id == account?.id {
                                 Image(systemName: "checkmark").fontWeight(.semibold)
@@ -299,7 +321,8 @@ struct DesktopSettings: View {
             }.disabled(busy)
             if let account {
                 ComposerRule()
-                AccountDetails(account: account, progress: $progress) { page = .mail }.id(account.id)
+                AccountDetails(account: account, now: now, folderIssue: model.historyProgress(account, at: now)?.folderIssue,
+                               progress: $progress) { page = .mail }.id(DetailsID(account: account.id))
             }
         }
     }
@@ -829,6 +852,8 @@ struct AISettingsLink: View {
 private struct AccountDetails: View {
     @Environment(Workspace.self) private var model
     let account: MailAccount
+    let now: Date
+    let folderIssue: String?
     @Binding var progress: String?
     let openMail: () -> Void
     @State private var reviewing: AddressChange?
@@ -839,12 +864,16 @@ private struct AccountDetails: View {
             SettingsGroup(account.settingsName) {
                 if !account.sample {
                     HStack {
-                        if let note = model.lastSyncNote(account) {
-                            Text(verbatim: note).font(.callout).foregroundStyle(MailColor.secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            if let note = model.lastSyncNote(account) {
+                                Text(verbatim: note).font(.callout).foregroundStyle(MailColor.secondary)
+                            }
+                            if let folderIssue { AttentionText(folderIssue) }
                         }
                         Spacer(minLength: 8)
                         Button("Refresh") { model.refresh(only: [account.id]) }
                             .names(account)
+                            .desktopIdentifier("settings.refreshAccount")
                             .disabled(!model.canRefresh(account))
                     }
                 }
@@ -896,11 +925,14 @@ private struct AccountDetails: View {
     }
 
     @ViewBuilder private var attention: some View {
-        if let offer = model.addressChanges[account.id], offer.matches(account) {
+        let sync = model.accountSyncStatus(account, at: now)
+        if let offer = model.addressChanges[account.id], offer.matches(account, at: now) {
             AttentionText("This account’s address changed.")
             SettingsRow("Review address change…", symbol: "at") { reviewing = offer }.names(account)
-        } else if let message = model.syncIssues[account.id] {
+        } else if let message = sync?.attentionMessage {
             AttentionText(message)
+        } else if let label = sync?.pauseLabel {
+            Text(verbatim: label).font(.callout).foregroundStyle(MailColor.secondary)
         }
         if let failures = model.mailFailures[account.id] {
             if let lost = failures.lostEdits, lost > 0 {

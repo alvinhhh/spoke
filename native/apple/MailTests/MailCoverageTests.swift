@@ -128,7 +128,28 @@ final class MailCoverageTests: XCTestCase {
         XCTAssertEqual(notice.title, "Folder sync issues in 2 accounts")
         XCTAssertEqual(notice.accounts, [work, other])
         XCTAssertNil(notice.name)
-        XCTAssertNil(notice.destination)
+        XCTAssertEqual(notice.destination, work.id)
+        mail.openHistorySettings(notice)
+        XCTAssertEqual(mail.sheet, .accounts)
+        XCTAssertEqual(mail.syncSettingsAccount, work.id)
+        XCTAssertNil(mail.accountId)
+        #if os(macOS)
+        XCTAssertEqual(SettingsPage.opening(mail).account, work.id)
+        #endif
+        mail.sheet = nil
+        let progress = try XCTUnwrap(mail.historyRows(at: .now).last?.notice)
+        XCTAssertEqual(progress.accounts, [home, work, other])
+        mail.openHistorySettings(progress)
+        XCTAssertEqual(mail.sheet, .accounts)
+        XCTAssertNil(mail.syncSettingsAccount)
+        mail.sheet = nil
+        mail.noteLastCheck(status(true), for: work)
+        mail.openHistorySettings(notice)
+        XCTAssertNil(mail.sheet)
+        XCTAssertNil(mail.syncSettingsAccount)
+        XCTAssertEqual(mail.historyNotice?.destination, other.id)
+        mail.noteLastCheck(stalled, for: work)
+        XCTAssertEqual(mail.historyNotice, notice)
         mail.accountId = other.id
         mail.openHistorySettings(notice)
         XCTAssertNil(mail.sheet)
@@ -152,7 +173,9 @@ final class MailCoverageTests: XCTestCase {
         XCTAssertEqual(notice.name, work.shortName)
         XCTAssertTrue(notice.needsAttention)
         XCTAssertEqual(mail.historyProgress(home)?.count, "20 messages on device")
-        XCTAssertEqual(mail.coverageNote(work), "Some folders couldn’t update")
+        XCTAssertNil(mail.coverageNote(work))
+        XCTAssertEqual(mail.coverageSummary(work, at: .now)?.folderIssue, notice.title)
+        XCTAssertEqual(mail.settingsAttention(work), notice.title)
         let rows = mail.historyRows(at: .now)
         XCTAssertEqual(rows.map(\.notice.accounts), [[work], [home]])
         XCTAssertEqual(rows.map(\.count), [nil, "20 on device"])
@@ -319,7 +342,10 @@ final class MailCoverageTests: XCTestCase {
         XCTAssertEqual(mail.historyNotice?.accounts, [work])
         XCTAssertEqual(mail.historyNotice?.title, "Some folders couldn’t update")
         XCTAssertEqual(mail.historyProgress(work)?.inboxTitle, "Older mail")
-        XCTAssertEqual(mail.coverageNote(work), "Older mail pending · 34 messages on device · Some folders couldn’t update")
+        XCTAssertEqual(mail.coverageNote(work), "Older mail pending · 34 messages on device")
+        XCTAssertEqual(mail.settingsAttention(work), "Some folders couldn’t update")
+        XCTAssertEqual(mail.coverageSummary(work, at: .now)?.folderIssue, mail.settingsAttention(work))
+        XCTAssertEqual(mail.historyProgress(work)?.note, "Older mail pending · 34 messages on device · Some folders couldn’t update")
         XCTAssertEqual(mail.historyRows(at: .now).map(\.count), ["34 on device"])
         listing.historyMessages = 58
         mail.noteLastCheck(listing, for: work)
@@ -347,6 +373,10 @@ final class MailCoverageTests: XCTestCase {
         pause.historyRetryAfter = 1_800_000_017
         mail.noteLastCheck(warning, for: work, at: now)
         mail.noteLastCheck(pause, for: home, at: now)
+        XCTAssertEqual(mail.coverageSummary(work, at: now)?.note, "Mail recheck pending · 6 messages checked")
+        XCTAssertNil(mail.settingsAttention(home, at: now))
+        XCTAssertNil(mail.coverageSummary(home, at: now)?.folderIssue)
+        XCTAssertNil(mail.settingsAttention(home, at: retry))
         let rows = mail.historyRows(at: now)
         XCTAssertEqual(rows.map(\.id), [.warning, .progress])
         XCTAssertEqual(rows.map(\.notice.accounts), [[work], [work, home]])
@@ -371,6 +401,78 @@ final class MailCoverageTests: XCTestCase {
         mail.openHistorySettings(try XCTUnwrap(single.first).notice, at: retry)
         XCTAssertNil(mail.sheet)
     }
+
+    func testProviderHoldKeepsFolderAttentionNeutralUntilItEnds() {
+        let mail = Workspace()
+        let work = account("work")
+        mail.accounts = [work]
+        mail.incomplete = true
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let due = now.addingTimeInterval(13)
+        var held = status(true, messages: 9, retryAfter: 1_800_000_013)
+        held.historyStalled = true
+        mail.noteLastCheck(held, for: work, at: now)
+        XCTAssertNil(mail.historyNotice(at: now))
+        XCTAssertNil(mail.settingsAttention(work, at: now))
+        let summary = mail.coverageSummary(work, at: now)
+        XCTAssertNil(summary?.folderIssue)
+        XCTAssertEqual(summary?.note, "Older mail paused · 9 messages on device")
+        XCTAssertEqual(summary?.retryAt, due)
+        XCTAssertEqual(mail.settingsAttention(work, at: due), "Some folders couldn’t update")
+        XCTAssertEqual(mail.coverageSummary(work, at: due)?.folderIssue, mail.historyNotice(at: due)?.title)
+        XCTAssertEqual(mail.coverageSummary(work, at: due)?.note, "Older mail pending · 9 messages on device")
+    }
+
+    func testRateLimitFailureReleasesTheFolderWarningAtTheDeadlineWithoutAnotherPull() throws {
+        let mail = Workspace(), work = account("work")
+        mail.accounts = [work]
+        mail.incomplete = true
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let due = now.addingTimeInterval(30)
+        var held = status(true, messages: 9, retryAfter: 1_800_000_030)
+        held.historyStalled = true
+        mail.syncFailed(work, MailFailure(code: "rateLimited"), status: held, now: now)
+
+        let before = due.addingTimeInterval(-1)
+        XCTAssertNil(mail.settingsAttention(work, at: before))
+        XCTAssertNil(mail.historyNotice(at: before))
+        XCTAssertEqual(mail.historyDisplay(at: before).refreshAt, due)
+        XCTAssertEqual(mail.coverageSummary(work, at: before)?.retryAt, due)
+        XCTAssertEqual(mail.coverageSummary(work, at: before)?.note, "Older mail paused · 9 messages on device")
+
+        let warning = try XCTUnwrap(mail.historyNotice(at: due))
+        XCTAssertTrue(warning.needsAttention)
+        XCTAssertEqual(warning.title, "Some folders couldn’t update")
+        XCTAssertEqual(mail.settingsAttention(work, at: due), warning.title)
+        XCTAssertNil(mail.historyDisplay(at: due).refreshAt)
+        XCTAssertEqual(mail.coverageSummary(work, at: due)?.note, "Older mail pending · 9 messages on device")
+        let later = due.addingTimeInterval(1)
+        mail.syncFailed(work, MailFailure(code: "unauthorized"), now: later)
+        XCTAssertNil(mail.historyNotice(at: later))
+        XCTAssertEqual(mail.settingsAttention(work, at: later), MailFailure(code: "unauthorized").errorDescription)
+    }
+
+    #if os(macOS)
+    func testOnlyDirectWarningEntryRevealsDetailsBelowALongAccountsList() throws {
+        let mail = Workspace(), work = account("work")
+        mail.accounts = (0..<24).map { account("home-\($0)") } + [work]
+        mail.incomplete = true
+        var stalled = status(false)
+        stalled.historyStalled = true
+        mail.noteLastCheck(stalled, for: work)
+        mail.sheet = .accounts
+        XCTAssertNil(SettingsPage.detailsToReveal(mail, at: .now))
+        mail.sheet = nil
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
+        XCTAssertEqual(SettingsPage.opening(mail).account, work.id)
+        XCTAssertEqual(SettingsPage.detailsToReveal(mail, at: .now), work.id)
+        mail.sheet = nil
+        mail.noteLastCheck(status(true), for: work)
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
+        XCTAssertEqual(SettingsPage.opening(mail).account, work.id)
+        XCTAssertNil(SettingsPage.detailsToReveal(mail, at: .now))
+    }
+    #endif
 
     func testHeldAccountsRejoinProgressWithoutAnotherStatusRead() throws {
         let mail = Workspace()
@@ -434,6 +536,10 @@ final class MailCoverageTests: XCTestCase {
         XCTAssertEqual(mail.historyProgress(work, at: retry)?.note, "Older mail pending · 23 messages on device")
         mail.noteLastCheck(paused, for: home)
         XCTAssertEqual(mail.historyNotice?.title, "Folders paused in 2 accounts")
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
+        XCTAssertEqual(mail.sheet, .accounts)
+        XCTAssertNil(mail.syncSettingsAccount)
+        mail.sheet = nil
 
         paused.historyRetryAfter = .max
         mail.noteLastCheck(paused, for: home)

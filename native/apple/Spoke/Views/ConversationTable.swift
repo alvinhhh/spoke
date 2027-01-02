@@ -94,8 +94,9 @@ extension Workspace {
 
 struct CoverageNotice: View {
     @Environment(Workspace.self) private var model
+    @State private var lastWake = Date.distantPast
     var body: some View {
-        let issues = model.visibleSyncIssues
+        let issues = model.syncIssuesInScope(at: max(.now, lastWake))
         let warning = issues.first
         if let message = warning?.displayMessage ?? model.coverageMessage {
             HStack(spacing: 8) {
@@ -126,7 +127,7 @@ struct CoverageNotice: View {
                         Text("Accounts (\(issues.count))")
                     }
                     .fixedSize()
-                    .accessibilityLabel("Accounts needing attention, \(issues.count)")
+                    .accessibilityLabel("Account status, \(issues.count) accounts")
                 } else if let warning, !warning.isProviderPause {
                     let action = model.inboxRecovery(for: warning)
                     Button { model.recoverInbox(warning, with: action) } label: {
@@ -150,6 +151,7 @@ struct CoverageNotice: View {
             }
             .font(.callout).foregroundStyle(MailColor.secondary)
             .padding(.horizontal, 22).padding(.vertical, 9)
+            .redrawHistory(at: issues.compactMap(\.pause).min(), lastWake: $lastWake)
         }
         HistoryButton()
         let controls = model.onlineControls

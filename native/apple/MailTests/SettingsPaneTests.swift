@@ -25,6 +25,44 @@ final class SettingsPaneTests: XCTestCase {
         XCTAssertNil(SettingsPage.opening([], offers: [:], preferred: "two", now: now).account)
     }
 
+    func testFolderWarningRevealsRefreshBelowALongListOfAccounts() async throws {
+        let mail = Workspace()
+        let work = account("work")
+        mail.accounts = (1...24).map { account("inbox\($0)") } + [work]
+        mail.incomplete = true
+        var status = MailStatus(incomplete: true, offline: false, localAI: false,
+                                historyPending: false, deviceModel: nil, pending: 0,
+                                failed: 0, conflicts: [], retryAfter: nil)
+        status.historyStalled = true
+        mail.noteLastCheck(status, for: work)
+        mail.openHistorySettings(try XCTUnwrap(mail.historyNotice))
+        XCTAssertEqual(mail.syncSettingsAccount, work.id)
+
+        var refresh: CGRect?
+        let host = NSHostingView(rootView: SettingsPane().environment(mail)
+            .coordinateSpace(name: "contentWindow")
+            .onPreferenceChange(DesktopControlBounds.self) { bounds in
+                MainActor.assumeIsolated { refresh = bounds["settings.refreshAccount"] }
+            })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 520),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while refresh.map({ host.bounds.contains($0) && $0.minY > 54 }) != true && ContinuousClock.now < deadline {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let frame = try XCTUnwrap(refresh)
+        XCTAssertGreaterThan(frame.minY, 54)
+        XCTAssertTrue(host.bounds.contains(frame), "Refresh was outside Settings: \(frame)")
+    }
+
     func testInboxLayoutSurvivesLeavingGeneralSettings() async throws {
         let suite = "Spoke.SettingsTests." + UUID().uuidString
         let settings = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -286,13 +286,33 @@ final class SettingsPaneTests: XCTestCase {
         func matches(_ query: String) -> [String] { ShortcutGuide.results(for: query).flatMap(\.rows).map(\.title) }
         XCTAssertEqual(matches("reply enter"), ["Reply"])
         XCTAssertEqual(matches("cmd + shift + return"), ["Send & Done"])
-        XCTAssertEqual(matches("⌘K"), ["Commands and shortcuts"])
+        XCTAssertEqual(matches("⌘K"), ["Insert link", "Commands and shortcuts"])
+        XCTAssertEqual(ShortcutGuide.results(for: "⌘K").map(\.title), ["Message formatting", "Window"])
         XCTAssertEqual(matches("g d"), ["Drafts"])
         XCTAssertEqual(matches("archive"), ["Done"])
         XCTAssertEqual(matches("G then L"), ["Outbox"])
         XCTAssertEqual(matches("sidebar").count, 2)
         XCTAssertTrue(matches("no command with this name").isEmpty)
         XCTAssertEqual(ShortcutGuide.Row.name("⇧⌘↩"), "Shift Command Return")
+    }
+
+    func testWritingShortcutsAreFindableByActionAndSpokenOrPrintedKey() {
+        func rows(_ query: String) -> [ShortcutGuide.Row] {
+            SettingsSearch(query, hasAccount: true).shortcuts.flatMap(\.rows)
+        }
+        XCTAssertEqual(rows("writing tools").map(\.keys), [["⌘J", "⌥⌘J"]])
+        XCTAssertEqual(rows("⌘J").map(\.title), ["Suggest a draft"])
+        XCTAssertEqual(rows("⌥⌘B").map(\.title), ["Show Cc and Bcc"])
+        XCTAssertEqual(rows("formatting").map(\.keys), BodyFormatting.Shortcut.all.map { [$0.keys] })
+        XCTAssertEqual(rows("paste plain text").map(\.keys), [["⇧⌘V"]])
+        XCTAssertEqual(rows("remove formatting").map(\.keys), [["⌘\\"]])
+        XCTAssertEqual(rows("cmd backslash").map(\.title), ["Clear formatting"])
+        XCTAssertEqual(rows("⌘[").first?.spoken, "Command Left bracket")
+        XCTAssertEqual(rows("⇧⌘+").map(\.title), ["Increase text size"])
+        XCTAssertEqual(rows("⇧⌘-").map(\.title), ["Decrease text size"])
+        XCTAssertEqual(rows("cmd shift minus").map(\.keys), [["⇧⌘-"]])
+        XCTAssertEqual(rows("cmd + shift + plus").map(\.keys), [["⇧⌘+"]])
+        XCTAssertEqual(rows("⌘+k").map(\.title), rows("cmd k").map(\.title))
     }
 
     func testSettingsSearchFindsUndoDelayWithoutConfusingItWithUndoLastAction() {

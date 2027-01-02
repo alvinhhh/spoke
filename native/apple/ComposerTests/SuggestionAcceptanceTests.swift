@@ -176,6 +176,63 @@ final class SuggestionAcceptanceTests: XCTestCase {
         XCTAssertEqual(host.requests, 0)
     }
 
+    private func shortcut(_ key: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = .command) async throws {
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
+        XCTAssertTrue(window.performKeyEquivalent(with: event), "Did not handle \(key)")
+        await settle()
+        XCTAssertEqual(host.queued, 0)
+        XCTAssertEqual(host.requests, 0)
+    }
+
+    func testWindowRoutesFormattingAndLinkKeysToTheDraft() async throws {
+        showComposer(prepared: false)
+        await settle()
+        let field = try XCTUnwrap(input.body.formatting.view)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        field.setSelectedRange(NSRange(location: 0, length: 4))
+        try await shortcut("b", 11)
+        XCTAssertTrue(input.body.formatting.current.contains(.bold))
+        try await shortcut("i", 34)
+        XCTAssertTrue(input.body.formatting.current.contains(.italic))
+        try await shortcut("u", 32)
+        XCTAssertTrue(input.body.formatting.current.contains(.underline))
+        try await shortcut("X", 7, [.command, .shift])
+        XCTAssertTrue(input.body.formatting.current.contains(.strike))
+        try await shortcut("\\", 42)
+        XCTAssertTrue((host.draft.formatting ?? []).isEmpty)
+        try await shortcut("k", 40)
+        let edit = try XCTUnwrap(input.body.formatting.link)
+        XCTAssertEqual(edit.original, "Mine")
+        XCTAssertTrue(input.body.formatting.finishLink(edit, label: "budget", destination: "https://example.test/details"))
+        await settle()
+        XCTAssertEqual(host.draft.body, "budget." + Host.kept)
+        XCTAssertEqual(host.draft.formatting?.first?.link, "https://example.test/details")
+        XCTAssertEqual(host.queued, 0)
+        XCTAssertEqual(host.requests, 0)
+    }
+
+    func testWindowRoutesListAndAlignmentKeysWithoutChangingTheSignature() async throws {
+        showComposer(prepared: false)
+        await settle()
+        let field = try XCTUnwrap(input.body.formatting.view)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        field.setSelectedRange(NSRange(location: 0, length: 4))
+        try await shortcut("&", 26, [.command, .shift])
+        XCTAssertEqual(host.draft.body, "1. " + Host.own + Host.kept)
+        try await shortcut("*", 28, [.command, .shift])
+        XCTAssertEqual(host.draft.body, "• " + Host.own + Host.kept)
+        try await shortcut("*", 28, [.command, .shift])
+        XCTAssertEqual(host.draft.body, Host.own + Host.kept)
+        try await shortcut("E", 14, [.command, .shift])
+        XCTAssertEqual(host.draft.formatting?.first?.alignment, .center)
+        try await shortcut("R", 15, [.command, .shift])
+        XCTAssertEqual(host.draft.formatting?.first?.alignment, .right)
+        try await shortcut("L", 37, [.command, .shift])
+        XCTAssertEqual(host.draft.formatting?.first?.alignment, .left)
+        XCTAssertEqual(host.draft.body, Host.own + Host.kept)
+    }
     func testAcceptingChangesTheDraftOnceAndSendsNothing() async throws {
         try await acceptAndWaitForCheck()
         host.finishCheck()

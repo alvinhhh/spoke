@@ -51,6 +51,11 @@ struct ShortcutGuide {
                 .replacingOccurrences(of: "⌫", with: "Delete")
                 .replacingOccurrences(of: "↓", with: "Down arrow")
                 .replacingOccurrences(of: "↑", with: "Up arrow")
+                .replacingOccurrences(of: "+", with: "Plus")
+                .replacingOccurrences(of: "-", with: "Minus")
+                .replacingOccurrences(of: "\\", with: "Backslash")
+                .replacingOccurrences(of: "[", with: "Left bracket")
+                .replacingOccurrences(of: "]", with: "Right bracket")
         }
 
         var spoken: String { keys.map(Self.name).joined(separator: " or ") }
@@ -83,7 +88,13 @@ struct ShortcutGuide {
         Section(title: "In a conversation", rows: [Row(.reply), Row(.replyAll), Row(.forward),
                                                    Row("Back to list", ["esc"], aliases: "escape")]),
         Section(title: "Writing", rows: [Row(.compose)] + ComposerCommand.allCases.map {
-            Row($0.title, [$0.shortcutText], aliases: $0 == .close ? "escape" : "")
+            if $0 == .suggest { return Row($0.title, ["⌘J", $0.shortcutText], aliases: "writing tools ai") }
+            return Row($0.title, [$0.shortcutText], aliases: $0 == .close ? "escape" : "")
+        } + [Row("Show Cc and Bcc", ["⌥⌘B"])]),
+        Section(title: "Message formatting", rows: [
+            Row("Undo typing", ["⌘Z"]), Row("Redo typing", ["⇧⌘Z"])
+        ] + BodyFormatting.Shortcut.all.map {
+            Row($0.title, [$0.keys], aliases: "formatting " + $0.aliases)
         }),
         Section(title: "Go to", rows: [MailCommand.inbox, .done, .drafts, .outbox, .sent, .starred, .reminders, .all].map { Row($0) }),
         Section(title: "Window", rows: [
@@ -93,7 +104,11 @@ struct ShortcutGuide {
     ]
 
     static func results(for query: String) -> [Section] {
-        let terms = query.lowercased().split { $0.isWhitespace || $0 == "+" || $0 == "-" || $0 == "‑" }
+        let terms = query.lowercased().split(whereSeparator: \.isWhitespace).flatMap { token -> [Substring] in
+            // A trailing plus or minus in a printed shortcut is the key, not a separator.
+            if token.hasSuffix("⌘+") || token.hasSuffix("⌘-") { return [token] }
+            return token.split { $0 == "+" || $0 == "-" || $0 == "‑" }
+        }
         let filler: Set<Substring> = ["press", "to", "with", "for", "key", "keyboard", "shortcut", "hotkey"]
         let words = terms.filter { !filler.contains($0) }.map { word in
             switch word {

@@ -252,32 +252,74 @@ final class BodyFormatting {
         return true
     }
 
+    // Use the same bindings for the text view, formatting bar and shortcut guide.
+    struct Shortcut: Sendable {
+        let title: String
+        let aliases: String
+        private let key: String
+        private let shifted: Bool
+        private let alternate: String?
+        let run: @MainActor @Sendable (BodyFormatting) -> Void
+
+        private init(_ title: String, _ key: String, shift: Bool = false, alternate: String? = nil,
+                     aliases: String = "", run: @escaping @MainActor @Sendable (BodyFormatting) -> Void) {
+            self.title = title
+            self.key = key
+            self.shifted = shift
+            self.alternate = alternate
+            self.aliases = aliases
+            self.run = run
+        }
+
+        var keys: String { (shifted ? "⇧⌘" : "⌘") + key.uppercased() }
+
+        func matches(_ input: String, _ flags: NSEvent.ModifierFlags) -> Bool {
+            // Shift can arrive as the printed key or the character it produces.
+            flags == (shifted ? [.command, .shift] : .command) && (input == key || input == alternate)
+        }
+
+        static let bold = Self("Bold", "b") { $0.toggle(.bold) }
+        static let italic = Self("Italic", "i") { $0.toggle(.italic) }
+        static let underline = Self("Underline", "u") { $0.toggle(.underline) }
+        static let strike = Self("Strikethrough", "x", shift: true) { $0.toggle(.strike) }
+        static let link = Self("Insert link", "k", aliases: "hyperlink url") { $0.startLink() }
+        static let clear = Self("Clear formatting", "\\", aliases: "remove formatting") {
+            $0.change { $0 = DraftFormat() }
+        }
+        static let plain = Self("Paste as plain text", "v", shift: true, aliases: "paste without formatting") {
+            $0.view?.pasteAsPlainText(nil)
+        }
+        static let previousFont = Self("Previous font", "5", shift: true, alternate: "%") { $0.cycleFont(-1) }
+        static let nextFont = Self("Next font", "6", shift: true, alternate: "^") { $0.cycleFont(1) }
+        static let smaller = Self("Decrease text size", "-", shift: true, alternate: "_", aliases: "smaller font") {
+            $0.changeSize(-1)
+        }
+        static let larger = Self("Increase text size", "+", shift: true, alternate: "=", aliases: "larger font") {
+            $0.changeSize(1)
+        }
+        static let numbers = Self("Numbered list", "7", shift: true, alternate: "&") { $0.list(.number) }
+        static let bullets = Self("Bulleted list", "8", shift: true, alternate: "*") { $0.list(.bullet) }
+        static let outdent = Self("Decrease indent", "[", aliases: "outdent") { $0.indent(-1) }
+        static let indent = Self("Increase indent", "]") { $0.indent(1) }
+        static let quote = Self("Quote", "9", shift: true, alternate: "(") { $0.toggle(.quote) }
+        static let left = Self("Align left", "l", shift: true) { $0.change(paragraph: true) { $0.alignment = .left } }
+        static let center = Self("Center", "e", shift: true, aliases: "align center") {
+            $0.change(paragraph: true) { $0.alignment = .center }
+        }
+        static let right = Self("Align right", "r", shift: true) { $0.change(paragraph: true) { $0.alignment = .right } }
+
+        static let all: [Self] = [
+            .bold, .italic, .underline, .strike, .link, .clear, .plain, .previousFont, .nextFont, .smaller, .larger,
+            .numbers, .bullets, .outdent, .indent, .quote, .left, .center, .right
+        ]
+    }
+
     func key(_ event: NSEvent) -> Bool {
         guard let view = editor, view.window?.firstResponder === view,
               let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        switch (key, flags) {
-        case ("b", .command): toggle(.bold)
-        case ("i", .command): toggle(.italic)
-        case ("u", .command): toggle(.underline)
-        case ("k", .command): startLink()
-        case ("v", [.command, .shift]): view.pasteAsPlainText(nil)
-        case ("\\", .command): change { $0 = DraftFormat() }
-        case ("7", [.command, .shift]), ("&", [.command, .shift]): list(.number)
-        case ("8", [.command, .shift]), ("*", [.command, .shift]): list(.bullet)
-        case ("9", [.command, .shift]), ("(", [.command, .shift]): toggle(.quote)
-        case ("5", [.command, .shift]), ("%", [.command, .shift]): cycleFont(-1)
-        case ("6", [.command, .shift]), ("^", [.command, .shift]): cycleFont(1)
-        case ("-", [.command, .shift]), ("_", [.command, .shift]): changeSize(-1)
-        case ("=", [.command, .shift]), ("+", [.command, .shift]): changeSize(1)
-        case ("x", [.command, .shift]): toggle(.strike)
-        case ("[", .command): indent(-1)
-        case ("]", .command): indent(1)
-        case ("l", [.command, .shift]): change(paragraph: true) { $0.alignment = .left }
-        case ("e", [.command, .shift]): change(paragraph: true) { $0.alignment = .center }
-        case ("r", [.command, .shift]): change(paragraph: true) { $0.alignment = .right }
-        default: return false
-        }
+        guard let command = Shortcut.all.first(where: { $0.matches(key, flags) }) else { return false }
+        command.run(self)
         return true
     }
 }

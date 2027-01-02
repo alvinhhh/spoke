@@ -46,11 +46,11 @@ struct FormattingBar: View {
                     Menu("Text size") { sizes }
                 }
             }
-            tool("Bold", "bold", active: style.contains(.bold), shortcut: "⌘B") { editor.toggle(.bold) }
-            tool("Italic", "italic", active: style.contains(.italic), shortcut: "⌘I") { editor.toggle(.italic) }
-            tool("Underline", "underline", active: style.contains(.underline), shortcut: "⌘U") { editor.toggle(.underline) }
+            tool(.bold, "bold", active: style.contains(.bold))
+            tool(.italic, "italic", active: style.contains(.italic))
+            tool(.underline, "underline", active: style.contains(.underline))
             if wide {
-                tool("Strikethrough", "strikethrough", active: style.contains(.strike), shortcut: "⇧⌘X") { editor.toggle(.strike) }
+                tool(.strike, "strikethrough", active: style.contains(.strike))
             }
             tool("Text and highlight colors", "paintpalette", active: style.color != nil || style.highlight != nil) {
                 colors.toggle()
@@ -60,40 +60,48 @@ struct FormattingBar: View {
             rule
             if wide {
                 menu("Alignment", alignmentSymbol) { alignment }
-                tool("Numbered list", "list.number", shortcut: "⇧⌘7") { editor.list(.number) }
-                tool("Bulleted list", "list.bullet", shortcut: "⇧⌘8") { editor.list(.bullet) }
-                tool("Decrease indent", "decrease.indent", shortcut: "⌘[") { editor.indent(-1) }
-                tool("Increase indent", "increase.indent", shortcut: "⌘]") { editor.indent(1) }
-                tool("Quote", "text.quote", active: style.contains(.quote), shortcut: "⇧⌘9") { editor.toggle(.quote) }
+                tool(.numbers, "list.number")
+                tool(.bullets, "list.bullet")
+                tool(.outdent, "decrease.indent")
+                tool(.indent, "increase.indent")
+                tool(.quote, "text.quote", active: style.contains(.quote))
                 rule
             } else {
                 menu("Paragraph and more", "text.alignleft") {
                     alignment
                     Divider()
-                    Button("Numbered list", systemImage: "list.number") { editor.list(.number) }
-                    Button("Bulleted list", systemImage: "list.bullet") { editor.list(.bullet) }
-                    Button("Decrease indent", systemImage: "decrease.indent") { editor.indent(-1) }
-                    Button("Increase indent", systemImage: "increase.indent") { editor.indent(1) }
-                    Button("Quote", systemImage: "text.quote") { editor.toggle(.quote) }
-                    Button("Strikethrough", systemImage: "strikethrough") { editor.toggle(.strike) }
+                    option(.numbers, "list.number")
+                    option(.bullets, "list.bullet")
+                    option(.outdent, "decrease.indent")
+                    option(.indent, "increase.indent")
+                    option(.quote, "text.quote")
+                    option(.strike, "strikethrough")
                     Divider()
                     Button("Undo", systemImage: "arrow.uturn.backward") { editor.view?.undoManager?.undo() }
                     Button("Redo", systemImage: "arrow.uturn.forward") { editor.view?.undoManager?.redo() }
                 }
             }
-            tool("Insert link", "link", active: style.link != nil, shortcut: "⌘K") { editor.startLink() }
+            tool(.link, "link", active: style.link != nil)
             tool("Insert photo", "photo", action: picture)
             tool("Emoji", "face.smiling") {
                 if let view = editor.view { view.window?.makeFirstResponder(view) }
                 NSApp.orderFrontCharacterPalette(nil)
             }
-            tool("Clear formatting", "eraser", shortcut: "⌘\\") { editor.change { $0 = DraftFormat() } }
+            tool(.clear, "eraser")
         }
         .fixedSize()
     }
 
     private var rule: some View {
         Rectangle().fill(MailColor.secondary.opacity(0.28)).frame(width: 1, height: 15).padding(.horizontal, 4)
+    }
+
+    private func tool(_ command: BodyFormatting.Shortcut, _ icon: String, active: Bool = false) -> some View {
+        tool(command.title, icon, active: active, shortcut: command.keys) { command.run(editor) }
+    }
+
+    private func option(_ command: BodyFormatting.Shortcut, _ icon: String) -> some View {
+        Button(command.title, systemImage: icon) { command.run(editor) }
     }
 
     private func tool(_ title: String, _ icon: String, active: Bool = false, shortcut: String? = nil,

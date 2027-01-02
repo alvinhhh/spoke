@@ -52,6 +52,24 @@ final class BodyFormattingTests: XCTestCase {
         }
     }
 
+    func testFormattingShortcutsMatchPrintedKeysAndLeaveOtherCommandsAlone() {
+        let commands = BodyFormatting.Shortcut.all
+        XCTAssertEqual(Set(commands.map(\.keys)).count, commands.count)
+        for command in commands {
+            let key = String(command.keys.suffix(1)).lowercased()
+            let flags: NSEvent.ModifierFlags = command.keys.hasPrefix("⇧") ? [.shift, .command] : .command
+            XCTAssertTrue(command.matches(key, flags), command.title)
+            XCTAssertFalse(command.matches(key, flags.union(.control)), command.title)
+            XCTAssertFalse(command.matches(key, flags.union(.option)), command.title)
+            XCTAssertFalse(command.matches(key, flags.subtracting(.command)), command.title)
+        }
+        for (shifted, printed) in [("%", "5"), ("^", "6"), ("&", "7"), ("*", "8"), ("(", "9"), ("_", "-"), ("=", "+")] {
+            let matches = commands.filter { $0.matches(shifted, [.command, .shift]) }
+            XCTAssertEqual(matches.map(\.keys), ["⇧⌘" + printed])
+            XCTAssertFalse(commands.contains { $0.matches(shifted, .command) })
+        }
+    }
+
     func testFontAndSizeShortcutsRetainTheSelectionAndRespectTheLargestSize() throws {
         try withEditor("Map") { view, _, saved in
             view.selectAll(nil)

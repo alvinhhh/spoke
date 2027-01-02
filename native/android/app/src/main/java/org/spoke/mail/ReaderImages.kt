@@ -196,7 +196,6 @@ internal class PictureLayout(visible: List<IndexedValue<ReaderPicture>>, documen
         val original = original(pictures, index) ?: return null
         return PictureSource(repeats.scope, original, access, revocation, changes, policy)
     }
-    val slots = indices.size + folded
     private val hints = mutableMapOf<Int, ReaderBlock.Picture>()
     fun hint(index: Int) = hints[index]
     private val small = mutableStateSetOf<Int>()
@@ -208,11 +207,19 @@ internal class PictureLayout(visible: List<IndexedValue<ReaderPicture>>, documen
 
     fun pending() = indices.toMutableSet().apply { removeAll(unavailable) }
 
-    // A photo that failed or needs permission still has a Retry or Load once
-    // action. Keep a share for it, without sizing the whole letter around it.
-    fun reservedBytes(index: Int, available: Int, remaining: Int): Int {
+    // Retry or Load once can reveal a tall ticket. A 320 x 1600 decode fits
+    // in one shared 2 MiB hold. Folded quotes and known icons need less.
+    fun reservedBytes(index: Int, available: Int, remaining: Int, thumbnails: Int = 0): Int {
         val later = folded + unavailable.size - if (index in unavailable) 1 else 0
-        return minOf(messageReserve, later * latePictureBytes, available / (remaining + later) * later)
+        if (later == 0) return 0
+        // Before an image arrives, a narrow width alone could just as
+        // easily describe a long ticket as a square icon.
+        val icons = unavailable.count { id ->
+            id != index && id in small && hints[id]?.let { it.width != null && it.height != null } == true
+        }
+        val requested = if (later > folded + icons) messageReserve else folded * latePictureBytes + icons * thumbnailBytes
+        val fair = imageShareBytes(available, remaining + later, thumbnails) * later
+        return minOf(messageReserve, requested, fair)
     }
 
     fun setUnavailable(index: Int, value: Boolean) {
@@ -367,7 +374,11 @@ internal class ImagePreferences(
         }
     }
 
-    private class Share(var reserved: Int = 0)
+    private class Share {
+        var waiting = 0
+        var late = 0
+        val reserved get() = maxOf(waiting, late)
+    }
 
     private class Space(val used: Int, val here: Int, val reserved: Int) {
         val other get() = used - here
@@ -389,7 +400,12 @@ internal class ImagePreferences(
                 others.add(loaded.share)
             }
         }
-        return Space(used, here, others.sumOf { it.reserved })
+        // Each letter keeps space for its pending rows. Extra room for a
+        // possible Load once is shared, so several blocked signatures
+        // cannot stop another letter's embedded pictures from appearing.
+        val waiting = others.sumOf { it.waiting }
+        val late = others.maxOfOrNull { it.late } ?: 0
+        return Space(used, here, maxOf(waiting, late))
     }
 
     // A third message should not decode a receipt from the scraps left by the
@@ -447,17 +463,17 @@ internal class ImagePreferences(
         val remaining = 1 + pending.size
         val thumbnails = pending.values.count(::small)
         val free = space.available
-        val available = free - (layout?.reservedBytes(index, free, remaining) ?: 0)
+        val available = free - (layout?.reservedBytes(index, free, remaining, thumbnails) ?: 0)
         val byteLimit = imageByteLimit(remaining, available)
         fun allThumbnails(width: Int, height: Int) = hints.all { it.fitsThumbnail(width, height) }
         fun plan(width: Int, height: Int) =
             imagePlan(width, height, remaining, available, thumbnails, allThumbnails(width, height), firstTicket, byteLimit)
-        val slots = (layout?.slots ?: pictures.items.size).coerceAtMost(64)
         fun reserve(share: Share, addedBytes: Int) {
-            val placed = retained.values.sumOf { if (it.key == key) it.rows.indices.size else 0 }
-            val waiting = (slots - placed).coerceAtLeast(0)
-            // A second partially blocked letter can only hold what it left free.
-            share.reserved = minOf(messageReserve, waiting * latePictureBytes, free - addedBytes)
+            // Count the same pending sources as the decode plan. Blocked
+            // icons and folded quotes already have a separate allowance.
+            val left = free - addedBytes
+            share.waiting = minOf(messageReserve, pending.size * latePictureBytes, left)
+            share.late = layout?.reservedBytes(index, left, pending.size, thumbnails) ?: 0
         }
         // A pending upgrade belongs to the allocation, so it can satisfy
         // another row even after space for the sharper decode becomes free.
@@ -513,9 +529,9 @@ internal class ImagePreferences(
                 fitsDetailBudget(data)) {
                 val count = groups.size.coerceIn(1, 64)
                 val alone = imageSpace(0, 0)
-                val room = alone - (layout?.reservedBytes(index, alone, count) ?: 0)
                 val icons = groups.count { (id, rows) -> id != ordinal && small(rows) }.coerceAtMost(count - 1)
-                val share = (room - icons * minOf(thumbnailBytes, room / count)) / (count - icons)
+                val room = alone - (layout?.reservedBytes(index, alone, count, icons) ?: 0)
+                val share = imageShareBytes(room, count, icons)
                 imagePlan(width, height, available = share)
                     ?.takeIf { it.width > picture.pixels.width * 5 / 4 }
                     ?.let { Detail(data, it) }
@@ -698,6 +714,9 @@ internal fun imageByteLimit(remaining: Int, available: Int): Int {
     return minOf(maxPictureBytes, bytes - (count - 1) * reserve)
 }
 
+private fun imageShareBytes(bytes: Int, count: Int, thumbnails: Int): Int =
+    (bytes - thumbnails * minOf(thumbnailBytes, bytes / count)) / (count - thumbnails)
+
 internal fun imagePlan(width: Int, height: Int, count: Int = 1, available: Int = readerImageBytes,
                        thumbnails: Int = 0, thumbnail: Boolean = false, firstTicket: Boolean = true,
                        byteLimit: Int = maxPictureBytes): ImagePlan? {
@@ -707,7 +726,7 @@ internal fun imagePlan(width: Int, height: Int, count: Int = 1, available: Int =
     val bytes = available.coerceIn(0, readerImageBytes)
     val remaining = count.coerceIn(1, 64)
     val small = thumbnails.coerceIn(0, remaining - 1)
-    val share = maxOf(1, (bytes - small * minOf(thumbnailBytes, bytes / remaining)) / (remaining - small) / 4)
+    val share = maxOf(1, imageShareBytes(bytes, remaining, small) / 4)
     val column = minOf(320, width)
     val pixels = minOf(limit, when {
         thumbnail -> thumbnailBytes / 4

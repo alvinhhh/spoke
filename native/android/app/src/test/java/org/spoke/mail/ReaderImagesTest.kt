@@ -117,7 +117,7 @@ class ReaderImagesTest {
         assertTrue(rows.join(0, source(0), 96, 96) { ImagePlan(96, 96) })
         assertFalse(rows.join(0, source(0), 96, 96) { ImagePlan(96, 96) })
         assertEquals(setOf(2), layout.pending() - rows.indices)
-        assertEquals(3, layout.slots)
+        assertEquals(setOf(0, 1, 2), layout.indices)
         assertFalse(rows.release(1))
         assertTrue(rows.join(2, source(2), 96, 96) { ImagePlan(48, 48) })
         assertFalse(rows.release(0))
@@ -160,6 +160,7 @@ class ReaderImagesTest {
         val prefs = ImagePreferences(engine, owner, null, { encoded, plan ->
             beforeDecode()
             if (encoded == "Ag==") plan(96, 96)?.let { TestPixels(96, 96, it) }
+            else if (encoded == "Aw==") plan(600, 3000)?.let { TestPixels(600, 3000, it) }
             else {
                 assertEquals(data, encoded)
                 plan(width, height)?.let { TestPixels(width, height, it) }
@@ -521,6 +522,106 @@ class ReaderImagesTest {
         layout.setUnavailable(0, false)
         assertEquals(setOf(0, 40), layout.pending())
         assertEquals(1, layout.thumbnailCount)
+    }
+
+    @Test fun loadOnceKeepsTheTicketReadableAfterEmbeddedPhotos() = lateTicket(retry = false)
+
+    @Test fun retryKeepsTheTicketReadableAfterEmbeddedPhotos() = lateTicket(retry = true)
+
+    @Test fun embeddedPhotosAndFooterThumbnailsLeaveRoomForLoadOnce() = lateTicket(retry = false, icons = 8)
+
+    @Test fun oneShortSideDoesNotMakeAnUnloadedTicketAnIcon() =
+        lateTicket(retry = false, ticketSize = " width=\"180\"")
+
+    @Test fun blockedFooterIconsLetEveryPhotoSharpenWhenThePreviousMessageLeaves() = withPixels(1600, 1200) { prefs, fake ->
+        val other = illustrated.copy(id = "other", pictures = pictures.copy(items = List(2) { local }))
+        val held = (0..1).map { requireNotNull(prefs.load(other, it, ImageAccess.Normal) { true }) }
+        val items = List(3) { local } + List(2) { remote }
+        val mail = illustrated.copy(pictures = pictures.copy(items = items))
+        val html = items.indices.joinToString("") { index ->
+            val size = if (index >= 3) " width=\"16\" height=\"16\"" else ""
+            """<img src="spoke-image://local/$index"$size>"""
+        }
+        val layout = PictureLayout(items.withIndex().toList(), requireNotNull(parseReaderHtml(html, items.indices.toSet())))
+        layout.setUnavailable(3, true)
+        layout.setUnavailable(4, true)
+        val photos = (0..2).map { requireNotNull(prefs.load(mail, it, ImageAccess.Normal, layout = layout) { true }) }
+        assertTrue(photos.all(prefs::canSharpen))
+        held.forEach(prefs::release)
+        withTimeout(2000) {
+            photos.forEach { photo -> assertSame(photo, prefs.sharpen(photo) { true }) }
+        }
+        assertTrue(photos.all { it.pixels.width >= 1000 })
+        assertTrue(photos.sumOf { it.pixels.allocationByteCount } + 2 * 192 * 192 * 4 <= 10 * 1024 * 1024)
+        assertEquals(5, fake.operations("readerImages").count { it["action"] == JsonPrimitive("load") })
+        photos.forEach(prefs::release)
+    }
+
+    @Test fun blockedSignaturesDoNotKeepTheThirdEmbeddedPhotoWaiting() = withPixels(1200, 1200) { prefs, fake ->
+        val manifest = pictures.copy(items = listOf(local, remote))
+        policy(fake, allowed = false, onceOnly = false, data = "AQ==")
+        val photos = withTimeout(5000) {
+            (1..3).map { number ->
+                val mail = illustrated.copy(id = "reply-$number", pictures = manifest)
+                val layout = PictureLayout(manifest.items.withIndex().toList(), null)
+                layout.setUnavailable(1, true)
+                requireNotNull(prefs.load(mail, 0, ImageAccess.Normal, layout = layout) { true })
+            }
+        }
+        assertTrue(photos.all { it.pixels.width >= 480 })
+        assertTrue(photos.sumOf { it.pixels.allocationByteCount } <= 12 * 1024 * 1024)
+        assertEquals(listOf(0, 0, 0), fake.operations("readerImages")
+            .filter { it["action"] == JsonPrimitive("load") }.map { it.getValue("index").jsonPrimitive.int })
+        photos.forEach(prefs::release)
+    }
+
+    private fun lateTicket(retry: Boolean, icons: Int = 0, ticketSize: String = "") = withPixels(1200, 1200) { prefs, fake ->
+        val items = List(3 + icons) { local } + remote
+        val ticket = items.lastIndex
+        val mail = illustrated.copy(pictures = pictures.copy(items = items))
+        val html = items.indices.joinToString("") { index ->
+            val size = when (index) {
+                ticket -> ticketSize
+                in 3 until ticket -> " width=\"96\" height=\"96\""
+                else -> ""
+            }
+            """<img src="spoke-image://local/$index"$size>"""
+        }
+        val layout = PictureLayout(items.withIndex().toList(), requireNotNull(parseReaderHtml(html, items.indices.toSet())))
+        policy(fake, allowed = retry, onceOnly = false, data = "AQ==")
+        assertTrue(prefs.check(mail) { true })
+        if (retry) fake.failures["readerImages"] = "storage"
+        val initial = remote.access(prefs.policy(mail), once = false)
+        assertNull(prefs.load(mail, ticket, initial, layout = layout) { true })
+        fake.failures.clear()
+        layout.setUnavailable(ticket, true)
+        val embedded = (0 until ticket).map { index ->
+            requireNotNull(prefs.load(mail, index, ImageAccess.Normal, layout = layout) { true })
+        }
+        assertTrue(embedded.take(3).all { it.pixels.width >= 760 })
+        assertTrue(embedded.drop(3).all { it.pixels.width <= 192 })
+        // A second expanded letter can use the rest of the viewport while
+        // the first still waits for permission to display the ticket.
+        val other = if (icons > 0) {
+            val next = illustrated.copy(id = "next", pictures = pictures.copy(items = listOf(local)))
+            requireNotNull(prefs.load(next, 0, ImageAccess.Normal) { true })
+        } else null
+        layout.setUnavailable(ticket, false)
+        policy(fake, allowed = retry, onceOnly = false, data = "Aw==")
+        val access = remote.access(prefs.policy(mail), once = !retry)
+        val loaded = requireNotNull(prefs.load(mail, ticket, access, layout = layout) { true })
+        assertTrue("Ticket width ${loaded.pixels.width}", loaded.pixels.width >= 320)
+        val bytes = (embedded + loaded).sumOf { it.pixels.allocationByteCount }
+        assertTrue(bytes <= 10 * 1024 * 1024)
+        assertTrue(bytes + (other?.pixels?.allocationByteCount ?: 0) <= 12 * 1024 * 1024)
+        val requests = fake.operations("readerImages").filter {
+            it["action"] == JsonPrimitive("load") && it["messageId"] == JsonPrimitive(mail.id)
+        }
+        val failed = if (retry) listOf(ticket) else emptyList()
+        assertEquals(failed + items.indices, requests.map { it.getValue("index").jsonPrimitive.int })
+        assertEquals(JsonPrimitive(!retry), requests.last()["once"])
+        (embedded + loaded).forEach(prefs::release)
+        other?.let(prefs::release)
     }
 
     @Test fun foldedImagesAndSmallTableIconsLeaveRoomForTheReceipt() {

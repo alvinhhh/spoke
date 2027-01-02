@@ -31,27 +31,33 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def version_number(version):
+    require(isinstance(version, str), "Use a stable version like 1.0.3.")
+    match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version, re.ASCII)
+    require(match and max(map(int, match.groups())) <= 65535, "Use a stable version like 1.0.3.")
+    return tuple(map(int, match.groups()))
+
+
 def release_entry(section):
     title, *lines = section.splitlines()
     version, _, date = title.partition(" - ")
-    match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version, re.ASCII)
-    require(match and max(map(int, match.groups())) <= 65535, "Use a stable version like 1.0.3.")
     require(datetime.date.fromisoformat(date).isoformat() == date, "Use a YYYY-MM-DD release date.")
     notes = [line[2:] for line in lines if line.startswith("- ")]
     require(0 < len(notes) <= 32 and all(0 < len(line.strip()) and len(line.encode()) <= 1000
             and line.isprintable() for line in notes), "Write 1–32 short, plain-text changes.")
     require(all(not line.strip() or line.startswith("- ") for line in lines), "Put each change on a single line.")
-    return tuple(map(int, match.groups())), notes
+    return version_number(version), date, notes
 
 
 def changes(version, text):
     entries = text.split("\n## ")[1:]
     require(entries and entries[0].startswith(version + " - "), "Date the new release at the top of CHANGELOG.md.")
-    newest, notes = release_entry(entries[0])
+    newest, date, notes = release_entry(entries[0])
     for section in entries[1:]:
-        older, _ = release_entry(section)
+        older, previous_date, _ = release_entry(section)
         require(older < newest, "List each release once in CHANGELOG.md, newest first.")
-        newest = older
+        require(previous_date <= date, "An older release has a later date in CHANGELOG.md.")
+        newest, date = older, previous_date
     return notes
 
 
@@ -70,10 +76,21 @@ def packages(version, paths):
     return files
 
 
-def verify_packages(version, paths, *, previous_apk=None):
+def verify_packages(version, paths, *, previous_apk=None, previous_mac=None):
     """Inspect the finished downloads before asking the Keychain to sign their hashes."""
     expected = packages(version, paths)
     assets = {path.name: path.resolve() for path in paths}
+    if MAC in assets:
+        require(previous_mac and previous_mac.is_file() and not previous_mac.samefile(assets[MAC]),
+                "Supply the previous public Mac ZIP with --previous-mac.")
+        mac_build(assets[MAC], version, KEY, previous_mac)
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["ditto", "-x", "-k", assets[MAC], tmp], check=True)
+            app = Path(tmp) / "Spoke.app"
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+            subprocess.run(["xcrun", "stapler", "validate", app], check=True)
+    else:
+        require(previous_mac is None, "Use --previous-mac only with a new Mac ZIP.")
     apk = assets.get(f"Spoke-{version}-android-arm64.apk")
     if apk:
         require(previous_apk and previous_apk.is_file() and not previous_apk.samefile(apk),
@@ -94,23 +111,27 @@ def verify_packages(version, paths, *, previous_apk=None):
                 "Keep setup beside the matching portable ZIP and include both Windows downloads.")
         subprocess.run(["pwsh", "-NoProfile", "-File", ROOT / "native/windows/installer/direct/verify.ps1",
                         "-Archive", assets[PORTABLE], "-Output", assets[WINDOWS].parent], cwd=ROOT, check=True)
-    if MAC in assets:
-        mac_build(assets[MAC], version, KEY)
-        with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["ditto", "-x", "-k", assets[MAC], tmp], check=True)
-            app = Path(tmp) / "Spoke.app"
-            subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
-            subprocess.run(["xcrun", "stapler", "validate", app], check=True)
     require(expected == packages(version, paths), "A package changed during verification.")
     return expected
 
 
-def mac_build(path, version, key):
+def mac_info(path, *, require_sparkle):
     with zipfile.ZipFile(path) as archive:
-        info = plistlib.loads(archive.read("Spoke.app/Contents/Info.plist"))
-        require("Spoke.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle" in archive.namelist(),
-                "The Mac app must include Sparkle.")
-    require(info["CFBundleIdentifier"] == "org.spoke.mail.mac" and info["CFBundleShortVersionString"] == version
+        info_path = "Spoke.app/Contents/Info.plist"
+        require(archive.namelist().count(info_path) == 1, "Expected one Spoke.app in the Mac ZIP.")
+        info = plistlib.loads(archive.read(info_path))
+        if require_sparkle:
+            require("Spoke.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle" in archive.namelist(),
+                    "The Mac app must include Sparkle.")
+    require(info.get("CFBundleIdentifier") == "org.spoke.mail.mac", "Check the Mac bundle identifier.")
+    build = info.get("CFBundleVersion")
+    require(isinstance(build, str) and re.fullmatch("[1-9][0-9]*", build), "Use a numeric Mac build number.")
+    return info
+
+
+def mac_build(path, version, key, previous=None):
+    info = mac_info(path, require_sparkle=True)
+    require(info["CFBundleShortVersionString"] == version
             and info.get("SUFeedURL") == "https://github.com/alvinhhh/spoke/releases/latest/download/Spoke-mac.xml"
             and info.get("SUPublicEDKey") == key and info.get("SUVerifyUpdateBeforeExtraction") is True
             and info.get("SURequireSignedFeed") is True and info.get("SURequireFeedBundleIdentifier") is True
@@ -119,7 +140,15 @@ def mac_build(path, version, key):
             and info.get("SUSignedFeedFailureExpirationInterval") == 0,
             "Check the Mac identity, version and update settings.")
     build = info["CFBundleVersion"]
-    require(re.fullmatch("[1-9][0-9]*", build) and int(build) > 4, "Raise the Mac build number.")
+    # Sparkle compares build numbers. A new display version alone cannot trigger an update.
+    prior_build = 4
+    if previous is not None:
+        prior = mac_info(previous, require_sparkle=False)
+        require(version_number(prior.get("CFBundleShortVersionString")) < version_number(version),
+                "Raise the Mac version above the previous public release.")
+        require(prior.get("SUPublicEDKey", key) == key, "The previous Mac app expects another signing key.")
+        prior_build = max(prior_build, int(prior["CFBundleVersion"]))
+    require(int(build) > prior_build, f"Raise the Mac build number above {prior_build}.")
     return build
 
 
@@ -192,11 +221,13 @@ def main():
     parser.add_argument("--sparkle-bin", type=Path, required=True, help="Sparkle 2.11.2 bin directory")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--previous-apk", type=Path, help="Previous public APK, required for an Android update")
+    parser.add_argument("--previous-mac", type=Path, help="Previous public Mac ZIP, required for a Mac update")
     parser.add_argument("packages", type=Path, nargs="+")
     args = parser.parse_args()
     try:
         notes = changes(args.version, (ROOT / "CHANGELOG.md").read_text())
-        verified = verify_packages(args.version, args.packages, previous_apk=args.previous_apk)
+        verified = verify_packages(args.version, args.packages, previous_apk=args.previous_apk,
+                                   previous_mac=args.previous_mac)
         prepare(args.version, args.packages, notes, args.output, Signer(args.sparkle_bin), verified)
     except (ValueError, KeyError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         parser.error(str(error))

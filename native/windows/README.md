@@ -74,7 +74,7 @@ dotnet run --project native/windows/Smoke -c Release -- --upgrade-from \
   "$previous/target/debug/libspoke.dylib" "$PWD/target/debug/libspoke.dylib"
 ```
 
-The old process writes two sample mailboxes, a draft and a scheduled message to a temporary profile. The test interrupts it and opens that same profile with the new library. It checks offline search, message text, senders, recipients, the send time and the attachment. Canceling the scheduled message must recover exactly one editable draft and leave the first draft intact. This checks storage compatibility. Test the Windows installer on Windows as well.
+The old process writes two sample mailboxes, a draft and a scheduled message to a temporary profile. The test interrupts it and opens that same profile with the new library. It checks offline search, message text, senders, recipients, the send time and the attachment. Canceling the scheduled message must recover exactly one editable draft and leave the first draft intact. This checks storage compatibility. Test the Windows installer on Windows as well. The Windows workflow runs this check with the writer from v1.0.2 and the engine from its published portable ZIP. It checks the ZIP against its published SHA-256 before loading the engine.
 
 After a successful `-CompileOnly` run, use this incremental compiler pass for local C# edits:
 

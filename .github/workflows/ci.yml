@@ -75,6 +75,21 @@ jobs:
       - name: Run Mac mail tests
         timeout-minutes: 20
         run: scripts/build-apple.sh test Debug
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check signed Mac updates and restart with a saved draft
+        timeout-minutes: 5
+        run: |
+          tools="$(mktemp -d "$RUNNER_TEMP/spoke-sparkle.XXXXXX")"
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
+            --output "$tools/sparkle.tar.xz" \
+            https://github.com/sparkle-project/Sparkle/releases/download/2.11.2/Sparkle-2.11.2.tar.xz
+          echo "5bf1bedbee125ed4de7fa2499969976ba5bd8e2a5bd0c2e3a6ad8757178ac528  $tools/sparkle.tar.xz" | shasum -a 256 -c -
+          tar -xf "$tools/sparkle.tar.xz" -C "$tools"
+          export SPARKLE_TEST_BIN="$tools/bin"
+          python3 -B -m unittest discover -s scripts -p 'test_release_updates.py' -v
+          python3 -B -m unittest discover -s scripts -p 'test_mac_feed.py' -v
       - name: Show failed Apple test assertions
         if: failure()
         run: |
@@ -201,6 +216,34 @@ jobs:
           }
           "failedLocks=$failedLocks" >> $env:GITHUB_OUTPUT
         id: windows_build
+      - name: Get the Windows mailbox writer from v1.0.2
+        uses: actions/checkout@v6
+        with:
+          repository: alvinhhh/spoke
+          ref: e339984a59dfa1013dfd9f52d28032f89af5e24c
+          persist-credentials: false
+          path: target/previous-windows
+          sparse-checkout: |
+            native/windows
+            notices/windows
+      - name: Reopen a mailbox written by the published Windows engine
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'Spoke-1.0.2.zip'
+          $engine = Join-Path $env:RUNNER_TEMP 'Spoke-1.0.2.dll'
+          Invoke-WebRequest -Uri 'https://github.com/alvinhhh/spoke/releases/download/v1.0.2/Spoke-win-x64.zip' -OutFile $archive -MaximumRetryCount 2
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '08f8a342e9eaac74fc8d20043628affa63d5ca581e07ef39e93c9fa44fde1dde') {
+            throw 'The v1.0.2 portable ZIP does not match the published checksum.'
+          }
+          $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+          try { [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry('spoke.dll'), $engine) }
+          finally { $zip.Dispose() }
+          $project = 'target/previous-windows/native/windows/Smoke'
+          dotnet build $project -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet run --no-build --project native/windows/Smoke -c Release -- --upgrade-from `
+            "$project/bin/Release/net11.0/Spoke.Smoke.exe" $engine 'target/x86_64-pc-windows-msvc/release/spoke.dll'
       - name: Verify Windows dependencies against the published files
         run: ./native/windows/verify-package.ps1 -CheckNotices
       - name: Build the isolated desktop test client

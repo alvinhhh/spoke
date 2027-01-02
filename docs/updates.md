@@ -16,7 +16,7 @@ Mail, drafts, scheduled messages and the search index stay in the existing profi
 
 ## Test the update feed
 
-On a Mac, set `SPARKLE_TEST_BIN` to the `bin` folder from the [Sparkle 2.11.2 release](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.2), beside `Sparkle.framework`. Run `python3 -B -m unittest discover -s scripts -p 'test_*.py'`. The update tests use disposable keys. A test app checks a signed feed over loopback, then rejects modified, mismatched and unsigned feeds. It never installs a package or opens a mailbox.
+On a Mac, set `SPARKLE_TEST_BIN` to the `bin` folder from the [Sparkle 2.11.2 release](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.2), beside `Sparkle.framework`. Run `python3 -B -m unittest discover -s scripts -p 'test_*.py'`. The Mac checks use a disposable signing key and a local feed. They reject unsigned, altered and mismatched feeds and a damaged ZIP. Sparkle updates a temporary test app after a canceled quit and a simulated draft save. The new version reopens that draft. The tests leave installed copies of Spoke and mailboxes untouched.
 
 With Android SDK 36, build-tools 36.0.0 and a JDK, the same command also tests upgrading from an older signed APK. Run the [mailbox recovery check](../native/windows/README.md#check-the-sources) with the previous and current engines to verify that cached messages, drafts and scheduled mail survive the update.
 
@@ -25,11 +25,12 @@ With Android SDK 36, build-tools 36.0.0 and a JDK, the same command also tests u
 1. Replace `## Unreleased` at the top of [CHANGELOG.md](../CHANGELOG.md) with a heading such as `## 1.0.3 - 2027-01-03` using the actual release date. List only changes in that release, one plain-text bullet per line. The bridge embeds the dated entries at build time.
 2. Set the same version in [Apple project settings](../native/apple/project.yml), [Windows desktop settings](../native/windows/Desktop/Spoke.Desktop.csproj) and [Android build settings](../native/android/app/build.gradle.kts) for the platforms being shipped. Increase the Apple build number and Android version code. Use a new stable tag of the form `v1.0.3`. A draft, prerelease or version suffix is ineligible.
 3. Build the [registered packages](registration.md#building-with-client-ids) from the release commit. Use the registered Mac target with Sparkle, the [Windows direct package checks](windows-installation.md#build-and-verify-the-direct-downloads) and the signed [Android APK](../native/android/README.md#direct-download-apk). Keep the notarized DMG for first installs. Package the same version of the stapled Mac app as a ZIP for Sparkle.
-4. On the signing Mac, verify the final packages and sign the release metadata. Use Python 3.11+, the [Sparkle 2.11.2 tools](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.2), PowerShell with 7-Zip for Windows and the Android SDK for APK checks. For Android, pass the most recent public APK as `--previous-apk` to check that the new version can update it in place. The output must be a new directory. Omit packages for platforms with no change and omit `--previous-apk` when skipping Android.
+4. On the signing Mac, verify the final packages and sign the release metadata. Use Python 3.11+, the [Sparkle 2.11.2 tools](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.2), PowerShell with 7-Zip for Windows and the Android SDK for APK checks. Compare each new Mac or Android build with the last public download for that platform. Use `--previous-mac` for the ZIP and `--previous-apk` for the APK. The Mac version and build number must both increase. The APK needs a higher version code and the same signer. Omit the package and its previous download when skipping a platform. Choose a new output directory.
 
 ```sh
 python3 -B scripts/release_updates.py --version 1.0.3 \
   --sparkle-bin "$SPARKLE_BIN" --output "$out/updates" \
+  --previous-mac "$previous/Spoke-mac-arm64.zip" \
   --previous-apk "$previous/Spoke-1.0.2-android-arm64.apk" \
   "$out/Spoke-mac-arm64.zip" "$out/windows/Spoke-Setup.exe" \
   "$out/windows/Spoke-win-x64.zip" "$out/Spoke-1.0.3-android-arm64.apk"

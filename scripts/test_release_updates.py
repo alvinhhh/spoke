@@ -33,7 +33,7 @@ class ReleaseTests(unittest.TestCase):
         self.setup = self.root / updates.WINDOWS
         self.setup.write_bytes(b"fixture")
 
-    def make_mac(self, **overrides):
+    def make_mac(self, path=None, **overrides):
         info = {"CFBundleIdentifier": "org.spoke.mail.mac", "CFBundleVersion": "20",
                 "CFBundleShortVersionString": self.version, "SUPublicEDKey": updates.KEY,
                 "SUFeedURL": "https://github.com/alvinhhh/spoke/releases/latest/download/Spoke-mac.xml",
@@ -41,7 +41,7 @@ class ReleaseTests(unittest.TestCase):
                 "SURequireFeedBundleIdentifier": True, "SUEnableAutomaticChecks": True,
                 "SUAutomaticallyUpdate": True, "SUScheduledCheckInterval": 21600,
                 "SUSignedFeedFailureExpirationInterval": 0.0, **overrides}
-        with zipfile.ZipFile(self.mac, "w") as archive:
+        with zipfile.ZipFile(path or self.mac, "w") as archive:
             archive.writestr("Spoke.app/Contents/Info.plist", plistlib.dumps(info))
             archive.writestr("Spoke.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle", b"fixture")
 
@@ -57,6 +57,9 @@ class ReleaseTests(unittest.TestCase):
 
     def test_release_must_be_newer_than_the_embedded_history(self):
         text = "# Changes\n\n## 1.0.10 - 2027-01-13\n\n- New release.\n"
+        self.assertEqual(updates.changes(self.version, text + "\n## 1.0.9 - 2027-01-13\n- Earlier today."), ["New release."])
+        with self.assertRaisesRegex(ValueError, "date"):
+            updates.changes(self.version, text + "\n## 1.0.9 - 2027-01-14\n- Previous.")
         for prior in ("1.0.10", "1.0.11", "1.1.0", "2.0.0"):
             with self.subTest(prior=prior), self.assertRaisesRegex(ValueError, "newest first"):
                 updates.changes(self.version, text + f"\n## {prior} - 2027-01-11\n- Previous.\n")
@@ -147,6 +150,35 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "verify")):
             with self.assertRaises(subprocess.CalledProcessError):
                 updates.verify_packages(self.version, [apk], previous_apk=previous)
+
+    def test_mac_signing_checks_the_previous_public_zip(self):
+        self.make_mac()
+        previous = self.root / "previous.zip"
+        for missing in (None, self.mac, previous):
+            with self.assertRaisesRegex(ValueError, "previous public Mac"):
+                updates.verify_packages(self.version, [self.mac], previous_mac=missing)
+        with self.assertRaisesRegex(ValueError, "only with a new Mac"):
+            updates.verify_packages(self.version, [self.setup], previous_mac=self.mac)
+        # The first public Mac ZIP predates Sparkle and reports 1.0.0, build 4.
+        with zipfile.ZipFile(previous, "w") as archive:
+            archive.writestr("Spoke.app/Contents/Info.plist", plistlib.dumps({
+                "CFBundleIdentifier": "org.spoke.mail.mac", "CFBundleVersion": "4",
+                "CFBundleShortVersionString": "1.0.0"}))
+        with patch.object(subprocess, "run") as verify:
+            self.assertIn(updates.MAC, updates.verify_packages(self.version, [self.mac], previous_mac=previous))
+            self.assertEqual([call.args[0][0] for call in verify.call_args_list], ["ditto", "codesign", "xcrun"])
+        old = {"CFBundleVersion": "19", "CFBundleShortVersionString": "1.0.9"}
+        self.make_mac(previous, **old)
+        with patch.object(subprocess, "run"):
+            self.assertIn(updates.MAC, updates.verify_packages(self.version, [self.mac], previous_mac=previous))
+        for wrong in ({"CFBundleVersion": "20"}, {"CFBundleVersion": "21"}, {"CFBundleVersion": "2.0"},
+                      {"CFBundleIdentifier": "org.example.unrelated"}, {"SUPublicEDKey": "different"},
+                      {"CFBundleShortVersionString": self.version}, {"CFBundleShortVersionString": "1.0.11"}):
+            self.make_mac(previous, **(old | wrong))
+            with self.subTest(previous=wrong), patch.object(subprocess, "run") as verify:
+                with self.assertRaises(ValueError):
+                    updates.verify_packages(self.version, [self.mac], previous_mac=previous)
+                verify.assert_not_called()
 
     def test_mismatched_mac_builds_are_refused(self):
         for wrong in [{"CFBundleShortVersionString": "1.0.1"}, {"SUPublicEDKey": "other"},

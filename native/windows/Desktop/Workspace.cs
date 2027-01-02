@@ -528,27 +528,40 @@ internal sealed partial class Workspace : Window
         if (mail == null || sample || accounts.Length == 0 || pump.Running) return;
         var current = pump;
         var before = current.Revision;
+        var generation = results.Generation;
+        bool? IncompleteStatus() => ShowingInboxCoverage && !Rows.Any() && coverageResult?.Page is { Incomplete: false } page
+            ? current.InboxActivity(Scope.ToArray(), page, coverageRevision).Page.Incomplete : null;
+        bool waiting = IncompleteStatus() == true;
         var token = work.Token;
         bool Current() => current == pump && !token.IsCancellationRequested && !closing;
-        void Checking()
+        bool Visible(string id) => Scope.Any(account => account.Id == id);
+        void Checking(string accountId)
         {
             if (!Current()) return;
+            if (!Visible(accountId)) { RefreshOpenChoices(); return; }
             RefreshInboxCoverage();
             UpdateMailboxCaption();
             if (syncRow.Visibility == Visibility.Visible) ShowSync();
         }
-        void Progress()
+        void Progress(string accountId)
         {
             if (!Current()) return;
             RefreshOpenChoices();
+            if (!Visible(accountId)) return;
+            RefreshInboxCoverage();
             ShowSync();
         }
         void Checked(string accountId)
         {
             if (!Current()) return;
-            UpdateMailboxCaption();
-            // A slow second mailbox must not leave the previous Retry on screen.
-            ShowSync();
+            if (Visible(accountId))
+            {
+                UpdateMailboxCaption();
+                // A slow second mailbox must not leave the previous Retry on screen.
+                ShowSync();
+                RefreshInboxCoverage(settled: true);
+            }
+            else RefreshOpenChoices();
             if (!MailShown) refreshMailboxSettings?.Invoke(accountId);
         }
         current.Started += Checking;
@@ -571,13 +584,12 @@ internal sealed partial class Workspace : Window
         }
         if (Current() && !current.Running)
         {
-            // Even an idle tick can rebind progress or a warning after a signature edit.
+            // A signature edit can rebind a complete page to its status even on an idle tick.
             ShowSync();
+            if (waiting && generation == results.Generation && IncompleteStatus() == false)
+                RefreshInboxCoverage(settled: true);
             if (current.Revision == before) return;
             if (!MailShown) refreshMailboxSettings?.Invoke(null);
-            // The last change callback runs before the pump settles its status.
-            // Even a page with no changed rows can finish initial Inbox coverage.
-            if (ShowingInboxCoverage && !Rows.Any()) await ReloadAfterSync();
         }
     }
 

@@ -126,7 +126,25 @@ public sealed record Row(string AccountId, string ThreadId, string Sender, strin
     public bool HasNewMessagesSince(Row previous) => At > previous.At || Count > previous.Count;
 }
 public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version, bool CanTryRelated = false,
-    string? ShorterQuery = null);
+    string? ShorterQuery = null, string[]? OfflineAccounts = null)
+{
+    public bool IsOffline(string accountId) => Offline || OfflineAccounts?.Contains(accountId) == true;
+
+    // Only carry coverage over rows kept in the same view. Keep the last page's
+    // cursor and never infer a scope-wide outage from separate mailbox failures.
+    public MailPage WithEarlierCoverage(MailPage? earlier)
+    {
+        if (earlier == null) return this;
+        var disconnected = OfflineAccounts;
+        if (!Offline && earlier.OfflineAccounts is { Length: > 0 } previous)
+            disconnected = previous.Union(OfflineAccounts ?? []).ToArray();
+        return this with
+        {
+            OfflineAccounts = disconnected,
+            Incomplete = Incomplete || earlier.Incomplete || earlier.Offline
+        };
+    }
+}
 public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed)
 {
     // Present for a partial batch, for example when another device filed a row first.
@@ -295,20 +313,37 @@ public sealed class GoogleTokens
 }
 public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool Offline, int Pending, long? RetryAfter, int LostEdits = 0, string? OutgoingError = null,
     AddressChange? AddressChange = null, long? LastSyncedAt = null, long? InboxCheckedAt = null,
-    bool HistoryPending = false, long? HistoryMessages = null, long? HistoryChecked = null, bool HistoryStalled = false)
+    bool HistoryPending = false, long? HistoryMessages = null, long? HistoryChecked = null, bool HistoryStalled = false,
+    long? HistoryRetryAfter = null)
 {
+    // A listing delay never blocks a fresh Inbox check or a queued send.
+    internal bool HistoryFailure(long now) => HistoryStalled &&
+        (HistoryRetryAfter is not > 0 || HistoryRetryAfter - 86400 > now);
+
+    internal string? HistoryPause(long now, CultureInfo culture)
+    {
+        if (!HistoryStalled || HistoryFailure(now) || HistoryRetryAfter is not long at || at <= now ||
+            Timeline.Local(at, culture) is not DateTime local) return null;
+        var title = HistoryPending ? "Some folders paused until" : "Older mail paused until";
+        return $"{title} {local.ToString("t", culture)}";
+    }
+
     public string? HistoryNote(long now, CultureInfo culture)
     {
-        if (HistoryStalled) return "Some folders couldn’t update";
-        if (!HistoryPending) return null;
+        if (!HistoryPending && !HistoryStalled) return null;
         bool paused = Offline || RetryAfter > now;
+        var issue = HistoryFailure(now) ? "Some folders couldn’t update" : paused ? null : HistoryPause(now, culture);
+        if (!HistoryPending && issue != null) return issue;
         bool checking = HistoryChecked >= 0;
-        var title = checking ? paused ? "Mail recheck paused" : "Mail recheck pending"
+        var note = checking ? paused ? "Mail recheck paused" : "Mail recheck pending"
             : paused ? "Older mail paused" : "Older mail pending";
-        if ((checking ? HistoryChecked : HistoryMessages) is not long count || count < 0) return title;
-        var noun = count == 1 ? "message" : "messages";
-        var suffix = checking ? "checked" : "on device";
-        return $"{title} · {count.ToString("N0", culture)} {noun} {suffix}";
+        if (HistoryPending && (checking ? HistoryChecked : HistoryMessages) is long count && count >= 0)
+        {
+            var noun = count == 1 ? "message" : "messages";
+            var suffix = checking ? "checked" : "on device";
+            note += $" · {count.ToString("N0", culture)} {noun} {suffix}";
+        }
+        return issue == null ? note : $"{note} · {issue}";
     }
 
     public string? LastSyncNote(Account account, long now, CultureInfo culture)

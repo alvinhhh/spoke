@@ -53,6 +53,7 @@ internal sealed partial class Workspace
     private Flow syncRow = null!;
     private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary), historyNote = Theme.Text("", Theme.Secondary);
     private (Location Place, MailPage? Page)? coverageResult;
+    private long coverageRevision;
     private Button inboxLink = null!, newMail = null!;
     private readonly InboxArrivals arrivals = new();
     private ScrollViewer? listScroller;
@@ -209,7 +210,7 @@ internal sealed partial class Workspace
         list.ItemsPanel = Get<ItemsPanelTemplate>("RowsPanel");
         matchTemplate = Get<DataTemplate>("MatchTemplate");
         list.GroupStyle.Add(new() { HeaderTemplate = Get<DataTemplate>("DayTemplate"), HeaderContainerStyle = Get<Style>("DayStyle") });
-        more = Action("Older mail", Older, quiet: true);
+        more = Action("Load more", Older, quiet: true);
         // Its text lines up with the senders above it.
         more.Margin = new(20, 8, 0, 0);
         list.Footer = more;
@@ -731,6 +732,7 @@ internal sealed partial class Workspace
                     .Select(entry => entry.Source).OfType<Row>(),
                     current.Kind == Kind.Reminders)
                 : null;
+            long statusRevision = pump.StatusRevision;
             var (entries, older, page, versions) = await ReaderVisit.Fresh(() => viewedWrite,
                 () => Fetch(current, query, count, offset, source.Token, follow, selectionWindow), source.Token);
             if (!Current()) return false;
@@ -739,6 +741,8 @@ internal sealed partial class Workspace
             int known = 0;
             if (append)
             {
+                if (page != null && coverageResult is { Page: { } earlier } previous && previous.Place == current)
+                    page = pump.AppendCoverage(page, earlier, coverageRevision);
                 entries.InsertRange(0, Rows.Where(entry => !entry.OutsidePage));
                 known = entries.Count - fetched;
             }
@@ -791,11 +795,13 @@ internal sealed partial class Workspace
 #if SPOKE_BENCHMARK
             benchmark.Filled(query, page);
 #endif
-            if (older) more.Content = current.Kind == Kind.Reminders ? "More follow-ups" : "Older mail";
+            if (older) more.Content = current.Kind == Kind.Reminders ? "More follow-ups" : "Load more";
             more.Visibility = Shown(older);
             coverageResult = (current, page);
+            coverageRevision = statusRevision;
             if (!append && query == "" && current == Inbox && page != null) CheckInbox(page);
             ShowCoverage(current.Kind, page, append);
+            ShowHistoryProgress();
             bool visible = dialog == null && composer == null && MailShown && listPane.Visibility == Visibility.Visible;
             bool waiting = results.WaitingForRows;
             if (waiting && (!visible || !(searching ? HasFocus(search) : HasFocus(menu))))
@@ -939,10 +945,11 @@ internal sealed partial class Workspace
         }
         var view = current.Kind == Kind.Reminders ? View.FollowUps : current.View;
         long now = view == View.FollowUps ? Now : 0;
-        MailPage page;
+        MailPage? page = null;
         do
         {
-            page = await mail.List(AccountId, view, query, Math.Min(count - entries.Count, 200), offset + entries.Count, ct);
+            var next = await mail.List(AccountId, view, query, Math.Min(count - entries.Count, 200), offset + entries.Count, ct);
+            page = next.WithEarlierCoverage(page);
             foreach (var row in page.Rows)
             {
                 versions.TryAdd(row, page.Version);
@@ -1007,9 +1014,24 @@ internal sealed partial class Workspace
     private EmptyOutbox? SentLink => EmptyOutbox.Offer(
         place.Kind == Kind.Outbox && coverageResult?.Place == place, Rows.Any(), Query, results, AccountId);
 
-    private void RefreshInboxCoverage()
+    private void RefreshInboxCoverage(bool settled = false)
     {
-        if (ShowingInboxCoverage) ShowCoverage(Kind.Mail, coverageResult!.Value.Page);
+        if (!ShowingInboxCoverage || Rows.Any() || coverageResult?.Page is not { } page) return;
+        if (settled)
+        {
+            if (pump.InboxActivity(Scope.ToArray(), page, coverageRevision).Reload)
+            {
+                ShowCoverage(Kind.Mail, page);
+                // A read started before recovery can publish another partial page while we wait.
+                var origin = (mail, accounts, AccountId, results.Generation);
+                _ = Run(() => pages.RefreshWhenIdle(() => ShowingInboxCoverage && !Rows.Any() &&
+                    origin == (mail, accounts, AccountId, results.Generation) && coverageResult?.Page is { } latest &&
+                    pump.InboxActivity(Scope.ToArray(), latest, coverageRevision).Reload, () => Load()));
+                return;
+            }
+            CheckInbox(page, confirmOnly: true);
+        }
+        ShowCoverage(Kind.Mail, page);
     }
 
     private Task FollowEmptyLink()
@@ -1034,11 +1056,17 @@ internal sealed partial class Workspace
         };
     }
 
+    private (string Text, InboxEmptyAction? Action) DescribeInbox(MailPage page)
+    {
+        var activity = pump.InboxActivity(Scope.ToArray(), page, coverageRevision);
+        return InboxEmptyState.Describe(activity.Page, activity.Unavailable, activity.Syncing, ConfirmedInbox(page));
+    }
+
     private void ShowCoverage(Kind kind, MailPage? page, bool append = false)
     {
         if (kind == Kind.Mail && place == Inbox && Query == "" && !Rows.Any())
         {
-            var (text, action) = InboxEmptyState.Describe(page, InboxUnavailable(), pump.Syncing, ConfirmedInbox(page));
+            var (text, action) = page == null ? InboxEmptyState.Describe(null) : DescribeInbox(page);
             // A refresh keeps the button and its focus in place until the new answer is known.
             ShowCoverage(text, action ?? inboxAction);
         }
@@ -1093,19 +1121,25 @@ internal sealed partial class Workspace
         inboxLink.Visibility = Shown(action != InboxEmptyAction.None);
     }
 
-    // A metadata recheck can advance without changing the page. In All Accounts
-    // the page can also be offline or incomplete because of a different mailbox.
+    // A sync can replace the list's connection warning without changing rows.
     private void ShowHistoryProgress()
     {
-        var text = place.Kind == Kind.Mail && Query == "" && results.Matches(mail, accounts, AccountId, Query)
-            && pump.HistoryNote(Scope) is string progress ? progress + "." : "";
+        var text = "";
+        if (coverageResult?.Page is { } page && results.Matches(mail, accounts, AccountId, Query))
+        {
+            // The empty Inbox already describes a scope-wide outage.
+            if (pump.DisconnectedNote(Scope, page, coverageRevision) is string issue &&
+                !(ShowingInboxCoverage && !Rows.Any() && pump.InboxActivity(Scope.ToArray(), page, coverageRevision).Page.Offline))
+                text = issue + ".";
+            if (place.Kind == Kind.Mail && Query == "" && pump.HistoryNote(Scope, page, coverageRevision) is string progress)
+                text += (text.Length == 0 ? "" : "\n") + progress + ".";
+        }
         if (historyNote.Text != text) SetNote(historyNote, text);
     }
 
     private string Coverage(Kind kind, MailPage? page)
     {
         var parts = new List<string>();
-        if (page?.Offline == true) parts.Add("Offline.");
         bool partial = providerSearch?.IncompleteAfter(page?.Incomplete) ?? (page?.Incomplete == true);
         if (partial && Query != "" && providerSearch?.Pending != true && providerSearch?.Limited != true)
             parts.Add("Search results may be incomplete.");

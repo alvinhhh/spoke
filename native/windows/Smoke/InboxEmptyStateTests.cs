@@ -16,6 +16,8 @@ internal static class InboxEmptyStateTests
         await Confirmation();
         await Leaving();
         await Syncing();
+        await ScopedHistory();
+        await PageWarnings();
     }
 
     private static async Task OpenSentFromOutbox()
@@ -129,6 +131,134 @@ internal static class InboxEmptyStateTests
         That(check.Abandoned && Asked(engine).SequenceEqual(["work status"]), "a closed store or removed account ends the check");
     }
 
+    private static async Task ScopedHistory()
+    {
+        var clock = new Clock(1_800_000_000);
+        Account[] both = [Home, Work];
+        var ready = new MailStatus(0, false, false, false, 0, null, InboxCheckedAt: clock.Now);
+        var work = ready with { Offline = true };
+        int pages = 0, changes = 0;
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var engine = new Recorder(new Script()
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("sync", request =>
+            {
+                if (request.GetProperty("accountId").GetString() == Home.Id) return new SyncPage(false, 0);
+                if (work.Offline) throw new MailException("offline");
+                if (++pages == 2)
+                {
+                    second.TrySetResult();
+                    if (!release.Wait(TimeSpan.FromSeconds(15))) throw new TimeoutException();
+                }
+                return new SyncPage(pages == 1, 0, Incomplete: work.Incomplete);
+            })
+            .On("status", request => request.GetProperty("accountId").GetString() == Home.Id ? ready : work)
+            .On("achievements", _ => new InboxAchievements(false, true, 0, 0, 0, 0, false, [])));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fixture"), clock);
+        Task Tick() => pump.Run(both, () => { changes++; return Task.CompletedTask; }, default);
+        That(pump.InboxActivity(both, Empty, 0).Page.Incomplete, "Unknown accounts cannot confirm a clear Inbox");
+        await Tick();
+        var check = new InboxConfirmation(1);
+        await InboxConfirmation.Ask(mail, [Home], check, () => true, _ => Task.FromResult(false), _ => true);
+        long before = pump.InboxRevision([Home]), read = pump.StatusRevision;
+        That(before > 0 && pump.Problem(Work.Id) == "offline", "Only Work needs recovery");
+        work = ready with { HistoryPending = true, Incomplete = true };
+        List<string> started = [], saved = [];
+        pump.Started += started.Add;
+        pump.InboxCheckSaved += saved.Add;
+        pump.RequestMailbox(Work);
+        That(pump.InboxActivity(both, Empty, read).Syncing && !pump.InboxActivity([Home], Empty, read).Syncing,
+            "A queued refresh belongs to the visible account");
+        var run = Tick();
+        try
+        {
+            await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var home = pump.InboxActivity([Home], Empty, read);
+            var all = pump.InboxActivity(both, Empty with { OfflineAccounts = [Work.Id] }, read);
+            That(!run.IsCompleted && pump.Syncing && started.SequenceEqual([Work.Id]) && saved.SequenceEqual([Work.Id]) &&
+                pump.InboxRevision([Home]) == before &&
+                InboxEmptyState.Describe(home.Page, home.Unavailable, home.Syncing, check).Action == InboxEmptyAction.Done,
+                "A slow history page does not invalidate another account's completed confirmation");
+            That(!all.Syncing && !all.Unavailable && !all.Page.Offline && all.Page.Incomplete &&
+                !InboxEmptyState.NeedsConfirmation(all.Page, all.Unavailable, all.Syncing) &&
+                pump.Problem(Work.Id) == null && pump.InboxNotice(both, _ => true).Text == "" &&
+                !pump.InboxActivity([Work], Empty with { Offline = true }, read).Page.Offline,
+                "New history progress clears the old offline warning without declaring All accounts clear");
+        }
+        finally
+        {
+            release.Set();
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        That(changes == 1 && pump.InboxActivity(both, Empty, read).Page.Incomplete &&
+            pump.InboxRevision([Home]) == before, "Settled partial history still cannot confirm a clear Inbox");
+        work = ready;
+        pump.RequestMailbox(Work);
+        await Tick();
+        var settled = pump.InboxActivity(both, Empty, read);
+        That(InboxEmptyState.NeedsConfirmation(settled.Page, settled.Unavailable, settled.Syncing) &&
+            pump.InboxActivity(both, Empty with { Incomplete = true }, read).Reload &&
+            pump.InboxActivity([Work with { Email = "other@example.org" }], Empty, read).Page.Incomplete,
+            "Only settled, current mailboxes can confirm a complete page. An earlier partial page needs a fresh read");
+
+        var results = new SearchSession();
+        results.Select(mail, both, null, "");
+        foreach (bool incomplete in new[] { true, false })
+        {
+            var visible = Empty with { Incomplete = true };
+            var pending = results.Pages.Start();
+            int reloads = 0;
+            var recovery = results.Pages.RefreshWhenIdle(() => pump.InboxActivity(both, visible, read).Reload,
+                () => { reloads++; return Task.FromResult(true); });
+            visible = Empty with { Incomplete = incomplete };
+            results.Pages.Finish(pending);
+            await recovery.WaitAsync(TimeSpan.FromSeconds(5));
+            That(reloads == (incomplete ? 1 : 0), "Only a replacement page that is still incomplete needs another read");
+        }
+
+        int pulls = engine.Count("sync");
+        both = [Home, new("work", "graph", "me@example.org", "", [], "Regards", false)];
+        That(pump.InboxActivity(both, Empty, read).Page.Incomplete, "A new account reference waits for its lane");
+        await Tick();
+        var rebound = pump.InboxActivity(both, Empty, read);
+        That(engine.Count("sync") == pulls && InboxEmptyState.NeedsConfirmation(rebound.Page, rebound.Unavailable, rebound.Syncing) &&
+            pump.InboxActivity([Work with { Email = "other@example.org" }], Empty, read).Page.Incomplete,
+            "An idle tick restores confirmation eligibility only for the rebound account");
+    }
+
+    private static async Task PageWarnings()
+    {
+        var clock = new Clock(1_800_000_000);
+        int page = 0;
+        long? pause = null;
+        bool readable = true;
+        var engine = new Recorder(new Script()
+            .On("sync", _ => new SyncPage(++page % 2 == 1, 0, OutgoingError: page == 1 ? "smtpLogin" : null))
+            .On("status", _ => readable ? new MailStatus(0, false, false, false, 0, pause) : throw new MailException("unavailable")));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fixture"), clock);
+        Task Tick() => pump.Run([Work], () => Task.CompletedTask, default);
+        List<string?> warnings = [];
+        pump.InboxCheckSaved += id => warnings.Add(pump.Problem(id));
+        await Tick();
+        That(warnings.SequenceEqual(["smtpLogin"]) && pump.Problem(Work.Id) == "smtpLogin",
+            "A later history page cannot erase a send failure");
+        readable = false;
+        pump.RequestMailbox(Work);
+        await Tick();
+        That(pump.InboxActivity([Work], Empty, 0).Page.Incomplete,
+            "A failed status read cannot reuse an earlier complete result");
+        readable = true;
+        pause = clock.Now + 60;
+        pump.RequestMailbox(Work);
+        await Tick();
+        That(page == 5 && pump.PausedUntil(Work.Id)?.ToUnixTimeSeconds() == pause &&
+            pump.InboxActivity([Work], Empty, 0).Unavailable && !pump.RequestMailbox(Work),
+            "A provider hold published on the first page stops further pages and blocks confirmation");
+    }
+
     private static async Task Syncing()
     {
         var clock = new Clock(1_800_000_000);
@@ -137,7 +267,7 @@ internal static class InboxEmptyStateTests
         await using var mail = new Mail(engine);
         var pump = new SyncPump(mail, (_, _) => Task.FromResult("token"), clock);
         int started = 0;
-        pump.Started += () =>
+        pump.Started += _ =>
         {
             started++;
             That(pump.Syncing, "a sync is visible before it reaches the provider");

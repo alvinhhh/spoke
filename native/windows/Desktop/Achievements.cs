@@ -11,21 +11,17 @@ internal sealed partial class Workspace
     private ((Mail, Account[], string?, long, long) Key, long Started, InboxConfirmation Answers)? inboxCheck;
 
     // An answer holds for this mailbox view, page and sync only. A later one never uses it.
-    private (Mail, Account[], string?, long, long) InboxKey(MailPage page) => (mail, accounts, AccountId, page.Version, pump.Revision);
-
-    private bool InboxUnavailable()
-    {
-        var scope = Scope.ToArray();
-        return scope.Length == 0 || scope.Any(account => pump.Problem(account.Id) != null || pump.PausedUntil(account.Id) != null);
-    }
+    private (Mail, Account[], string?, long, long) InboxKey(MailPage page) =>
+        (mail, accounts, AccountId, page.Version, pump.InboxRevision(Scope));
 
     // Reuse confirmation until the page or sync changes, for at most a minute.
     // The engine's answer also depends on how recent the last full refresh is.
-    private void CheckInbox(MailPage page)
+    private void CheckInbox(MailPage page, bool confirmOnly = false)
     {
         InboxConfirmation? check = null;
         var scope = Scope.ToArray();
-        if (!Rows.Any() && InboxEmptyState.NeedsConfirmation(page, InboxUnavailable(), pump.Syncing))
+        var activity = pump.InboxActivity(scope, page, coverageRevision);
+        if (!Rows.Any() && InboxEmptyState.NeedsConfirmation(activity.Page, activity.Unavailable, activity.Syncing))
         {
             var key = InboxKey(page);
             if (inboxCheck is { } known && known.Key == key && !known.Answers.Abandoned &&
@@ -33,7 +29,7 @@ internal sealed partial class Workspace
             check = new(scope.Length);
             inboxCheck = (key, Environment.TickCount64, check);
         }
-        _ = RecordInbox(mail, scope, check);
+        if (check != null || !confirmOnly) _ = RecordInbox(mail, scope, check);
     }
 
     private InboxConfirmation? ConfirmedInbox(MailPage? page) =>

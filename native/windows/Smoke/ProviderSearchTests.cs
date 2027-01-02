@@ -9,6 +9,25 @@ internal static class ProviderSearchTests
 
     internal static async Task Pages()
     {
+        var first = Wire.Decode<MailPage>("""
+            {"ok":true,"data":{"rows":[],"more":true,"offline":false,"offlineAccounts":["a"],"incomplete":true,"version":1}}
+            """);
+        var last = Wire.Decode<MailPage>("""
+            {"ok":true,"data":{"rows":[],"more":false,"offline":false,"incomplete":false,"version":3}}
+            """);
+        var mixed = last.WithEarlierCoverage(first);
+        That(!mixed.Offline && mixed.IsOffline(Gmail.Id) && !mixed.IsOffline(Graph.Id) && mixed.Incomplete &&
+            !mixed.More && mixed.Version == last.Version && mixed.Rows == last.Rows,
+            "The last page retains earlier search gaps and only the disconnected mailbox");
+        var appended = (first with { OfflineAccounts = ["a", "c"] }).WithEarlierCoverage(mixed);
+        That(appended.OfflineAccounts!.SequenceEqual(["a", "c"]) && !appended.Offline &&
+            !last.WithEarlierCoverage(null).Incomplete && !last.IsOffline(Gmail.Id),
+            "Append combines mailbox IDs once and a fresh list clears the old scope");
+        var offline = (last with { Offline = true, Incomplete = true }).WithEarlierCoverage(mixed);
+        That(offline.IsOffline(Gmail.Id) && offline.IsOffline(Graph.Id) && offline.OfflineAccounts == null &&
+            !first.WithEarlierCoverage(offline).IsOffline(Graph.Id),
+            "Only an explicit outage covers every mailbox and a later mixed page can recover");
+
         const string query = "subject:\"June plans\" has:attachment";
         Account[] scope = [Gmail, Graph, Gmail with { Id = "c", Provider = "imap" },
             Gmail with { Id = "d", Provider = "pop3" }, Gmail with { Id = "e", Sample = true }];

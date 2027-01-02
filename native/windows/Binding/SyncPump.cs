@@ -12,10 +12,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     {
         public DateTimeOffset Next, Retry, ReadAfter, Blocked, LastAttempt;
         public DateTimeOffset? RegularFrom, ProbeAt;
-        public bool Pulling, Checked, Requested, Refreshing, InboxFirst, Incomplete, OfflineFailure;
+        public bool Pulling, Checked, Requested, Refreshing, InboxFirst, Incomplete, OfflineFailure, StatusKnown;
         public Account Mailbox { get; private set; } = account;
         private Account? statusOwner;
         public MailStatus? LastStatus;
+        public long StatusRevision;
         public long Completed;
         public int Failures;
         public string? Problem;
@@ -93,16 +94,61 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     public bool Running { get; private set; }
     // Run also looks for due mail without a sync. Only an exchange with a provider leaves the inbox in doubt.
     public bool Syncing => lanes.Values.Any(lane => lane.Pulling);
-    public event Action? Started;
-    public event Action? InboxCheckSaved;
+    public event Action<string>? Started;
+    public event Action<string>? InboxCheckSaved;
     public event Action<string>? MailboxChecked;
     // Moves on after every attempt, whether or not it changed any mail.
     public long Revision => revision;
+    // A pull can publish several per-mailbox statuses before the attempt ends.
+    public long StatusRevision { get; private set; }
     public string? Problem(string accountId) =>
         lanes.GetValueOrDefault(accountId) is { HasCurrentResult: true } lane ? lane.Problem : null;
 
     private Lane? CurrentLane(Account account) =>
         lanes.TryGetValue(account.Id, out var lane) && ReferenceEquals(lane.Mailbox, account) && lane.HasCurrentResult ? lane : null;
+
+    // A confirmation belongs to the last completed attempt in this view. While
+    // a lane is active its old answer cannot establish an empty Inbox.
+    public long InboxRevision(IEnumerable<Account> scope) =>
+        scope.Select(account => CurrentLane(account)?.Completed ?? 0).DefaultIfEmpty().Max();
+
+    public (MailPage Page, bool Unavailable, bool Syncing, bool Reload) InboxActivity(
+        Account[] scope, MailPage page, long pageRevision)
+    {
+        bool unavailable = scope.Length == 0, syncing = false, incomplete = false, newer = false;
+        List<string>? disconnected = null;
+        foreach (var account in scope)
+        {
+            if (account.Sample) continue;
+            var lane = CurrentLane(account);
+            unavailable |= PausedUntil(account.Id) != null || lane?.Problem != null;
+            if (Disconnected(account.Id, lane, page, pageRevision)) (disconnected ??= []).Add(account.Id);
+            if (lane == null)
+            {
+                syncing |= CheckingMailbox(account);
+                incomplete = true;
+                continue;
+            }
+            newer |= lane.StatusRevision > pageRevision;
+            var status = lane.StatusKnown ? lane.LastStatus : null;
+            // Only progress from this attempt can distinguish a history page
+            // from the initial Inbox check. Neither proves complete coverage.
+            syncing |= lane.Requested || lane.Pulling && lane.Completed == 0 && status?.HistoryPending != true;
+            incomplete |= lane.Completed == 0 || lane.Incomplete ||
+                status is not { Incomplete: false, HistoryPending: false, HistoryStalled: false };
+        }
+        bool offline = scope.All(a => a.Sample) ? page.Offline : disconnected?.Count == scope.Length;
+        incomplete |= disconnected != null;
+        // A stale partial page still needs a list read. A newer status alone
+        // cannot establish that a conversation wasn't omitted from the page.
+        bool reload = newer && page.Incomplete && !incomplete && !syncing && !unavailable;
+        var effective = page with
+        {
+            Offline = offline, OfflineAccounts = offline ? null : disconnected?.ToArray(),
+            Incomplete = page.Incomplete || incomplete
+        };
+        return (effective, unavailable, syncing, reload);
+    }
 
     private static bool NeedsSignIn(Account account, string? problem) =>
         account.Kind != null && problem is "unauthorized" or "denied" or "smtpLogin" or "addressChanged";
@@ -125,34 +171,74 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         return issue == null ? synced : synced == null ? issue : issue + "\n" + synced;
     }
 
-    public string? HistoryNote(IEnumerable<Account> scope)
+    // An earlier successful check cannot clear a new page warning. A later
+    // status can retire it even when no messages changed and the list stayed put.
+    private static bool Disconnected(string accountId, Lane? lane, MailPage? page, long pageRevision) =>
+        page != null && (lane?.LastStatus == null || lane.StatusRevision <= pageRevision)
+            ? page.IsOffline(accountId) : lane?.LastStatus?.Offline == true;
+
+    // Appending rows must not revive a warning cleared since the previous load.
+    public MailPage AppendCoverage(MailPage next, MailPage previous, long previousRevision)
+    {
+        if (previous.OfflineAccounts is { Length: > 0 } ids && previousRevision < StatusRevision)
+        {
+            var remaining = ids.Where(id => !lanes.TryGetValue(id, out var lane) || !lane.HasCurrentResult ||
+                Disconnected(id, lane, previous, previousRevision)).ToArray();
+            previous = previous with { OfflineAccounts = remaining };
+        }
+        return next.WithEarlierCoverage(previous);
+    }
+
+    // More specific errors already have their own notice and action.
+    public string? DisconnectedNote(IEnumerable<Account> scope, MailPage page, long pageRevision)
+    {
+        var visible = scope.Where(a => !a.Sample).ToArray();
+        var disconnected = visible.Where(account =>
+        {
+            var lane = CurrentLane(account);
+            return lane?.Problem == null && PausedUntil(account.Id) == null &&
+                Disconnected(account.Id, lane, page, pageRevision);
+        }).ToArray();
+        return disconnected.Length switch
+        {
+            0 => null,
+            1 when visible.Length > 1 => $"{disconnected[0].Email} · Disconnected",
+            1 => "Disconnected",
+            _ => $"{disconnected.Length} accounts disconnected"
+        };
+    }
+
+    public string? HistoryNote(IEnumerable<Account> scope, MailPage? page = null, long pageRevision = 0)
     {
         long now = clock.GetUtcNow().ToUnixTimeSeconds();
         var visible = scope.Where(a => !a.Sample).ToArray();
-        List<(Account Account, MailStatus Status)> pending = [];
+        Account? pending = null;
+        string? pause = null;
+        int count = 0, rechecks = 0, pauses = 0;
         foreach (var account in visible)
         {
-            if (CurrentLane(account) is not { Problem: null, LastStatus: { HistoryStalled: false, HistoryPending: true } status }
-                || status.Offline || status.RetryAfter > now || PausedUntil(account.Id) != null) continue;
-            pending.Add((account, status));
+            if (CurrentLane(account) is not { Problem: null, LastStatus: { Offline: false } status } lane
+                || status.RetryAfter > now || PausedUntil(account.Id) != null ||
+                Disconnected(account.Id, lane, page, pageRevision)) continue;
+            // InboxNotice has the folder warning and its Retry action.
+            if (status.HistoryFailure(now)) continue;
+            if (status.HistoryPause(now, CultureInfo.CurrentCulture) is string until)
+            {
+                pause = visible.Length > 1 ? $"{account.Email} · {until}" : until;
+                pauses++;
+                continue;
+            }
+            if (!status.HistoryPending && !status.HistoryStalled) continue;
+            pending = account;
+            count++;
+            if (status.HistoryChecked >= 0) rechecks++;
         }
-        if (pending.Count == 0) return null;
-        if (pending.Count == 1)
-        {
-            var (account, status) = pending[0];
-            var note = status.HistoryNote(now, CultureInfo.CurrentCulture);
-            return visible.Length > 1 ? $"{account.Email} · {note}" : note;
-        }
-        var title = $"Older mail in {pending.Count} accounts";
-        bool checking = pending.All(item => item.Status.HistoryChecked >= 0);
-        long total = 0;
-        foreach (var (_, status) in pending)
-        {
-            if ((checking ? status.HistoryChecked : status.HistoryMessages) is not long value ||
-                value < 0 || value > long.MaxValue - total) return title;
-            total += value;
-        }
-        return $"{title} · {total:N0} {(checking ? "checked" : "on device")}";
+        if (pauses > 1) pause = $"Folders paused in {pauses} accounts";
+        if (pending == null) return pause;
+        var title = rechecks == count ? "Mail recheck" : rechecks == 0 ? "Older mail" : "Mail history";
+        var progress = count > 1 ? $"{title} in {count} accounts" :
+            visible.Length > 1 ? $"{pending.Email} · {title}" : title;
+        return pause == null ? progress : $"{pause}.\n{progress}";
     }
 
     // An open menu can outlive a sync, the account or the store that supplied it.
@@ -169,6 +255,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     public (string Text, InboxAction? Action) InboxNotice(Account[] accounts, Func<Provider, bool> configured)
     {
         var lines = new List<string>();
+        int stalledCount = 0, stalledIndex = -1;
         InboxAction? action = null;
         foreach (var account in accounts.Where(a => !a.Sample))
         {
@@ -180,7 +267,10 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             if (CurrentLane(account) is not { } lane) continue;
             if (lane.Problem is not string code)
             {
-                if (lane.LastStatus is not { HistoryStalled: true, Offline: false } stalled) continue;
+                if (lane.LastStatus is not { Offline: false } stalled ||
+                    !stalled.HistoryFailure(clock.GetUtcNow().ToUnixTimeSeconds())) continue;
+                if (++stalledCount > 1) continue;
+                stalledIndex = lines.Count;
                 lines.Add($"{account.Email} · Some folders couldn’t update");
                 if (lines.Count == 1 && !CheckingMailbox(account) && account.Kind is Provider kind &&
                     (account.Standard || configured(kind)) &&
@@ -194,6 +284,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 lane.LastStatus?.AddressChange?.Fits(account, clock.GetUtcNow().ToUnixTimeSeconds()) == true) continue;
             bool signIn = NeedsSignIn(account, code);
             if (code == "offline" || signIn) action = new(this, account, signIn, configured);
+        }
+        if (stalledCount > 1)
+        {
+            lines[stalledIndex] = $"Folder sync issues in {stalledCount} accounts";
+            action = null;
         }
         return (string.Join("\n", lines), lines.Count == 1 ? action : null);
     }
@@ -557,7 +652,8 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             lane.Requested = false;
                             lane.Pulling = true;
                             lane.Completed = 0;
-                            Started?.Invoke();
+                            lane.StatusKnown = false;
+                            Started?.Invoke(account.Id);
                             bool firstPull = afterWake != null && afterWake.Remove(account.Id, out var original) && lane.Matches(original);
                             await Pull(account, lane, Changed, () => Waiting(account), inboxFirst, firstPull, ct);
                             lane.LastAttempt = clock.GetUtcNow();
@@ -606,6 +702,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         if (!awaited.Contains(account.Id) || lane.Checked || lane.Completed == 0 || lane.Failures > 0 ||
             now - lane.LastAttempt < Recent || lane.Next - now < Near) return false;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bool started = false;
         checking = (lane, limit);
         try
         {
@@ -621,11 +718,14 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             bool limited = false, asked = false;
             if (!limit.IsCancellationRequested)
             {
+                bool known = lane.StatusKnown;
                 (lane.Checked, lane.Pulling, lane.Completed) = (true, true, 0);
                 limit.CancelAfter(CheckLimit);
                 try
                 {
-                    Started?.Invoke();
+                    started = true;
+                    lane.StatusKnown = false;
+                    Started?.Invoke(account.Id);
                     var access = await secret(account, limit.Token);
                     limit.Token.ThrowIfCancellationRequested();
                     // Token refresh can outlive the reminder or the mailbox it belongs to.
@@ -633,6 +733,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                     if (await AlertDue(account.Id) != pending)
                     {
                         lane.Checked = false;
+                        lane.StatusKnown = known;
                         lane.Completed = ++revision;
                         return lane.Next == default && lane.Blocked <= clock.GetUtcNow();
                     }
@@ -659,7 +760,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             // during an unsuccessful check never turns that check into a send.
             return lane.Next == default && lane.Blocked <= clock.GetUtcNow();
         }
-        finally { checking = null; }
+        finally
+        {
+            checking = null;
+            if (started && lane.HasCurrentResult && !ct.IsCancellationRequested) MailboxChecked?.Invoke(account.Id);
+        }
     }
 
     private async Task<ReminderAlert?> AlertDue(string accountId)
@@ -707,9 +812,16 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             if (page > 0 && await waiting()) break;
             // Publish the first Inbox check and any further history progress
             // before waiting for another page. A recheck need not change rows.
-            if (page > 0 && ((page == 1 && !account.Standard) || lane.Incomplete || lane.LastStatus?.HistoryPending == true)
-                && await ReadStatus(account.Id, lane) != null && lane.HasCurrentResult && !ct.IsCancellationRequested)
-                InboxCheckSaved?.Invoke();
+            if (page > 0 && (page == 1 || lane.Incomplete || lane.LastStatus?.HistoryPending == true))
+            {
+                var status = await ReadStatus(account.Id, lane);
+                outgoing ??= status?.OutgoingError;
+                lane.Problem = outgoing;
+                if (status?.RetryAfter is long after) lane.Blocked = Resume(after, clock.GetUtcNow());
+                if (status != null && lane.HasCurrentResult && !ct.IsCancellationRequested)
+                    InboxCheckSaved?.Invoke(account.Id);
+                if (lane.Blocked > clock.GetUtcNow()) break;
+            }
             try
             {
                 var result = account.Standard
@@ -717,7 +829,10 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                     : await mail.Sync(account.Id, token ??= await Credential(), ct, inboxFirst: inboxFirst);
                 inboxFirst = false;
                 more = result.More;
-                outgoing = result.OutgoingError;
+                // A successful page supersedes an earlier offline attempt now,
+                // even if the next history page takes minutes to arrive.
+                outgoing = result.OutgoingError ?? outgoing;
+                lane.Problem = outgoing;
                 resumeAt = result.ResumeAt;
                 // The list also shows coverage, which can change without new rows.
                 bool coverageChanged = lane.Incomplete != result.Incomplete;
@@ -757,6 +872,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             if (lane.Next < lane.ReadAfter) lane.Next = lane.ReadAfter;
         }
         await Pause(account.Id, lane, problem == "rateLimited", now);
+        if (lane.StatusKnown) lane.Problem ??= lane.LastStatus?.OutgoingError;
         // Selection checks Blocked separately, even if the probe's provider
         // pause ends before the original retry.
         if (failedProbe) return;
@@ -779,15 +895,22 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         try
         {
             var status = await mail.Status(accountId);
+            lane.StatusKnown = true;
             lane.LastStatus = status;
+            lane.StatusRevision = ++StatusRevision;
             return status;
         }
         catch (MailException)
         {
-            // Keep the last Inbox check and warnings. A previous page's count
-            // cannot establish that history is still being fetched.
-            if (lane.LastStatus is { HistoryPending: true } previous)
-                lane.LastStatus = previous with { HistoryPending = false, HistoryChecked = null, HistoryMessages = null };
+            lane.StatusKnown = false;
+            // Keep the last Inbox check and genuine warnings. Neither a stale
+            // count nor a past listing deadline proves work is still pending.
+            if (lane.LastStatus is { } previous && (previous.HistoryPending || previous.HistoryRetryAfter != null))
+                lane.LastStatus = previous with
+                {
+                    HistoryPending = false, HistoryChecked = null, HistoryMessages = null,
+                    HistoryStalled = previous.HistoryFailure(clock.GetUtcNow().ToUnixTimeSeconds()), HistoryRetryAfter = null
+                };
             return null;
         }
     }

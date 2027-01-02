@@ -665,12 +665,19 @@ struct Search {
     limited: bool,
 }
 struct Lease<'a>(&'a Mutex<HashSet<String>>, String);
+
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Ok(mut busy) = self.0.lock() {
             busy.remove(&self.1);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repair {
+    DuringImport,
+    Any,
 }
 fn identity(p: Provider, subject: &str) -> String {
     let scheme = match p {
@@ -686,7 +693,18 @@ fn identity(p: Provider, subject: &str) -> String {
 struct PagePlan {
     poll: Poll,
     reading_history: bool,
+    listing_gmail: bool,
     failures: u8,
+}
+
+impl PagePlan {
+    fn prepare(&self, client: &mut Client<impl Transport>) {
+        if self.reading_history {
+            client.set_arrival_attempt(self.failures);
+        } else {
+            client.set_import_attempt(self.failures);
+        }
+    }
 }
 
 fn plan_page(m: &Mailbox, poll: Poll) -> Result<PagePlan> {
@@ -713,6 +731,11 @@ fn plan_page(m: &Mailbox, poll: Poll) -> Result<PagePlan> {
     Ok(PagePlan {
         poll,
         reading_history,
+        // Once import completes, live pages use the main stream. A
+        // continuation alone no longer means a listing of older messages.
+        listing_gmail: m.account.provider == Provider::Gmail
+            && !reading_history
+            && cursor.streams.first().is_none_or(|s| s.cursor.is_none()),
         failures,
     })
 }
@@ -1058,15 +1081,28 @@ fn commit_mail_page(
             &|uid| inventory.same_generation(uid),
         )?
     } else if let Some(qualifies) = live_inbox {
-        let changes = m.apply_inbox_changes(page, cursor, !more, qualifies)?;
+        let gmail = m.account.provider == Provider::Gmail;
+        let deferred = page
+            .deferred
+            .iter()
+            .filter(|uid| gmail && page.gmail_added.contains(*uid))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let cached = if deferred.is_empty() {
+            HashSet::new()
+        } else {
+            m.cached_inbox_ids(&deferred)?
+        };
+        let mut changes = m.apply_inbox_changes(page, cursor, !more, qualifies)?;
         arrivals = changes.arrivals;
-        if m.account.provider == Provider::Gmail && !changes.threads.is_empty() {
-            state.arrivals.confirm_history(
-                id,
-                state.version.load(Ordering::Relaxed) + 1,
-                page,
-                qualifies,
-            );
+        let version = state.version.load(Ordering::Relaxed) + 1;
+        if gmail && !changes.threads.is_empty() {
+            state.arrivals.confirm_history(id, version, page, qualifies);
+        }
+        if !cached.is_empty() {
+            state
+                .arrivals
+                .confirm_cached(id, version, &cached, &mut changes.threads);
         }
         changes.threads
     } else {
@@ -1334,10 +1370,24 @@ impl Engine {
                 PagePlan {
                     poll: Poll::ReceiveOnly(Slot::Spare),
                     reading_history: false,
+                    listing_gmail: false,
                     failures: 0,
                 }
             };
-            client.set_import_attempt(plan.failures);
+            // Don't spend the last seconds of a wake on another full
+            // listing. Tiny time slices can turn every healthy body on
+            // that page into a separate repair. The next wake still gets
+            // its first turn, even after a slow sign-in.
+            if page > 0 && plan.listing_gmail {
+                // A page that can defer every item divides this allowance
+                // between 12 reads plus a final profile check.
+                let minimum = if plan.failures >= 4 { 16 } else { 10 };
+                if deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(minimum)
+                {
+                    break;
+                }
+            }
+            plan.prepare(client);
             result = match self.fetch_page(a, client, cancel, plan) {
                 Err(Error::Cancelled) if !cancel.load(Ordering::Acquire) => break,
                 other => other?,
@@ -1365,7 +1415,7 @@ impl Engine {
             Poll::Foreground(now())
         };
         let plan = plan_page(self.lock()?.store.mailbox(&account.id)?, poll)?;
-        client.set_import_attempt(plan.failures);
+        plan.prepare(client);
         self.fetch_page(account, client, cancel, plan)
     }
 
@@ -1761,7 +1811,6 @@ impl Engine {
             _ => &mut cursor.streams[i],
         };
         let inbox_delta = graph && stream.folder == "inbox" && stream.cursor.is_some();
-        let mut added = HashSet::new();
         let rechecks = |ids: &[&str]| {
             self.lock()
                 .and_then(|state| Ok(state.store.mailbox(id)?.listing_rechecks(ids)?))
@@ -1777,8 +1826,8 @@ impl Engine {
             } else if !graph {
                 client
                     .gmail_history(anchor, stream.next.as_deref(), limit)
-                    .map(|(page, ids)| {
-                        added = ids;
+                    .map(|(mut page, ids)| {
+                        page.gmail_added = ids;
                         page
                     })
             } else {
@@ -2097,7 +2146,7 @@ impl Engine {
             &page,
             &serde_json::to_string(&cursor)?,
             incomplete,
-            Some(&|message| inbox_delta || added.contains(&message.id)),
+            Some(&|message| inbox_delta || page.gmail_added.contains(&message.id)),
         )?;
         drop(s);
         // A failed folder or discovery walk must not block repairs in healthy
@@ -2110,7 +2159,17 @@ impl Engine {
                 .streams
                 .iter()
                 .any(|s| s.failures == 0 && s.retry_after <= clock && s.needs_page());
-        let (repaired, remains) = if writes || (more && !routine) || cursor.listings_paused(clock) {
+        let (repaired, remains) = if reading_history
+            && !writes
+            && page.next.is_none()
+            && page.deferred.is_empty()
+            && !cancel.load(Ordering::Acquire)
+        {
+            // Check the whole live feed before retrying one missing message.
+            // A repair must not request another listing or extend a wake.
+            let (count, _) = self.recover_from(id, client, cancel, Repair::DuringImport)?;
+            (count, false)
+        } else if writes || (more && !routine) || cursor.listings_paused(clock) {
             (0, false)
         } else {
             // A background wake already calls pull_page up to eight times.
@@ -2158,30 +2217,77 @@ impl Engine {
         client: &Client<T>,
         cancel: &Cancel,
     ) -> Result<(usize, bool)> {
+        self.recover_from(id, client, cancel, Repair::Any)
+    }
+
+    fn recover_from<T: Transport>(
+        &self,
+        id: &str,
+        client: &Client<T>,
+        cancel: &Cancel,
+        mode: Repair,
+    ) -> Result<(usize, bool)> {
         check(cancel)?;
+        let bounded = mode == Repair::DuringImport;
+        if bounded && !client.can_recheck_during_import() {
+            return Ok((0, false));
+        }
+        let mut headers_only = false;
         let uid = {
             let state = self.lock()?;
             let mailbox = state.store.mailbox(id)?;
             let clock = now();
-            let Some(uid) = mailbox.next_recheck(clock)? else {
+            let gmail = mailbox.account.provider == Provider::Gmail;
+            // Prioritize confirmed arrivals. Older versions and some history
+            // records left no proof either way, so also give an uncached ID a
+            // turn. Revalidating cached copies can wait for the listing.
+            let next = if gmail && let Some(uid) = mailbox.next_deferred_arrival(clock)? {
+                Some(uid)
+            } else if bounded {
+                mailbox.next_deferred_read(clock)?
+            } else {
+                mailbox.next_recheck(clock)?
+            };
+            let Some(uid) = next else {
                 return Ok((0, false));
             };
-            if mailbox.account.provider == Provider::Gmail {
+            if gmail {
                 // Rechecking a missing ID needs its own raw GET and may also
                 // need metadata. Leave it queued if the next page must wait.
                 let reads = gmail_budget::Reads::load(mailbox, clock)?;
+                if bounded && !reads.can_spare_read() {
+                    return Ok((0, false));
+                }
                 if reads.resume_at(1).is_some() {
                     return Ok((0, true));
+                }
+                if bounded {
+                    let Some(attempt) = mailbox.start_import_retry(&uid, clock)? else {
+                        return Ok((0, false));
+                    };
+                    // A slow body transfer may leave too little time even for
+                    // headers. Give each path a full turn across restarts.
+                    headers_only = attempt % 2 == 0;
                 }
                 reads.reserve(mailbox, 1, clock)?;
             }
             uid
         };
         let mut page = spoke_model::Page::default();
-        match client.recheck_message(&uid) {
+        let read = if headers_only {
+            client.recheck_headers_during_import(&uid)
+        } else if bounded {
+            client.recheck_during_import(&uid)
+        } else {
+            client.recheck_message(&uid)
+        };
+        match read {
             Ok(mail) if mail.account_id == id && mail.id == uid => page.messages.push(mail),
             Ok(_) => return Err(Error::WrongAccount),
             Err(Remote::NotFound) => page.removed.push(uid.clone()),
+            // A short optional read timing out does not undo a successful
+            // history page. Its retry was already scheduled before the GET.
+            Err(Remote::Offline | Remote::WindowClosed) if bounded => return Ok((0, false)),
             // A failed item after a successful list must not monopolize every
             // subsequent repair. Keep the ID and any good cached copy.
             Err(Remote::Offline) => {
@@ -2209,14 +2315,25 @@ impl Engine {
         let mut state = self.lock()?;
         let m = state.store.mailbox_mut(id)?;
         let was_incomplete = m.status()?.0;
-        let touched = m.apply(&page, None)?;
-        m.postpone_recheck(&uid, now())?;
-        let remains = m.next_recheck(now())?.is_some()
-            || (m.get::<i64>("writeRetryAfter")?.unwrap_or(0) <= now() && m.ready_edits()? > 0);
-        let count = touched.len();
+        let changes = m.apply_repair(&page)?;
+        if !bounded {
+            m.postpone_recheck(&uid, now())?;
+        }
+        let remains = mode == Repair::Any
+            && (m.next_recheck(now())?.is_some()
+                || (m.get::<i64>("writeRetryAfter")?.unwrap_or(0) <= now()
+                    && m.ready_edits()? > 0));
+        let count = changes.threads.len();
         if count > 0 || was_incomplete != m.status()?.0 {
+            state.arrivals.record(
+                id,
+                state.version.load(Ordering::Relaxed) + 1,
+                changes.arrivals,
+                &[],
+            );
             state.changed(
-                touched
+                changes
+                    .threads
                     .into_iter()
                     .map(|thread_id| ThreadKey {
                         account_id: id.to_owned(),

@@ -219,12 +219,18 @@ pub(crate) fn insert(
     Ok(store_message(db, account, m, old)?.0)
 }
 
+enum InboxInsert {
+    None,
+    Candidate,
+    DeferredArrival,
+}
+
 fn store_message(
     db: &Connection,
     account: &Account,
     m: &Message,
     old: Option<&Message>,
-) -> Result<(String, bool)> {
+) -> Result<(String, InboxInsert)> {
     if m.account_id != account.id {
         return Err(Error::WrongAccount);
     }
@@ -400,7 +406,7 @@ fn store_message(
     }
     db.prepare_cached("INSERT OR REPLACE INTO search(rowid,sender,recipients,subject,body,filename) VALUES(?1,?2,?3,?4,?5,?6)")?
         .execute(params![rid,format!("{} {}",mail.from,sender),format!("{} {}",mail.to.join(" "),mail.cc.join(" ")),mail.subject,mail.body,mail.attachments.iter().map(|a|a.name.as_str()).collect::<Vec<_>>().join(" ")])?;
-    if old.is_none() {
+    let deferred_arrival = if old.is_none() {
         // Progress from an ID to metadata is still a failed body read.
         // Preserve the original deadline and attempt count across queues.
         if placeholder {
@@ -410,9 +416,13 @@ fn store_message(
             )?
             .execute([&mail.id])?;
         }
-        db.prepare_cached("DELETE FROM deferred_reads WHERE uid=?1")?
-            .execute([&mail.id])?;
-    }
+        db.prepare_cached("DELETE FROM deferred_reads WHERE uid=?1 RETURNING arrival")?
+            .query_row([&mail.id], |row| row.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false)
+    } else {
+        false
+    };
     if placeholder {
         if old.is_some() && prior.is_none() {
             // Drafts are mutable. A replacement or a different message at
@@ -476,7 +486,12 @@ fn store_message(
     if !outbox::local_sent::local(account, &mail.id) {
         outbox::observe(db, account, &mail)?;
     }
-    Ok((mail.thread_id, incoming))
+    let insert = match (incoming, deferred_arrival) {
+        (false, _) => InboxInsert::None,
+        (true, true) => InboxInsert::DeferredArrival,
+        (true, false) => InboxInsert::Candidate,
+    };
+    Ok((mail.thread_id, insert))
 }
 pub(crate) fn rebuild(db: &Connection, tid: &str) -> Result<()> {
     let latest:Option<(i64,String)>=db.prepare_cached("SELECT rowid,payload FROM messages WHERE tid=?1 ORDER BY folder='drafts',sent_at DESC,uid DESC LIMIT 1")?
@@ -513,10 +528,12 @@ pub struct InboxDelivery {
     pub id: String,
     pub thread_id: String,
     pub at: i64,
+    pub confirmed_by_history: bool,
 }
 
 enum PageSource<'a> {
     Import(Option<(&'a str, &'a str)>),
+    Repair(ObservedInbox<'a>),
     Search {
         checkpoint: &'a str,
         append: bool,
@@ -654,6 +671,50 @@ impl Mailbox {
             .optional()?)
     }
 
+    /// Keep newly added mail ahead of both old listing misses and cached
+    /// messages that need to be verified after an expired cursor.
+    pub fn next_deferred_arrival(&self, clock: i64) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT uid FROM deferred_reads WHERE arrival=1 AND retry_after<=?1
+                 ORDER BY retry_after,uid LIMIT 1",
+                [clock],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn next_deferred_read(&self, clock: i64) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT uid FROM deferred_reads WHERE retry_after<=?1
+                 ORDER BY retry_after,uid LIMIT 1",
+                [clock],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Reserve before network I/O so a cancelled wake cannot repeatedly
+    /// spend its last seconds on the same ID. A short read timing out should
+    /// not postpone a normal retry for days once the listing finishes.
+    /// Return the attempt number, starting at one, only if the ID was due.
+    pub fn start_import_retry(&self, id: &str, clock: i64) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row(
+                "UPDATE deferred_reads SET retry_after=?2 + CASE import_attempts
+                WHEN 0 THEN 60 WHEN 1 THEN 300 WHEN 2 THEN 900 ELSE 3600 END,
+                import_attempts=import_attempts+1
+             WHERE uid=?1 AND retry_after<=?2 RETURNING import_attempts",
+                params![id, clock],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn defer_recheck(&self, id: &str, until: i64) -> Result<()> {
         self.schedule_recheck(id, until, "SET retry_after=?2 WHERE uid=?1")
     }
@@ -695,6 +756,20 @@ impl Mailbox {
     /// commit replays only upserts, never a partially advanced checkpoint.
     pub fn apply(&mut self, page: &Page, checkpoint: Option<(&str, &str)>) -> Result<Vec<String>> {
         self.apply_page(page, PageSource::Import(checkpoint))
+    }
+
+    /// A direct read cannot advance a provider cursor or prove a delivery
+    /// by itself. Only a saved history event can confirm a new arrival.
+    pub fn apply_repair(&mut self, page: &Page) -> Result<InboxChanges> {
+        let mut arrivals = Vec::new();
+        let threads = self.apply_page(
+            page,
+            PageSource::Repair(ObservedInbox {
+                qualifies: &|_| false,
+                entries: &mut arrivals,
+            }),
+        )?;
+        Ok(InboxChanges { threads, arrivals })
     }
 
     /// Rechecked after a body download, deletion or sync removes the last
@@ -834,6 +909,7 @@ impl Mailbox {
         };
         let (checkpoint, covered, end_of_pass, incomplete) = match source {
             PageSource::Import(checkpoint) => (checkpoint, Some(&[][..]), false, None),
+            PageSource::Repair(_) => (None, Some(&[][..]), false, None),
             PageSource::Search { checkpoint, .. } => (
                 Some(("remoteSearch", checkpoint)),
                 Some(&[][..]),
@@ -881,11 +957,16 @@ impl Mailbox {
                 "INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM messages WHERE uid=?1",
             )?
             .execute([id])?;
+            let arrival = matches!(source, PageSource::Sync { .. })
+                && self.account.provider == spoke_model::Provider::Gmail
+                && page.gmail_added.contains(id);
             tx.prepare_cached(
-                "INSERT OR IGNORE INTO deferred_reads(uid)
-                 SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM messages WHERE uid=?1)",
+                "INSERT INTO deferred_reads(uid,arrival)
+                 SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM messages WHERE uid=?1)
+                 ON CONFLICT(uid) DO UPDATE SET arrival=1
+                 WHERE excluded.arrival=1 AND deferred_reads.arrival=0",
             )?
-            .execute([id])?;
+            .execute(params![id, arrival])?;
         }
         if matches!(checkpoint, Some(("remoteSearch", _)))
             && !matches!(source, PageSource::Search { append: true, .. })
@@ -959,21 +1040,26 @@ impl Mailbox {
                 }
                 touched.insert(prior.thread_id.clone());
             }
-            let (tid, incoming) = store_message(&tx, &self.account, m, old.as_ref())?;
-            if incoming
-                && let PageSource::Sync {
-                    arrivals: Some(observed),
-                    ..
+            let (tid, insert) = store_message(&tx, &self.account, m, old.as_ref())?;
+            if let PageSource::Sync {
+                arrivals: Some(observed),
+                ..
+            }
+            | PageSource::Repair(observed)
+            | PageSource::Search {
+                arrivals: observed, ..
+            } = &mut source
+                && match insert {
+                    InboxInsert::None => false,
+                    InboxInsert::Candidate => (observed.qualifies)(m),
+                    InboxInsert::DeferredArrival => true,
                 }
-                | PageSource::Search {
-                    arrivals: observed, ..
-                } = &mut source
-                && (observed.qualifies)(m)
             {
                 observed.entries.push(InboxDelivery {
                     id: m.id.clone(),
                     thread_id: tid.clone(),
                     at: m.at,
+                    confirmed_by_history: matches!(insert, InboxInsert::DeferredArrival),
                 });
             }
             touched.insert(tid);

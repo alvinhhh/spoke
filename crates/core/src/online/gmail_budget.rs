@@ -39,7 +39,15 @@ impl Reads {
     /// Wait until a whole page can finish even if every raw read needs a
     /// metadata fallback. An early retry must not extend the pause.
     pub(super) fn resume_at(&self, limit: u16) -> Option<i64> {
-        let mut used = PAGE + (RAW + METADATA) * usize::from(limit);
+        self.wait_for(PAGE + (RAW + METADATA) * usize::from(limit))
+    }
+
+    /// During import, keep enough for a fresh changes check after this read.
+    pub(super) fn can_spare_read(&self) -> bool {
+        self.wait_for(2 * (PAGE + RAW + METADATA)).is_none()
+    }
+
+    fn wait_for(&self, mut used: usize) -> Option<i64> {
         for &(at, cost) in self.0.iter().rev() {
             used = used.saturating_add(cost);
             if used > ALLOWANCE {

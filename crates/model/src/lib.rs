@@ -275,6 +275,10 @@ pub struct Page {
     /// The store records them for repair alongside the provider continuation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred: Vec<String>,
+    /// Gmail history distinguishes new messages from changes to old ones.
+    /// Only a live provider page can supply this evidence.
+    #[serde(skip)]
+    pub gmail_added: std::collections::HashSet<String>,
     /// Only a live relist can attest to a cached revision.
     #[serde(skip)]
     pub revalidated: Vec<CachedRevision>,

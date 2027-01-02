@@ -6,6 +6,18 @@ fn request(provider: Provider, method: Method, path: &[&str]) -> blocking::Reque
 }
 
 #[test]
+fn a_gmail_repair_can_use_its_reserved_time_without_a_second_cut() {
+    let mut http = Http::new(Provider::Gmail, "synthetic".into()).unwrap();
+    let mut body = Request::endpoint(Provider::Gmail, Method::GET, &["messages", "id"]).unwrap();
+    let now = Instant::now();
+    http.deadline = Some(now + Duration::from_secs(20));
+    body.content_deadline = Some(now + Duration::from_secs(18));
+    let body = http.timed_request(body).unwrap();
+    let timeout = *body.timeout().unwrap();
+    assert!(timeout > Duration::from_secs(16) && timeout <= Duration::from_secs(18));
+}
+
+#[test]
 fn graph_mime_leaves_time_for_a_header_get_in_the_same_window() {
     let raw = request(Provider::Graph, Method::GET, &["messages", "id", "$value"]);
     let headers = request(Provider::Graph, Method::GET, &["messages", "id"]);
@@ -64,8 +76,14 @@ fn search_keeps_its_own_body_allowance_and_unbounded_reads_keep_client_defaults(
         request_timeout(Provider::Graph, &raw, None, search),
         Ok(search)
     );
+    let mut http = Http::new(Provider::Graph, "synthetic".into()).unwrap();
+    let now = Instant::now();
+    http.deadline = short.map(|left| now + left);
+    let cancel = AtomicBool::new(false);
+    let transport = SearchTransport::new(&http, &cancel);
+    let allowed = search.map(|left| transport.body_deadline(now + left, now) - now);
     assert_eq!(
-        request_timeout(Provider::Graph, &raw, short, search),
+        request_timeout(Provider::Graph, &raw, short, allowed),
         Ok(Some(Duration::from_millis(1500)))
     );
     assert_eq!(

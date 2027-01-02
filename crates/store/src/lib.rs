@@ -199,6 +199,23 @@ fn apply_schema(db: &Connection) -> Result<()> {
     )? {
         db.execute_batch("ALTER TABLE recheck ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")?;
     }
+    // Existing missing IDs retain their retry time and prior failures, but
+    // carry no proof of a new delivery or an import-time attempt.
+    for name in ["arrival", "import_attempts"] {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deferred_reads') WHERE name=?1)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )? {
+            db.execute_batch(&format!(
+                "ALTER TABLE deferred_reads ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"
+            ))?;
+        }
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS deferred_arrivals_due
+         ON deferred_reads(retry_after,uid) WHERE arrival=1",
+    )?;
     // A constant default leaves existing mail in place. Readers derive old
     // previews on demand until the message is next synced.
     if !db.query_row(

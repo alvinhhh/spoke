@@ -134,6 +134,7 @@ fn retries_share_one_order_and_survive_metadata_replays_until_a_direct_read() {
     assert_eq!(m.next_recheck(0).unwrap().as_deref(), Some("a"));
     m.postpone_recheck("a", 10).unwrap();
     assert_eq!(m.next_recheck(10).unwrap().as_deref(), Some("b"));
+    assert_eq!(m.next_deferred_arrival(10).unwrap(), None);
     m.defer_recheck("b", 50).unwrap();
     assert_eq!(m.next_recheck(10).unwrap().as_deref(), Some("c"));
     m.defer_recheck("c", 40).unwrap();
@@ -147,7 +148,9 @@ fn retries_share_one_order_and_survive_metadata_replays_until_a_direct_read() {
     let mut store = open(&dir);
     let m = store.mailbox_mut("personal").unwrap();
     assert_eq!(m.next_recheck(3609).unwrap(), None);
+    assert_eq!(m.next_deferred_arrival(3610).unwrap(), None);
     m.apply_sync(&copy("a", "3", None), "3", true).unwrap();
+    assert_eq!(m.next_deferred_arrival(i64::MAX).unwrap(), None);
     assert_eq!(m.next_recheck(3609).unwrap(), None);
     assert_eq!(m.next_recheck(3610).unwrap().as_deref(), Some("a"));
     m.apply(&copy("a", "3", None), None).unwrap();
@@ -165,6 +168,146 @@ fn retries_share_one_order_and_survive_metadata_replays_until_a_direct_read() {
     assert_eq!(m.message("a").unwrap().body, "read now");
     assert_eq!(m.next_recheck(i64::MAX).unwrap(), None);
     assert_eq!(m.status().unwrap(), (false, false));
+}
+
+#[test]
+fn delayed_arrival_survives_a_timeout_replay_and_restart_without_promoting_old_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir);
+    let m = store.mailbox_mut("personal").unwrap();
+    let mut batch = deferred("new");
+    batch.deferred.push("earlier".into());
+    batch.gmail_added.insert("new".into());
+    m.apply_sync(&batch, "1", false).unwrap();
+    assert_eq!(m.next_deferred_arrival(10).unwrap().as_deref(), Some("new"));
+    assert_eq!(m.start_import_retry("new", 10).unwrap(), Some(1));
+    assert_eq!(m.start_import_retry("new", 10).unwrap(), None);
+    m.apply_sync(&batch, "2", false).unwrap();
+    drop(store);
+    let mut store = open(&dir);
+    let m = store.mailbox_mut("personal").unwrap();
+    assert_eq!(m.next_deferred_arrival(69).unwrap(), None);
+    assert_eq!(m.next_deferred_arrival(70).unwrap().as_deref(), Some("new"));
+    assert_eq!(m.start_import_retry("new", 70).unwrap(), Some(2));
+    assert_eq!(m.next_deferred_arrival(369).unwrap(), None);
+    assert!(
+        m.apply_repair(&copy("earlier", "3", Some("old")))
+            .unwrap()
+            .arrivals
+            .is_empty()
+    );
+    let found = copy("new", "4", Some("new"));
+    let recovered = m.apply_repair(&found).unwrap();
+    assert_eq!(recovered.arrivals.len(), 1);
+    assert_eq!(recovered.arrivals[0].id, "new");
+    assert!(m.apply_repair(&found).unwrap().arrivals.is_empty());
+    assert_eq!(m.next_deferred_arrival(i64::MAX).unwrap(), None);
+    assert_eq!(m.next_recheck(i64::MAX).unwrap(), None);
+    assert_eq!(m.get::<i64>("sync").unwrap(), Some(2));
+}
+
+#[test]
+fn short_import_attempts_never_consume_a_full_recheck_backoff_step() {
+    for headers in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir);
+        let m = store.mailbox_mut("personal").unwrap();
+        let mut added = deferred("new");
+        added.gmail_added.insert("new".into());
+        m.apply_sync(&added, "1", false).unwrap();
+        let mut due = 10;
+        for (attempt, delay) in (1..).zip([60, 300, 900, 3600, 3600]) {
+            assert_eq!(m.start_import_retry("new", due).unwrap(), Some(attempt));
+            assert_eq!(m.next_recheck(due + delay - 1).unwrap(), None);
+            due += delay;
+            assert_eq!(m.next_recheck(due).unwrap().as_deref(), Some("new"));
+        }
+        if headers {
+            // A metadata response moves a missing body into the cached queue.
+            m.apply_repair(&copy("new", "2", None)).unwrap();
+        }
+        drop(store);
+        let store = open(&dir);
+        let m = store.mailbox("personal").unwrap();
+        for delay in [3600, 7200] {
+            m.postpone_recheck("new", due).unwrap();
+            assert_eq!(m.next_recheck(due + delay - 1).unwrap(), None);
+            due += delay;
+            assert_eq!(m.next_recheck(due).unwrap().as_deref(), Some("new"));
+        }
+    }
+}
+
+#[test]
+fn upgrading_deferred_reads_preserves_retry_order_and_only_flags_new_arrivals() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir);
+    let m = store.mailbox_mut("personal").unwrap();
+    m.apply_sync(&copy("cached", "1", Some("keep me")), "1", true)
+        .unwrap();
+    let mut history = deferred("a");
+    history.deferred.extend(["cached", "z"].map(String::from));
+    m.apply_sync(&history, "2", true).unwrap();
+    m.postpone_recheck("z", 10).unwrap();
+    m.defer_recheck("cached", 3620).unwrap();
+    m.defer_recheck("a", 3630).unwrap();
+    m.db.execute_batch(
+        "DROP INDEX deferred_arrivals_due;
+         ALTER TABLE deferred_reads DROP COLUMN import_attempts;
+         ALTER TABLE deferred_reads DROP COLUMN arrival;",
+    )
+    .unwrap();
+    drop(store);
+
+    let mut store = open(&dir);
+    let m = store.mailbox_mut("personal").unwrap();
+    assert!(
+        m.db.query_row(
+            "SELECT partial FROM pragma_index_list('deferred_reads')
+             WHERE name='deferred_arrivals_due'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    );
+    assert_eq!(m.next_deferred_arrival(i64::MAX).unwrap(), None);
+    assert_eq!(m.next_recheck(3609).unwrap(), None);
+    assert_eq!(m.next_recheck(3610).unwrap().as_deref(), Some("z"));
+    let mut added = deferred("new");
+    added.gmail_added.insert("new".into());
+    let changes = m.apply_inbox_changes(&added, "3", true, &|_| true).unwrap();
+    assert!(changes.arrivals.is_empty());
+    assert_eq!(
+        m.next_deferred_arrival(3600).unwrap().as_deref(),
+        Some("new")
+    );
+    assert_eq!(m.start_import_retry("new", 3600).unwrap(), Some(1));
+    drop(store);
+
+    let mut store = open(&dir);
+    let m = store.mailbox_mut("personal").unwrap();
+    assert_eq!(m.message("cached").unwrap().body, "keep me");
+    assert_eq!(m.next_deferred_arrival(3659).unwrap(), None);
+    assert_eq!(
+        m.next_deferred_arrival(3660).unwrap().as_deref(),
+        Some("new")
+    );
+    assert_eq!(m.next_recheck(3609).unwrap(), None);
+    assert_eq!(m.next_recheck(3660).unwrap().as_deref(), Some("z"));
+    // The pre-upgrade failure makes the second delay two hours.
+    m.postpone_recheck("z", 3610).unwrap();
+    for (id, due) in [("cached", 3620), ("a", 3630), ("new", 3660), ("z", 10810)] {
+        assert_eq!(m.next_recheck(due - 1).unwrap(), None);
+        assert_eq!(m.next_recheck(due).unwrap().as_deref(), Some(id));
+        let changes = m.apply_repair(&copy(id, "4", Some("read"))).unwrap();
+        if id == "new" {
+            assert_eq!(changes.arrivals.len(), 1);
+            assert_eq!(changes.arrivals[0].id, "new");
+        } else {
+            assert!(changes.arrivals.is_empty());
+        }
+    }
+    assert_eq!(m.next_recheck(i64::MAX).unwrap(), None);
 }
 
 #[test]

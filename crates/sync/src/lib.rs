@@ -146,11 +146,27 @@ pub struct Folder {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ContentRetry {
     Strict,
+    Arrivals,
     Headers,
     DeferPage,
 }
 
 impl ContentRetry {
+    fn usable_body(self, result: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+        match result {
+            Err(e) if self.allows_headers() => match e {
+                // A broken transfer can still have readable headers.
+                Error::Server
+                | Error::Protocol
+                | Error::Forbidden
+                | Error::Offline
+                | Error::Invalid => Ok(None),
+                _ => Err(e),
+            },
+            other => other,
+        }
+    }
+
     fn allows_headers(self) -> bool {
         self != Self::Strict
     }
@@ -421,6 +437,15 @@ impl<T: Transport> Client<T> {
         };
     }
 
+    /// During an initial Gmail import, the next live changes check may be
+    /// several pages away. Keep readable siblings on the first attempt.
+    pub fn set_arrival_attempt(&mut self, failures: u8) {
+        self.set_import_attempt(failures);
+        if self.retry == ContentRetry::Strict && self.account.provider == Provider::Gmail {
+            self.retry = ContentRetry::Arrivals;
+        }
+    }
+
     fn request(&self, method: Method, path: &[&str]) -> Result<Request> {
         Request::endpoint(self.account.provider, method, path)
     }
@@ -461,18 +486,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn usable_body(&self, result: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
-        match result {
-            Err(e) if self.retry.allows_headers() => match e {
-                // A broken transfer can still have readable headers.
-                Error::Server
-                | Error::Protocol
-                | Error::Forbidden
-                | Error::Offline
-                | Error::Invalid => Ok(None),
-                _ => Err(e),
-            },
-            other => other,
-        }
+        self.retry.usable_body(result)
     }
 
     /// Retry a write only after an explicit refusal or proof it never left the device.
@@ -594,6 +608,44 @@ impl<T: Transport> Client<T> {
             Provider::Graph => self.graph_recheck(id)?,
             Provider::Imap | Provider::Pop3 => return self.message(id),
         };
+        Ok(coverage::Budget::default().admit(message))
+    }
+
+    /// Check before selecting an optional repair after a Gmail history page.
+    pub fn can_recheck_during_import(&self) -> bool {
+        self.import_retry_deadline(std::time::Instant::now())
+            .is_ok()
+    }
+
+    fn import_retry_deadline(&self, now: std::time::Instant) -> Result<std::time::Instant> {
+        use std::time::Duration;
+
+        if self.account.provider != Provider::Gmail || self.window.is_some() {
+            return Err(Error::Unsupported);
+        }
+        // Leave at least a second of the wake for work after the repair.
+        if self
+            .transport
+            .background_deadline()
+            .is_some_and(|end| end.saturating_duration_since(now) < Duration::from_secs(3))
+        {
+            return Err(Error::WindowClosed);
+        }
+        Ok(now + Duration::from_secs(2))
+    }
+
+    /// Recheck one missing Gmail message during import. The wake may have become too short
+    /// since selection, in which case no GET is sent.
+    pub fn recheck_during_import(&self, id: &str) -> Result<Message> {
+        let deadline = self.import_retry_deadline(std::time::Instant::now())?;
+        let message = self.gmail_recheck_until(id, Some(deadline))?;
+        Ok(coverage::Budget::default().admit(message))
+    }
+
+    /// Spend the entire import retry window on one Gmail metadata GET.
+    pub fn recheck_headers_during_import(&self, id: &str) -> Result<Message> {
+        let deadline = self.import_retry_deadline(std::time::Instant::now())?;
+        let message = self.gmail_recheck_headers_until(id, Some(deadline))?;
         Ok(coverage::Budget::default().admit(message))
     }
 

@@ -39,7 +39,7 @@ pub struct Request {
     pub(crate) body: Vec<u8>,
     pub(crate) if_match: Option<String>,
     pub(crate) prefer: Option<String>,
-    content_deadline: Option<Instant>,
+    pub(super) content_deadline: Option<Instant>,
 }
 
 impl fmt::Debug for Request {
@@ -155,6 +155,10 @@ pub struct Response {
 
 pub trait Transport: Send + Sync {
     fn execute(&self, request: Request) -> Result<Response>;
+    /// End of the current background wake, if this transport has one.
+    fn background_deadline(&self) -> Option<Instant> {
+        None
+    }
     /// Raw message source only. Returning None requires a separate envelope read.
     fn read_content(&self, request: Request) -> Result<Option<Vec<u8>>> {
         content(self.execute(request))
@@ -189,7 +193,7 @@ pub(super) struct SearchTransport<'client, 'cancel, T> {
     stalled: AtomicBool,
 }
 
-impl<'client, 'cancel, T> SearchTransport<'client, 'cancel, T> {
+impl<'client, 'cancel, T: Transport> SearchTransport<'client, 'cancel, T> {
     pub(super) fn new(inner: &'client T, cancel: &'cancel AtomicBool) -> Self {
         Self {
             inner,
@@ -207,6 +211,15 @@ impl<'client, 'cancel, T> SearchTransport<'client, 'cancel, T> {
             return Err(Error::WindowClosed);
         }
         Ok(())
+    }
+
+    // Search can always show an envelope. Keep at least half of the wake
+    // for that fallback, even when the shared search budget is longer.
+    fn body_deadline(&self, deadline: Instant, now: Instant) -> Instant {
+        match self.inner.background_deadline() {
+            Some(end) => deadline.min(now + end.saturating_duration_since(now) / 2),
+            None => deadline,
+        }
     }
 }
 
@@ -226,7 +239,7 @@ impl<T: Transport> Transport for SearchTransport<'_, '_, T> {
         if self.stalled.load(Ordering::Acquire) || Instant::now() >= deadline {
             return Ok(None);
         }
-        request.content_deadline = Some(deadline);
+        request.content_deadline = Some(self.body_deadline(deadline, Instant::now()));
         let result = self.inner.read_content(request);
         if matches!(result, Err(Error::Offline)) {
             self.stalled.store(true, Ordering::Release);
@@ -347,21 +360,20 @@ fn request_timeout(
     provider: Provider,
     request: &blocking::Request,
     window: Option<Duration>,
-    search_body: Option<Duration>,
+    content: Option<Duration>,
 ) -> Result<Option<Duration>> {
     // No bytes have been sent yet. The distinction matters for POSTs.
     if window.is_some_and(|left| left < MIN_WINDOW) {
         return Err(Error::WindowClosed);
     }
     let cap = Duration::from_secs(90);
-    if let Some(body) = search_body {
-        // Search has its own shared allowance and leaves half for metadata.
-        if body.is_zero() {
+    if let Some(remaining) = content {
+        // The caller has already reserved time for any remaining requests.
+        // A second proportional cut here can starve a large message forever.
+        if remaining.is_zero() {
             return Err(Error::Offline);
         }
-        return Ok(Some(
-            window.map_or(body, |left| body.min(left.min(cap) / 2)),
-        ));
+        return Ok(Some(remaining.min(window.unwrap_or(cap)).min(cap)));
     }
     let Some(mut left) = window else {
         return Ok(None);
@@ -432,6 +444,10 @@ impl Http {
 }
 
 impl Transport for Http {
+    fn background_deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     fn execute(&self, req: Request) -> Result<Response> {
         Self::collect(self.open(req)?)
     }

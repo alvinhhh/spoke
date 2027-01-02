@@ -12,6 +12,8 @@ struct Pending {
     checkpoint: String,
     next: Option<String>,
     changes: Vec<Change>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    slow: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -125,28 +127,33 @@ impl<T: Transport> Client<T> {
             checkpoint: checkpoint.into(),
             next,
             changes,
+            slow: false,
         };
         self.load_history(pending, limit)
     }
 
     fn load_history(&self, mut pending: Pending, limit: u16) -> Result<(Page, HashSet<String>)> {
-        let count = pending.changes.len().min(usize::from(limit));
-        let batch: Vec<_> = pending.changes.drain(..count).collect();
-        let next = if pending.changes.is_empty() {
-            pending.next
+        // Reduce only the locally checkpointed batch. Keep the provider's
+        // page size and continuation intact. A restart should not spend four
+        // more wakes on the remaining IDs of this same slow history record.
+        let slow = self.transport.background_deadline().is_some()
+            && (pending.slow
+                || matches!(self.retry, ContentRetry::Headers | ContentRetry::DeferPage));
+        let mode = if slow && self.retry != ContentRetry::DeferPage {
+            ContentRetry::Headers
         } else {
-            let tail = serde_json::to_string(&pending).map_err(|_| Error::Protocol)?;
-            Some(format!("{LOCAL}{tail}"))
+            self.retry
         };
-        let mut page = Page {
-            cursor: next.is_none().then_some(pending.checkpoint),
-            next,
-            ..Default::default()
-        };
+        let count = pending
+            .changes
+            .len()
+            .min(usize::from(if slow { limit.min(2) } else { limit }));
+        let batch: Vec<_> = pending.changes.drain(..count).collect();
+        let mut page = Page::default();
         self.gmail_load(
             &mut page,
             batch.iter().map(|c| c.id.as_str()).collect(),
-            true,
+            Some(mode),
         )?;
         // A more recent read may have superseded this change. A matching
         // revision must include all the label changes at that revision.
@@ -165,6 +172,15 @@ impl<T: Transport> Client<T> {
             {
                 return Err(Error::Protocol);
             }
+        }
+        if pending.changes.is_empty() {
+            page.next = pending.next;
+            page.cursor = page.next.is_none().then_some(pending.checkpoint);
+        } else {
+            pending.slow =
+                slow && (!page.deferred.is_empty() || page.messages.iter().any(body_unavailable));
+            let tail = serde_json::to_string(&pending).map_err(|_| Error::Protocol)?;
+            page.next = Some(format!("{LOCAL}{tail}"));
         }
         let added = batch
             .into_iter()

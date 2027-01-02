@@ -149,9 +149,12 @@ fn http_reserves_time_for_headers_without_changing_the_outer_deadline() {
     let request = || Request::endpoint(Provider::Graph, Method::GET, &["messages", "a"]).unwrap();
     let now = Instant::now();
     http.deadline = Some(now + Duration::from_secs(10));
+    let cancel = AtomicBool::new(false);
+    let search = SearchTransport::new(&http, &cancel);
     for (seconds, cap) in [(2, 2), (20, 5)] {
         let mut req = request();
-        req.content_deadline = Some(now + Duration::from_secs(seconds));
+        req.content_deadline = Some(search.body_deadline(now + Duration::from_secs(seconds), now));
+        assert_eq!(req.content_deadline, Some(now + Duration::from_secs(cap)));
         let prepared = http.timed_request(req).unwrap();
         assert!(*prepared.timeout().unwrap() <= Duration::from_secs(cap));
     }

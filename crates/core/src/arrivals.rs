@@ -2,7 +2,7 @@
 //! insertions only for this engine session, without changing message identity
 //! or making the list wait for the mailbox writer.
 use spoke_store::{InboxDelivery, Row};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 struct Arrival {
@@ -22,6 +22,12 @@ struct Recent {
 }
 
 impl Recent {
+    fn was_removed(&self, account: &str, id: &str) -> bool {
+        self.removed
+            .iter()
+            .any(|(owner, removed)| owner == account && removed == id)
+    }
+
     fn insert(
         &mut self,
         account: &str,
@@ -65,24 +71,24 @@ impl Arrivals {
             recent.removed.push_back((account.into(), id.clone()));
         }
         for entry in entries {
-            if !recent
-                .removed
-                .iter()
-                .any(|(owner, id)| owner == account && *id == entry.id)
-            {
+            if !recent.was_removed(account, &entry.id) {
                 recent.insert(account, version, entry, Some(version));
             }
         }
     }
 
-    // A Gmail search alone cannot distinguish new mail from a label change.
+    // Search can retrieve a message that history already identified as new.
+    // A search hit by itself still cannot distinguish mail from a label change.
     pub(crate) fn await_history(&self, account: &str, version: u64, entries: Vec<InboxDelivery>) {
         if entries.is_empty() {
             return;
         }
         let mut recent = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for entry in entries {
-            recent.insert(account, version, entry, None);
+            if !recent.was_removed(account, &entry.id) {
+                let confirmed = entry.confirmed_by_history.then_some(version);
+                recent.insert(account, version, entry, confirmed);
+            }
         }
     }
 
@@ -109,6 +115,33 @@ impl Arrivals {
                 }
             }
         }
+    }
+
+    // A search may already have the Inbox copy when history reports the
+    // addition but its own GET fails. Publish that change just once, keeping
+    // the original search version so readers can compare it to their baseline.
+    pub(crate) fn confirm_cached(
+        &self,
+        account: &str,
+        version: u64,
+        ids: &HashSet<String>,
+        touched: &mut Vec<String>,
+    ) {
+        let mut recent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            if let Some(hit) = recent
+                .events
+                .iter_mut()
+                .rev()
+                .find(|hit| hit.account == account && hit.message.id == *id)
+                && hit.confirmed.is_none()
+            {
+                hit.confirmed = Some(version);
+                touched.push(hit.message.thread_id.clone());
+            }
+        }
+        touched.sort_unstable();
+        touched.dedup();
     }
 
     pub(crate) fn forget(&self, account: &str) {

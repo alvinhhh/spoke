@@ -268,6 +268,161 @@ fn spent(f: &Fixture, at: i64, units: usize) {
         .unwrap();
 }
 
+fn paused_listing_with_missing(added: &[&str]) -> (Fixture, i64) {
+    let f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"nextPageToken":"older"})),
+    ]);
+    f.sync(None).unwrap();
+    let retry = now() + 3600;
+    {
+        let mut state = f.engine.lock().unwrap();
+        let m = state.store.mailbox_mut(&f.account.id).unwrap();
+        let mut cursor = m.get::<SyncState>("sync").unwrap().unwrap();
+        cursor.streams[0].retry_after = retry;
+        cursor.streams[0].failures = 2;
+        m.apply_sync(
+            &model::Page {
+                deferred: vec!["first".into(), "second".into()],
+                gmail_added: added.iter().map(|id| (*id).to_owned()).collect(),
+                ..Default::default()
+            },
+            &serde_json::to_string(&cursor).unwrap(),
+            false,
+        )
+        .unwrap();
+    }
+    (f, retry)
+}
+
+#[test]
+fn a_paused_listing_can_recover_one_absent_message_after_an_affordable_history_check() {
+    let (mut f, retry) = paused_listing_with_missing(&["first", "second"]);
+    // A quiet check leaves exactly one read. Save it for the next
+    // history request, and finish a paged feed before spending spare units.
+    spent(&f, now(), 4704);
+    f.wire
+        .expect([get("history?startHistoryId=20", json!({"historyId":"21"}))]);
+    assert_eq!(f.sync(None).unwrap()["changed"], 0);
+    f.wire.done();
+    f.restart();
+    spent(&f, now() - 60, 4704);
+    f.wire.expect([get(
+        "history?startHistoryId=21",
+        json!({"historyId":"22","nextPageToken":"part2"}),
+    )]);
+    assert_eq!(f.sync(None).unwrap()["changed"], 0);
+    f.wire.done();
+    f.restart();
+    f.wire.expect([
+        get(
+            "history?startHistoryId=21&pageToken=part2",
+            json!({"historyId":"22"}),
+        ),
+        get("messages/first?format=raw", raw("first", "Blue notebook")),
+    ]);
+    let recovered = f.sync(None).unwrap();
+    assert_eq!(recovered["changed"], 1);
+    assert_eq!(recovered["more"], false);
+    assert_eq!(recovered["incomplete"], true);
+    assert_eq!(count(&f), 1);
+    let cursor = saved::<SyncState>(&f, "sync").unwrap();
+    assert_eq!(cursor.streams[0].retry_after, retry);
+    f.wire.done();
+}
+
+#[test]
+fn an_interrupted_arrival_retry_leaves_the_next_turn_for_a_healthy_message_after_restart() {
+    for offline in [false, true] {
+        let (mut f, retry) = paused_listing_with_missing(&["first", "second"]);
+        f.wire.expect([
+            get("history?startHistoryId=20", json!({"historyId":"21"})),
+            Exchange {
+                verb: Method::GET,
+                suffix: "messages/first?format=raw",
+                reply: Err(if offline {
+                    Remote::Offline
+                } else {
+                    Remote::WindowClosed
+                }),
+            },
+        ]);
+        if offline {
+            f.wire.expect([Exchange {
+                verb: Method::GET,
+                suffix: "messages/first?format=metadata",
+                reply: Err(Remote::Offline),
+            }]);
+        }
+        let first = f.sync(None).unwrap();
+        assert_eq!(first["changed"], 0);
+        assert_eq!(first["more"], false);
+        f.wire.done();
+        f.restart();
+        f.wire.expect([
+            get("history?startHistoryId=21", json!({"historyId":"22"})),
+            get("messages/second?format=raw", raw("second", "April order")),
+            get("history?startHistoryId=22", json!({"historyId":"23"})),
+        ]);
+        assert_eq!(f.sync(None).unwrap()["changed"], 1);
+        assert_eq!(f.sync(None).unwrap()["changed"], 0);
+        f.wire.done();
+        let cursor = saved::<SyncState>(&f, "sync").unwrap();
+        assert_eq!(cursor.streams[0].retry_after, retry);
+        let state = f.engine.lock().unwrap();
+        let mailbox = state.store.mailbox(&f.account.id).unwrap();
+        assert_eq!(mailbox.next_deferred_arrival(now()).unwrap(), None);
+        assert_eq!(
+            mailbox
+                .next_deferred_arrival(now() + 61)
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+    }
+}
+
+#[test]
+fn arrival_priority_does_not_strand_unmarked_mail_behind_a_paused_listing() {
+    let (mut f, retry) = paused_listing_with_missing(&["second"]);
+    f.restart();
+    f.wire.expect([
+        get("history?startHistoryId=20", json!({"historyId":"21"})),
+        get("messages/second?format=raw", raw("second", "New delivery")),
+        get("history?startHistoryId=21", json!({"historyId":"22"})),
+        get("messages/first?format=raw", raw("first", "Old invoice")),
+    ]);
+    for _ in 0..2 {
+        let stamp = f.sync(None).unwrap();
+        assert_eq!(stamp["changed"], 1);
+        assert_eq!(stamp["more"], false);
+    }
+    f.wire.done();
+    let inbox = f
+        .engine
+        .execute(Request::List {
+            account_id: None,
+            view: Some(View::Inbox),
+            query: None,
+            limit: None,
+            offset: None,
+        })
+        .unwrap();
+    let rows = inbox["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(
+            row.get("inboxArrival").is_some(),
+            row["threadId"] == "second"
+        );
+    }
+    assert_eq!(
+        saved::<SyncState>(&f, "sync").unwrap().streams[0].retry_after,
+        retry
+    );
+}
+
 #[test]
 fn a_read_budget_survives_restart_without_moving_the_cursor_or_pausing_sends() {
     let mut f = Fixture::gmail();
@@ -306,6 +461,108 @@ fn a_read_budget_survives_restart_without_moving_the_cursor_or_pausing_sends() {
 }
 
 #[test]
+fn arrival_with_an_unreadable_sibling_is_delivered_on_the_first_import_turn() {
+    for background in [false, true] {
+        let mut f = Fixture::gmail();
+        f.wire.expect([
+            get("profile", json!({"historyId":"20"})),
+            get("messages", json!({"nextPageToken":"older"})),
+        ]);
+        f.sync(None).unwrap();
+        let listing = saved::<SyncState>(&f, "sync").unwrap();
+        // Enough for changes but not another listing. An unreadable message
+        // must not hold the other delivery hostage across multiple wakes.
+        spent(&f, now(), 4100);
+        f.wire.expect([
+            get(
+                "history?startHistoryId=20",
+                json!({"historyId":"21","history":[
+                    {"id":"21","messagesAdded":[{"message":{"id":"bad"}},{"message":{"id":"good"}}]}
+                ]}),
+            ),
+            reply(Method::GET, "messages/bad?format=raw", 500, json!({})),
+            reply(Method::GET, "messages/bad?format=metadata", 500, json!({})),
+            get("messages/good?format=raw", raw("good", "Ready for pickup")),
+        ]);
+        let cancel = Cancel::default();
+        let result = if background {
+            f.engine.background(
+                &f.account,
+                &mut f.client,
+                &cancel,
+                Instant::now() + Duration::from_secs(10),
+                SyncMode::Background,
+            )
+        } else {
+            f.engine.foreground_page(
+                &f.account,
+                &mut f.client,
+                None,
+                &cancel,
+                SyncMode::Foreground,
+            )
+        }
+        .unwrap();
+        assert_eq!(result["changed"], 1);
+        f.wire.done();
+        let inbox = f
+            .engine
+            .execute(Request::List {
+                account_id: None,
+                view: Some(View::Inbox),
+                query: None,
+                limit: None,
+                offset: None,
+            })
+            .unwrap();
+        assert_eq!(inbox["rows"][0]["threadId"], "good");
+        assert!(inbox["rows"][0]["inboxArrival"].is_number());
+        // Arrival markers are scoped to this session. The saved mail,
+        // continuation and missing sibling must also survive reopening.
+        f.restart();
+        assert_eq!(count(&f), 1);
+        let cursor = saved::<SyncState>(&f, "sync").unwrap();
+        assert_eq!(cursor.streams[0].next, listing.streams[0].next);
+        assert_eq!(
+            cursor.gmail_history.unwrap().feed.cursor.as_deref(),
+            Some("21")
+        );
+        let state = f.engine.lock().unwrap();
+        let m = state.store.mailbox(&f.account.id).unwrap();
+        assert_eq!(
+            m.next_deferred_arrival(now()).unwrap().as_deref(),
+            Some("bad")
+        );
+    }
+}
+
+#[test]
+fn arrival_retries_headers_with_a_fresh_deadline_after_restart() {
+    let (mut f, _) = paused_listing_with_missing(&["first"]);
+    {
+        let state = f.engine.lock().unwrap();
+        let mailbox = state.store.mailbox(&f.account.id).unwrap();
+        // Simulate a previous wake that expired halfway through the raw GET.
+        mailbox.start_import_retry("first", now() - 61).unwrap();
+    }
+    f.restart();
+    f.wire.expect([
+        get("history?startHistoryId=20", json!({"historyId":"21"})),
+        get(
+            "messages/first?format=metadata",
+            gmail_relist::metadata("first"),
+        ),
+    ]);
+    assert_eq!(f.sync(None).unwrap()["changed"], 1);
+    f.wire.done();
+    let state = f.engine.lock().unwrap();
+    let mailbox = state.store.mailbox(&f.account.id).unwrap();
+    let mail = mailbox.message("first").unwrap();
+    assert!(spoke_sync::body_unavailable(&mail));
+    assert_eq!(mailbox.next_deferred_arrival(i64::MAX).unwrap(), None);
+}
+
+#[test]
 fn a_borrowed_foreground_turn_retries_only_its_own_arrivals() {
     for (listing_failures, feed_failures) in [(0, 2), (4, 0)] {
         let mut f = Fixture::gmail();
@@ -335,12 +592,21 @@ fn a_borrowed_foreground_turn_retries_only_its_own_arrivals() {
             ),
             reply(Method::GET, "messages/arrival", 500, json!({})),
         ]);
-        if feed_failures == 2 {
-            f.wire.expect([get(
+        f.wire.expect([if feed_failures == 2 {
+            get(
                 "messages/arrival?format=metadata",
                 gmail_relist::metadata("arrival"),
-            )]);
-        }
+            )
+        } else {
+            // A previous listing failure cannot give the first arrival
+            // check permission to defer an entire page of refusals.
+            reply(
+                Method::GET,
+                "messages/arrival?format=metadata",
+                403,
+                json!({}),
+            )
+        }]);
         let page = f.engine.foreground_page(
             &f.account,
             &mut f.client,

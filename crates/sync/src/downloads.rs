@@ -34,7 +34,7 @@ impl<T: Transport> Client<T> {
         // before we accept headers alone. Don't leave that response idle
         // while another message is still being read.
         count > 1
-            && !self.retry.allows_headers()
+            && matches!(self.retry, ContentRetry::Strict | ContentRetry::Arrivals)
             && self.window.is_none()
             && self.transport.concurrent_reads()
     }
@@ -42,12 +42,12 @@ impl<T: Transport> Client<T> {
     /// One worker per page. Only the second GET in each pair runs there.
     /// Metadata and parsing stay here, so a slow read can never fan out to the
     /// rest of the page. A streaming transport hands back an unread response.
-    pub(super) fn download_page<'a, C>(
+    pub(super) fn download_page<'a, C, M: Into<Option<Message>>>(
         &self,
         page: &mut Page,
         ids: &[&'a str],
         mut prepare: impl FnMut(&'a str) -> Result<Option<(Request, C)>>,
-        mut finish: impl FnMut(&'a str, C, Result<Option<Vec<u8>>>) -> Result<Message>,
+        mut finish: impl FnMut(&'a str, C, Result<Option<Vec<u8>>>) -> Result<M>,
     ) -> Result<()> {
         let transport = &self.transport;
         thread::scope(|scope| {
@@ -71,7 +71,7 @@ impl<T: Transport> Client<T> {
                 let (request, context) = match prepared {
                     Ok(prepared) => prepared,
                     Err(e) => {
-                        budget.add(page, id, Err(e))?;
+                        budget.add(page, id, Err::<M, _>(e))?;
                         continue;
                     }
                 };
@@ -88,7 +88,7 @@ impl<T: Transport> Client<T> {
                     )?;
                     continue;
                 };
-                let (ahead, other_context) = match prepared {
+                let (mut ahead, other_context) = match prepared {
                     Ok(prepared) => prepared,
                     Err(Error::NotFound) => {
                         budget.add(
@@ -101,16 +101,35 @@ impl<T: Transport> Client<T> {
                     }
                     Err(e) => return Err(e),
                 };
+                // A streaming reply's timeout continues while the first
+                // message is being read. Give it time to drain even if that
+                // read stalls, leaving the rest of the wake for headers.
+                if self.retry == ContentRetry::Arrivals
+                    && let Some(until) = ahead.content_deadline
+                {
+                    let grace = std::time::Duration::from_secs(2);
+                    let extra = transport.background_deadline().map_or(grace, |end| {
+                        grace.min(end.saturating_duration_since(until) / 2)
+                    });
+                    ahead.content_deadline = Some(until + extra);
+                }
                 requests.send(ahead).map_err(|_| Error::Offline)?;
                 let first = transport.read_content(request);
                 let second = replies.recv().map_err(|_| Error::Offline)?;
                 stop(first.as_ref().err(), second.as_ref().err())?;
-                budget.add(page, id, finish(id, context, first))?;
-                budget.add(
-                    page,
-                    other,
-                    finish(other, other_context, second.and_then(|read| read())),
-                )?;
+                let second =
+                    if self.retry == ContentRetry::Arrivals && !matches!(first, Ok(Some(_))) {
+                        // No first buffer to retain. Drain the healthy sibling
+                        // before a potentially slow fallback request.
+                        let body = second.and_then(|read| read());
+                        stop(first.as_ref().err(), body.as_ref().err())?;
+                        budget.add(page, id, finish(id, context, first))?;
+                        body
+                    } else {
+                        budget.add(page, id, finish(id, context, first))?;
+                        second.and_then(|read| read())
+                    };
+                budget.add(page, other, finish(other, other_context, second))?;
             }
             Ok(())
         })

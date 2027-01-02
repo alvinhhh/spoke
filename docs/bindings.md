@@ -135,6 +135,10 @@ When the next page would exceed the mailbox’s local read budget, the engine re
 
 The encrypted mailbox retains a rolling minute of page costs across restarts. The budget leaves room for sending, edits and search. A [provider rate limit](https://developers.google.com/workspace/gmail/api/reference/quota) can still arrive separately. Honor the provider’s retry time.
 
+During a Gmail import, a new message with an unreadable body can appear with verified headers. An individual message that also fails its metadata check can be deferred while other deliveries appear. A completed check for new mail can retry one missing message, giving confirmed deliveries priority and leaving room for the next check. These short retries alternate between asking for the full message first and giving headers the entire time allowance. They do not increase the backoff for full-length reads. The saved listing can finish while individual messages still need repair.
+
+An Inbox row first seen through search can carry an `inboxCandidate` value until Gmail confirms the delivery. A confirmed row carries `inboxArrival` with its original observation number, even if search and sync finish in the opposite order. Compare these numbers only within the same engine session. Moving old mail to Inbox does not establish a delivery.
+
 ## Standard mailbox credentials
 
 For custom IMAP and POP3 providers, review the incoming and SMTP server names, usernames, ports and encryption choices before accepting either credential. The default is one shared app password. **Use a different password for sending** lets the user supply a separate SMTP app password.

@@ -28,6 +28,7 @@ enum Case {
     Retry,
     Unauthorized,
     Search,
+    Unreadable,
 }
 
 #[derive(Default)]
@@ -108,6 +109,11 @@ impl Transport for Offline {
             "/gmail/v1/users/me/profile" => {
                 return ok(json!({"emailAddress":"me@example.test","historyId":"100"}));
             }
+            "/gmail/v1/users/me/history" => {
+                return ok(json!({"historyId":"101", "history":[{"id":"101",
+                    "messagesAdded": IDS.map(|id| json!({"message":{"id":id}}))
+                }]}));
+            }
             "/v1.0/me" => return ok(json!({"id":"work","mail":"me@example.test"})),
             "/v1.0/me/mailFolders/inbox" => return ok(json!({"id":"In"})),
             "/gmail/v1/users/me/messages" => {
@@ -141,6 +147,12 @@ impl Transport for Offline {
                 self.reads.lock().unwrap().checked_missing = true;
                 return reply(404, "");
             }
+            "/gmail/v1/users/me/messages/b"
+                if self.case == Case::Unreadable && queries(&request, "format") == ["metadata"] =>
+            {
+                assert_eq!(thread::current().id(), self.caller);
+                return reply(500, "");
+            }
             _ if path.starts_with("/gmail/v1/users/me/messages/") => {
                 assert_eq!(queries(&request, "format"), ["raw"]);
                 (path.rsplit('/').next().unwrap(), true)
@@ -153,6 +165,7 @@ impl Transport for Offline {
         let mime = format!("From: me@example.test\r\nSubject: {id}\r\n\r\nBody {id}");
         let response = match (self.case, id) {
             (Case::Missing, "b") => reply(404, ""),
+            (Case::Unreadable, "b") => reply(500, ""),
             (Case::BothThrottled, "c") => Ok(Response {
                 status: 429,
                 retry_after: Some(120),
@@ -176,6 +189,10 @@ impl Transport for Offline {
 }
 
 fn fetch(provider: Provider, case: Case, expected: &str) -> Result<Page> {
+    read_page(provider, case, expected, false)
+}
+
+fn read_page(provider: Provider, case: Case, expected: &str, arrivals: bool) -> Result<Page> {
     let reads = Arc::new(Mutex::new(Reads::default()));
     let transport = Offline {
         case,
@@ -186,7 +203,12 @@ fn fetch(provider: Provider, case: Case, expected: &str) -> Result<Page> {
     let mut client = Client::with_transport(account(provider), transport)?;
     client.set_content_retry(case == Case::Retry);
     let limit = IDS.len() as u16;
-    let result = if case == Case::Search {
+    let result = if arrivals {
+        client.set_arrival_attempt(0);
+        client
+            .gmail_history("100", None, limit)
+            .map(|(page, _)| page)
+    } else if case == Case::Search {
         client
             .for_search(&AtomicBool::new(false))
             .search("body", None, limit)
@@ -284,6 +306,21 @@ fn an_interrupted_deferred_body_is_read_directly_before_falling_back_to_headers(
             },
         );
     }
+}
+
+#[test]
+fn arrivals_still_overlap_and_defer_only_individual_message_failures() {
+    let fetch = |case, expected| read_page(Provider::Gmail, case, expected, true);
+    let page = fetch(Case::Unreadable, "badcfeg").unwrap();
+    check_messages(&page, "acdefg");
+    assert_eq!(page.deferred, ["b"]);
+    assert!(page.removed.is_empty());
+    assert_eq!(page.cursor.as_deref(), Some("101"));
+    assert_eq!(
+        fetch(Case::BothThrottled, "badc"),
+        Err(Error::RateLimited { retry_after: 120 })
+    );
+    assert_eq!(fetch(Case::Unauthorized, "badc"), Err(Error::Unauthorized));
 }
 
 #[test]

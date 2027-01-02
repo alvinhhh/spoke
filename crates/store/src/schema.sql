@@ -151,7 +151,9 @@ CREATE INDEX IF NOT EXISTS recheck_due ON recheck(retry_after, uid);
 CREATE TABLE IF NOT EXISTS deferred_reads (
     uid TEXT PRIMARY KEY NOT NULL,
     retry_after INTEGER NOT NULL DEFAULT 0,
-    failures INTEGER NOT NULL DEFAULT 0
+    failures INTEGER NOT NULL DEFAULT 0,
+    import_attempts INTEGER NOT NULL DEFAULT 0,
+    arrival INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS deferred_reads_due ON deferred_reads(retry_after, uid);
 CREATE INDEX IF NOT EXISTS reply_origins ON origins(tid,id);

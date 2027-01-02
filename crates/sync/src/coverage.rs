@@ -76,8 +76,8 @@ impl Coverage {
     }
 }
 
-/// Only item GETs on a repeatedly failed import can be deferred. Listing,
-/// folder and identity checks must still succeed before committing the page.
+/// Only item GETs can be deferred. Listing, folder and identity checks
+/// must still succeed before committing the page.
 pub(super) struct ImportRetry {
     deferred: Vec<String>,
     failure: Option<Error>,
@@ -193,11 +193,17 @@ impl Default for Budget {
 }
 
 impl Budget {
-    /// Adds a message to its page. A missing one is listed as removed. Any other
-    /// failure can pass, so it fails the page.
-    pub fn add(&mut self, page: &mut Page, id: &str, loaded: Result<Message>) -> Result<()> {
-        match loaded {
-            Ok(message) => page.messages.push(self.admit(message)),
+    /// A deferred read has no message yet. Only a confirmed deletion
+    /// removes an ID from the mailbox.
+    pub fn add(
+        &mut self,
+        page: &mut Page,
+        id: &str,
+        loaded: Result<impl Into<Option<Message>>>,
+    ) -> Result<()> {
+        match loaded.map(Into::into) {
+            Ok(Some(message)) => page.messages.push(self.admit(message)),
+            Ok(None) => {}
             Err(Error::NotFound) => page.removed.push(id.into()),
             Err(e) => return Err(e),
         }

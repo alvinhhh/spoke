@@ -11,6 +11,7 @@ internal static class FormattedBodyTests
         ("native receipt layout, emphasis and image slots", Receipt),
         ("centered receipt tables keep names and amounts aligned", ReceiptAlignment),
         ("receipt gutters, amounts and blank lines", Spacing),
+        ("selectable superscripts, subscripts and raised cents", ScriptDigits),
         ("receipt addresses and pickup codes inherit whitespace", ReceiptWhitespace),
         ("receipt photo breaks and linked slices", PhotoBreaks),
         ("narrow receipts keep headings, actions and totals in order", ReceiptFields),
@@ -128,6 +129,44 @@ internal static class FormattedBodyTests
             "A column containing only a picture still counts");
         That(Read(Letter("Start" + string.Concat(Enumerable.Repeat("<br>", 8200)) + "End"))?.Blocks is
             [Paragraph, Blank, Blank, Blank, Paragraph], "Limit a run of breaks without dropping the surrounding text");
+        return Task.CompletedTask;
+    }
+
+    private static Task ScriptDigits()
+    {
+        var message = Letter("""
+            <p>H<sub>2</sub>O 1999 <small>42</small></p>
+            <p><sup>0123456789*</sup><sub><i>0123456789</i></sub><sup style="font-size:18px;">th</sup></p>
+            <table><tr><th>Item</th><th>Qty</th><th>Price</th></tr>
+            <tr><td>Notebook</td><td>1</td><td style="font-size:22px;">$19<sup style="font-size:14px;"><a data-spoke-link="2"><b style="font-size:12px;">99</b></a></sup></td></tr>
+            <tr><td colspan="2">Total</td><td>$19<sup>99</sup></td></tr></table>
+            """, formattedLinks: new[] { Target(2) });
+        var layout = Read(message)!;
+        That(layout.Blocks is [
+            Paragraph { Parts: [{ Text: "H" }, { Text: "₂", Style.Size: 15 }, { Text: "O 1999 " }, { Text: "42", Style.Size: 13 }] },
+            Paragraph { Parts: [{ Text: "⁰¹²³⁴⁵⁶⁷⁸⁹*" }, { Text: "₀₁₂₃₄₅₆₇₈₉", Style.Flags: BodyRun.Italic },
+                { Text: "th", Style.Size: 18 }] },
+            Table { Receipt: { Labels: ["Item", "Qty", "Price"], TotalsStart: 6 } }],
+            "Only digits inside sup and sub change, and raised cents still identify the price column and total");
+        var cells = ((Table)layout.Blocks[2]).Cells;
+        That(cells[5].Content is [Paragraph { Parts: [{ Text: "$19", Style.LinkIndex: null },
+                { Text: "⁹⁹", Style: { Size: 22, Flags: BodyRun.Bold, LinkIndex: 0 } }] }] &&
+            layout.Links.Resolve(message, message, 0)?.OriginalString == Url &&
+            cells[7].Content is [Paragraph { Parts: [{ Text: "$19" }, { Text: "⁹⁹", Style.Size: 15 }] }],
+            "Keep raised cents selectable at the surrounding size with their original emphasis and destination");
+        CheckOrder(PhotoTable(Images + Names + "<tr><td>$19<sup>99</sup></td><td>8<sup>05</sup> kr</td></tr>"),
+            0, 2, 4, 1, 3, 5);
+        foreach (string price in new[] { "$19.99<sup>1</sup>", "$20<sup>1</sup>", "20<sup>1</sup> €",
+            "¥1200<sup>2</sup>", "$19<sup>99<sup>1</sup></sup>", "$19 <sup>99</sup>" })
+        {
+            var footnote = Letter($"""
+                <table><tr><th>Item</th><th>Qty</th><th>Price</th></tr>
+                <tr><td>Tea</td><td>1</td><td>{price}</td></tr>
+                <tr><td></td><td>Total</td><td>{price}</td></tr></table>
+                """);
+            That(Read(footnote)?.Blocks is [Table { Receipt: { TotalsStart: 6 } }],
+                $"Keep the total with its price for {price}");
+        }
         return Task.CompletedTask;
     }
 

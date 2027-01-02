@@ -5,8 +5,10 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.em
 
 internal sealed interface ReaderBlock {
@@ -62,8 +64,18 @@ private val containers = headings + setOf("div", "p", "section", "article", "hea
 private val inlines = setOf("span", "b", "strong", "i", "em", "u", "s", "del", "strike", "code", "kbd", "samp", "small", "sub", "sup", "a", "font")
 private enum class WhiteSpace { Normal, PreLine, Preserve }
 
+private enum class Script(val digits: String, shift: BaselineShift) {
+    Super("⁰¹²³⁴⁵⁶⁷⁸⁹", BaselineShift.Superscript),
+    Sub("₀₁₂₃₄₅₆₇₈₉", BaselineShift.Subscript);
+
+    val shifted = SpanStyle(baselineShift = shift)
+}
+
+private val needsBaselineShift = Regex("[^0-9${Script.Super.digits}${Script.Sub.digits}]+")
+
 private class Format(val tag: String, val style: SpanStyle, val align: TextAlign,
-                     val whiteSpace: WhiteSpace = WhiteSpace.Normal, val slot: Int? = null) {
+                     val whiteSpace: WhiteSpace = WhiteSpace.Normal, val slot: Int? = null,
+                     val script: Script? = null, val scriptSize: TextUnit? = null) {
     var nextItem = 1
     var marker: String? = null
 }
@@ -115,7 +127,13 @@ private fun Format.child(tag: String, attributes: Map<String, String>, link: Int
         "pre", "pre-wrap" -> WhiteSpace.Preserve
         else -> if (tag == "pre") WhiteSpace.Preserve else whiteSpace
     }
-    return Format(tag, childStyle, alignment, mode, link)
+    val childScript = when (tag) {
+        "sup" -> Script.Super
+        "sub" -> Script.Sub
+        else -> script
+    }
+    val sizeBeforeScript = if (childScript == null) null else scriptSize ?: style.fontSize
+    return Format(tag, childStyle, alignment, mode, link, childScript, sizeBeforeScript)
 }
 
 private class ReceiptRow(val parent: MutableList<ReaderBlock>) {
@@ -131,8 +149,10 @@ private val currencyCodes = setOf(
     "USD", "CAD", "AUD", "NZD", "EUR", "GBP", "CHF", "JPY", "CNY", "INR", "HKD", "SGD", "SEK", "NOK",
     "DKK", "MXN", "PLN", "BRL", "ZAR", "CZK", "KRW", "TWD", "kr", "zł", "Kč",
 )
+private val raisedDigit = "[${Script.Super.digits}]"
+// Keep raised cents and footnotes separate from the currency.
 private val amount = Regex(
-    """([A-Z]{0,2}\p{Sc}|[A-Z]{3}|kr|zł|Kč)? ?[-−+]? ?\d+(?:(?:,\d{2})+,\d{3}|(?:[.,'’ ]\d{3})*)([.,]\d{2})? ?(\p{Sc}|[A-Z]{3}|kr|zł|Kč)?"""
+    """([A-Z]{0,2}\p{Sc}|[A-Z]{3}|kr|zł|Kč)? ?[-−+]? ?\d+(?:(?:,\d{2})+,\d{3}|(?:[.,'’ ]\d{3})*)([.,]\d{2}|[., ]?$raisedDigit{2})?$raisedDigit? ?(\p{Sc}|[A-Z]{3}|kr|zł|Kč)?"""
 )
 private val captionSpaces = Regex("""[\s\p{Zs}]+""")
 private fun String.captionText() = captionSpaces.replace(this, " ").trim()
@@ -162,7 +182,8 @@ private fun String.priceStart(): Int? {
         }
         val unit = prefix + suffix
         if (unit.isEmpty()) {
-            if (decimal.isNotEmpty()) return start
+            // Without a currency, a raised number may just be a footnote on an ID.
+            if (decimal.startsWith('.') || decimal.startsWith(',')) return start
         } else if (unit.last().category == CharCategory.CURRENCY_SYMBOL || unit in currencyCodes) {
             return start
         }
@@ -368,14 +389,29 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
     var offset = 0
     var tokens = 0
     var characters = 0
+    // One text token can alternate digits and letters thousands of times.
+    var remainingScriptSpans = 512
     var lineBreaks = 0
     var trimLeading = true
     var pendingSpace: Format? = null
     val pendingBreaks = mutableListOf<Pair<Int, Format>>()
     fun appendStyled(text: String, format: Format) {
         val start = line.length
-        line.append(text)
-        line.addStyle(format.style, start, line.length)
+        val script = format.script
+        if (script == null) {
+            line.append(text)
+        } else {
+            // One code unit per digit keeps copied text and link offsets in sync.
+            for (char in text) line.append(if (char in '0'..'9') script.digits[char - '0'] else char)
+            for (run in needsBaselineShift.findAll(text).take(remainingScriptSpans)) {
+                line.addStyle(script.shifted, start + run.range.first, start + run.range.last + 1)
+                remainingScriptSpans--
+            }
+        }
+        // The glyphs already sit above or below the baseline at a smaller size.
+        val style = if (format.scriptSize != null && text.any { it in '0'..'9' })
+            format.style.copy(fontSize = format.scriptSize) else format.style
+        line.addStyle(style, start, line.length)
         format.slot?.let { slot ->
             // A style change inside one label should not create another tap target.
             val last = ranges.lastOrNull()

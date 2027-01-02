@@ -826,6 +826,53 @@ final class FormattedMailTests: XCTestCase {
     }
 
     @MainActor
+    func testSelectingAnAmountPreservesRaisedDigitsAndTheOriginalLink() async throws {
+        let page = Page(#"""
+            <table><tr><th>Item</th><th>Qty</th><th>Price</th></tr>
+              <tr><td>Tea</td><td>1</td><td style="font-size:24px;">$19<sup style="font-size:14px;"><a data-spoke-link="1"><b style="font-size:12px;">9</b>9</a></sup></td></tr>
+              <tr><th colspan="2">Total</th><td>$19<sup>99</sup></td></tr></table>
+            <p>H<sub>2</sub>O, 3m<sup>2</sup>, 1<sup>st</sup> and 1999</p>
+            <p>$2<sup><b>9</b>9/lb</sup>, $19<sup>99*</sup>, $19<sup>99<sup>1</sup></sup>, H<sub>2a</sub></p>
+            """#, links: [1])
+        defer { page.close() }
+        try await page.loaded()
+        let readable = try await page.check("""
+            const price = document.querySelector('table').rows[1].cells[2];
+            const link = price.querySelector('[role=link]');
+            const exp = price.querySelector('sup');
+            const selection = getSelection();
+            const mixed = document.querySelectorAll('p')[1];
+            selection.selectAllChildren(mixed);
+            const copied = selection.toString().trim();
+            selection.selectAllChildren(price.querySelector('div'));
+            return selection.toString().trim() === '$19⁹⁹' &&
+                   copied === '$2⁹⁹/lb, $19⁹⁹*, $19⁹⁹¹, H₂a' &&
+                   getComputedStyle(mixed.querySelector('sup sup')).verticalAlign === 'super' &&
+                   getComputedStyle(mixed.querySelector('sub sub')).verticalAlign === 'sub' &&
+                   link.tabIndex === 0 && link.querySelector('b').textContent === '⁹' &&
+                   getComputedStyle(link.querySelector('b')).fontSize === getComputedStyle(price).fontSize &&
+                   getComputedStyle(exp).verticalAlign === 'baseline' &&
+                   document.querySelector('tr.summary td').innerText === '$19⁹⁹' &&
+                   document.querySelector('p').innerText === 'H₂O, 3m², 1st and 1999' &&
+                   getComputedStyle(document.querySelector('p sup:last-of-type')).verticalAlign === 'super';
+            """)
+        XCTAssertTrue(readable)
+    }
+
+    @MainActor
+    func testMixedScriptsBoundTheExtraMarkupWithoutTruncatingText() async throws {
+        let fragment = "<sup>" + String(repeating: "1a", count: 4_000) + "</sup>"
+        let page = Page(fragment)
+        defer { page.close() }
+        try await page.loaded()
+        let intact = try await page.check("""
+            const label = document.querySelector('sup');
+            return label.textContent === '¹a'.repeat(4000) && label.childElementCount <= 512;
+            """)
+        XCTAssertTrue(intact)
+    }
+
+    @MainActor
     func testPaddedAndTextTotalsKeepTheirOwnLabels() async throws {
         let page = Page("""
             <table><tr><th>Item</th><th>Quantity</th><th>Refund</th></tr>

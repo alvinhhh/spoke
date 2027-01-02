@@ -61,6 +61,50 @@ fn receipt_preserves_nested_tables_and_logo_beside_a_poor_plain_alternative() {
 }
 
 #[test]
+fn html_only_receipt_keeps_raised_digits_distinct_in_the_plain_body() {
+    let message = parse(&html(concat!(
+        "<p>🫖 Tea $19<sup><b>&#57;9</b></sup> x 2</p>",
+        "<p>H<sub>2</sub>O, 3m<sup>2</sup> and No. 1999</p>",
+        "<a href='https://shop.example/1999'>Tax $2<sup>05</sup></a>",
+    )));
+    assert!(
+        message.body.contains("🫖 Tea $19⁹⁹ x 2"),
+        "{}",
+        message.body
+    );
+    assert!(message.body.contains("H₂O, 3m² and No. 1999"));
+    assert!(message.body.contains("Tax $2⁰⁵"));
+    assert_eq!(message.html_targets, ["https://shop.example/1999"]);
+    let bold = message
+        .body_runs
+        .iter()
+        .find(|run| run.style & 1 != 0)
+        .unwrap();
+    assert_eq!(bold.start as usize, "🫖 Tea $19".encode_utf16().count());
+    assert_eq!(bold.length, 2);
+    assert!(
+        message
+            .reader_html
+            .unwrap()
+            .contains("$19<sup><b>99</b></sup>")
+    );
+}
+
+#[test]
+fn a_plain_alternative_keeps_the_senders_written_price() {
+    let message = parse(&group(
+        "alternative",
+        "choices",
+        &[
+            "Content-Type: text/plain; charset=utf-8\r\n\r\nTea $19.99",
+            &html("<p>Tea $19<sup>99</sup></p>"),
+        ],
+    ));
+    assert_eq!(message.body, "Tea $19.99");
+    assert!(message.reader_html.unwrap().contains("$19<sup>99</sup>"));
+}
+
+#[test]
 fn receipt_rows_are_implied_inside_the_nearest_table() {
     let message = parse(&html(concat!(
         "<table><tr><td><table><td>",

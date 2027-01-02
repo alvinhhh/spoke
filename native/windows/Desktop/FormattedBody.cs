@@ -9,9 +9,12 @@ namespace Spoke.Desktop;
 // picture and link ordinals. No markup, resource address or sender-supplied type reaches WinUI.
 internal sealed class FormattedBody
 {
+    private const string SuperscriptDigits = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+    private const string SubscriptDigits = "₀₁₂₃₄₅₆₇₈₉";
     internal enum WhiteSpace { Normal, PreLine, PreWrap }
     internal readonly record struct Style(int Flags, int Size, string Align, WhiteSpace Spacing = WhiteSpace.Normal,
-        bool Underline = false, bool Strike = false, int Heading = 0, int Indent = 0, int? LinkIndex = null);
+        bool Underline = false, bool Strike = false, int Heading = 0, int Indent = 0, int? LinkIndex = null,
+        (string Digits, int Size)? Script = null);
     internal abstract record Block;
     internal sealed record Span(string Text, Style Style);
     internal sealed record Paragraph(List<Span> Parts, Style Style) : Block;
@@ -252,9 +255,13 @@ internal sealed class FormattedBody
         // Arbitrary three-letter prefixes also match labels such as "TAX 2".
         private const string Code = @"(?:USD|CAD|AUD|NZD|EUR|GBP|CHF|JPY|CNY|INR|HKD|SGD|SEK|NOK|DKK|MXN|PLN|BRL|ZAR|CZK|KRW|TWD|kr|zł|Kč)";
         private const string Symbol = @"[A-Z]{0,2}\p{Sc}";
-        private const string NumberText = @"\d+(?:[.,'’ \u00a0\u202f]\d{2,3})*";
+        private const string RaisedDigit = "[" + SuperscriptDigits + "]";
+        private const string Fraction = @"(?:\d\d|" + RaisedDigit + "{2})" + RaisedDigit + "?";
+        // Whole prices can have a footnote too. Require a currency or a decimal separator.
+        private const string NumberText = @"\d+(?:[.,'’ \u00a0\u202f]\d{2,3})*(?:[., \u00a0\u202f]?" +
+            RaisedDigit + "{2})?" + RaisedDigit + "?";
         private static readonly Regex Price = new(
-            $@"(?:\A|\s)[-+−(]?(?:{Symbol}\s*[-+−]?{NumberText}(?:\s*{Code})?|{Code}\s*{NumberText}|{NumberText}\s*(?:{Symbol}|{Code})|\d+[.,]\d\d)\)?\z",
+            $@"(?:\A|\s)[-+−(]?(?:{Symbol}\s*[-+−]?{NumberText}(?:\s*{Code})?|{Code}\s*{NumberText}|{NumberText}\s*(?:{Symbol}|{Code})|\d+[.,]{Fraction})\)?\z",
             RegexOptions.NonBacktracking);
 
         [Flags]
@@ -465,7 +472,13 @@ internal sealed class FormattedBody
             "blockquote" or "dd" or "ol" or "ul" => style with { Indent = Math.Min(4, style.Indent + 1) },
             "s" or "del" => style with { Strike = true },
             "u" => style with { Underline = true },
-            "small" or "sub" or "sup" => style with { Size = 13 },
+            "small" => style with { Size = 13 },
+            // Script digits already sit above or below the baseline at the surrounding font size.
+            "sup" or "sub" => style with
+            {
+                Script = (tag == "sup" ? SuperscriptDigits : SubscriptDigits, style.Script?.Size ?? style.Size),
+                Size = 13
+            },
             _ => style
         };
         if (element.Attribute("style") is not { } css) return style;
@@ -519,6 +532,14 @@ internal sealed class FormattedBody
                 }
             }
             if (text.Length == 0) return;
+            if (style.Script is { } script && text.Any(char.IsAsciiDigit))
+            {
+                var chars = text.ToCharArray();
+                for (int i = 0; i < chars.Length; i++)
+                    if (char.IsAsciiDigit(chars[i])) chars[i] = script.Digits[chars[i] - '0'];
+                text = new string(chars);
+                style = style with { Size = script.Size };
+            }
             if (line == null) blocks.Add(line = new([], style));
             line.Parts.Add(new(text, style));
             visible |= !string.IsNullOrWhiteSpace(text);

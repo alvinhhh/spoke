@@ -806,6 +806,44 @@ private extension LetterController {
     }
     const content = document.createDocumentFragment();
     copy(template.content, content, 0);
+    // A selection flattens $19<sup>99</sup> into $1999. Keep the printed
+    // digits distinct in text too, without guessing a currency or decimal.
+    let remainingScriptRuns = 512;
+    for (const script of content.querySelectorAll('sup,sub')) {
+      const text = document.createTreeWalker(script, NodeFilter.SHOW_TEXT);
+      const parts = [];
+      for (let n; (n = text.nextNode());) {
+        if (n.parentElement.closest('sup,sub,.picture') === script) parts.push(n);
+      }
+      if (!parts.some(n => /\d/.test(n.data))) continue;
+      const digits = script.localName === 'sup' ? '⁰¹²³⁴⁵⁶⁷⁸⁹' : '₀₁₂₃₄₅₆₇₈₉';
+      script.style.verticalAlign = 'baseline';
+      script.style.fontSize = 'inherit';
+      for (const n of parts) {
+        // A nested font size must not shrink the already raised digits twice.
+        if (/\d/.test(n.data)) {
+          for (let el = n.parentElement; el !== script; el = el.parentElement) {
+            if (el.style.fontSize || el.localName === 'small') el.style.fontSize = 'inherit';
+          }
+        }
+        // Keep a suffix such as /lb raised. Bound added markup even for
+        // text alternating a digit and a letter thousands of times.
+        const value = n.data.replace(/\d/g, d => digits[d]);
+        if (!remainingScriptRuns || !/\D/.test(n.data)) { n.data = value; continue }
+        const runs = document.createDocumentFragment();
+        let start = 0;
+        for (const m of n.data.matchAll(/\D+/g)) {
+          if (!remainingScriptRuns) break;
+          remainingScriptRuns--;
+          const suffix = document.createElement(script.localName);
+          suffix.textContent = m[0];
+          runs.append(value.slice(start, m.index), suffix);
+          start = m.index + m[0].length;
+        }
+        runs.append(value.slice(start));
+        n.replaceWith(runs);
+      }
+    }
     root.replaceChildren(content);
     document.addEventListener('selectionchange', () => report(getSelection().isCollapsed ? 'clear' : 'selected'));
     window.updateLetter = (images, dark, size) => {

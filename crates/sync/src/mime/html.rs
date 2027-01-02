@@ -1002,8 +1002,16 @@ impl Page {
         }
         let start = self.body.text.len();
         let spacing = self.white_space();
+        // Keep raised cents, exponents and subscripts distinct when HTML
+        // is the only source for the plain body. Never guess a decimal.
+        let digits = self.open.iter().rev().find_map(|e| match e.name.as_str() {
+            "sup" => Some(&['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹']),
+            "sub" => Some(&['₀', '₁', '₂', '₃', '₄', '₅', '₆', '₇', '₈', '₉']),
+            _ => None,
+        });
         for c in text.chars() {
             match c {
+                '0'..='9' => self.write(digits.map_or(c, |d| d[c as usize - '0' as usize])),
                 '\n' if spacing != WhiteSpace::Normal => self.line(),
                 ' ' | '\t' if spacing == WhiteSpace::PreWrap => self.write(c),
                 _ if c.is_whitespace() => self.space(Gap::Space),

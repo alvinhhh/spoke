@@ -3,6 +3,7 @@ package org.spoke.mail
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
 import org.junit.Assert.*
 import org.junit.Test
@@ -179,6 +180,28 @@ class ReaderHtmlTest {
         }
     }
 
+    @Test fun raisedCentsStayInProductCaptionsAndStandalonePrices() {
+        val images = row(photo(0), photo(1))
+        val price = "$19<sup>99</sup>"
+        val captions = photoRows(images + row("Notebook $price", "Pen 4,<sup>50</sup> €")).single()
+        assertTrue(captions.pairedPhotos)
+        assertEquals(listOf("Notebook $19⁹⁹", "Pen 4,⁵⁰ €"), captions.columns.map {
+            (it.last() as ReaderBlock.Line).text.text
+        })
+        val prices = photoRows(images + row("Notebook", "Pen") + row(price, "$4.50")).single()
+        assertTrue(prices.pairedPhotos)
+        assertEquals("$19⁹⁹", (prices.columns.first().last() as ReaderBlock.Line).text.text)
+    }
+
+    @Test fun bareOrderNumbersWithFootnotesDoNotRearrangeThePhotos() {
+        val images = row(photo(0), photo(1))
+        for (marker in listOf("<sup>1</sup>", "<sup>12</sup>", " <sup>12</sup>")) {
+            assertEquals(2, photoRows(images + row("Order 4821$marker", "Order 4822$marker")).size)
+        }
+        val priced = row("Paper 4.<sup>99</sup>", "Ink 3,50<sup>1</sup>")
+        assertTrue(photoRows(images + priced).single().pairedPhotos)
+    }
+
     @Test fun lastProductCanHaveEmptyColumnsButNotAnUnmatchedPrice() {
         val full = row(photo(0), photo(1), photo(2), photo(3)) + row("$5", "$6", "$7", "$8")
         val more = row(photo(4), "", "", "") + row("Refill", "", "", "")
@@ -231,6 +254,45 @@ class ReaderHtmlTest {
         assertTrue(receiptColumns(rows, 312, 8, 112) { it.length * 12 }.isEmpty())
         assertEquals(listOf("Total\u00a0$105.00"),
             (rows[2] as ReaderBlock.Cells).compactFields()?.map { it.text })
+    }
+
+    @Test fun raisedCentsKeepReceiptColumnsAndCompactTotals() {
+        val price = "$19<sup>99</sup>"
+        val rows = blocks("<table>" + row("Item", "Qty", "Amount") + row("Notebook", "1", price) +
+            row("", "Total", price) + "</table>").map { it as ReaderBlock.Cells }
+        assertTrue(rows.first().header)
+        assertEquals("$19⁹⁹", rows[1].columns.last().singleLine()?.text?.text)
+        assertEquals(setOf(0, 1, 2), receiptColumns(rows, 320, 8, 112) { it.length * 8 }.keys)
+        assertEquals(listOf("Qty\u00a01", "Amount\u00a0$19⁹⁹"), rows[1].compactFields()?.map { it.text })
+        val (label, value) = requireNotNull(rows.last().billLine(compact = true))
+        assertEquals("Total" to "$19⁹⁹", label.text.text to value.text.text)
+    }
+
+    @Test fun aRaisedFootnoteKeepsTheTotalPaired() {
+        for ((source, printed) in listOf(
+            "$19.99<sup>1</sup>" to "$19.99¹", "$20<sup>1</sup>" to "$20¹",
+            "20<sup>1</sup> €" to "20¹ €", "¥1200<sup>2</sup>" to "¥1200²",
+            "$19<sup>99<sup>1</sup></sup>" to "$19⁹⁹¹", "$19 <sup>99</sup>" to "$19 ⁹⁹",
+        )) {
+            val rows = blocks("<table>" + row("Item", "Qty", "Price") + row("Tea", "1", source) +
+                row("", "Total", source) + "</table>").map { it as ReaderBlock.Cells }
+            assertEquals(printed, rows[1].columns.last().singleLine()?.text?.text)
+            val (label, value) = requireNotNull(rows.last().billLine(compact = true)) { source }
+            assertEquals("Total" to printed, label.text.text to value.text.text)
+        }
+    }
+
+    @Test fun printedCentsUseTheSurroundingSizeEvenWhenTheSenderShrinksThem() {
+        val price = """<span style="font-size:24px">$19<sup style="font-size:14px"><b style="font-size:12px">99</b></sup></span>"""
+        val text = requireNotNull(blocks(price).singleLine()).text
+        assertEquals("$19⁹⁹", text.text)
+        assertEquals(listOf(1.5f, 1.5f), text.spanStyles.map { it.item.fontSize.value })
+    }
+
+    @Test fun mixedSuperscriptsBoundStyleWorkWithoutLosingText() {
+        val line = requireNotNull(blocks("<sup>" + "1a".repeat(4000) + "</sup>").singleLine())
+        assertEquals("¹a".repeat(4000), line.text.text)
+        assertTrue(line.text.spanStyles.size < 600)
     }
 
     @Test fun compactReceiptKeepsLabelsAcrossEmptyAmountsAndRemovesOnlyGutters() {
@@ -404,6 +466,29 @@ class ReaderHtmlTest {
         assertEquals(FontWeight.Bold, lines[2].text.spanStyles.single().item.fontWeight)
         assertEquals("Q 009", lines[3].text.text)
         assertEquals(2, lines[3].text.spanStyles.count { it.item.fontFamily == FontFamily.Monospace })
+    }
+
+    @Test fun scriptDigitsSurviveCopyingAndNestedLinkStyles() {
+        val html = """<p>📦 12 <a data-spoke-link="3">$19<sup><strong>9&#57;</strong></sup></a> 34 H<sub>2</sub>O <a data-spoke-link="7">56</a></p>"""
+        val doc = requireNotNull(parseReaderHtml(html, emptySet()))
+        val line = requireNotNull(doc.blocks.singleLine())
+        assertEquals("📦 12 $19⁹⁹ 34 H₂O 56", line.text.text)
+        assertEquals(setOf(3, 7), doc.slots)
+        assertEquals(listOf(3 to "$19⁹⁹", 7 to "56"), line.ranges.map {
+            it.slot to line.text.text.substring(it.start, it.end)
+        })
+        val bold = line.text.spanStyles.single { it.item.fontWeight == FontWeight.Bold }
+        assertEquals("⁹⁹", line.text.text.substring(bold.start, bold.end))
+        assertNull(bold.item.baselineShift)
+    }
+
+    @Test fun scriptsShiftOnlyTextWithoutUnicodeDigitReplacements() {
+        val line = requireNotNull(blocks("<sup>0123456789th</sup> 42 <sub>i0123456789</sub>").singleLine())
+        assertEquals("⁰¹²³⁴⁵⁶⁷⁸⁹th 42 i₀₁₂₃₄₅₆₇₈₉", line.text.text)
+        assertEquals(listOf("th" to BaselineShift.Superscript, "i" to BaselineShift.Subscript),
+            line.text.spanStyles.mapNotNull { span ->
+                span.item.baselineShift?.let { line.text.text.substring(span.start, span.end) to it }
+            })
     }
 
     @Test fun preLineKeepsBreaksAndLinkOffsetsAcrossInlineStyles() {

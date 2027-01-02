@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Check for stable updates, review what changed and choose when to install. Find earlier release notes in Settings, even offline.
+- On Windows, choose Later after downloading an update. Reopen Spoke within a day to install it without another download.
+- On Mac, undoing an archive keeps Undo Send available until its original deadline.
 - Remote images now load by default when you open a message. This can tell senders you opened it. Turn off “Always load remote images” in a mailbox’s settings to choose which senders to allow.
 - Check the inbox first after launch, wake and reconnect. New messages can appear while older mail is still downloading.
 - Swipe to mark a message Done while reading on mobile.

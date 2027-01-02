@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text.Json;
 using static Spoke.Smoke.Expect;
 
 namespace Spoke.Smoke;
@@ -27,6 +28,8 @@ internal static class UpdateTests
             var viewed = pref with { Seen = "1.0.3", Automatic = true };
             That(viewed.ForStorage(true) == viewed with { Checked = default } && viewed.Checked == now,
                 "reading notes or changing settings cannot hide a pending update on relaunch");
+            ResumeDownload(local, portable: false);
+            ResumeDownload(local, portable: true);
 
             string profile = root.CreateSubdirectory("SpokeMail").FullName;
             var kept = new[] { Path.Combine(old, "SpokeMail.exe"), Path.Combine(profile, "draft"),
@@ -63,6 +66,38 @@ internal static class UpdateTests
             return Task.CompletedTask;
         }
         finally { root.Delete(recursive: true); }
+    }
+
+    private static void ResumeDownload(string cache, bool portable)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var folder = Directory.CreateDirectory(Path.Combine(cache, id));
+        var file = Path.Combine(folder.FullName, AppUpdates.FileName(portable));
+        File.WriteAllText(file, "verified");
+        var package = new UpdatePackage(Path.GetFileName(file), 8,
+            Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(file))));
+        var offer = new UpdateReply("available", "1.0.3", Package: package);
+        var pending = new UpdateDownload(id, "1.0.3", package);
+        var prefs = new UpdatePreferences(CheckedVersion: "1.0.2", Portable: portable, Pending: pending);
+        var saved = JsonSerializer.Serialize(prefs.ForStorage(true));
+        var restored = JsonSerializer.Deserialize<UpdatePreferences>(saved)!.ForBuild("1.0.2", portable);
+        That(restored.Pending?.Reopen(cache, offer) == file && !saved.Contains(cache),
+            "resume a verified download after restart without storing an absolute path");
+        That(restored.ForBuild("1.0.3", portable).Pending == null &&
+            restored.ForBuild("1.0.2", !portable).Pending == null, "do not carry approval across installations");
+        That(pending.Reopen(cache, offer with { Status = "current" }) == null &&
+            pending.Reopen(cache, offer with { Version = "1.0.4" }) == null &&
+            pending.Reopen(cache, offer with { Package = package with { Sha256 = new string('a', 64) } }) == null,
+            "only the same signed offer can reuse an accepted download");
+        That((pending with { Folder = folder.FullName }).Reopen(cache, offer) == null,
+            "preferences cannot point outside the update cache");
+        folder.LastWriteTimeUtc = DateTime.UtcNow.AddDays(-2);
+        That(pending.Reopen(cache, offer) == null, "leave expired downloads for cleanup");
+        folder.LastWriteTimeUtc = DateTime.UtcNow;
+        File.WriteAllText(file, "tampered");
+        That(pending.Reopen(cache, offer) == null, "check saved bytes again");
+        File.Delete(file);
+        That(pending.Reopen(cache, offer) == null, "a reclaimed download can be fetched again");
     }
 
     public static async Task History()

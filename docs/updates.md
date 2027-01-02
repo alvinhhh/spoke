@@ -5,7 +5,7 @@ If you installed [v1.0.2](https://github.com/alvinhhh/spoke/releases/tag/v1.0.2)
 ## Check for updates
 
 - **Mac** — Choose **Spoke → Check for Updates**. Use **Settings → General** to change automatic checks or installation on quit. Install Spoke in Applications before updating. A ready update can wait for the next normal quit. To install it sooner, choose **Restart to Update**.
-- **Windows** — Open **Settings → About → Updates and what’s new**. Review the release notes and the Microsoft component terms before downloading. **Restart to update** closes Spoke and opens Setup. Windows may ask you to confirm an unknown publisher. The EXE has no Microsoft Authenticode signature. Spoke checks the package against a release signed by the project.
+- **Windows** — Open **Settings → About → Updates and what’s new**. Review the release notes and the Microsoft component terms before downloading. **Restart to update** closes Spoke and opens Setup. If you choose **Later**, Spoke can reuse the download for a day after checking it against the current signed release. Windows may ask you to confirm an unknown publisher. The EXE has no Microsoft Authenticode signature.
 - **Portable Windows** — The same button starts the new version in a separate folder beside the old one. The folder needs write access and enough free space. Open the new copy next time and update any shortcut you made. Both copies use the same mail profile.
 - **Android APK** — Open **Settings → About → Spoke**. By default Spoke downloads an available APK on an unmetered connection. Android asks you to approve installation. If prompted, allow installs from Spoke, return to Spoke and tap **Install**. You can turn off downloads separately from checks.
 - **iPhone and iPad** — Read **What’s New** in Settings. The App Store handles updates for App Store builds. TestFlight handles beta versions.
@@ -17,6 +17,8 @@ Mail, drafts, scheduled messages and the search index stay in the existing profi
 ## Test the update feed
 
 On a Mac, set `SPARKLE_TEST_BIN` to the `bin` folder from the [Sparkle 2.11.2 release](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.2), beside `Sparkle.framework`. Run `python3 -B -m unittest discover -s scripts -p 'test_*.py'`. The update tests use disposable keys. A test app checks a signed feed over loopback, then rejects modified, mismatched and unsigned feeds. It never installs a package or opens a mailbox.
+
+With Android SDK 36, build-tools 36.0.0 and a JDK, the same command also tests upgrading from an older signed APK. Run the [mailbox recovery check](../native/windows/README.md#check-the-sources) with the previous and current engines to verify that cached messages, drafts and scheduled mail survive the update.
 
 ## Publish a stable update
 

@@ -33,7 +33,7 @@ internal sealed partial class Workspace
     private AppBarButton updateCommand = null!;
     private UpdateReply? availableUpdate;
     private string? laterVersion, updateFile, updateIssue;
-    private bool updating;
+    private bool updating, downloadingUpdate;
     private System.Action? drawUpdates;
 
     private void StartUpdates()
@@ -126,9 +126,15 @@ internal sealed partial class Workspace
             if (closing) return;
             bool offer = reply.Status == "available" && reply.Package?.Name == AppUpdates.FileName(PortableUpdate);
             if (!offer && reply.Status != "current") { updateIssue = reply.Explanation; return; }
-            if (reply.Package != availableUpdate?.Package) updateFile = null;
+            var pending = offer ? updatePreferences.Pending : null;
+            var saved = pending == null ? null : await Task.Run(() => pending.Reopen(UpdateFolder, reply));
+            if (closing) return;
+            updateFile = saved;
             availableUpdate = offer ? reply : null;
-            SaveUpdatePreferences(updatePreferences with { Checked = DateTimeOffset.UtcNow });
+            SaveUpdatePreferences(updatePreferences with
+            {
+                Checked = DateTimeOffset.UtcNow, Pending = saved == null ? null : pending
+            });
         }
         catch (Exception) { updateIssue = "Couldn’t check for updates. Try again."; }
         finally { updating = false; UpdateBadge(); }
@@ -137,10 +143,11 @@ internal sealed partial class Workspace
     private async Task DownloadUpdate(UpdateReply offer)
     {
         if (!DirectUpdates || BusyUpdating() || offer != availableUpdate || offer.Package == null) return;
-        updating = true;
+        updating = downloadingUpdate = true;
         updateIssue = null;
         drawUpdates?.Invoke();
-        var folder = Path.Combine(UpdateFolder, Guid.NewGuid().ToString("N"));
+        var id = Guid.NewGuid().ToString("N");
+        var folder = Path.Combine(UpdateFolder, id);
         try
         {
             Directory.CreateDirectory(folder);
@@ -149,7 +156,11 @@ internal sealed partial class Workspace
             if (reply.Status != "ready" || reply.Name != offer.Package.Name)
             {
                 updateIssue = reply.Explanation;
-                if (reply.Error == "changed") availableUpdate = null;
+                if (reply.Error == "changed")
+                {
+                    availableUpdate = null;
+                    SaveUpdatePreferences(updatePreferences with { Checked = default, Pending = null });
+                }
                 return;
             }
             var path = Path.Combine(folder, reply.Name);
@@ -158,11 +169,13 @@ internal sealed partial class Workspace
                 AppUpdates.MarkDownload(path);
                 using var verified = AppUpdates.OpenVerified(path, offer.Package);
             });
+            if (closing) return;
             updateFile = path;
+            SaveUpdatePreferences(updatePreferences with { Pending = new(id, offer.Version!, offer.Package) });
         }
         catch (InvalidDataException) { updateIssue = "The update didn’t match the signed release. Download it again."; }
         catch (Exception) { updateIssue = "Couldn’t save the update. Check disk space and try again."; }
-        finally { updating = false; UpdateBadge(); }
+        finally { updating = downloadingUpdate = false; UpdateBadge(); }
     }
 
     private bool BusyUpdating() => updating || closing || sample;
@@ -234,7 +247,7 @@ internal sealed partial class Workspace
                     if (!ready) offerPanel.Children.Add(Theme.Text($"Download · {offer.Package!.Size / 1048576.0:F1} MB", Theme.Secondary));
                 }
             }
-            status.Text = updateIssue ?? (updating ? (offer == null ? "Checking for updates…" : "Downloading and verifying…") :
+            status.Text = updateIssue ?? (updating ? (downloadingUpdate ? "Downloading and verifying…" : "Checking for updates…") :
                 offer != null ? $"Spoke {offer.Version} is " + (ready ? "ready to install" : "available") :
                 updatePreferences.Checked == default ? "Check GitHub for a newer version." :
                 $"Up to date · Checked {updatePreferences.Checked.LocalDateTime:g}");
@@ -286,6 +299,7 @@ internal sealed partial class Workspace
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
         {
             updateFile = null;
+            SaveUpdatePreferences(updatePreferences with { Pending = null });
             updateIssue = "Couldn’t verify the saved update. Download it again.";
             Notify(updateIssue, InfoBarSeverity.Warning, "Updates", ShowUpdates);
         }

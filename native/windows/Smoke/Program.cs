@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using Spoke;
 using Spoke.Smoke;
 
@@ -48,7 +49,28 @@ tests.Add(("follow-up edit and undo requests", FollowUpTests.Edits));
 tests.Add(("stale follow-up edits", FollowUpTests.Stale));
 tests.AddRange(SendUndoTests.All);
 tests.AddRange(SeparateSendTests.All);
-if (args is [var path] && path != "--contract-only")
+if (args is ["--upgrade-from", var previousHost, var previousEngine, var currentEngine])
+{
+    static byte[] Digest(string file)
+    {
+        using var stream = File.OpenRead(file);
+        return SHA256.HashData(stream);
+    }
+
+    var writer = Path.GetFullPath(previousHost);
+    var before = Path.GetFullPath(previousEngine);
+    var after = Path.GetFullPath(currentEngine);
+    if (!File.Exists(writer) || !File.Exists(before) || !File.Exists(after) ||
+        Digest(before).SequenceEqual(Digest(after)))
+    {
+        Console.Error.WriteLine("Supply the previous smoke executable and two distinct engine libraries.");
+        return 2;
+    }
+    UseLibrary(after);
+    tests = [("cached mail, search, draft and scheduled send from a previous build",
+        () => CrashRecoveryTests.Run(before, writer))];
+}
+else if (args is [var path] && path is not ("--contract-only" or "--upgrade-from"))
 {
     var library = Path.GetFullPath(path);
     UseLibrary(library);
@@ -58,7 +80,7 @@ if (args is [var path] && path != "--contract-only")
 }
 else if (args is not ["--contract-only"])
 {
-    Console.Error.WriteLine("Supply the native Spoke library or --contract-only.");
+    Console.Error.WriteLine("Supply a native library, --contract-only, or --upgrade-from OLD_HOST OLD_LIBRARY NEW_LIBRARY.");
     return 2;
 }
 

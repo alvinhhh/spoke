@@ -58,14 +58,14 @@ internal static class CrashRecoveryTests
         Console.ReadLine(); // Keep the store open until killed, or exit on EOF if the parent disappears.
     }
 
-    private static async Task<Receipt> InterruptWriter(string library, string folder, byte[] key)
+    private static async Task<Receipt> InterruptWriter(string library, string folder, byte[] key, string? previousHost)
     {
-        var host = Environment.ProcessPath ?? throw new InvalidOperationException("Missing smoke host");
+        var host = previousHost ?? Environment.ProcessPath ?? throw new InvalidOperationException("Missing smoke host");
         var start = new ProcessStartInfo(host)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true
         };
-        if (Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        if (previousHost == null && Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             start.ArgumentList.Add(typeof(CrashRecoveryTests).Assembly.Location);
         start.ArgumentList.Add("--crash-writer");
         start.ArgumentList.Add(library);
@@ -89,18 +89,24 @@ internal static class CrashRecoveryTests
             ?? throw new InvalidDataException("Missing write receipt");
     }
 
-    internal static async Task Run(string library)
+    internal static async Task Run(string writerLibrary, string? previousHost = null)
     {
         var folder = Directory.CreateTempSubdirectory("spoke-crash-");
         var key = RandomNumberGenerator.GetBytes(32);
         var phase = "writer";
         try
         {
-            var receipt = await InterruptWriter(library, folder.FullName, key);
+            var receipt = await InterruptWriter(writerLibrary, folder.FullName, key, previousHost);
             phase = "reopen";
             await using var mail = new Mail(await Store.OpenNative(folder.FullName, key));
             phase = "tick";
             await mail.Tick();
+            phase = "cached-mail";
+            var quote = await mail.Thread(new ThreadKey("work", "quote"));
+            That(quote.Any(message => message.Id == "q2" && message.Body.Contains("USD 650")),
+                "The corrected quote is still readable offline");
+            That((await mail.List(query: "renewal")).Rows.Any(row => row.Key == new ThreadKey("personal", "renewal")),
+                "Search still finds the other mailbox's cached mail");
             phase = "drafts";
             That(await mail.Drafts() is { More: false, Rows: [var row] } && row.AccountId == "work" && row.Id == receipt.SavedId,
                 "Only the offline draft is editable after recovery");

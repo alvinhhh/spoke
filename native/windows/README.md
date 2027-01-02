@@ -66,6 +66,16 @@ dotnet run --project native/windows/Smoke -c Release -- "$PWD/target/debug/libsp
 
 The first command runs the tests that need no engine and compiles the app. The second runs every test against a library for this computer. They use temporary folders, random keys and sample mail, and take about 15 seconds because two of them wait for real send times.
 
+Before an update, build the smoke executable and native library from the previous release tag in a separate directory. Build the current library for the same host. On a Mac, set `previous` to the previous source directory and run
+
+```sh
+dotnet run --project native/windows/Smoke -c Release -- --upgrade-from \
+  "$previous/native/windows/Smoke/bin/Release/net11.0/Spoke.Smoke" \
+  "$previous/target/debug/libspoke.dylib" "$PWD/target/debug/libspoke.dylib"
+```
+
+The old process writes two sample mailboxes, a draft and a scheduled message to a temporary profile. The test interrupts it and opens that same profile with the new library. It checks offline search, message text, senders, recipients, the send time and the attachment. Canceling the scheduled message must recover exactly one editable draft and leave the first draft intact. This checks storage compatibility. Test the Windows installer on Windows as well.
+
 After a successful `-CompileOnly` run, use this incremental compiler pass for local C# edits:
 
 ```powershell

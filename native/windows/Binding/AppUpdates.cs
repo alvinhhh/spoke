@@ -19,13 +19,38 @@ public sealed record UpdateReply(string Status, string? Version = null, string[]
     };
 }
 
+// This receipt remembers a download the user accepted. Only a fresh signed offer can authorize its reuse.
+public sealed record UpdateDownload(string Folder, string Version, UpdatePackage Package)
+{
+    public string? Reopen(string cache, UpdateReply offer)
+    {
+        if (offer.Status != "available" || offer.Version != Version || offer.Package == null || offer.Package != Package ||
+            !Guid.TryParseExact(Folder, "N", out var id) ||
+            (Package.Name != AppUpdates.FileName(false) && Package.Name != AppUpdates.FileName(true))) return null;
+        try
+        {
+            var directory = new DirectoryInfo(Path.Combine(cache, id.ToString("N")));
+            if (!directory.Exists || directory.LastWriteTimeUtc < DateTime.UtcNow.AddDays(-1) ||
+                directory.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                File.GetAttributes(cache).HasFlag(FileAttributes.ReparsePoint)) return null;
+            var path = Path.Combine(directory.FullName, Package.Name);
+            using var verified = AppUpdates.OpenVerified(path, offer.Package);
+            return path;
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+}
+
 public sealed record UpdatePreferences(bool Automatic = true, DateTimeOffset Checked = default,
-    string? Seen = null, string? CheckedVersion = null, bool Portable = false)
+    string? Seen = null, string? CheckedVersion = null, bool Portable = false, UpdateDownload? Pending = null)
 {
     // The portable and installed copies share preferences but may be on different releases.
     public UpdatePreferences ForBuild(string installed, bool portable) =>
         CheckedVersion == installed && Portable == portable ? this :
-            this with { CheckedVersion = installed, Portable = portable, Checked = default };
+            this with { CheckedVersion = installed, Portable = portable, Checked = default, Pending = null };
 
     // Re-fetch an outstanding signed offer at launch, even if another preference changed later.
     public UpdatePreferences ForStorage(bool hasOffer) => hasOffer ? this with { Checked = default } : this;

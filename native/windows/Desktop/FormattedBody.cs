@@ -487,7 +487,9 @@ internal sealed class FormattedBody
                 }
             }
         }
-        Rows(table, style);
+        // A centered table positions the receipt, not every item inside it.
+        // Let individual rows and cells opt into their own alignment.
+        Rows(table, style with { Align = "left" });
         // Check the source width before empty gutters and clipped spans disappear.
         plainRows &= cells.Count == row * width;
         // Resolve rowspans before removing gutters. A heading across the entire

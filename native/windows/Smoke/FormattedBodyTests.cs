@@ -9,6 +9,7 @@ internal static class FormattedBodyTests
     internal static readonly (string Name, Func<Task> Run)[] All =
     [
         ("native receipt layout, emphasis and image slots", Receipt),
+        ("centered receipt tables keep names and amounts aligned", ReceiptAlignment),
         ("receipt gutters, amounts and blank lines", Spacing),
         ("photo rows keep captions, prices and links together", PhotoCaptions),
         ("blocked thumbnails only repeat a title if linked", OfflineCaptions),
@@ -78,6 +79,22 @@ internal static class FormattedBodyTests
         That(Read(message with { ReaderHtml = null }) == null && Read(message with { Folder = "drafts" }) == null &&
             Read(message with { Labels = ["spoke:body-unavailable"] }) == null, "Plain text, drafts and placeholders stay on the text path");
         That(!Wire.Encode(message).Contains("readerHtml") && !message.ToString().Contains("pickup"), "Reader markup stays out of requests and logs");
+        return Task.CompletedTask;
+    }
+
+    private static Task ReceiptAlignment()
+    {
+        var layout = Read(Letter("""
+            <div style="text-align:center;"><table style="text-align:center;">
+            <tr><td style="text-align:center;"><img src="spoke-image://local/0" alt="Logo"></td></tr>
+            <tr><td><table><tr><td>Blue mug</td><td style="text-align:right;">$18</td></tr></table></td></tr>
+            <tr><td>Refunded</td></tr></table><p>Thank you</p></div>
+            """));
+        That(layout?.Blocks is [Picture { Align: "center" },
+            Table { Cells: [{ Content: [Paragraph { Style.Align: "left" }] },
+                            { Content: [Paragraph { Style.Align: "right" }] }] },
+            Paragraph { Style.Align: "left" }, Paragraph { Style.Align: "center" }],
+            "Center the logo and closing line without centering the whole item list");
         return Task.CompletedTask;
     }
 

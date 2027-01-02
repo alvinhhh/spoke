@@ -401,17 +401,16 @@ private extension LetterController {
       }
       table.products>*>tr+tr { border-top:1px solid var(--line) }
       table.products>*>tr>td { padding:0!important; border:0 }
-      table.products>*>tr.line>td { grid-column:2; text-align:start!important }
-      table.products>*>tr.line>td:first-child { grid-column:1; grid-row:1 / 4 }
+      table.products>*>tr.line>td { text-align:start!important }
+      table.products>*>tr.line:not(.stacked)>td { grid-column:2 }
+      table.products>*>tr.line:not(.stacked)>td:first-child { grid-column:1; grid-row:1 / 4 }
       table.products>*>tr.line>td:first-child table { table-layout:fixed }
-      /* A caption needs room to read. Only keep the thumbnail column
-         while it has an actual picture. */
-      table.products>*>tr.line:has(>td.thumbnail):not(:has(img:not([hidden])))>td {
-        grid-column:1 / -1; grid-row:auto
-      }
-      td.thumbnail:has(.picture[hidden]) { display:none }
-      td.thumbnail .picture.column:has(>span:not([hidden])) {
-        max-width:100%; contain:none; vertical-align:top
+      /* Until a thumbnail loads, give each cell a whole row. */
+      table.products>*>tr.line.stacked { grid-template-columns:minmax(0,1fr) }
+      td.thumbnail.empty { display:none }
+      tr.stacked>td.thumbnail [role=link],
+      tr.stacked>td.thumbnail .picture.column {
+        display:block; width:100%; max-width:100%; contain:none
       }
       td.thumbnail .picture>span { text-align:start; background:none; padding:0 }
       table.products>*>tr.line>td:last-child { font-weight:600 }
@@ -708,8 +707,16 @@ private extension LetterController {
         if (entry.url === (data?.url || '')) continue;
         entry.url = data?.url || '';
         slot.replaceChildren(label);
-        label.hidden = !label.textContent || slot.classList.contains('repeated');
-        slot.hidden = label.hidden;
+        const thumbnail = slot.closest('td.thumbnail');
+        const showImage = loaded => {
+          label.hidden = loaded || !label.textContent || slot.classList.contains('repeated');
+          slot.hidden = !loaded && label.hidden;
+          if (thumbnail) {
+            thumbnail.parentElement.classList.toggle('stacked', !loaded);
+            thumbnail.classList.toggle('empty', slot.hidden);
+          }
+        };
+        showImage(false);
         slot.style.setProperty('--limit', width ? 'max(6rem, ' + width + 'px)' : '');
         if (!data) continue;
         const img = document.createElement('img');
@@ -728,11 +735,10 @@ private extension LetterController {
               ? '100% ' + (100 * ratio / artwork) + '%'
               : (100 * artwork / ratio) + '% 100%';
           }
-          slot.hidden = false;
-          label.hidden = true;
+          showImage(true);
           img.hidden = false;
         };
-        img.onerror = () => { if (img.parentNode === slot) { img.remove(); slot.hidden = label.hidden } };
+        img.onerror = () => { if (img.parentNode === slot) { img.remove(); showImage(false) } };
         slot.append(img);
         img.src = data.url;
       }

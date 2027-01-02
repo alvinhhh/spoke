@@ -77,10 +77,11 @@ fn visibility(tag: &Tag, style: &str) -> Visibility {
     // Table boxes expand to fit their contents, even with height=1.
     // The tokenizer maps th to td. Still honor explicit limits and opacity.
     let flexible = matches!(tag.name.as_str(), "table" | "tbody" | "tr" | "td");
+    // A rule is normally only a pixel high. Its width still matters.
+    let thin_rule = tag.name == "hr";
     if !flexible
-        && ["width", "height"]
-            .iter()
-            .any(|key| tag.get(key).is_some_and(|s| tiny(&s)))
+        && (tag.get("width").is_some_and(|s| tiny(&s))
+            || (!thin_rule && tag.get("height").is_some_and(|s| tiny(&s))))
     {
         return Visibility::Hidden;
     }
@@ -91,7 +92,8 @@ fn visibility(tag: &Tag, style: &str) -> Visibility {
         };
         let value = value.split('!').next().unwrap_or_default().trim();
         let hidden = match key.trim().to_ascii_lowercase().as_str() {
-            "width" | "height" | "inline-size" | "block-size" => !flexible && tiny(value),
+            "width" | "inline-size" => !flexible && tiny(value),
+            "height" | "block-size" => !flexible && !thin_rule && tiny(value),
             "max-width" | "max-height" | "max-inline-size" | "max-block-size" => tiny(value),
             "opacity" => value
                 .trim_end_matches('%')
@@ -533,6 +535,23 @@ impl Page {
             || self.open.last().is_some_and(|e| e.omit)
             || visibility == Visibility::Hidden
             || fragment::omit(tag, &style);
+        // The tokenizer maps th to td and all row groups to tbody. Only
+        // visible cells directly under either need an implicit row.
+        if name == "td"
+            && !omit
+            && self
+                .open
+                .last()
+                .is_some_and(|e| matches!(e.name.as_str(), "table" | "tbody"))
+        {
+            let row = Tag {
+                name: "tr".into(),
+                presentation: Some("tr"),
+                values: [None; ATTRIBUTES.len()],
+                closed: false,
+            };
+            self.start(&row, images, render, fallback);
+        }
         if matches!(name, "img" | "source")
             || (name == "input"
                 && tag

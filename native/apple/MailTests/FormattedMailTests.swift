@@ -45,6 +45,36 @@ final class FormattedMailTests: XCTestCase {
             try await view.callAsyncJavaScript(body, contentWorld: .defaultClient) as? Bool == true
         }
 
+        func assertReceiptLink(_ phase: String, _ body: String, file: StaticString = #filePath,
+                               line: UInt = #line) async throws {
+            // Capture measurements in the same turn as the checks, even for a pending image.
+            let result = try await view.callAsyncJavaScript("""
+                const main = document.querySelector('main');
+                const link = main.querySelector('[role=link]');
+                const picture = link?.querySelector('.picture');
+                const label = picture?.querySelector(':scope > span');
+                if (!label) return 'Missing linked picture or caption';
+                const errors = [];
+                function check(ok, field, value) {
+                    if (!ok) errors.push(field + '=' + JSON.stringify(value));
+                }
+                function checkCaption(expected) {
+                    const caption = label.getBoundingClientRect();
+                    // WebKit can include surrounding line breaks for a block inside a link.
+                    check(label.textContent === expected && link.innerText.trim() === expected,
+                          'caption text', {expected, label:label.textContent, link:link.innerText});
+                    check(picture.offsetWidth > innerWidth * .85, 'picture width', picture.offsetWidth);
+                    check(caption.width > innerWidth * .85 && caption.height > 0,
+                          'caption size', [caption.width, caption.height]);
+                    check(main.scrollWidth <= main.clientWidth, 'scroll/client width', [main.scrollWidth, main.clientWidth]);
+                    check(link.tabIndex === 0, 'link tabIndex', link.tabIndex);
+                }
+                \(body)
+                return errors.length ? 'viewport=' + innerWidth + ' ' + errors.join(', ') : '';
+                """, contentWorld: .defaultClient)
+            XCTAssertEqual(result as? String, "", phase, file: file, line: line)
+        }
+
         func wait(_ ready: () async throws -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(12)
             while try await !ready() {
@@ -344,22 +374,24 @@ final class FormattedMailTests: XCTestCase {
                         [...document.images].every(i => !i.hidden && i.naturalWidth);
                     """)
             }
-            let readable = try await page.check("""
-                const main = document.querySelector('main');
+            try await page.assertReceiptLink("photo shown \(loaded)", """
                 const [first, second, third, last] = main.querySelector('table').rows;
-                const link = second.querySelector('[role=link]');
-                return main.scrollWidth <= main.clientWidth &&
-                    main.innerText.split('Archival linen notebook').length === 2 &&
-                    link.tabIndex === 0 && link.innerText === 'Bottle of blue ink' &&
-                    link.querySelector('.picture').offsetWidth > innerWidth * .85 &&
-                    second.cells[1].offsetWidth > innerWidth * .85 && third.cells[1].offsetWidth > innerWidth * .85 &&
-                    last.cells[0].offsetTop === last.cells[1].offsetTop &&
-                    (document.images.length ? document.images[0].offsetWidth >= 56 &&
-                        document.images[0].alt === 'Archival linen notebook, refillable cover' &&
-                        first.cells[1].offsetLeft >= document.images[0].offsetWidth :
-                        first.cells[1].offsetWidth > innerWidth * .85);
+                checkCaption('Bottle of blue ink');
+                check(second.contains(link), 'link row', link.closest('tr')?.rowIndex);
+                check(main.innerText.split('Archival linen notebook').length === 2, 'receipt text', main.innerText);
+                check(second.cells[1].offsetWidth > innerWidth * .85, 'ink width', second.cells[1].offsetWidth);
+                check(third.cells[1].offsetWidth > innerWidth * .85, 'nib width', third.cells[1].offsetWidth);
+                check(last.cells[0].offsetTop === last.cells[1].offsetTop, 'total tops',
+                      [last.cells[0].offsetTop, last.cells[1].offsetTop]);
+                const photo = document.images[0], name = first.cells[1];
+                if (photo) {
+                    check(photo.offsetWidth >= 56, 'photo width', photo.offsetWidth);
+                    check(photo.alt === 'Archival linen notebook, refillable cover', 'photo alt', photo.alt);
+                    check(name.offsetLeft >= photo.offsetWidth, 'name left/photo width', [name.offsetLeft, photo.offsetWidth]);
+                } else {
+                    check(name.offsetWidth > innerWidth * .85, 'notebook width', name.offsetWidth);
+                }
                 """)
-            XCTAssertTrue(readable, "photo shown \(loaded)")
         }
     }
 
@@ -373,46 +405,48 @@ final class FormattedMailTests: XCTestCase {
         defer { page.close() }
         try await page.loaded()
         let offline = """
-            const main = document.querySelector('main');
             const [item, total] = main.querySelector('table').rows;
-            const link = item.querySelector('[role=link]');
-            const caption = link.querySelector('.picture>span').getBoundingClientRect();
-            return link.tabIndex === 0 && link.innerText === 'Review link' &&
-                caption.width > innerWidth * .85 && caption.height > 0 &&
-                caption.bottom <= item.cells[1].getBoundingClientRect().top + 1 &&
-                item.cells[1].offsetWidth > innerWidth * .85 && main.scrollWidth <= main.clientWidth &&
-                total.cells[0].innerText === 'Total' && total.cells[1].innerText === '$8.00' &&
-                total.cells[0].offsetTop === total.cells[1].offsetTop;
+            checkCaption('Review link');
+            check(item.contains(link), 'link row', link.closest('tr')?.rowIndex);
+            const bottom = label.getBoundingClientRect().bottom, top = item.cells[1].getBoundingClientRect().top;
+            check(bottom <= top + 1, 'caption bottom/item top', [bottom, top]);
+            check(item.cells[1].offsetWidth > innerWidth * .85, 'item width', item.cells[1].offsetWidth);
+            const [title, amount] = total.cells;
+            check(title.innerText === 'Total' && amount.innerText === '$8.00',
+                  'total text', [title.innerText, amount.innerText]);
+            check(title.offsetTop === amount.offsetTop, 'total tops', [title.offsetTop, amount.offsetTop]);
             """
-        let blocked = try await page.check(offline)
-        XCTAssertTrue(blocked)
+        try await page.assertReceiptLink("blocked", offline)
+        let focused = """
+            const active = document.activeElement;
+            check(active === link, 'focused element', [active?.localName, active?.getAttribute('role')]);
+            """
         // An unknown local URL fails in the scheme handler. Inspect the pending
         // image in the same turn, before WebKit can deliver the error.
-        let pending = try await page.check("""
-            document.querySelector('[role=link]').focus();
+        try await page.assertReceiptLink("pending", """
+            link.focus();
             window.updateLetter({0:{url:'spoke-image://local/missing',width:88,height:88}}, true, 24);
-            if (!document.images[0]?.hidden || document.images[0].alt !== '') return false;
+            const pending = document.images[0];
+            check(pending?.hidden && pending.alt === '', 'pending hidden/alt', [pending?.hidden, pending?.alt]);
             \(offline)
+            \(focused)
             """)
-        XCTAssertTrue(pending)
         try await page.wait { try await page.check("return !document.images.length;") }
-        let failed = try await page.check(offline)
-        XCTAssertTrue(failed)
+        try await page.assertReceiptLink("failed", offline + focused)
         page.controller.update(pictures: try [picture(176, height: 176, index: 0)], dark: true, pointSize: 24)
         try await page.wait {
             try await page.check("return document.images[0]?.naturalWidth === 176 && !document.images[0].hidden;")
         }
-        let loaded = try await page.check("""
-            const link = document.querySelector('[role=link]');
-            return document.activeElement === link && link.getAttribute('aria-label') === 'Review link' &&
-                !link.innerText.includes('Review link') && link.querySelector('img').alt === '' &&
-                document.images[0].offsetWidth >= 56;
+        try await page.assertReceiptLink("loaded", """
+            \(focused)
+            check(link.getAttribute('aria-label') === 'Review link', 'link name', link.getAttribute('aria-label'));
+            check(!link.innerText.includes('Review link'), 'link text', link.innerText);
+            check(link.querySelector('img')?.alt === '', 'image alt', link.querySelector('img')?.alt);
+            check(document.images[0].offsetWidth >= 56, 'image width', document.images[0].offsetWidth);
             """)
-        XCTAssertTrue(loaded)
         page.controller.update(pictures: [], dark: true, pointSize: 24)
         try await page.wait { try await page.check("return !document.images.length;") }
-        let revoked = try await page.check(offline)
-        XCTAssertTrue(revoked)
+        try await page.assertReceiptLink("revoked", offline + focused)
         XCTAssertEqual(page.failures, 0)
     }
 

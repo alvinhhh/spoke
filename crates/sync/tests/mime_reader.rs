@@ -61,6 +61,118 @@ fn receipt_preserves_nested_tables_and_logo_beside_a_poor_plain_alternative() {
 }
 
 #[test]
+fn receipt_rows_are_implied_inside_the_nearest_table() {
+    let message = parse(&html(concat!(
+        "<table><tr><td><table><td>",
+        r#"<img src="https://cdn.example.org/blue.jpg" width="60" alt="Blue mug">"#,
+        r#"</td><td>Blue mug</td><td align="right">$18</td></table></td></tr>"#,
+        "<tr><td>Total</td><td>$18</td></tr></table>",
+    )));
+    assert_eq!(message.body, "Blue mug\n$18\nTotal\n$18");
+    assert_eq!(message.body_images.len(), 1);
+    assert_eq!(
+        message.body_images[0].source,
+        ImageSource::Remote("https://cdn.example.org/blue.jpg".into())
+    );
+    assert_eq!(
+        message.reader_html.unwrap(),
+        concat!(
+            "<table><tr><td><table><tr><td>",
+            r#"<img src="spoke-image://local/0" alt="Blue mug" width="60">"#,
+            r#"</td><td>Blue mug</td><td style="text-align:right;">$18</td></tr></table></td></tr>"#,
+            "<tr><td>Total</td><td>$18</td></tr></table>",
+        )
+    );
+}
+
+#[test]
+fn receipt_rows_close_at_explicit_rows_and_group_boundaries() {
+    let message = parse(&html(concat!(
+        "<table><thead><th>Item<th>Price<tbody>",
+        "<td><a href='https://shop.example.test/mug'>Mug<td>$18",
+        "<tr><td>Shipping<td>$2</tbody><tfoot><th>Total<td>$20</table>",
+    )));
+    assert_eq!(message.html_targets, ["https://shop.example.test/mug"]);
+    assert_eq!(
+        message.body,
+        "Item\nPrice\nMug <https://shop.example.test/mug>\n$18\nShipping\n$2\nTotal\n$20"
+    );
+    assert_eq!(
+        message.reader_html.unwrap(),
+        concat!(
+            "<table><thead><tr><th>Item</th><th>Price</th></tr></thead><tbody>",
+            r#"<tr><td><a data-spoke-link="0">Mug</a></td><td>$18</td></tr>"#,
+            "<tr><td>Shipping</td><td>$2</td></tr></tbody>",
+            "<tfoot><tr><th>Total</th><td>$20</td></tr></tfoot></table>",
+        )
+    );
+}
+
+#[test]
+fn receipt_rows_preserve_explicit_markup_and_ignore_stray_cells() {
+    let table = "<table><tbody><tr><th>Total</th><td>$18</td></tr></tbody></table>";
+    let message = parse(&html(&format!("<td>Order</td>{table}")));
+    assert_eq!(message.reader_html.unwrap(), format!("Order{table}"));
+    assert_eq!(message.body, "Order\nTotal\n$18");
+}
+
+#[test]
+fn receipt_rows_skip_hidden_cells_and_keep_misplaced_wrappers_out_of_row_repair() {
+    let message = parse(&html(concat!(
+        "<table><td style='display:none'>Hidden preview</td>",
+        "<tr><td>Blue mug</td><td>$18</td></tr></table>",
+    )));
+    assert_eq!(
+        message.reader_html.as_deref(),
+        Some("<table><tr><td>Blue mug</td><td>$18</td></tr></table>")
+    );
+    let wrapped = parse(&html(concat!(
+        "<table><font color='#333333'><td>Blue mug</td><td>$18</td></font></table>",
+        "<a href='https://shop.example.org/order'>Review order</a>",
+    )));
+    let fragment = wrapped.reader_html.unwrap();
+    assert!(fragment.contains("Blue mug") && fragment.contains("$18"));
+    assert!(fragment.ends_with(r#"<a data-spoke-link="0">Review order</a>"#));
+    assert_eq!(wrapped.html_targets, ["https://shop.example.org/order"]);
+}
+
+#[test]
+fn receipt_rows_keep_thin_rules_between_totals_without_unhiding_other_content() {
+    let message = parse(&html(concat!(
+        "<p>Items</p><hr height='1'><p>Tax</p><hr style='height:1px'>",
+        "<p>Total</p><hr style='display:none;height:1px'>",
+        "<hr style='height:1px;opacity:0'><hr width='1'>",
+        "<div hidden><hr height='1'></div>",
+        "<img src='https://cdn.example.org/dot' height='1'>",
+    )));
+    assert_eq!(
+        message.reader_html.as_deref(),
+        Some("<p>Items</p><hr><p>Tax</p><hr><p>Total</p>")
+    );
+    assert_eq!(message.suspected_trackers, 1);
+    assert!(message.body_images.is_empty());
+}
+
+#[test]
+fn receipt_rows_count_toward_depth_and_output_limits() {
+    let nested = |depth| {
+        parse(&html(&format!(
+            "{}<table><td>Tea</table>",
+            "<div>".repeat(depth)
+        )))
+    };
+    assert!(nested(61).reader_html.is_some());
+    let deep = nested(62);
+    assert!(deep.reader_html.is_none());
+    assert_eq!(deep.body, "Tea");
+
+    let text = "x".repeat(512 * 1024 - "<table><td></td></table>".len());
+    let large = parse(&html(&format!("<table><td>{text}</table>")));
+    assert!(large.reader_html.is_none());
+    assert_eq!(large.body, text);
+}
+
+#[test]
 fn formatting_survives_without_images_and_links_stay_native() {
     let page = html(concat!(
         "<h3>Notes</h3><p>A <strong>bold</strong> <em>word</em><br>",

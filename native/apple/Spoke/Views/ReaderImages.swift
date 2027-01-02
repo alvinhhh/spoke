@@ -46,47 +46,99 @@ enum ReaderPictureBatch {
         case ready(CGImage, PictureBackdrop?), unsupported, failed
     }
 
+    /// Use the first *requested* occurrence. The original can be outside
+    /// the current selection and this pass must never fetch it implicitly.
+    static func batches(for indices: [Int], in layout: PictureLayout?) -> [[Int]] {
+        func source(_ index: Int) -> Int {
+            guard let items = layout?.items, items.indices.contains(index), items[index].remote,
+                  let first = items[index].sameAs, first >= 0, first < index,
+                  items[first].remote, items[first].sameAs == nil else { return index }
+            return first
+        }
+        var groups = Dictionary(grouping: indices, by: source)
+        return indices.compactMap { groups.removeValue(forKey: source($0)) }
+    }
+
     @MainActor
-    static func load(_ indices: [Int], pixels: Int, isCurrent: () -> Bool,
+    private final class Budget {
+        var remaining: Int
+        var pending: Int
+        var savedForPhoto = 0
+
+        init(pixels: Int, placements: Int) {
+            remaining = pixels
+            pending = placements
+        }
+
+        // Wait for the dimensions before reserving. Many copies of a small
+        // logo should take only their actual size, leaving room for a photo.
+        func reserve(copies: Int, pixels: Int) -> Int {
+            // Taper the allowance as if each copy arrived separately, then
+            // share one decode across the group. Keep a place for pictures
+            // that can only arrive on approval or a retry.
+            var left = remaining
+            for copy in 0..<copies {
+                let fair = left / pending
+                pending -= 1
+                let reserved = pending * min(fair, 32_768)
+                let photo = max(left / 6, copy == 0 ? savedForPhoto : 0)
+                left -= min(left - reserved, max(fair, photo))
+            }
+            let available = remaining - left
+            let share = min(pixels, available / copies)
+            // Only carry unused space forward. A full-size repeated photo
+            // must not take a second allowance from the rest of the album.
+            if copies > 1 { savedForPhoto = min(remaining / 6, available - share * copies) }
+            else { savedForPhoto = max(0, savedForPhoto - share) }
+            remaining -= share * copies
+            return share
+        }
+    }
+
+    @MainActor
+    static func load(_ indices: [Int], layout: PictureLayout? = nil, finished: Int = 0,
+                     pixels: Int, isCurrent: () -> Bool,
                      fetch: @escaping @Sendable (Int) async throws -> Data,
                      display: (Int, Outcome) -> Void) async -> Bool {
-        var remaining = pixels
+        let groups = batches(for: indices, in: layout)
+        let pending = min(64, layout?.items.count ?? 0) - finished
+        let budget = Budget(pixels: pixels, placements: max(indices.count, pending))
         var next = 0
-        return await withTaskGroup(of: (Int, Int, Outcome).self) { group in
+        return await withTaskGroup(of: (Int, Int?, Outcome).self) { group in
             defer { group.cancelAll() }
             var running = 0
             while !Task.isCancelled, isCurrent() {
-                while running < 3, next < indices.count, remaining >= 4096 {
-                    let index = indices[next]
-                    // A newsletter can have one large photo and dozens of
-                    // icons. Allow the photo room before we know the sizes,
-                    // reserving at least a thumbnail for each later image.
-                    let count = indices.count - next
-                    let fair = remaining / count
-                    let available = remaining - (count - 1) * min(fair, 32_768)
-                    let share = min(available, max(fair, min(1_200_000, remaining / 6)))
+                while running < 3, next < groups.count, budget.remaining >= 4096 {
+                    let batch = next
+                    let index = groups[batch][0]
+                    let copies = groups[batch].count
                     next += 1
-                    remaining -= share
                     running += 1
                     group.addTask(priority: .utility) {
                         do {
                             try Task.checkCancellation()
                             let bytes = try await fetch(index)
                             try Task.checkCancellation()
-                            guard let image = ReaderPicture.decode(bytes, maxPixels: share) else {
-                                return (index, share, .unsupported)
+                            guard let frame = ReaderPicture.Frame(bytes) else { return (batch, nil, .unsupported) }
+                            let share = await budget.reserve(copies: copies, pixels: frame.pixels)
+                            guard !Task.isCancelled, let image = frame.decode(maxPixels: share) else {
+                                return (batch, share * copies, .unsupported)
                             }
-                            return (index, share - image.width * image.height, .ready(image, PictureBackdrop(image)))
+                            let unused = (share - image.width * image.height) * copies
+                            return (batch, unused, .ready(image, PictureBackdrop(image)))
                         } catch {
-                            return (index, share, .failed)
+                            return (batch, nil, .failed)
                         }
                     }
                 }
-                guard let (index, unused, result) = await group.next() else { return next < indices.count }
-                guard !Task.isCancelled, isCurrent() else { break }
+                guard let (batch, unused, result) = await group.next() else { return next < groups.count }
                 running -= 1
-                remaining += unused
-                display(index, result)
+                if let unused { budget.remaining += unused }
+                else if case .unsupported = result { budget.pending -= groups[batch].count }
+                for index in groups[batch] {
+                    guard !Task.isCancelled, isCurrent() else { return false }
+                    display(index, result)
+                }
             }
             return false
         }
@@ -163,36 +215,56 @@ struct ReaderPicture: Equatable, Sendable {
     }
 
     static func decode(_ bytes: Data, maxPixels: Int) -> CGImage? {
-        guard !bytes.isEmpty, bytes.count <= 4 * 1024 * 1024, maxPixels > 0,
-              let source = CGImageSourceCreateWithData(bytes as CFData,
-                  [kCGImageSourceShouldCache: false] as CFDictionary),
-              let type = CGImageSourceGetType(source),
-              [UTType.jpeg, .png, .gif, .webP].contains(where: { $0.identifier == type as String }),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              (2...16384).contains(width), (2...16384).contains(height),
-              width * height <= 40_000_000 else { return nil }
-        // Scans and tickets can be many times taller than they are wide.
-        // Keep them legible without increasing the per-letter pixel budget.
-        let rotated = (5...8).contains(properties[kCGImagePropertyOrientation] as? Int ?? 1)
-        let displayWidth = rotated ? height : width
-        let displayHeight = rotated ? width : height
-        let scale = min(1, 1280 / Double(displayWidth), 4096 / Double(displayHeight),
-                        (Double(maxPixels) / Double(width * height)).squareRoot())
-        let long = max(width, height), short = min(width, height)
-        var edge = max(1, Int(Double(long) * scale))
-        // ImageIO may round the shorter dimension up.
-        while edge > 1 && edge * ((edge * short + long - 1) / long) > maxPixels { edge -= 1 }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: edge
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-              image.width * image.height <= maxPixels else { return nil }
-        return image
+        Frame(bytes)?.decode(maxPixels: maxPixels)
+    }
+
+    struct Frame {
+        private let source: CGImageSource
+        private let width: Int
+        private let height: Int
+        private let displayScale: Double
+        // Don't hold the full source size against a concurrent decode when
+        // the reader will only use a smaller thumbnail.
+        var pixels: Int {
+            Int(ceil(Double(width) * displayScale)) * Int(ceil(Double(height) * displayScale))
+        }
+
+        init?(_ bytes: Data) {
+            guard !bytes.isEmpty, bytes.count <= 4 * 1024 * 1024,
+                  let source = CGImageSourceCreateWithData(bytes as CFData,
+                      [kCGImageSourceShouldCache: false] as CFDictionary),
+                  let type = CGImageSourceGetType(source),
+                  [UTType.jpeg, .png, .gif, .webP].contains(where: { $0.identifier == type as String }),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = properties[kCGImagePropertyPixelWidth] as? Int,
+                  let height = properties[kCGImagePropertyPixelHeight] as? Int,
+                  (2...16384).contains(width), (2...16384).contains(height),
+                  width * height <= 40_000_000 else { return nil }
+            self.source = source
+            self.width = width
+            self.height = height
+            let rotated = (5...8).contains(properties[kCGImagePropertyOrientation] as? Int ?? 1)
+            // Scans and tickets can be many times taller than they are wide.
+            displayScale = min(1, 1280 / Double(rotated ? height : width), 4096 / Double(rotated ? width : height))
+        }
+
+        func decode(maxPixels: Int) -> CGImage? {
+            guard maxPixels > 0 else { return nil }
+            let scale = min(displayScale, (Double(maxPixels) / Double(width * height)).squareRoot())
+            let long = max(width, height), short = min(width, height)
+            var edge = max(1, Int(Double(long) * scale))
+            // ImageIO may round the shorter dimension up.
+            while edge > 1 && edge * ((edge * short + long - 1) / long) > maxPixels { edge -= 1 }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: edge
+            ]
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+                  image.width * image.height <= maxPixels else { return nil }
+            return image
+        }
     }
 
     static func insert(_ pictures: [Self], into text: NSMutableAttributedString, width: CGFloat) {
@@ -459,7 +531,9 @@ struct MessagePictures: View {
         let remaining = 6_000_000 - pictures.reduce(0) { $0 + $1.bitmap.width * $1.bitmap.height }
         let base = ReaderImageRequest(accountId: record.accountId, action: "load", messageId: record.id,
                                       version: layout.version, once: key.once)
-        let limited = await ReaderPictureBatch.load(items.map(\.offset), pixels: remaining, isCurrent: {
+        let limited = await ReaderPictureBatch.load(items.map(\.offset), layout: layout,
+                                                     finished: pictures.count + skippedImages.count,
+                                                     pixels: remaining, isCurrent: {
             key == visit && model.engine === engine
         }, fetch: { index in
             var request = base

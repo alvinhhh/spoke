@@ -276,7 +276,7 @@ final class LetterController: NSObject, WKNavigationDelegate, WKScriptMessageHan
     private struct Source {
         let bitmap: CGImage
         let backdrop: PictureBackdrop?
-        let url = "spoke-image://local/" + UUID().uuidString
+        let url: String
     }
     private var sources: [Int: Source] = [:]
     private var jobs: [ObjectIdentifier: Task<Void, Never>] = [:]
@@ -285,6 +285,10 @@ final class LetterController: NSObject, WKNavigationDelegate, WKScriptMessageHan
     func update(pictures: [ReaderPicture], dark: Bool, pointSize: CGFloat) {
         guard !stopped else { return }
         var next: [Int: Source] = [:]
+        // WebKit can reuse a single local resource for every placement of
+        // the same decoded image. Only keep URLs from the current letter.
+        var urls: [ObjectIdentifier: String] = [:]
+        for source in sources.values { urls[ObjectIdentifier(source.bitmap)] = source.url }
         var budget = 6_000_000
         for picture in pictures.prefix(64) {
             let image = picture.bitmap
@@ -292,8 +296,10 @@ final class LetterController: NSObject, WKNavigationDelegate, WKScriptMessageHan
                   (1...1280).contains(image.width), (1...4096).contains(image.height),
                   image.width * image.height <= budget else { continue }
             budget -= image.width * image.height
-            if let old = sources[picture.index], old.bitmap === image { next[picture.index] = old }
-            else { next[picture.index] = Source(bitmap: image, backdrop: picture.backdrop) }
+            let key = ObjectIdentifier(image)
+            let url = urls[key] ?? "spoke-image://local/" + UUID().uuidString
+            urls[key] = url
+            next[picture.index] = Source(bitmap: image, backdrop: picture.backdrop, url: url)
         }
         guard dark != self.dark || pointSize != self.pointSize ||
               next.mapValues(\.url) != sources.mapValues(\.url) else { return }

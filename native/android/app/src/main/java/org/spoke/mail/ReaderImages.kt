@@ -25,9 +25,29 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonPrimitive
 
-@Serializable data class ReaderPicture(val offset: Int, val alt: String, val remote: Boolean) {
+// A malformed hint must neither reject the message nor become a valid target for another hint.
+private object PictureOrdinal : KSerializer<Int> {
+    override val descriptor = Int.serializer().descriptor
+    override fun serialize(encoder: Encoder, value: Int) = encoder.encodeInt(value)
+    override fun deserialize(decoder: Decoder): Int {
+        if (decoder !is JsonDecoder) return decoder.decodeInt()
+        val value = decoder.decodeJsonElement() as? JsonPrimitive ?: return -1
+        return if (value.isString) -1 else value.content.toIntOrNull() ?: -1
+    }
+}
+
+@Serializable data class ReaderPicture(
+    val offset: Int, val alt: String, val remote: Boolean,
+    @Serializable(with = PictureOrdinal::class) val sameAs: Int? = null,
+) {
     override fun toString() = "ReaderPicture(<redacted>)"
 }
 
@@ -51,7 +71,7 @@ import kotlinx.serialization.Serializable
 }
 
 /** [onceOnly] marks Spam and Trash, where nothing loads unasked and no choice can be saved. */
-@Serializable internal class ImagePolicy(val allowed: Boolean, val onceOnly: Boolean) {
+@Serializable internal data class ImagePolicy(val allowed: Boolean, val onceOnly: Boolean) {
     val automatic get() = allowed && !onceOnly
 }
 
@@ -98,6 +118,48 @@ internal fun Message.visiblePictures(content: AnnotatedString, folded: Boolean):
 
 internal enum class ImageAccess { Blocked, Once, Normal }
 
+internal data class PictureSource(
+    val scope: Any, val ordinal: Int, val access: ImageAccess, val revocation: Int,
+    val changes: Int, val policy: ImagePolicy?,
+)
+
+// One retained allocation can serve several independently disposable rows.
+internal class PictureRows(index: Int, private val source: PictureSource?) {
+    private val held = mutableSetOf(index)
+    val indices: Set<Int> get() = held
+    fun matches(index: Int, candidate: PictureSource?) =
+        candidate != null && candidate == source && index !in held && held.isNotEmpty()
+
+    fun join(index: Int, candidate: PictureSource?, width: Int, height: Int, plan: () -> ImagePlan?): Boolean {
+        if (!matches(index, candidate)) return false
+        val target = plan() ?: return false
+        // Use the same threshold as sharpening. Rounding up one pixel is not a new display size.
+        return target.width <= width * 5 / 4 && target.height <= height * 5 / 4 && held.add(index)
+    }
+
+    fun release(index: Int) = held.remove(index) && held.isEmpty()
+}
+
+// Membership includes folded rows. Only an independently permitted, visible row can use it.
+internal class PictureRepeats(eligible: List<IndexedValue<ReaderPicture>>) {
+    var scope = Any()
+        private set
+    fun endVisibility() { scope = Any() }
+
+    private val groups = buildMap<Int, Int> {
+        val originals = eligible.filter { it.value.remote && it.value.sameAs == null }.mapTo(mutableSetOf()) { it.index }
+        for ((index, item) in eligible) {
+            val first = item.sameAs ?: continue
+            if (item.remote && index in 1 until 64 && first in 0 until index && first in originals) {
+                put(first, first)
+                put(index, first)
+            }
+        }
+    }
+    val any get() = groups.isNotEmpty()
+    fun original(index: Int) = groups[index]
+}
+
 internal fun Set<Int>.visibleImageGrants(visible: List<IndexedValue<ReaderPicture>>) =
     intersect(visible.map { it.index })
 
@@ -117,8 +179,23 @@ private fun ReaderBlock.Picture?.fitsThumbnail(w: Int, h: Int): Boolean {
 /** Use only visible ordinals. A folded quote or a footer full of small icons
  * shouldn't make a receipt in the same message unreadable. */
 internal class PictureLayout(visible: List<IndexedValue<ReaderPicture>>, document: ReaderDocument?,
-                             private val folded: Int = 0) {
+                             private val folded: Int = 0, val repeats: PictureRepeats = PictureRepeats(visible)) {
     val indices = visible.mapTo(mutableSetOf()) { it.index }
+    fun original(pictures: ReaderPictures, index: Int): Int? {
+        val original = repeats.original(index) ?: return null
+        if (index !in indices || original !in indices || pictures.version.isBlank()) return null
+        val item = pictures.items.getOrNull(index) ?: return null
+        if (!item.remote || (item.sameAs ?: index) != original) return null
+        val first = pictures.items[original]
+        if (!first.remote || first.sameAs != null) return null
+        return original
+    }
+    fun source(pictures: ReaderPictures, index: Int, access: ImageAccess, revocation: Int,
+               changes: Int, policy: ImagePolicy?): PictureSource? {
+        if (access == ImageAccess.Blocked) return null
+        val original = original(pictures, index) ?: return null
+        return PictureSource(repeats.scope, original, access, revocation, changes, policy)
+    }
     val slots = indices.size + folded
     private val hints = mutableMapOf<Int, ReaderBlock.Picture>()
     fun hint(index: Int) = hints[index]
@@ -181,8 +258,12 @@ private val revocations = WeakHashMap<Engine, MutableMap<String, ImageRevocation
 
 /** One settings dialog or one visit. Late replies cannot change the next account's policy. */
 internal class ImagePreferences(
-    private val engine: Engine, val owner: Account, val visit: ThreadVisit? = null, val current: () -> Boolean,
+    private val engine: Engine, val owner: Account, val visit: ThreadVisit?,
+    private val decode: (String, (Int, Int) -> ImagePlan?) -> PicturePixels?, val current: () -> Boolean,
 ) {
+    constructor(engine: Engine, owner: Account, visit: ThreadVisit? = null, current: () -> Boolean) :
+        this(engine, owner, visit, ::decodePicture, current)
+
     private val revoked = synchronized(revocations) {
         revocations.getOrPut(engine) { mutableMapOf() }.getOrPut(owner.id) { ImageRevocations() }
     }
@@ -273,12 +354,17 @@ internal class ImagePreferences(
     private val loads = Mutex()
     private class Detail(val data: String, val plan: ImagePlan)
     private data class LoadedPicture(
-        val key: Triple<String, String, String>, val index: Int, val share: Share, val tall: Boolean, val detail: Detail?,
+        val key: Triple<String, String, String>, val rows: PictureRows,
+        val share: Share, val tall: Boolean, val detail: Detail?,
     )
-    private val retained = WeakHashMap<Bitmap, LoadedPicture>()
+    private val retained = WeakHashMap<PictureAllocation, LoadedPicture>()
     private val spaceChanges = MutableStateFlow(0)
     fun release(picture: ReaderBitmap) {
-        if (retained.remove(picture.bitmap) != null) spaceChanges.value++
+        val loaded = retained[picture.allocation] ?: return
+        if (loaded.rows.release(picture.index)) {
+            retained.remove(picture.allocation)
+            spaceChanges.value++
+        }
     }
 
     private class Share(var reserved: Int = 0)
@@ -290,15 +376,15 @@ internal class ImagePreferences(
 
     // Holds belong to a message, including the gap between checking a policy
     // and granting it. A second row must leave those pixels available.
-    private fun space(key: Triple<String, String, String>, replacing: Bitmap? = null): Space {
+    private fun space(key: Triple<String, String, String>, replacing: PictureAllocation? = null): Space {
         var used = 0
         var here = 0
         val others = mutableSetOf<Share>()
-        for ((bitmap, loaded) in retained) {
-            val bytes = bitmap.allocationByteCount
+        for ((allocation, loaded) in retained) {
+            val bytes = allocation.pixels.allocationByteCount
             used += bytes
             if (loaded.key == key) {
-                if (bitmap !== replacing) here += bytes
+                if (allocation !== replacing) here += bytes
             } else {
                 others.add(loaded.share)
             }
@@ -309,14 +395,15 @@ internal class ImagePreferences(
     // A third message should not decode a receipt from the scraps left by the
     // first two. Give each message the same minimum share before it starts.
     private suspend inline fun withImageSpace(message: Message, index: Int, layout: PictureLayout?,
-                                              load: (Space) -> ReaderBitmap?): ReaderBitmap? {
+                                              load: (Space, Boolean) -> Unit): ReaderBitmap? {
         val key = message.policyKey() ?: return null
         while (true) {
             val before = spaceChanges.value
             loads.withLock {
                 val space = space(key)
                 val minimum = if (space.here == 0) messageReserve else messageReserve / 64
-                if (space.available >= minimum) return load(space)
+                // An existing allocation can be joined even with no decode space left.
+                load(space, space.available >= minimum)
             }
             layout?.waiting?.add(index)
             try {
@@ -328,7 +415,8 @@ internal class ImagePreferences(
     }
 
     suspend fun load(message: Message, index: Int, access: ImageAccess, version: Int = revocation,
-                     layout: PictureLayout? = null, reading: () -> Boolean): ReaderBitmap? = withImageSpace(message, index, layout) { space ->
+                     layout: PictureLayout? = null, onInterrupted: () -> Unit = {}, reading: () -> Boolean): ReaderBitmap? =
+        withImageSpace(message, index, layout) { space, canDecode ->
         val pictures = message.pictures ?: return null
         val item = pictures.items.getOrNull(index) ?: return null
         fun eligible() = reading() && current() && message.accountId == owner.id &&
@@ -338,85 +426,140 @@ internal class ImagePreferences(
         // Embedded and remote pictures can finish in a different order from the manifest.
         // Count only published rows from this version, but charge every open message.
         val key = message.policyKey() ?: return null
-        val pending = layout?.pending() ?: pictures.items.indices.take(64).toMutableSet()
+        // Plan one allocation per visible source, including groups that have
+        // not started yet. Display height and permissions still count each row.
+        val visible = layout?.pending() ?: pictures.items.indices.take(64).toMutableSet()
+        visible.add(index)
+        val groups = visible.groupBy { layout?.original(pictures, it) ?: it }
+        val source = layout?.source(pictures, index, access, version, changes, policy(message))
+        val ordinal = source?.ordinal ?: index
+        val hints = groups.getValue(ordinal).map { layout?.hint(it) }
+        val pending = groups.toMutableMap()
+        pending.remove(ordinal)
         var firstTicket = true
         for (loaded in retained.values) {
             if (loaded.key == key) {
                 if (loaded.tall) firstTicket = false
-                pending.remove(loaded.index)
+                for (placed in loaded.rows.indices) pending.remove(layout?.original(pictures, placed) ?: placed)
             }
         }
-        pending.remove(index)
-        val thumbnails = if (layout == null) 0 else pending.count { it in layout.thumbnails }
-        val hint = layout?.hint(index)
+        fun small(rows: List<Int>) = layout != null && rows.all { it in layout.thumbnails }
         val remaining = 1 + pending.size
+        val thumbnails = pending.values.count(::small)
         val free = space.available
         val available = free - (layout?.reservedBytes(index, free, remaining) ?: 0)
         val byteLimit = imageByteLimit(remaining, available)
+        fun allThumbnails(width: Int, height: Int) = hints.all { it.fitsThumbnail(width, height) }
+        fun plan(width: Int, height: Int) =
+            imagePlan(width, height, remaining, available, thumbnails, allThumbnails(width, height), firstTicket, byteLimit)
+        val slots = (layout?.slots ?: pictures.items.size).coerceAtMost(64)
+        fun reserve(share: Share, addedBytes: Int) {
+            val placed = retained.values.sumOf { if (it.key == key) it.rows.indices.size else 0 }
+            val waiting = (slots - placed).coerceAtLeast(0)
+            // A second partially blocked letter can only hold what it left free.
+            share.reserved = minOf(messageReserve, waiting * latePictureBytes, free - addedBytes)
+        }
+        // A pending upgrade belongs to the allocation, so it can satisfy
+        // another row even after space for the sharper decode becomes free.
+        currentCoroutineContext().ensureActive()
+        var compressed: String? = null
+        if (source != null) for ((allocation, loaded) in retained) {
+            if (loaded.key != key || !loaded.rows.matches(index, source)) continue
+            val pixels = allocation.pixels
+            val detail = loaded.detail
+            val width = detail?.plan?.width ?: pixels.width
+            val height = detail?.plan?.height ?: pixels.height
+            if (loaded.rows.join(index, source, width, height) {
+                if (canDecode) plan(pixels.sourceWidth, pixels.sourceHeight) else ImagePlan(pixels.width, pixels.height)
+            }) {
+                reserve(loaded.share, 0)
+                spaceChanges.value++
+                return ReaderBitmap(allocation, index)
+            }
+            if (detail != null) compressed = detail.data
+        }
+        if (!canDecode) return@withImageSpace
         if (byteLimit < 4) return null
-        val data = try {
+        val data = compressed ?: try {
             engine.readerImage(message, index, access == ImageAccess.Once) {
                 // The reader queue can outlive the screen. Read the visit, viewport and policy
                 // together from a fresh read-only snapshot on the worker just before dispatch.
                 val snapshot = Snapshot.takeSnapshot()
                 try { snapshot.enter { eligible() } } finally { snapshot.dispose() }
-            }
+            }.data
         } catch (_: MailError) {
             currentCoroutineContext().ensureActive()
             return null
         }
         if (!eligible()) return null
-        return decodeAndPublish(data.data, byteLimit, ::eligible, { width, height ->
-            imagePlan(width, height, remaining, available, thumbnails, hint.fitsThumbnail(width, height), firstTicket)
-        }) { picture ->
+        // Another sender can gain permission while this copy decodes.
+        // Check this row's access, revocation and visibility on return.
+        fun publishable(): Boolean {
+            if (!eligible()) return false
+            if (compressed == null || source?.scope === layout?.repeats?.scope) return true
+            // Rechecking permission can end sharing while this row still
+            // has its own one-time grant. Ask for it again in the new view.
+            onInterrupted()
+            return false
+        }
+        return decodeAndPublish(data, index, byteLimit, ::publishable, ::plan) { picture ->
             val width = picture.sourceWidth
             val height = picture.sourceHeight
-            val thumbnail = hint.fitsThumbnail(width, height)
+            val thumbnail = allThumbnails(width, height)
             // Scrolling can leave two expanded messages sharing the screen for
             // only a moment. Keep a bounded copy of compressed data for rows
             // that would look visibly sharper on their own. Never fetch twice.
             val detail = if (space.other > 0 && !thumbnail &&
-                data.data.length + retained.values.sumOf { it.detail?.data?.length ?: 0 } <= maxDetailChars) {
-                val count = (layout?.pictureCount ?: pictures.items.size).coerceIn(1, 64)
+                fitsDetailBudget(data)) {
+                val count = groups.size.coerceIn(1, 64)
                 val alone = imageSpace(0, 0)
                 val room = alone - (layout?.reservedBytes(index, alone, count) ?: 0)
-                val small = (layout?.thumbnailCount ?: 0).coerceIn(0, count - 1)
-                val share = (room - small * minOf(thumbnailBytes, room / count)) / (count - small)
+                val icons = groups.count { (id, rows) -> id != ordinal && small(rows) }.coerceAtMost(count - 1)
+                val share = (room - icons * minOf(thumbnailBytes, room / count)) / (count - icons)
                 imagePlan(width, height, available = share)
-                    ?.takeIf { it.width > picture.bitmap.width * 5 / 4 }
-                    ?.let { Detail(data.data, it) }
+                    ?.takeIf { it.width > picture.pixels.width * 5 / 4 }
+                    ?.let { Detail(data, it) }
             } else null
             // A disposed row has already had its turn. Releasing its pixels
             // must not create a new reservation in the remaining rows.
-            val siblings = retained.values.filter { it.key == key }
-            val share = siblings.firstOrNull()?.share ?: Share()
-            val slots = (layout?.slots ?: pictures.items.size).coerceAtMost(64)
-            val waiting = (slots - siblings.size - 1).coerceAtLeast(0)
-            // A second partially blocked letter can only hold what it left
-            // free. Otherwise it would spend the first letter's allowance.
-            share.reserved = minOf(messageReserve, waiting * latePictureBytes, free - picture.bitmap.allocationByteCount)
-            retained[picture.bitmap] = LoadedPicture(key, index, share, !thumbnail && portrait(width, height), detail)
+            val share = retained.values.firstOrNull { it.key == key }?.share ?: Share()
+            retained[picture.allocation] = LoadedPicture(key, PictureRows(index, source), share,
+                !thumbnail && portrait(width, height), detail)
+            reserve(share, picture.pixels.allocationByteCount)
             spaceChanges.value++
         }
     }
 
-    fun canSharpen(shown: ReaderBitmap) = retained[shown.bitmap]?.detail != null
+    private fun fitsDetailBudget(data: String): Boolean {
+        // A newly visible, larger placement may need its own decode from
+        // the same string. Equal content in separate strings still counts twice.
+        val seen = java.util.IdentityHashMap<String, Boolean>()
+        seen[data] = true
+        for (loaded in retained.values) loaded.detail?.let { seen[it.data] = true }
+        return seen.keys.sumOf { it.length } <= maxDetailChars
+    }
+
+    fun canSharpen(shown: ReaderBitmap): Boolean {
+        val loaded = retained[shown.allocation] ?: return false
+        return loaded.detail != null && shown.index in loaded.rows.indices
+    }
 
     suspend fun sharpen(shown: ReaderBitmap, reading: () -> Boolean): ReaderBitmap? {
-        val old = retained[shown.bitmap] ?: return null
+        val old = retained[shown.allocation] ?: return null
         val detail = old.detail ?: return null
         val bytes = detail.plan.width * detail.plan.height * 4
-        fun eligible() = reading() && current() && retained[shown.bitmap] === old
+        fun eligible() = reading() && current() && retained[shown.allocation] === old && shown.index in old.rows.indices
         while (eligible()) {
             val before = spaceChanges.value
             loads.withLock {
                 if (!eligible()) return null
                 // The old pixels are still on screen during the decode.
-                if (bytes <= space(old.key, shown.bitmap).available - old.share.reserved) {
-                    return decodeAndPublish(detail.data, bytes, ::eligible, { _, _ -> detail.plan }) { picture ->
-                        retained.remove(shown.bitmap)
-                        retained[picture.bitmap] = old.copy(detail = null)
-                    }
+                if (bytes <= space(old.key, shown.allocation).available - old.share.reserved) {
+                    return decodeAndPublish(detail.data, shown.index, bytes, ::eligible, { _, _ -> detail.plan }) { picture ->
+                        shown.allocation.pixels = picture.pixels
+                        retained[shown.allocation] = old.copy(detail = null)
+                        spaceChanges.value++
+                    }?.let { shown }
                 }
             }
             spaceChanges.first { it != before }
@@ -425,25 +568,25 @@ internal class ImagePreferences(
     }
 
     private suspend fun decodeAndPublish(
-        data: String, byteLimit: Int, eligible: () -> Boolean, target: (Int, Int) -> ImagePlan?,
+        data: String, index: Int, byteLimit: Int, eligible: () -> Boolean, target: (Int, Int) -> ImagePlan?,
         publish: (ReaderBitmap) -> Unit,
     ): ReaderBitmap? {
         // Cancellation can discard the return value on dispatch back to the reader.
         // Recycle only unpublished pixels. Compose may still be drawing a released row.
-        var unpublished: ReaderBitmap? = null
+        var unpublished: PicturePixels? = null
         try {
             withContext(Dispatchers.Default) {
-                unpublished = decodePicture(data, target)
+                unpublished = decode(data, target)
             }
-            val picture = unpublished ?: return null
-            val bitmap = picture.bitmap
-            if (!eligible() || bitmap.width > maxPictureWidth || bitmap.height > maxPictureHeight ||
-                bitmap.allocationByteCount !in 1..byteLimit) return null
+            val pixels = unpublished ?: return null
+            if (!eligible() || pixels.width > maxPictureWidth || pixels.height > maxPictureHeight ||
+                pixels.allocationByteCount !in 1..byteLimit) return null
+            val picture = ReaderBitmap(pixels, index)
             publish(picture)
             unpublished = null
             return picture
         } finally {
-            unpublished?.bitmap?.recycle()
+            unpublished?.recycle()
         }
     }
 }
@@ -464,12 +607,44 @@ internal fun imageSpace(used: Int, inMessage: Int) =
 
 private fun portrait(width: Int, height: Int) = height > 192 && 2 * height >= 3 * width
 
-internal class ReaderBitmap(val bitmap: Bitmap, val sourceWidth: Int, val sourceHeight: Int) {
-    // Sample once on the decode worker. A failed contrast check can still display the original.
-    val ink = try { bitmap.transparentInk() }
-        catch (_: RuntimeException) { null }
-        catch (_: OutOfMemoryError) { null }
+internal interface PicturePixels {
+    val bitmap: Bitmap
+    val sourceWidth: Int
+    val sourceHeight: Int
+    val ink: PictureInk?
+    val width get() = bitmap.width
+    val height get() = bitmap.height
+    val allocationByteCount get() = bitmap.allocationByteCount
+    fun recycle() = bitmap.recycle()
 }
+
+private class DecodedPixels(override val bitmap: Bitmap, override val sourceWidth: Int, override val sourceHeight: Int) :
+    PicturePixels {
+    override val ink = bitmap.sampleInk()
+}
+
+// All rows observing this allocation redraw together after a single upgrade.
+internal class PictureAllocation(initial: PicturePixels) {
+    var pixels by mutableStateOf(initial)
+}
+
+internal class ReaderBitmap(val allocation: PictureAllocation, val index: Int) {
+    constructor(pixels: PicturePixels, index: Int) : this(PictureAllocation(pixels), index)
+
+    val pixels get() = allocation.pixels
+    val bitmap get() = pixels.bitmap
+    val sourceWidth get() = pixels.sourceWidth
+    val sourceHeight get() = pixels.sourceHeight
+    val ink get() = pixels.ink
+
+    constructor(bitmap: Bitmap, sourceWidth: Int, sourceHeight: Int) :
+        this(DecodedPixels(bitmap, sourceWidth, sourceHeight), -1)
+}
+
+// Sample once on the decode worker. A failed contrast check can still display the original.
+private fun Bitmap.sampleInk() = try { transparentInk() }
+    catch (_: RuntimeException) { null }
+    catch (_: OutOfMemoryError) { null }
 
 internal enum class PictureInk { Dark, Light }
 
@@ -524,9 +699,10 @@ internal fun imageByteLimit(remaining: Int, available: Int): Int {
 }
 
 internal fun imagePlan(width: Int, height: Int, count: Int = 1, available: Int = readerImageBytes,
-                       thumbnails: Int = 0, thumbnail: Boolean = false, firstTicket: Boolean = true): ImagePlan? {
+                       thumbnails: Int = 0, thumbnail: Boolean = false, firstTicket: Boolean = true,
+                       byteLimit: Int = maxPictureBytes): ImagePlan? {
     if (width !in 1..16384 || height !in 1..16384 || width * height > 32 * 1024 * 1024) return null
-    val limit = imageByteLimit(count, available) / 4
+    val limit = minOf(byteLimit, imageByteLimit(count, available)) / 4
     if (limit < 1) return null
     val bytes = available.coerceIn(0, readerImageBytes)
     val remaining = count.coerceIn(1, 64)
@@ -547,7 +723,7 @@ internal fun imagePlan(width: Int, height: Int, count: Int = 1, available: Int =
     return ImagePlan(w, (height * scale).toInt().coerceIn(1, pixels / w))
 }
 
-private fun decodePicture(data: String, target: (Int, Int) -> ImagePlan?): ReaderBitmap? {
+private fun decodePicture(data: String, target: (Int, Int) -> ImagePlan?): PicturePixels? {
     if (data.length !in 1..(12 * 1024 * 1024)) return null
     return try {
         val source = ImageDecoder.createSource(ByteBuffer.wrap(Base64.getDecoder().decode(data)))
@@ -563,7 +739,7 @@ private fun decodePicture(data: String, target: (Int, Int) -> ImagePlan?): Reade
             decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
             decoder.setTargetSize(plan.width, plan.height)
         }
-        ReaderBitmap(bitmap, width, height)
+        DecodedPixels(bitmap, width, height)
     } catch (_: IOException) { null }
     catch (_: RuntimeException) { null }
     catch (_: OutOfMemoryError) { null }

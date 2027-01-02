@@ -3,6 +3,7 @@ package org.spoke.mail
 import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.platform.InspectableValue
 import androidx.compose.ui.test.*
@@ -599,6 +600,90 @@ class ReaderFallbackScreenTest {
 
     private fun pictureLoads() = fake.operations("readerImages").filter { it["action"] == JsonPrimitive("load") }
 
+    // The displayed width is in layout pixels and can conceal an upscaled thumbnail.
+    private fun pictureWidth(label: String): Float {
+        val image = rule.onNodeWithContentDescription(label, useUnmergedTree = true).fetchSemanticsNode()
+        return rule.runOnIdle {
+            image.layoutInfo.getModifierInfo().mapNotNull { it.modifier as? InspectableValue }
+                .flatMap { it.inspectableElements.toList() }.mapNotNull { it.value as? BitmapPainter }
+                .single().intrinsicSize.width
+        }
+    }
+
+    @Test fun repeatedPhotosSharpenTogetherButOnlyShareDuringOneVisibleVisit() {
+        val html = """<a data-spoke-link="0"><img src="spoke-image://local/0" width="220"></a>
+            <a data-spoke-link="1"><img src="spoke-image://local/1" width="220"></a>"""
+        val body = "Menu\n\n> Tea"
+        val message = open { copy(pictures = null) }.copy(body = body, readerHtml = html,
+            formattedLinks = listOf(FormattedLink(0, "example.org", "https://example.org/tea"),
+                FormattedLink(1, "example.org", "https://example.org/menu")),
+            pictures = ReaderPictures("menu", items = listOf(
+                ReaderPicture(body.indexOf("Tea"), "Tea", remote = true),
+                ReaderPicture(0, "Menu", remote = true, sameAs = 0))))
+        val folded = mutableStateOf(false)
+        val reading = mutableStateOf(true)
+        val reviewed = mutableListOf<String>()
+        fun loads() = pictureLoads().filter { it["messageId"] == JsonPrimitive(message.id) }
+        val engine = Engine(fake, 1)
+        try {
+            val prefs = ImagePreferences(engine, fake.accounts.first { it.id == "work" }) { true }
+            // Keep a second receipt's pixels until both placements have drawn at reduced resolution.
+            val other = message.copy(id = "other", readerHtml = null, pictures = ReaderPictures("other",
+                items = List(3) { ReaderPicture(0, "Photo", remote = false) }))
+            providePicture(1200, 1200)
+            val held = runBlocking { List(3) { requireNotNull(prefs.load(other, it, ImageAccess.Normal) { true }) } }
+            activity.onActivity {
+                val vm = requireNotNull(ViewModelProvider(it)[Shell::class.java].mailbox)
+                val review = MessageLinkReview(requireNotNull(vm.visit), message,
+                    document = requireNotNull(parseReaderHtml(html, setOf(0, 1))))
+                val document = requireNotNull(review.receipt(LightPalette.colors.primary) { index ->
+                    reviewed.add(review.links[index].url)
+                })
+                it.setContent {
+                    SpokeTheme {
+                        val text = AnnotatedString(if (folded.value) "Menu" else message.body)
+                        IllustratedBody(vm, prefs, message, text, folded.value, document) { reading.value }
+                    }
+                }
+            }
+            awaitText("Load images once")
+            assertTrue(loads().isEmpty())
+            rule.onNodeWithText("Load images once").performClick()
+            awaitPictures("Tea", 1)
+            awaitPictures("Menu", 1)
+            val initial = pictureWidth("Tea")
+            assertEquals(initial, pictureWidth("Menu"), 0f)
+            assertEquals(JsonPrimitive(true), loads().single()["once"])
+            rule.runOnIdle { held.forEach(prefs::release) }
+            rule.waitUntil(5_000) { pictureWidth("Tea") > initial && pictureWidth("Menu") > initial }
+            rule.onNodeWithContentDescription("Tea").assertIsDisplayed().performClick()
+            rule.runOnIdle { folded.value = true }
+            rule.onNodeWithContentDescription("Tea").assertDoesNotExist()
+            rule.onNodeWithContentDescription("Menu").assertIsDisplayed().performClick()
+            assertEquals(message.formattedLinks.map { it.url }, reviewed)
+            assertEquals(1, loads().size)
+
+            // Cover the reader between folding the original and showing it again.
+            rule.runOnIdle { reading.value = false }
+            rule.runOnIdle {
+                reading.value = true
+                folded.value = false
+            }
+            awaitText("Load images once")
+            rule.onNodeWithContentDescription("Tea").assertDoesNotExist()
+            assertEquals(1, loads().size)
+            providePicture(80, 80)
+            rule.onNodeWithText("Load images once").performClick()
+            awaitPictures("Tea", 1)
+            assertEquals(80f, pictureWidth("Tea"), 0f)
+            assertTrue(pictureWidth("Menu") > initial)
+            assertEquals(2, loads().size)
+            assertEquals(JsonPrimitive(true), loads().last()["once"])
+        } finally {
+            runBlocking { engine.close() }
+        }
+    }
+
     // Keep both expanded rows in view so scrolling cannot release either receipt's pixels.
     @Test @Config(qualifiers = "w360dp-h3200dp-mdpi")
     fun lateCouponLoadsOnceWhileBothReceiptsHaveBlockedImages() {
@@ -623,13 +708,7 @@ class ReaderFallbackScreenTest {
         providePicture(1200, 600)
         grants.onLast().assertIsDisplayed().assertIsEnabled().performClick()
         awaitPictures("Coupon", 1)
-        // The displayed width is in layout pixels and can conceal an upscaled thumbnail.
-        val coupon = rule.onNodeWithContentDescription("Coupon").fetchSemanticsNode()
-        val width = rule.runOnIdle {
-            coupon.layoutInfo.getModifierInfo().mapNotNull { it.modifier as? InspectableValue }
-                .flatMap { it.inspectableElements.toList() }.mapNotNull { it.value as? BitmapPainter }
-                .single().intrinsicSize.width
-        }
+        val width = pictureWidth("Coupon")
         assertTrue("Coupon decoded at ${width}px", width >= 400f)
         rule.onAllNodesWithText("Blocked offer", substring = true).assertCountEquals(4)
         rule.onNodeWithText("Load images once").assertIsEnabled()

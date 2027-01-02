@@ -9,6 +9,8 @@ internal static class PictureTests
     [
         ("picture layout decoding and equality", Decoding),
         ("invalid picture layouts keep the text", Invalid),
+        ("repeated remote picture references and fallback", References),
+        ("repeated picture reads stay within one load pass", RepeatedLoads),
         ("pictures between text, styles and links", Placement),
         ("search highlight around pictures", Highlight),
         ("picture descriptions already in the text", Descriptions),
@@ -78,6 +80,108 @@ internal static class PictureTests
         That(Read(Layout((0, "", true)), folder: "drafts").ReaderPictures() == null &&
             Read(Layout((0, "", true)), labels: ["spoke:body-unavailable"]).ReaderPictures() == null, "Drafts and incomplete mail show none");
         return Task.CompletedTask;
+    }
+
+    private static Message Repeated() => Read(new
+    {
+        version = "v1",
+        items = new object[]
+        {
+            new { offset = 5, alt = "Header", remote = true },
+            new { offset = 1, alt = "Local", remote = false },
+            new { offset = 0, alt = "Small", remote = true, sameAs = 0 },
+            new { offset = 5, alt = "Header", remote = true },
+            new { offset = Body.Length, alt = "Footer", remote = true, sameAs = 0 }
+        }
+    });
+
+    private static Task References()
+    {
+        var pictures = Repeated().ReaderPictures()!;
+        That(pictures == Repeated().Pictures && pictures == Read(pictures).Pictures, "References survive a fresh read and round trip");
+        var groups = pictures.LoadGroups([0, 1, 2, 3, 4]).ToArray();
+        That(groups.Length == 3 && groups[0].SequenceEqual([0, 2, 4]) && groups[1].SequenceEqual([1]) && groups[2].SequenceEqual([3]),
+            "Only explicitly repeated remote images share a read, even with identical captions and offsets");
+        var placed = PictureLayout.Place(pictures, [(Body, 0, 7)]).ToArray();
+        That(placed.Where(p => p.Picture != null).Select(p => p.Picture).SequenceEqual([2, 1, 0, 3, 4]) &&
+            placed.Single(p => p.LinkIndex == 7).Text == Body && pictures.Items[2].Alt == "Small" && pictures.Items[4].Alt == "Footer",
+            "Placement order, link text and individual descriptions are independent of the read order");
+
+        static object Hint(object value, bool remote = true) => new { offset = 0, remote, sameAs = value };
+        var plain = new { offset = 0, remote = true };
+        var mixed = Read(new
+        {
+            version = "v1",
+            items = new object[]
+            {
+                plain, Hint(0), Hint(1), Hint(0, false), Hint(3), Hint(-1), Hint(6), Hint(8), plain,
+                Hint("0"), Hint(9), Hint(0.5), Hint(long.MaxValue), Hint(false), Hint(new { index = 0 }), Hint(new[] { 0 }),
+                new { offset = 0, remote = false }, Hint(16), Hint(0)
+            }
+        }).ReaderPictures()!;
+        That(mixed.Items.Length == 19 && mixed.Items[1].SameAs == 0 && mixed.Items[^1].SameAs == 0 &&
+            mixed.Items[2..^1].All(item => item.SameAs == null), "Ignore chains, local, negative, self, forward and malformed hints independently");
+        That(Read(Layout((0, "", true), (0, "", true))).ReaderPictures()!.LoadGroups([0, 1]).Count() == 2,
+            "Older manifests load every ordinal separately");
+        return Task.CompletedTask;
+    }
+
+    private static async Task RepeatedLoads()
+    {
+        List<(string Account, string Version, int Index, bool Once)> calls = [];
+        string? failure = null;
+        await using var mail = new Mail(new Script().On("readerImages", request =>
+        {
+            calls.Add((request.GetProperty("accountId").GetString()!, request.GetProperty("version").GetString()!,
+                request.GetProperty("index").GetInt32(), request.GetProperty("once").GetBoolean()));
+            if (failure != null) throw new MailException(failure);
+            return new { data = Convert.ToBase64String([(byte)calls.Count]) };
+        }));
+        var message = Repeated();
+        List<(int Index, byte File)> shown = [];
+        Task Place(int index, byte[] data)
+        {
+            shown.Add((index, data.Single()));
+            return Task.CompletedTask;
+        }
+        async Task Load(Message current, bool once, params int[] waiting)
+        {
+            foreach (var group in current.ReaderPictures()!.LoadGroups(waiting))
+                await mail.LoadReaderImageGroup(current, group, once, Place, CancellationToken.None);
+        }
+
+        await Load(message, true, 0, 1, 2, 3, 4);
+        That(shown.SequenceEqual([(0, (byte)1), (2, (byte)1), (4, (byte)1), (1, (byte)2), (3, (byte)3)]),
+            "Each waiting placement receives its own ordinal and the right file");
+        await Load(message, true, 2, 4);
+        await Load(message, false, 0, 2);
+        await Load(message with { AccountId = "b" }, false, 0, 2);
+        await Load(message with { Pictures = message.Pictures! with { Version = "v2" } }, false, 0, 2);
+        That(calls.SequenceEqual([("a", "v1", 0, true), ("a", "v1", 1, false), ("a", "v1", 3, true), ("a", "v1", 2, true),
+            ("a", "v1", 0, false), ("b", "v1", 0, false), ("a", "v2", 0, false)]),
+            "Each pass requests a waiting ordinal with the current account, version and permission");
+
+        shown.Clear();
+        foreach (string code in new[] { "denied", "conflict", "unavailable" })
+        {
+            failure = code;
+            int before = calls.Count;
+            await Fails(code, () => Load(message, false, 0, 2, 4));
+            That(calls.Count == before + 1 && shown.Count == 0, "A failed read neither places bytes nor retries a duplicate");
+        }
+        failure = null;
+        using var visit = new CancellationTokenSource();
+        var repeated = message.ReaderPictures()!.LoadGroups([0, 2, 4]).Single();
+        var unrelated = Read(Layout((0, "", true), (0, "", false), (0, "", false), (0, "", true), (0, "", true)));
+        int prior = calls.Count;
+        await Fails("conflict", () => mail.LoadReaderImageGroup(unrelated, repeated, true, Place, visit.Token));
+        That(calls.Count == prior && shown.Count == 0, "A group cannot override another manifest's placement rules");
+        await Expect.Canceled(mail.LoadReaderImageGroup(message, repeated, true, (index, data) =>
+        {
+            visit.Cancel();
+            return Place(index, data);
+        }, visit.Token));
+        That(shown.Count == 1 && shown[0].Index == 0, "Leaving between placements stops the remaining copies");
     }
 
     private static Task Placement()

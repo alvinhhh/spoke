@@ -1,6 +1,6 @@
 use super::*;
 use spoke_model::ImageSource;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use url::Url;
 
 struct VerifiedPictures {
@@ -59,6 +59,8 @@ struct Picture {
     offset: u32,
     alt: String,
     remote: bool,
+    #[serde(rename = "sameAs", skip_serializing_if = "Option::is_none")]
+    same_as: Option<usize>,
 }
 
 pub enum PictureSource {
@@ -112,16 +114,25 @@ impl Mailbox {
             hash.update(json(&mail.html_targets)?);
         }
         hash.update(mail.body.as_bytes());
+        let mut first_remote = HashMap::new();
         Ok(Some(PictureLayout {
             version: hex(&hash.finalize()),
             sender: crate::rules::address(&mail.from).ok(),
             items: mail
                 .body_images
                 .iter()
-                .map(|image| Picture {
+                .enumerate()
+                .map(|(index, image)| Picture {
                     offset: image.offset,
                     alt: image.alt.clone(),
                     remote: matches!(image.source, ImageSource::Remote(_)),
+                    same_as: match &image.source {
+                        ImageSource::Remote(url) => {
+                            let first = *first_remote.entry(url).or_insert(index);
+                            (first != index).then_some(first)
+                        }
+                        _ => None,
+                    },
                 })
                 .collect(),
         }))

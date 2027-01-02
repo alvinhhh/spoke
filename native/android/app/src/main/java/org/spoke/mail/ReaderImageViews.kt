@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import java.util.concurrent.atomic.AtomicBoolean
@@ -146,8 +147,13 @@ internal suspend fun Lifecycle.readerRequest(visible: () -> Boolean, request: su
     val visible = remember(eligible, folded, content.length) {
         if (folded) eligible.takeWhile { it.value.offset <= content.length } else eligible
     }
-    val layout = remember(visible, document, eligible.size) {
-        PictureLayout(visible, document, folded = eligible.size - visible.size)
+    val repeats = remember(prefs, message.id, message.folder, message.pictures?.version, eligible) {
+        PictureRepeats(eligible)
+    }
+    // The body is keyed by the original document. Rebinding its link callbacks
+    // on a read-state update does not change the dimensions or restart image loads.
+    val layout = remember(visible, repeats, document != null) {
+        PictureLayout(visible, document, folded = eligible.size - visible.size, repeats = repeats)
     }
     val sections = remember(content, visible, document) {
         if (document != null) return@remember emptyList<AnnotatedString?>()
@@ -162,13 +168,24 @@ internal suspend fun Lifecycle.readerRequest(visible: () -> Boolean, request: su
     if (folded && once.isNotEmpty()) SideEffect { once = once.visibleImageGrants(visible) }
     val later = prefs.arrivedLater(message)
     val policy = prefs.policy(message)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // Keep displayed pixels when covered. Only share them during one uninterrupted view.
+    if (active && repeats.any) DisposableEffect(repeats, lifecycle, policy) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) repeats.endVisibility()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            repeats.endVisibility()
+        }
+    }
     var unchecked by remember(version) { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
     val currentReading by rememberUpdatedState(reading)
     // Only an open message on screen asks, and again if it changes, such as when it is marked read.
     // Embedded pictures need no permission.
     if (active && !later && !prefs.owner.sample && !prefs.revoking && visible.any { it.value.remote }) {
-        val lifecycle = LocalLifecycleOwner.current.lifecycle
         val changes = prefs.changes
         LaunchedEffect(lifecycle, message, changes, version, attempt) {
             val open = { prefs.current() && currentReading() && prefs.changes == changes &&
@@ -489,7 +506,7 @@ internal fun ReaderBlock.Picture?.fallbackLabel(alt: String, blocked: Boolean, f
                 // The worker can reject a queued load before the reader becomes
                 // visible again on the main thread. Remember that refusal for this attempt.
                 val interrupted = AtomicBoolean()
-                bitmap = prefs.load(message, index, access, permission, layout) {
+                bitmap = prefs.load(message, index, access, permission, layout, onInterrupted = { interrupted.set(true) }) {
                     open().also { if (!it) interrupted.set(true) }
                 }
                 if (bitmap == null) {

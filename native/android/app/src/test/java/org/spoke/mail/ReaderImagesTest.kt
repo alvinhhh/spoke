@@ -67,6 +67,356 @@ class ReaderImagesTest {
         assertEquals(ImageAccess.Normal, remote.access(allowed, true))
     }
 
+    @Test fun duplicateHintsOnlyAcceptDirectVisibleRemoteOrdinals() {
+        val items = listOf(remote, remote.copy(sameAs = 0), local, local.copy(sameAs = 0),
+            remote.copy(sameAs = 2), remote.copy(sameAs = 1), remote.copy(sameAs = -1),
+            remote.copy(sameAs = 7), remote.copy(sameAs = 9), remote, remote.copy(sameAs = Int.MAX_VALUE))
+        val manifest = pictures.copy(items = items)
+        fun source(layout: PictureLayout, index: Int) =
+            layout.source(manifest, index, ImageAccess.Normal, 0, 0, allowed)
+        val visible = items.withIndex().toList()
+        val layout = PictureLayout(visible, null)
+        assertNotNull(source(layout, 0))
+        assertEquals(source(layout, 0), source(layout, 1))
+        for (index in listOf(-1, 2, 3, 4, 5, 6, 7, 8, 10, 11)) assertNull(source(layout, index))
+        assertNull(source(PictureLayout(visible.drop(1), null), 1))
+        assertNull(source(PictureLayout(visible.take(1), null), 1))
+        val legacy = pictures.copy(items = listOf(remote, remote))
+        assertNull(PictureLayout(legacy.items.withIndex().toList(), null)
+            .source(legacy, 1, ImageAccess.Normal, 0, 0, allowed))
+        val overflow = pictures.copy(items = List(64) { remote } + remote.copy(sameAs = 0))
+        assertNull(PictureLayout(overflow.items.withIndex().toList(), null)
+            .source(overflow, 64, ImageAccess.Once, 0, 0, blocked))
+    }
+
+    @Test fun malformedDuplicateHintsLeaveTheRowUsableAndCannotStartAChain() {
+        val fields = """"offset":2,"alt":"badge","remote":true"""
+        val first = Json.decodeFromString<ReaderPicture>("{$fields}")
+        assertNull(first.sameAs)
+        assertEquals(0, Json.decodeFromString<ReaderPicture>("{$fields,\"sameAs\":0}").sameAs)
+        for (value in listOf("\"0\"", "false", "0.5", "2147483648", "{}", "[]")) {
+            val malformed = Json.decodeFromString<ReaderPicture>("{$fields,\"sameAs\":$value}")
+            assertEquals("badge", malformed.alt)
+            val manifest = pictures.copy(items = listOf(first, malformed, remote.copy(sameAs = 1)))
+            val layout = PictureLayout(manifest.items.withIndex().toList(), null)
+            for (i in 1..2) assertNull(layout.source(manifest, i, ImageAccess.Once, 0, 0, blocked))
+        }
+    }
+
+    @Test fun repeatedGraphicsKeepSeparateRowsAndOnlyReleaseTheLastAllocation() {
+        val manifest = pictures.copy(items = listOf(remote.copy(alt = "First"),
+            remote.copy(offset = 2, alt = "Second", sameAs = 0), remote.copy(alt = "Third", sameAs = 0)))
+        val mail = illustrated.copy(pictures = Json.decodeFromString<ReaderPictures>(Json.encodeToString(manifest)))
+        val visible = mail.visiblePictures(AnnotatedString(mail.body), false)
+        assertEquals(listOf(1, 0, 2), visible.map { it.index })
+        assertEquals(listOf("Second", "First", "Third"), visible.map { it.value.alt })
+        val layout = PictureLayout(visible, null)
+        fun source(index: Int) = layout.source(manifest, index, ImageAccess.Once, 0, 0, blocked)
+        val rows = PictureRows(1, source(1))
+        assertFalse(rows.join(0, source(0), 96, 96) { ImagePlan(192, 192) })
+        assertTrue(rows.join(0, source(0), 96, 96) { ImagePlan(96, 96) })
+        assertFalse(rows.join(0, source(0), 96, 96) { ImagePlan(96, 96) })
+        assertEquals(setOf(2), layout.pending() - rows.indices)
+        assertEquals(3, layout.slots)
+        assertFalse(rows.release(1))
+        assertTrue(rows.join(2, source(2), 96, 96) { ImagePlan(48, 48) })
+        assertFalse(rows.release(0))
+        assertTrue(rows.release(2))
+        assertFalse(rows.join(0, source(0), 96, 96) { ImagePlan(96, 96) })
+    }
+
+    @Test fun repeatedGraphicsCannotCrossVisibilityOrPermissionChanges() {
+        val manifest = pictures.copy(items = listOf(remote, remote.copy(sameAs = 0)))
+        val visible = manifest.items.withIndex().toList()
+        val layout = PictureLayout(visible, null)
+        val rows = PictureRows(0, layout.source(manifest, 0, ImageAccess.Once, 3, 2, blocked))
+        fun accepts(candidate: PictureSource?) = rows.join(1, candidate, 64, 64) { ImagePlan(64, 64) }
+        assertFalse(accepts(layout.source(manifest, 1, ImageAccess.Blocked, 3, 2, blocked)))
+        assertFalse(accepts(layout.source(manifest, 1, ImageAccess.Normal, 3, 2, allowed)))
+        assertFalse(accepts(layout.source(manifest, 1, ImageAccess.Once, 4, 2, blocked)))
+        assertFalse(accepts(layout.source(manifest, 1, ImageAccess.Once, 3, 3, blocked)))
+        assertFalse(accepts(layout.source(manifest, 1, ImageAccess.Once, 3, 2, onceOnly)))
+        assertFalse(accepts(PictureLayout(visible, null).source(manifest, 1, ImageAccess.Once, 3, 2, blocked)))
+        layout.repeats.endVisibility()
+        assertFalse(accepts(layout.source(manifest, 1, ImageAccess.Once, 3, 2, blocked)))
+    }
+
+    // Exercise the real bridge queue, retention and release paths without Android's bitmap decoder.
+    private class TestPixels(override val sourceWidth: Int, override val sourceHeight: Int, plan: ImagePlan) : PicturePixels {
+        override val bitmap: android.graphics.Bitmap get() = error("No drawing in a JVM test")
+        override val ink: PictureInk? = null
+        override val width = plan.width
+        override val height = plan.height
+        override val allocationByteCount = width * height * 4
+        override fun recycle() = Unit
+    }
+
+    private fun withPixels(width: Int, height: Int, beforeDecode: () -> Unit = {},
+                           data: String = "AQ==",
+                           check: suspend (ImagePreferences, FakeEngine) -> Unit) = runBlocking {
+        val fake = FakeEngine()
+        policy(fake, allowed = true, onceOnly = false, data = data)
+        val engine = Engine(fake, 1)
+        val prefs = ImagePreferences(engine, owner, null, { encoded, plan ->
+            beforeDecode()
+            if (encoded == "Ag==") plan(96, 96)?.let { TestPixels(96, 96, it) }
+            else {
+                assertEquals(data, encoded)
+                plan(width, height)?.let { TestPixels(width, height, it) }
+            }
+        }) { true }
+        try { check(prefs, fake) } finally { engine.close() }
+    }
+
+    @Test fun equalPolicyAndRebuiltDocumentKeepOneLoadForLargeCopies() = withPixels(1200, 1200) { prefs, fake ->
+        val manifest = pictures.copy(items = listOf(remote, remote.copy(sameAs = 0), remote.copy(sameAs = 0)))
+        val mail = illustrated.copy(pictures = manifest, unread = true)
+        val visible = manifest.items.withIndex().toList()
+        val repeats = PictureRepeats(visible)
+        val html = """<img src="spoke-image://local/0" width="96">
+            <img src="spoke-image://local/1" width="600"><img src="spoke-image://local/2">"""
+        fun layout() = PictureLayout(visible, requireNotNull(parseReaderHtml(html, setOf(0, 1, 2))), repeats = repeats)
+        assertTrue(prefs.check(mail) { true })
+        val first = requireNotNull(prefs.load(mail, 0, ImageAccess.Normal, layout = layout()) { true })
+        assertEquals(1024, first.pixels.width)
+        assertTrue(first.pixels.allocationByteCount <= imageByteLimit(3, imageSpace(0, 0)))
+        val read = mail.copy(unread = false, revision = "read")
+        assertTrue(prefs.check(read) { true })
+        val rebound = layout()
+        val second = requireNotNull(prefs.load(read, 1, ImageAccess.Normal, layout = rebound) { true })
+        assertSame(first.pixels, second.pixels)
+        prefs.release(first)
+        val last = requireNotNull(prefs.load(read, 2, ImageAccess.Normal, layout = rebound) { true })
+        assertSame(second.pixels, last.pixels)
+        assertEquals(listOf("policy", "load", "policy"), fake.actions())
+        prefs.release(second)
+        prefs.release(last)
+    }
+
+    @Test fun roundingUpOnePixelDoesNotForceADownload() {
+        val manifest = pictures.copy(items = listOf(remote, remote.copy(sameAs = 0)))
+        val layout = PictureLayout(manifest.items.withIndex().toList(), null)
+        val rows = PictureRows(0, layout.source(manifest, 0, ImageAccess.Normal, 0, 0, allowed))
+        val checkedAgain = Json.decodeFromString<ImagePolicy>("""{"allowed":true,"onceOnly":false}""")
+        val next = layout.source(manifest, 1, ImageAccess.Normal, 0, 0, checkedAgain)
+        assertTrue(rows.join(1, next, 934, 934) { ImagePlan(935, 935) })
+    }
+
+    @Test fun largeRepeatedPanelsSharePixelsAsTheRemainingBudgetChanges() {
+        for ((width, height, count) in listOf(Triple(1200, 1200, 3), Triple(1200, 1200, 4),
+            Triple(800, 1000, 4), Triple(600, 800, 12))) withPixels(width, height) { prefs, fake ->
+            val manifest = pictures.copy(items = listOf(remote) + List(count - 1) { remote.copy(sameAs = 0) })
+            val mail = illustrated.copy(pictures = manifest)
+            val layout = PictureLayout(manifest.items.withIndex().toList(), null)
+            val rows = manifest.items.indices.map { index ->
+                requireNotNull(prefs.load(mail, index, ImageAccess.Once, layout = layout) { true })
+            }
+            assertEquals(listOf("load"), fake.actions())
+            rows.forEachIndexed { index, row ->
+                assertEquals(index, row.index)
+                assertSame(rows.first().pixels, row.pixels)
+                prefs.release(row)
+            }
+        }
+    }
+
+    @Test fun openingAQuoteSharesOnlyWhileVisibleAndPermitted() = withPixels(96, 96) { prefs, fake ->
+        val manifest = pictures.copy(items = listOf(remote, remote.copy(offset = 9, sameAs = 0)))
+        val mail = illustrated.copy(pictures = manifest)
+        val eligible = manifest.items.withIndex().toList()
+        val repeats = PictureRepeats(eligible)
+        val folded = PictureLayout(eligible.take(1), null, folded = 1, repeats = repeats)
+        val expanded = PictureLayout(eligible, null, repeats = repeats)
+        assertNull(folded.source(manifest, 1, ImageAccess.Once, 0, 0, null))
+        val logo = requireNotNull(prefs.load(mail, 0, ImageAccess.Once, layout = folded) { true })
+        assertNull(prefs.load(mail, 1, ImageAccess.Blocked, layout = expanded) { true })
+        val quote = requireNotNull(prefs.load(mail, 1, ImageAccess.Once, layout = expanded) { true })
+        assertSame(logo.pixels, quote.pixels)
+        prefs.release(quote)
+        repeats.endVisibility()
+        val reopened = requireNotNull(prefs.load(mail, 1, ImageAccess.Once, layout = expanded) { true })
+        assertNotSame(logo.pixels, reopened.pixels)
+        assertEquals(listOf("load", "load"), fake.actions())
+        prefs.release(reopened)
+        prefs.release(logo)
+    }
+
+    @Test fun smallIconInAnotherMessageDoesNotSoftenRepeatedArtwork() = withPixels(600, 800) { prefs, fake ->
+        policy(fake, allowed = true, onceOnly = false, data = "Ag==")
+        val other = illustrated.copy(id = "other", pictures = pictures.copy(items = listOf(local)))
+        val icon = requireNotNull(prefs.load(other, 0, ImageAccess.Normal) { true })
+        assertEquals(96, icon.pixels.width)
+        policy(fake, allowed = true, onceOnly = false, data = "AQ==")
+        val manifest = pictures.copy(items = listOf(remote) + List(11) { remote.copy(sameAs = 0) })
+        val mail = illustrated.copy(pictures = manifest)
+        val layout = PictureLayout(manifest.items.withIndex().toList(), null)
+        val rows = manifest.items.indices.reversed().map { index ->
+            requireNotNull(prefs.load(mail, index, ImageAccess.Once, layout = layout) { true })
+        }
+        assertEquals(600, rows.first().pixels.width)
+        assertEquals(800, rows.first().pixels.height)
+        rows.forEach { assertSame(rows.first().pixels, it.pixels) }
+        val loads = fake.operations("readerImages").filter { it["messageId"] == JsonPrimitive(mail.id) }
+        assertEquals(JsonPrimitive(11), loads.single()["index"])
+        rows.forEach(prefs::release)
+        prefs.release(icon)
+    }
+
+    @Test fun photoBeforeRepeatedPanelsGetsItsFullShare() = withPixels(1200, 800) { prefs, fake ->
+        val manifest = pictures.copy(items = listOf(local, remote) + List(11) { remote.copy(sameAs = 1) })
+        val mail = illustrated.copy(pictures = manifest)
+        val layout = PictureLayout(manifest.items.withIndex().toList(), null)
+        val rows = manifest.items.indices.map { index ->
+            val access = if (index == 0) ImageAccess.Normal else ImageAccess.Once
+            requireNotNull(prefs.load(mail, index, access, layout = layout) { true })
+        }
+        assertEquals(1200, rows.first().pixels.width)
+        assertEquals(800, rows.first().pixels.height)
+        assertNotSame(rows.first().pixels, rows[1].pixels)
+        rows.drop(1).forEach { assertSame(rows[1].pixels, it.pixels) }
+        assertEquals(listOf("load", "load"), fake.actions())
+        rows.forEach(prefs::release)
+    }
+
+    @Test fun pendingSharpeningSuppliesBytesForIndependentCopies() = withPixels(1200, 1200,
+        data = "AAAA".repeat(100_000)) { prefs, fake ->
+        val other = illustrated.copy(id = "other", pictures = pictures.copy(items = List(3) { local }))
+        val held = (0..2).map { requireNotNull(prefs.load(other, it, ImageAccess.Normal) { true }) }
+        val manifest = pictures.copy(items = listOf(remote) + List(11) { remote.copy(sameAs = 0) })
+        val mail = illustrated.copy(pictures = manifest)
+        val layout = PictureLayout(manifest.items.withIndex().toList(), null)
+        val rows = withTimeout(5000) {
+            manifest.items.indices.map { index ->
+                requireNotNull(prefs.load(mail, index, ImageAccess.Once, layout = layout) { true })
+            }
+        }
+        assertTrue(rows.all(prefs::canSharpen))
+        val first = rows.first()
+        rows.forEach { assertSame(first.pixels, it.pixels) }
+        assertTrue(first.pixels.width in 700 until 1024)
+        assertTrue((held + first).sumOf { it.pixels.allocationByteCount } <= 12 * 1024 * 1024)
+        val sharp = withTimeout(5000) {
+            // Every composed row can already be waiting when one is disposed.
+            val waiting = rows.map { row ->
+                async(start = CoroutineStart.UNDISPATCHED) { prefs.sharpen(row) { true } }
+            }
+            prefs.release(first)
+            assertFalse(prefs.canSharpen(first))
+            held.forEach(prefs::release)
+            assertNull(waiting.first().await())
+            waiting.drop(1).mapNotNull { it.await() }.single()
+        }
+        assertEquals(1024, sharp.pixels.width)
+        assertEquals((1..11).toList(), rows.drop(1).map { it.index })
+        rows.drop(1).forEach {
+            assertSame(sharp.pixels, it.pixels)
+            assertFalse(prefs.canSharpen(it))
+            prefs.release(it)
+        }
+        assertEquals(1, fake.operations("readerImages").count { it["messageId"] == JsonPrimitive(mail.id) })
+    }
+
+    @Test fun expandingAnotherSendersAccessDoesNotFailAnAuthorizedDecode() {
+        decodeLargerCopy(changeVisit = false)
+    }
+
+    @Test fun disposingTheFirstPlacementDuringDecodeLetsItsSiblingFinishSharpening() {
+        val decoding = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        var onDecode: () -> Unit = {}
+        withPixels(1200, 1200, { onDecode() }) { prefs, fake ->
+            val other = illustrated.copy(id = "other", pictures = pictures.copy(items = List(3) { local }))
+            val held = (0..2).map { requireNotNull(prefs.load(other, it, ImageAccess.Normal) { true }) }
+            val manifest = pictures.copy(items = listOf(remote, remote.copy(sameAs = 0)))
+            val mail = illustrated.copy(pictures = manifest)
+            val layout = PictureLayout(manifest.items.withIndex().toList(), null)
+            val first = requireNotNull(prefs.load(mail, 0, ImageAccess.Once, layout = layout) { true })
+            val copy = requireNotNull(prefs.load(mail, 1, ImageAccess.Once, layout = layout) { true })
+            assertTrue(prefs.canSharpen(first))
+            val preview = first.pixels
+            held.forEach(prefs::release)
+            onDecode = {
+                decoding.complete(Unit)
+                runBlocking { withTimeout(5000) { released.await() } }
+            }
+            withTimeout(5000) {
+                val opening = async { prefs.sharpen(first) { true } }
+                decoding.await()
+                val next = async(start = CoroutineStart.UNDISPATCHED) { prefs.sharpen(copy) { true } }
+                prefs.release(first)
+                released.complete(Unit)
+                assertNull(opening.await())
+                assertSame(copy, next.await())
+            }
+            assertTrue(copy.pixels.width > preview.width)
+            assertEquals(1, fake.operations("readerImages").count { it["messageId"] == JsonPrimitive(mail.id) })
+            prefs.release(copy)
+        }
+    }
+
+    @Test fun endingVisibilityDuringAReusedDecodeInterruptsOnlyThatAttempt() {
+        decodeLargerCopy(changeVisit = true)
+    }
+
+    private fun decodeLargerCopy(changeVisit: Boolean) {
+        var onDecode: () -> Unit = {}
+        withPixels(1200, 1200, { onDecode() }) { prefs, fake ->
+            val other = illustrated.copy(id = "other", pictures = pictures.copy(items = List(3) { local }))
+            val held = (0..2).map { requireNotNull(prefs.load(other, it, ImageAccess.Normal) { true }) }
+            val sender = illustrated.copy(id = "pat", from = "pat@example.org", pictures = pictures.copy(sender = "pat@example.org"))
+            assertTrue(prefs.check(sender) { true })
+            // Once three other pictures fail, the second row needs more
+            // pixels than even the first row's planned upgrade can provide.
+            val manifest = pictures.copy(items = listOf(remote, remote.copy(sameAs = 0), local, local, local))
+            val mail = illustrated.copy(pictures = manifest)
+            val layout = PictureLayout(manifest.items.withIndex().toList(), null)
+            val first = requireNotNull(prefs.load(mail, 0, ImageAccess.Once, layout = layout) { true })
+            assertTrue(prefs.canSharpen(first))
+            held.forEach(prefs::release)
+            (2..4).forEach { layout.setUnavailable(it, true) }
+            val changes = prefs.changes
+            onDecode = {
+                if (changeVisit) layout.repeats.endVisibility()
+                else runBlocking { assertTrue(prefs.allow(sender)) }
+            }
+            var interrupted = false
+            var second = prefs.load(mail, 1, ImageAccess.Once, layout = layout, onInterrupted = { interrupted = true }) { true }
+            assertEquals(changeVisit, interrupted)
+            if (changeVisit) {
+                assertNull(second)
+                onDecode = {}
+                second = prefs.load(mail, 1, ImageAccess.Once, layout = layout) { true }
+            }
+            assertNotNull(second)
+            assertEquals(if (changeVisit) changes else changes + 1, prefs.changes)
+            assertEquals(if (changeVisit) 2 else 1, fake.operations("readerImages").count { it["messageId"] == JsonPrimitive(mail.id) })
+            prefs.release(first)
+            prefs.release(requireNotNull(second))
+        }
+    }
+
+    @Test fun failedDuplicatesRetryWithTheirOwnOrdinalAndNoSourceFields() = runBlocking {
+        val manifest = pictures.copy(items = listOf(remote, remote.copy(sameAs = 0)))
+        val mail = illustrated.copy(pictures = manifest)
+        val layout = PictureLayout(manifest.items.withIndex().toList(), null)
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1)
+        try {
+            val prefs = ImagePreferences(engine, owner) { true }
+            fake.failures["readerImages"] = "storage"
+            assertNull(prefs.load(mail, 1, ImageAccess.Once, layout = layout) { true })
+            fake.failures.clear()
+            fake.answers["readerImages"] = Json.parseToJsonElement("""{"data":""}""")
+            assertNull(prefs.load(mail, 1, ImageAccess.Once, layout = layout) { true })
+            assertNull(prefs.load(mail, 0, ImageAccess.Blocked, layout = layout) { true })
+            val request = Json.parseToJsonElement(
+                """{"op":"readerImages","accountId":"work","action":"load","messageId":"id","version":"v1","index":1,"once":true}""")
+            assertEquals(listOf(request, request), fake.operations("readerImages"))
+        } finally {
+            engine.close()
+        }
+    }
+
     @Test fun foldingDropsOnlyOneTimeGrantsInTheHiddenQuote() {
         val mail = illustrated.copy(pictures = pictures.copy(items = listOf(remote.copy(offset = 9), remote)))
         val content = AnnotatedString(mail.body)
@@ -359,11 +709,11 @@ class ReaderImagesTest {
     }
 
     /** One reply serves every action, because the fake answers by operation. */
-    private fun policy(fake: FakeEngine, allowed: Boolean, onceOnly: Boolean) {
+    private fun policy(fake: FakeEngine, allowed: Boolean, onceOnly: Boolean, data: String = "") {
         fake.answers["readerImages"] = buildJsonObject {
             put("allowed", allowed); put("onceOnly", onceOnly)
             put("always", true); putJsonArray("senders") { add(message.from) }
-            put("data", "")
+            put("data", data)
         }
     }
     private fun FakeEngine.actions() = operations("readerImages").map { it.getValue("action").jsonPrimitive.content }

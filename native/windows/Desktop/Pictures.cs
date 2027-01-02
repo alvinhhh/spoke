@@ -291,9 +291,11 @@ internal sealed partial class Workspace
             return;
         }
         var store = mail;
+        var message = row.Message;
         var source = set.Loading = new CancellationTokenSource();
         var ct = source.Token;
-        bool Current() => set.Loading == source && !ct.IsCancellationRequested && store == mail && ShowsPictures(row, set);
+        bool Current() => set.Loading == source && !ct.IsCancellationRequested && store == mail && ShowsPictures(row, set) &&
+            row.Message.AccountId == message.AccountId && row.Message.Id == message.Id && row.Message.Pictures?.Version == set.Layout.Version;
         List<PictureSlot> denied = [];
         try
         {
@@ -311,12 +313,10 @@ internal sealed partial class Workspace
                 bool allowed = set.Request.Loads(set.Policy, OpenedByPerson(row));
                 bool remote = allowed && VisibleLetter(row);
                 set.Deferred = allowed && !remote && set.Slots.Any(slot => slot.Item.Remote && slot.Waiting);
-                if (!set.Request.Keeps(set.Policy))
-                    foreach (var slot in set.Slots.Where(slot => slot.Item.Remote)) slot.Clear(pictureMemory);
                 var waiting = Enumerable.Range(0, set.Slots.Length).Where(i => set.Slots[i] is { Waiting: true } slot &&
                     (!slot.Item.Remote || remote)).ToArray();
                 UpdateOffer(row, set, waiting.Any(i => set.Slots[i].Item.Remote));
-                await Task.WhenAll(waiting.Select(i => Load(i, once)));
+                await Task.WhenAll(set.Layout.LoadGroups(waiting).Select(group => Load(group, once)));
                 if (!Current()) return;
                 if (denied.Count == 0) continue;
                 // Either the permission was withdrawn in the meantime, and the choices come back, or these images are never loaded.
@@ -342,7 +342,7 @@ internal sealed partial class Workspace
         async Task ReadPolicy()
         {
             ReaderImagePolicy? policy = null;
-            try { policy = await store.ImagePolicy(row.Message, ct); }
+            try { policy = await store.ImagePolicy(message, ct); }
             catch (MailException e) when (e.Code == "conflict") { if (Current()) set.Stale = true; }
             // Without an answer, everything remote stays blocked. Attached pictures don't need one.
             catch (Exception) { }
@@ -350,12 +350,14 @@ internal sealed partial class Workspace
             {
                 set.Policy = policy;
                 set.PolicyFailed = policy == null && !set.Stale;
+                if (!set.Request.Keeps(policy))
+                    foreach (var slot in set.Slots.Where(slot => slot.Item.Remote)) slot.Clear(pictureMemory);
             }
         }
 
-        async Task Load(int index, bool once)
+        async Task Load(IGrouping<int, int> group, bool once)
         {
-            var slot = set.Slots[index];
+            bool remote = set.Slots[group.First()].Item.Remote;
             try
             {
                 await pictureReads.WaitAsync(ct);
@@ -363,43 +365,60 @@ internal sealed partial class Workspace
                 {
                     if (!Current() || set.Stale) return;
                     // The person can have left the window while this one waited. It stays blocked until they come back.
-                    if (slot.Item.Remote)
+                    if (remote)
                     {
                         bool visible = VisibleLetter(row);
                         if (!visible) set.Deferred = true;
                         if (!set.Request.Sends(set.Policy, OpenedByPerson(row), visible)) return;
                     }
-                    var data = await store.LoadReaderImage(row.Message, index, once, ct);
-                    if (!Current()) return;
-                    var (bitmap, fit, ink) = await DecodePicture(data, root.XamlRoot?.RasterizationScale ?? 1, slot.DeclaredSize, ct);
-                    var next = new SoftwareBitmapSource();
-                    bool kept = false;
-                    try
-                    {
-                        using (bitmap) await next.SetBitmapAsync(bitmap);
-                        if (!Current()) return;
-                        slot.Show(next, fit, ink);
-                        kept = true;
-                    }
-                    finally
-                    {
-                        if (!kept)
-                        {
-                            next.Dispose();
-                            pictureMemory.Return(fit.Bytes);
-                        }
-                    }
+                    // Hold one read permit for the lifetime of the file. Each placement owns its bitmap and budget.
+                    await store.LoadReaderImageGroup(message, group, once, Show, ct);
                 }
                 finally { pictureReads.Release(); }
             }
             catch (Exception) when (!Current()) { }
-            catch (MailException e) when (e.Code == "denied" && slot.Item.Remote) { denied.Add(slot); }
+            catch (MailException e) when (e.Code == "denied" && remote) { denied.AddRange(group.Select(i => set.Slots[i])); }
             catch (MailException e) when (e.Code == "conflict") { set.Stale = true; }
-            catch (Exception)
+            catch (Exception) { foreach (int at in group) Failed(set.Slots[at]); }
+        }
+
+        async Task Show(int index, byte[] data)
+        {
+            if (!Current() || set.Stale) return;
+            var slot = set.Slots[index];
+            try
             {
-                slot.Failed = true;
-                slot.Describe(slot.Caption is { Length: > 0 } alt ? $"{alt} (image unavailable)" : "Image unavailable");
+                var (bitmap, fit, ink) = await DecodePicture(data, root.XamlRoot?.RasterizationScale ?? 1, slot.DeclaredSize, ct);
+                SoftwareBitmapSource? next = null;
+                bool kept = false;
+                try
+                {
+                    using (bitmap)
+                    {
+                        next = new SoftwareBitmapSource();
+                        await next.SetBitmapAsync(bitmap);
+                    }
+                    if (!Current() || set.Stale) return;
+                    slot.Show(next, fit, ink);
+                    kept = true;
+                }
+                finally
+                {
+                    if (!kept)
+                    {
+                        next?.Dispose();
+                        pictureMemory.Return(fit.Bytes);
+                    }
+                }
             }
+            catch (Exception) when (!Current()) { }
+            catch (Exception) { Failed(slot); }
+        }
+
+        static void Failed(PictureSlot slot)
+        {
+            slot.Failed = true;
+            slot.Describe(slot.Caption is { Length: > 0 } alt ? $"{alt} (image unavailable)" : "Image unavailable");
         }
     }
 

@@ -159,6 +159,8 @@ A thread message may contain `readerHtml`, a bounded fragment of supported text,
 
 A thread message may include `pictures: {version, sender?, items}`. Each item has a UTF-16 `offset`, `alt` and `remote` flag. Keep the original zero-based index when hiding quoted content. The layout contains neither URLs nor file bytes. Local pictures include MIME parts and supported PNG, JPEG, single-frame GIF and static WebP images encoded in HTML. The latter have no attachment entry. Load both through the picture index, even when remote images are off. The same index on another message or after a refresh can refer to a different image.
 
+For repeated remote artwork, `sameAs` is the zero-based index of the first item with the identical stored URL. Keep each placement, link and caption. Within one authorized load of this message and version, readers can reuse the first requested copy while counting each placement against display limits. Never fetch a hidden item just because it is referenced or reuse a result after permission changes.
+
 Use `readerImages` with the receiving account. Run it off the UI thread.
 
 | Action | Additional fields | Result |

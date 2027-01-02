@@ -6,6 +6,8 @@ namespace Spoke;
 // Offsets count UTF-16 code units in Message.Body. Only the engine sees image URLs.
 public sealed record MessagePicture([property: JsonRequired] int Offset, string? Alt, [property: JsonRequired] bool Remote)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? SameAs { get; internal init; }
     public override string ToString() => "MessagePicture(<redacted>)";
 }
 
@@ -14,6 +16,10 @@ public sealed record MessagePicture([property: JsonRequired] int Offset, string?
 public sealed record MessagePictures(string Version, string? Sender, MessagePicture[] Items)
 {
     internal const int Limit = 64;
+    internal int GroupKey(int index) => Items[index].SameAs ?? index;
+
+    // Only group placements waiting in this pass. The original may be hidden or already shown.
+    public IEnumerable<IGrouping<int, int>> LoadGroups(IEnumerable<int> waiting) => waiting.GroupBy(GroupKey);
 
     public bool Equals(MessagePictures? other) =>
         other != null && Version == other.Version && Sender == other.Sender && Items.AsSpan().SequenceEqual(other.Items);
@@ -24,22 +30,35 @@ public sealed record MessagePictures(string Version, string? Sender, MessagePict
 // A malformed optional field leaves the message readable.
 internal sealed class MessagePicturesConverter : JsonConverter<MessagePictures>
 {
-    private sealed record Layout([property: JsonRequired] string Version, string? Sender, [property: JsonRequired] MessagePicture[] Items);
+    private sealed record Item([property: JsonRequired] int Offset, string? Alt, [property: JsonRequired] bool Remote, JsonElement SameAs = default);
+    private sealed record Layout([property: JsonRequired] string Version, string? Sender, [property: JsonRequired] Item[] Items);
 
     public override MessagePictures? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
     {
         using var field = JsonDocument.ParseValue(ref reader);
         try
         {
-            return field.RootElement.Deserialize<Layout>(options) is { Items: { Length: > 0 and <= MessagePictures.Limit } items } layout &&
-                !string.IsNullOrWhiteSpace(layout.Version) && items.All(item => item is { Offset: >= 0 })
-                ? new(layout.Version, string.IsNullOrWhiteSpace(layout.Sender) ? null : layout.Sender, items) : null;
+            if (field.RootElement.Deserialize<Layout>(options) is not { Items: { Length: > 0 and <= MessagePictures.Limit } items } layout ||
+                string.IsNullOrWhiteSpace(layout.Version) || items.Any(item => item is not { Offset: >= 0 })) return null;
+
+            // Check the original fields so even a malformed reference cannot become the start of a chain.
+            var pictures = new MessagePicture[items.Length];
+            for (int i = 0; i < items.Length; i++)
+            {
+                var item = items[i];
+                pictures[i] = new(item.Offset, item.Alt, item.Remote)
+                {
+                    SameAs = item.Remote && item.SameAs.ValueKind == JsonValueKind.Number && item.SameAs.TryGetInt32(out int first) &&
+                        first >= 0 && first < i && items[first] is { Remote: true, SameAs.ValueKind: JsonValueKind.Undefined } ? first : null
+                };
+            }
+            return new(layout.Version, string.IsNullOrWhiteSpace(layout.Sender) ? null : layout.Sender, pictures);
         }
         catch (JsonException) { return null; }
     }
 
     public override void Write(Utf8JsonWriter writer, MessagePictures value, JsonSerializerOptions options) =>
-        JsonSerializer.Serialize(writer, new Layout(value.Version, value.Sender, value.Items), options);
+        JsonSerializer.Serialize(writer, new { value.Version, value.Sender, value.Items }, options);
 }
 
 public sealed record ReaderImageSettings([property: JsonRequired] bool Always, [property: JsonRequired] string[] Senders)
@@ -236,6 +255,21 @@ public sealed partial class Mail
     }
     public Task<ReaderImageSettings> RemoveImageSender(string accountId, string sender) =>
         Call<ReaderImageSettings>(new { op = "readerImages", accountId, action = "removeSender", sender }, lane: edits);
+
+    // Fetch a waiting ordinal, even when the first occurrence in the message isn't displayed.
+    public async Task LoadReaderImageGroup(Message message, IGrouping<int, int> group, bool once,
+        Func<int, byte[], Task> place, CancellationToken ct)
+    {
+        if (message.Pictures is not { } pictures || group.Any(i => (uint)i >= pictures.Items.Length || pictures.GroupKey(i) != group.Key))
+            throw new MailException("conflict");
+        // Stay on the caller's context for each placement in the reader.
+        var data = await LoadReaderImage(message, group.First(), once, ct);
+        foreach (int index in group)
+        {
+            ct.ThrowIfCancellationRequested();
+            await place(index, data);
+        }
+    }
 
     // Once is for a person who asked for the pictures of this message. Otherwise the engine checks its policy again.
     public async Task<byte[]> LoadReaderImage(Message message, int index, bool once, CancellationToken ct = default)

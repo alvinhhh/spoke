@@ -200,6 +200,7 @@ struct PictureLayout: Codable, Equatable, Sendable {
         let offset: Int
         let alt: String
         let remote: Bool
+        var sameAs: Int? = nil
     }
     let version: String
     let sender: String?

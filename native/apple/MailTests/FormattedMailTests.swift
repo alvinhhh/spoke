@@ -806,6 +806,50 @@ final class FormattedMailTests: XCTestCase {
     }
 
     @MainActor
+    func testRepeatedArtworkSharesOneLocalResourceUntilRevocation() async throws {
+        let page = Page(#"""
+            <a data-spoke-link="4"><img src="spoke-image://local/0" alt="Cover"></a>
+            <a data-spoke-link="9"><img src="spoke-image://local/1" alt="Refill"></a>
+            """#, links: [4, 9])
+        defer { page.close() }
+        try await page.loaded()
+        let first = try picture(80, index: 0)
+        let copy = ReaderPicture(index: 1, item: first.item, bitmap: first.bitmap, backdrop: first.backdrop)
+        func display(_ left: ReaderPicture) async throws -> [String] {
+            page.controller.update(pictures: [left, copy], dark: false, pointSize: 16)
+            try await page.wait {
+                try await page.check("""
+                    const [a, b] = document.images;
+                    return a?.naturalWidth === \(left.bitmap.width) && b?.naturalWidth === 80;
+                    """)
+            }
+            let urls = try await page.view.callAsyncJavaScript(
+                "return Array.from(document.images, img => img.src)", contentWorld: .defaultClient)
+            return try XCTUnwrap(urls as? [String])
+        }
+        let shared = try await display(first)
+        XCTAssertEqual(Set(shared).count, 1)
+        XCTAssertEqual(page.controller.imageRequestCount, 1)
+        let distinct = try await page.check("""
+            const [a, b] = document.images;
+            return a.alt === 'Cover' && b.alt === 'Refill' && a.closest('[role=link]')
+                && b.closest('[role=link]') && a.closest('[role=link]') !== b.closest('[role=link]');
+            """)
+        XCTAssertTrue(distinct)
+        let changed = try await display(picture(100, index: 0))
+        XCTAssertEqual(Set(changed).count, 2)
+        XCTAssertEqual(changed.last, shared.last)
+        XCTAssertEqual(page.controller.imageRequestCount, 2)
+        page.controller.update(pictures: [], dark: false, pointSize: 16)
+        try await page.wait { try await page.check("return !document.images.length") }
+        let restored = try await display(first)
+        XCTAssertEqual(Set(restored).count, 1)
+        XCTAssertTrue(Set(restored).isDisjoint(with: shared))
+        XCTAssertEqual(page.controller.imageRequestCount, 3)
+        XCTAssertEqual(page.failures, 0)
+    }
+
+    @MainActor
     func testOnlyValidatedLinkSlotsCanAskTheNativeReaderToReview() async throws {
         let page = Page(#"""
             <a data-spoke-link="9"><strong>Review invoice</strong><img src="spoke-image://local/3" alt="Notebook"></a>

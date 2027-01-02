@@ -210,6 +210,66 @@ fn formatting_exceptions_follow_one_sender_without_changing_image_permissions() 
 }
 
 #[test]
+fn matching_remote_sources_share_only_a_local_ordinal_in_the_same_message() {
+    let app = App::new();
+    let raw = format!(
+        "From: {FROM}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+         <p>First <a href='https://orders.example.com/red'><img alt='Red' src='{URL}'></a></p>\
+         <p>Second <img alt='Blue' src='{URL}2'></p>\
+         <p>Third <a href='https://orders.example.com/green'><img alt='Green' src='{URL}'></a></p>\
+         <p>Fourth <img alt='Yellow' src='{URL}'></p>"
+    );
+    let mut mail = spoke_sync::parse_mime(raw.as_bytes()).unwrap();
+    mail.id = "lines".into();
+    mail.thread_id = "invoice".into();
+    mail.account_id = "work".into();
+    mail.folder = "inbox".into();
+    mail.at = 123456;
+    app.engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(
+            &Page {
+                messages: vec![mail],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let app = app.reopen();
+    let body = app
+        .engine
+        .execute(Request::Thread {
+            account_id: "work".into(),
+            thread_id: "invoice".into(),
+        })
+        .unwrap();
+    let record = &body[0];
+    let pictures = &record["pictures"];
+    assert!(!pictures.to_string().contains("token="));
+    let items = pictures["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(items.iter().all(|item| item["remote"] == true));
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item["alt"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Red", "Blue", "Green", "Yellow"]
+    );
+    assert!(items[0].get("sameAs").is_none() && items[1].get("sameAs").is_none());
+    assert_eq!(items[2]["sameAs"], 0);
+    assert_eq!(items[3]["sameAs"], 0);
+    assert_ne!(items[0]["offset"], items[2]["offset"]);
+    let html = record["readerHtml"].as_str().unwrap();
+    assert!(html.contains("spoke-image://local/0") && html.contains("spoke-image://local/2"));
+    assert!(html.contains("data-spoke-link=\"0\"") && html.contains("data-spoke-link=\"1\""));
+}
+
+#[test]
 fn ordinary_images_load_by_default_until_the_mailbox_opts_out() {
     let app = App::new();
     let cancel = Cancel::default();

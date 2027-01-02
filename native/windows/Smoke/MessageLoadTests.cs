@@ -64,6 +64,72 @@ internal static class MessageLoadTests
         }
     }
 
+    internal static async Task AccountPulls()
+    {
+        var limit = TimeSpan.FromSeconds(10);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var visit = new CancellationTokenSource();
+        int loads = 0, cancellations = 0;
+        var script = new Script().On("sync", _ =>
+        {
+            started.SetResult();
+            release.Wait();
+            return new SyncPage(false, 0);
+        }).On("loadMessage", request =>
+        {
+            That(request.GetProperty("accountId").GetString() == "home", "The work read stays queued behind work sync");
+            return new SyncPage(false, Interlocked.Increment(ref loads));
+        });
+        script.Canceled = _ => Interlocked.Increment(ref cancellations);
+        await using var mail = new Mail(script);
+        var sync = mail.Sync(Owner.Id, "synthetic");
+        try
+        {
+            await started.Task.WaitAsync(limit);
+            var queued = mail.LoadMessage(Owner, Key, Partial, "synthetic", visit.Token);
+            var home = Owner with { Id = "home" };
+            var page = await mail.LoadMessage(home, Key with { AccountId = home.Id },
+                Partial with { AccountId = home.Id }, "synthetic").WaitAsync(limit);
+            That(page.Changed == 1 && !sync.IsCompleted, "A different mailbox can load while work sync is blocked");
+            visit.Cancel();
+            await Canceled(queued.WaitAsync(limit));
+        }
+        finally { release.Set(); }
+        await sync.WaitAsync(limit);
+        That(loads == 1 && cancellations == 0, "Canceling a queued message read never reaches the engine");
+    }
+
+    internal static async Task PullLimit()
+    {
+        var limit = TimeSpan.FromSeconds(10);
+        using var entered = new SemaphoreSlim(0);
+        using var release = new ManualResetEventSlim();
+        int order = 0;
+        await using var mail = new Mail(new Script().On("sync", _ =>
+        {
+            entered.Release();
+            release.Wait();
+            return new SyncPage(false, 0);
+        }).On("checkReplies", _ => new SyncPage(false, Interlocked.Increment(ref order)))
+          .On("loadMessage", _ => new SyncPage(false, Interlocked.Increment(ref order))));
+        var first = mail.Sync("home", "synthetic");
+        var second = mail.Sync("school", "synthetic");
+        try
+        {
+            await entered.WaitAsync().WaitAsync(limit);
+            await entered.WaitAsync().WaitAsync(limit);
+            var read = mail.LoadMessage(Owner, Key, Partial, "synthetic");
+            // With both slots full the read waits outside refresh. Exclusive work takes it before either slot opens.
+            var check = mail.CheckReplies(Owner, "synthetic");
+            release.Set();
+            await Task.WhenAll(first, second, check, read).WaitAsync(limit);
+            That((await check).Changed == 1 && (await read).Changed == 2,
+                "A third mailbox waits for a slot and yields to an exclusive refresh");
+        }
+        finally { release.Set(); }
+    }
+
     internal static async Task CanceledWhileWaiting()
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

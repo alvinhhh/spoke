@@ -341,7 +341,11 @@ internal sealed partial class Workspace : Window
             next.XamlRoot = root.XamlRoot;
             return await next.ShowAsync();
         }
-        finally { dialog = null; }
+        finally
+        {
+            dialog = null;
+            if (!closing && readerPane.Visibility == Visibility.Visible) ResumeVisibleLoads();
+        }
     }
 
     private static FrameworkElement? TemplatePart(DependencyObject parent, string name)

@@ -156,7 +156,7 @@ public sealed partial class Mail : IAsyncDisposable
 
     // Stale results are dropped, except when the engine has already stored something the caller must know about.
     private async Task<T> Call<T>(object request, CancellationToken token = default, SemaphoreSlim? lane = null, bool stored = false,
-        bool sensitive = false, Action<T>? prepare = null, string? pullAccount = null)
+        bool sensitive = false, Action<T>? prepare = null, string? pullAccount = null, Action? onDispatch = null)
     {
         ulong id;
 #if SPOKE_BENCHMARK
@@ -195,7 +195,7 @@ public sealed partial class Mail : IAsyncDisposable
                         using var cancel = ct.Register(() => cancellation = Task.Run(() => engine.Cancel(id)));
                         ct.ThrowIfCancellationRequested();
                         string result;
-                        if (sensitive) result = Wire.CallBytes(engine, id, request, ct);
+                        if (sensitive) result = Wire.CallBytes(engine, id, request, ct, onDispatch);
                         else
                         {
                             string json = Wire.Encode(request);
@@ -203,6 +203,7 @@ public sealed partial class Mail : IAsyncDisposable
                             timing.Encode(json);
 #endif
                             ct.ThrowIfCancellationRequested();
+                            onDispatch?.Invoke();
                             result = engine.Call(id, json);
                         }
 #if SPOKE_BENCHMARK

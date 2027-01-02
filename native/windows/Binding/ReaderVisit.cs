@@ -20,7 +20,8 @@ public sealed class ReaderVisit
     private ThreadKey? thread, opened, read;
     private Message[]? loaded;
     private bool settled;
-    private readonly HashSet<string> requestedHtml = [];
+    private readonly Dictionary<string, HtmlAttempt> requestedHtml = [];
+    private readonly HashSet<(string Id, Dispatch Result)> retriedHtml = [];
     private readonly Dictionary<string, (ConversationVisit Visit, string Content, MessageLoadReason Reason)> pendingHtml = [];
     private readonly Dictionary<string, (HtmlRequest Request, string Version)> hydrated = [];
     private (ThreadKey Key, long List)? kept;
@@ -37,6 +38,8 @@ public sealed class ReaderVisit
     {
         visit++;
         opened = read = null;
+        requestedHtml.Clear();
+        retriedHtml.Clear();
         pendingHtml.Clear();
         hydrated.Clear();
     }
@@ -55,10 +58,11 @@ public sealed class ReaderVisit
     // Mail that a refresh adds is left out until the person opens the conversation again or asks for that mail.
     public bool Includes(ThreadKey key, Message message) =>
         thread == key && message.AccountId == key.AccountId && message.ThreadId == key.ThreadId &&
-        message.Pictures is { } layout && included?.Contains((message.Id, layout.Version)) == true;
+        message.Pictures is { } layout && current?.Contains((message.Id, layout.Version)) == true &&
+        included?.Contains((message.Id, layout.Version)) == true;
     public void Include(ThreadKey key)
     {
-        if (thread == key && current != null) included = [.. current];
+        if (thread == key) included = current == null ? null : [.. current];
     }
     public void Include(ThreadKey key, Message message)
     {
@@ -86,28 +90,67 @@ public sealed class ReaderVisit
             if (Mail.FormattingAddress(origin.Thread, message) == null) return false;
         }
         else if (!(expanded || opened == thread && loaded != null) || !message.NeedsHtmlRefresh ||
-            message.HtmlRefreshIssue != null || requestedHtml.Contains(message.Id)) return false;
+            message.HtmlRefreshIssue != null || requestedHtml.ContainsKey(message.Id)) return false;
         var reason = senderRule ? MessageLoadReason.SenderRule : MessageLoadReason.Automatic;
         return pendingHtml.TryAdd(message.Id, (origin, Content(message), reason));
     }
 
     public bool HasPendingHtml => pendingHtml.Count > 0;
 
+    private static bool NeedsDownload(Message message, MessageLoadReason reason) =>
+        message.ReaderHtml == null && !message.IsUnsent() && !message.Labels.Contains("spoke:body-unavailable") &&
+        (reason == MessageLoadReason.Automatic
+            ? message.NeedsHtmlRefresh && message.HtmlRefreshIssue == null
+            : reason == MessageLoadReason.SenderRule && (message.CanRequestHtml || message.NeedsHtmlRefresh));
+
     public MessageLoadReason? PendingHtml(ConversationVisit? now, Message message)
     {
         if (!Matches(now, message) || !pendingHtml.TryGetValue(message.Id, out var pending) ||
-            pending.Visit != now || pending.Content != Content(message) || message.ReaderHtml != null ||
-            !(message.CanRequestHtml || message.NeedsHtmlRefresh)) return null;
-        if (pending.Reason == MessageLoadReason.Automatic &&
-            (!message.NeedsHtmlRefresh || message.HtmlRefreshIssue != null)) return null;
+            pending.Visit != now || pending.Content != Content(message) || !NeedsDownload(message, pending.Reason)) return null;
         return pending.Reason;
     }
 
-    public bool BeginHtml(ConversationVisit? now, Message message, MessageLoadReason reason)
+    // Only the engine can tell whether cancellation came before or after the cache write.
+    internal enum Dispatch { Waiting, Sent, Interrupted, Conflict }
+    public sealed class HtmlAttempt
     {
-        if (!Matches(now, message) || reason != MessageLoadReason.Manual && PendingHtml(now, message) != reason) return false;
+        internal HtmlAttempt(ConversationVisit visit, Message message, MessageLoadReason reason) =>
+            (Visit, MessageId, Version, Revision, Reason) = (visit, message.Id, message.ContentVersion, message.Revision, reason);
+        internal ConversationVisit Visit { get; }
+        internal string MessageId { get; }
+        internal string? Version { get; }
+        internal string Revision { get; }
+        internal MessageLoadReason Reason { get; }
+        internal Dispatch Result { get; private set; }
+        internal void MarkDispatched() => Result = Dispatch.Sent;
+        internal void Failed(Dispatch result)
+        {
+            if (Result == Dispatch.Sent) Result = result;
+        }
+    }
+
+    public HtmlAttempt? BeginHtml(ConversationVisit? now, Message message, MessageLoadReason reason)
+    {
+        if (now == null || !Matches(now, message) || reason != MessageLoadReason.Manual && PendingHtml(now, message) != reason)
+            return null;
         pendingHtml.Remove(message.Id);
-        requestedHtml.Add(message.Id);
+        return requestedHtml[message.Id] = new(now, message, reason);
+    }
+
+    public bool RequeueHtml(ConversationVisit? now, HtmlAttempt attempt, Message message)
+    {
+        if (now != attempt.Visit || !Matches(now, message) || message.Id != attempt.MessageId ||
+            !ReferenceEquals(requestedHtml.GetValueOrDefault(message.Id), attempt) ||
+            !NeedsDownload(message, attempt.Reason) || attempt.Version != message.ContentVersion ||
+            (string.IsNullOrWhiteSpace(attempt.Version) && attempt.Revision != message.Revision)) return false;
+        // A redraw before dispatch costs nothing. After dispatch, allow one recovery
+        // per cause, and only follow a flag edit with the same proven content.
+        if (attempt.Result == Dispatch.Sent ||
+            (attempt.Result == Dispatch.Conflict && attempt.Revision == message.Revision) ||
+            (attempt.Result != Dispatch.Waiting && !retriedHtml.Add((message.Id, attempt.Result)))) return false;
+        // A saved rule no longer offers a "format this sender" action. Keep the original choice.
+        if (!pendingHtml.TryAdd(message.Id, (attempt.Visit, Content(message), attempt.Reason))) return false;
+        requestedHtml.Remove(message.Id);
         return true;
     }
 
@@ -139,10 +182,15 @@ public sealed class ReaderVisit
     // The reader begins a visit.
     public void Start(ThreadKey? key)
     {
+        // Rebuilding an open page is not another explicit open. Keep its
+        // original image versions even if a later read added more mail.
+        bool rebuilt = key != null && thread == key && opened == null;
         visit++;
         (thread, loaded, settled) = (key, null, false);
-        current = included = null;
+        current = null;
+        if (!rebuilt) included = null;
         requestedHtml.Clear();
+        retriedHtml.Clear();
         pendingHtml.Clear();
         hydrated.Clear();
         if (opened != key) opened = null;

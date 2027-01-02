@@ -16,6 +16,10 @@ internal static class FormattedBodyTests
         ("formatted receipt links require the displayed revision", CurrentLinks),
         ("unreadable or unsafe fragments keep the text", Invalid),
         ("formatted reader legacy open and reload", Legacy),
+        ("receipt redrawn while waiting for sync", QueuedFormatting),
+        ("receipt interrupted before the cache write", InterruptedFormatting),
+        ("receipt changed flags while waiting for sync", ChangedFormatting),
+        ("completed receipt survives a canceled panel", CompletedFormatting),
         ("refreshed receipt images stay with the opened version", HydratedImages),
         ("saved receipt formatting failures need a manual retry", RefreshIssues),
         ("formatting rules use only eligible senders", Sender)
@@ -248,9 +252,9 @@ internal static class FormattedBodyTests
         visit.Take(key);
         That(visit.PendingHtml(here, old) == MessageLoadReason.Automatic && visit.PendingHtml(here with { Selection = 1 }, old) == null &&
             visit.PendingHtml(here, old with { Revision = "changed" }) == null &&
-            !visit.BeginHtml(here, old with { Id = "late" }, MessageLoadReason.Automatic),
+            visit.BeginHtml(here, old with { Id = "late" }, MessageLoadReason.Automatic) == null,
             "Deferring for visibility preserves only the opened copy");
-        That(visit.BeginHtml(here, old, MessageLoadReason.Automatic) && !visit.BeginHtml(here, old, MessageLoadReason.Automatic),
+        That(visit.BeginHtml(here, old, MessageLoadReason.Automatic) != null && visit.BeginHtml(here, old, MessageLoadReason.Automatic) == null,
             "Spend the attempt only at download time");
         var other = old with { Id = "other", ContentVersion = "same-content" };
         visit.Loaded(key, [old, other]);
@@ -270,11 +274,152 @@ internal static class FormattedBodyTests
         here = ConversationVisit.Of(mail, key, new SearchSession(), visit)!;
         That(Mail.CanRefreshHtml(account, key, shortCopy) && !Wire.Encode(shortCopy).Contains("canRequestHtml") &&
             !visit.RequestHtml(here, shortCopy) && !visit.RequestHtml(here, shortCopy, expanded: true) &&
-            !visit.BeginHtml(here, shortCopy, MessageLoadReason.Automatic) &&
-            visit.BeginHtml(here, shortCopy, MessageLoadReason.Manual) && visit.Hydrating(here, shortCopy) != null,
+            visit.BeginHtml(here, shortCopy, MessageLoadReason.Automatic) == null &&
+            visit.BeginHtml(here, shortCopy, MessageLoadReason.Manual) != null && visit.Hydrating(here, shortCopy) != null,
             "A short legacy alternative allows a manual request only");
         await mail.LoadMessage(account, key, shortCopy, "synthetic");
         That(calls == 2, "One explicit download with no sender setting change");
+    }
+
+    private static async Task QueuedFormatting()
+    {
+        var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        var key = new ThreadKey("a", "t");
+        var old = Letter(null, true) with { ContentVersion = "body" };
+        var flagged = old with { Revision = "r2", Starred = !old.Starred };
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        int calls = 0;
+        var limit = TimeSpan.FromSeconds(10);
+        await using var mail = new Mail(new Script().On("sync", _ =>
+        {
+            started.SetResult();
+            That(release.Wait(limit), "The first account pull was released");
+            return new SyncPage(false, 0);
+        }).On("loadMessage", request =>
+        {
+            calls++;
+            That(request.GetProperty("messageRevision").GetString() == "r2", "The download uses the latest revision");
+            return new SyncPage(false, 1);
+        }));
+        var reader = new ReaderVisit();
+        var list = new SearchSession();
+        ConversationVisit Here() => ConversationVisit.Of(mail, key, list, reader)!;
+        reader.Start(key);
+        reader.Open(key);
+        reader.Loaded(key, [old]);
+        That(reader.RequestHtml(Here(), old), "An explicit open requests the original body");
+        reader.Take(key);
+        var sync = mail.Sync(owner.Id, "synthetic");
+        try
+        {
+            await started.Task.WaitAsync(limit);
+            var first = reader.BeginHtml(Here(), old, MessageLoadReason.Automatic)!;
+            using var panel = new CancellationTokenSource();
+            var queued = mail.LoadMessage(owner, key, old, "synthetic", panel.Token, first);
+            reader.Loaded(key, [flagged]);
+            panel.Cancel();
+            await Canceled(queued.WaitAsync(limit));
+            That(calls == 0 && !reader.RequeueHtml(Here() with { Selection = 7 }, first, flagged) &&
+                !reader.RequeueHtml(Here(), first, flagged with { Id = "other" }) &&
+                !reader.RequeueHtml(Here(), first, flagged with { ContentVersion = "other" }),
+                "A canceled request cannot move to another selection, letter or replacement");
+            That(reader.RequeueHtml(Here(), first, flagged), "A flag change before dispatch can resume");
+            var next = reader.BeginHtml(Here(), flagged, MessageLoadReason.Automatic)!;
+            That(!reader.RequeueHtml(Here(), first, flagged), "The old panel cannot release the newer request");
+            release.Set();
+            await mail.LoadMessage(owner, key, flagged, "synthetic", attempt: next).WaitAsync(limit);
+            That(calls == 1 && !reader.RequeueHtml(Here(), next, flagged) && !reader.HasPendingHtml,
+                "A request that reached the engine cannot repeat");
+        }
+        finally { release.Set(); }
+        await sync.WaitAsync(limit);
+    }
+
+    private static async Task InterruptedFormatting()
+    {
+        var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        var key = new ThreadKey("a", "t");
+        var old = Letter(null, true) with { ContentVersion = "body" };
+        using var panel = new CancellationTokenSource();
+        using var next = new CancellationTokenSource();
+        int calls = 0;
+        await using var mail = new Mail(new Script().On("loadMessage", _ =>
+        {
+            (++calls == 1 ? panel : next).Cancel();
+            throw new OperationCanceledException();
+        }));
+        var reader = new ReaderVisit();
+        reader.Start(key);
+        reader.Open(key);
+        reader.Loaded(key, [old]);
+        var here = ConversationVisit.Of(mail, key, new SearchSession(), reader)!;
+        That(reader.RequestHtml(here, old), "The original receipt is open");
+        var attempt = reader.BeginHtml(here, old, MessageLoadReason.Automatic)!;
+        await Canceled(mail.LoadMessage(owner, key, old, "synthetic", panel.Token, attempt));
+        That(!reader.RequeueHtml(here, attempt, old with { ContentVersion = "different" }) &&
+            !reader.RequeueHtml(here, attempt, old with { NeedsHtmlRefresh = false }) &&
+            reader.RequeueHtml(here, attempt, old), "Only the interrupted layout can resume after leaving the panel");
+        var retry = reader.BeginHtml(here, old, MessageLoadReason.Automatic)!;
+        await Canceled(mail.LoadMessage(owner, key, old, "synthetic", next.Token, retry));
+        That(calls == 2 && !reader.RequeueHtml(here, retry, old) && !reader.HasPendingHtml,
+            "Repeated redraws do not start a download loop");
+    }
+
+    private static async Task ChangedFormatting()
+    {
+        var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        var key = new ThreadKey("a", "t");
+        var old = Letter(null, true) with { ContentVersion = "body" };
+        var fresh = old with { Revision = "r2", Starred = !old.Starred };
+        int calls = 0;
+        await using var mail = new Mail(new Script().On("loadMessage", request =>
+        {
+            That(request.GetProperty("messageRevision").GetString() == (++calls == 1 ? old.Revision : fresh.Revision),
+                "The second request uses the updated revision");
+            throw new MailException("conflict");
+        }));
+        var reader = new ReaderVisit();
+        reader.Start(key);
+        reader.Open(key);
+        reader.Loaded(key, [old]);
+        var here = ConversationVisit.Of(mail, key, new SearchSession(), reader)!;
+        That(reader.RequestHtml(here, old), "The original receipt is open");
+        var attempt = reader.BeginHtml(here, old, MessageLoadReason.Automatic)!;
+        await Fails("conflict", () => mail.LoadMessage(owner, key, old, "synthetic", attempt: attempt));
+        reader.Loaded(key, [fresh]);
+        That(!reader.RequeueHtml(here, attempt, old) &&
+            !reader.RequeueHtml(here, attempt, fresh with { ContentVersion = null }) &&
+            !reader.RequeueHtml(here, attempt, fresh with { ContentVersion = "other" }) &&
+            !reader.RequeueHtml(here, attempt, fresh with { HtmlRefreshIssue = "tooLarge" }) &&
+            reader.RequeueHtml(here, attempt, fresh), "A flag change can resume only the original copy");
+        var retry = reader.BeginHtml(here, fresh, MessageLoadReason.Automatic)!;
+        await Fails("conflict", () => mail.LoadMessage(owner, key, fresh, "synthetic", attempt: retry));
+        That(calls == 2 && !reader.RequeueHtml(here, retry, fresh with { Revision = "r3" }) && !reader.HasPendingHtml,
+            "Repeated flag changes cannot cause unbounded downloads");
+    }
+
+    private static async Task CompletedFormatting()
+    {
+        var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        var key = new ThreadKey("a", "t");
+        var old = Letter(null, true) with { ContentVersion = "body" };
+        using var panel = new CancellationTokenSource();
+        await using var mail = new Mail(new Script().On("loadMessage", _ =>
+        {
+            panel.Cancel();
+            return new { more = false, changed = 1, readerImageVersion = "invoice" };
+        }));
+        var reader = new ReaderVisit();
+        reader.Start(key);
+        reader.Open(key);
+        reader.Loaded(key, [old]);
+        var here = ConversationVisit.Of(mail, key, new SearchSession(), reader)!;
+        That(reader.RequestHtml(here, old), "The original receipt is open");
+        var attempt = reader.BeginHtml(here, old, MessageLoadReason.Automatic)!;
+        var result = await mail.LoadMessage(owner, key, old, "synthetic", panel.Token, attempt);
+        That(result.ReaderImageVersion == "invoice" && !reader.RequeueHtml(here, attempt, old),
+            "Removing the old panel after dispatch keeps the saved version and cannot start a second download");
     }
 
     private static async Task HydratedImages()
@@ -297,7 +442,7 @@ internal static class FormattedBodyTests
         reader.Loaded(key, [old]);
         That(reader.Hydrating(Here(), old) == null, "A list preview cannot pass on an open");
         reader.Open(key);
-        That(reader.RequestHtml(Here(), old) && reader.BeginHtml(Here(), old, MessageLoadReason.Automatic),
+        That(reader.RequestHtml(Here(), old) && reader.BeginHtml(Here(), old, MessageLoadReason.Automatic) != null,
             "The opened receipt needs formatting");
         reader.Take(key);
         var origin = Here();
@@ -400,9 +545,13 @@ internal static class FormattedBodyTests
         reader.Loaded(key, [eligible, neighbor]);
         That(reader.PendingHtml(here, eligible) == MessageLoadReason.SenderRule && reader.PendingHtml(here, neighbor) == null &&
             reader.PendingHtml(here, eligible with { Revision = "different" }) == null &&
-            !reader.BeginHtml(here, neighbor, MessageLoadReason.SenderRule) &&
-            reader.BeginHtml(here, eligible, MessageLoadReason.SenderRule) && !reader.BeginHtml(here, eligible, MessageLoadReason.SenderRule),
+            reader.BeginHtml(here, neighbor, MessageLoadReason.SenderRule) == null,
             "A rule opens only the clicked letter, even if neither copy has strong formatting hints");
+        var first = reader.BeginHtml(here, eligible, MessageLoadReason.SenderRule)!;
+        That(first != null && reader.BeginHtml(here, eligible, MessageLoadReason.SenderRule) == null &&
+            reader.RequeueHtml(here, first, eligible) && reader.PendingHtml(here, eligible) == MessageLoadReason.SenderRule &&
+            reader.BeginHtml(here, eligible, MessageLoadReason.SenderRule) != null,
+            "A saved sender rule survives a redraw even though the reader no longer offers to save it");
         That(reader.RequestHtml(here, message, senderRule: true), "Another click can use a cached layout");
         reader.Loaded(key, [eligible with { ReaderHtml = "<p>Cached</p>" }]);
         That(!reader.HasPendingHtml, "A cached layout needs no provider request");

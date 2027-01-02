@@ -28,6 +28,8 @@ tests.Add(("online search retry and cancellation", ProviderSearchTests.RetryAndC
 tests.Add(("thread response decoding", ThreadDecodeTests.Responses));
 tests.Add(("load one message", MessageLoadTests.Requests));
 tests.Add(("message load refusals", MessageLoadTests.Refused));
+tests.Add(("message loads during account sync", MessageLoadTests.AccountPulls));
+tests.Add(("message load at the mailbox pull limit", MessageLoadTests.PullLimit));
 tests.Add(("canceled message load while syncing", MessageLoadTests.CanceledWhileWaiting));
 tests.Add(("contact history", ContactTests.Run));
 tests.Add(("command palette aliases", PaletteTests.Run));

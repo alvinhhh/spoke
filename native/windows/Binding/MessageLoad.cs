@@ -37,16 +37,32 @@ public sealed partial class Mail
         message.Folder != "drafts" &&
         (!string.IsNullOrWhiteSpace(message.Revision) || account.Standard && message.Revision == "");
 
-    // Read only this version of this message, in turn with sync and account removal.
-    public Task<SyncPage> LoadMessage(Account account, ThreadKey key, Message message, string secret, CancellationToken ct = default)
+    // Read this version in turn with the account's sync and any exclusive refresh work.
+    public async Task<SyncPage> LoadMessage(Account account, ThreadKey key, Message message, string secret,
+        CancellationToken ct = default, ReaderVisit.HtmlAttempt? attempt = null)
     {
         if (!CanLoadMessage(account, key, message) && !CanFindImages(account, key, message) &&
             !CanRefreshHtml(account, key, message)) throw new MailException("conflict");
         if (string.IsNullOrWhiteSpace(secret)) throw new MailException("unauthorized");
-        return Call<SyncPage>(new
+        var request = new
         {
             op = "loadMessage", key.AccountId, key.ThreadId, messageId = message.Id, messageRevision = message.Revision,
             token = account.Standard ? null : secret, appPassword = account.Standard ? ServerPassword.Stored(secret, incomingOnly: true) : null
-        }, ct, refresh, sensitive: true);
+        };
+        try
+        {
+            return await Call<SyncPage>(request, ct, refresh, stored: attempt != null, sensitive: true, pullAccount: key.AccountId,
+                onDispatch: attempt == null ? null : attempt.MarkDispatched).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            attempt?.Failed(ReaderVisit.Dispatch.Interrupted);
+            throw;
+        }
+        catch (MailException e) when (e.Code == "conflict")
+        {
+            attempt?.Failed(ReaderVisit.Dispatch.Conflict);
+            throw;
+        }
     }
 }

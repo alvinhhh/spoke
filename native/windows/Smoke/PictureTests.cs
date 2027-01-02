@@ -494,6 +494,10 @@ internal static class PictureTests
         That(Loads(first) && !Loads(late), "Mail that arrives later waits, and the opened message stays allowed");
         visit.Loaded(key, [first, late]);
         That(!Loads(late), "Another refresh does not open it");
+        visit.Take(key);
+        visit.Start(key);
+        visit.Loaded(key, [first, late]);
+        That(Loads(first) && !Loads(late), "Rebuilding the same page retains only already opened versions");
         visit.Open(other);
         That(!visit.Includes(key, late), "Neither does opening another conversation");
         visit.Open(key);
@@ -525,7 +529,9 @@ internal static class PictureTests
         visit.Start(key);
         That(!visit.Includes(key, first), "A new visit starts empty");
         visit.Loaded(key, [first, late, last]);
-        That(visit.Includes(key, last), "Coming back to the page shows all of it");
+        That(visit.Includes(key, first) && !visit.Includes(key, last), "Returning from a reply does not approve new arrivals");
+        visit.Open(key);
+        That(visit.Includes(key, last), "An explicit reopen permits the current page");
         visit.Start(other);
         That(!visit.Includes(key, first) && !visit.Includes(other, first), "The next conversation inherits nothing");
         return Task.CompletedTask;

@@ -546,7 +546,7 @@ internal static class Wire
 
     // Pass a null-terminated buffer to the native API without turning a key or the complete request
     // into an immutable .NET string. Clear both arrays, including on cancellation and failure.
-    internal static string CallBytes(IEngine engine, ulong id, object request, CancellationToken ct)
+    internal static string CallBytes(IEngine engine, ulong id, object request, CancellationToken ct, Action? onDispatch = null)
     {
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(request, Options);
         byte[]? terminated = null;
@@ -556,6 +556,7 @@ internal static class Wire
             json.CopyTo(terminated, 0);
             System.Security.Cryptography.CryptographicOperations.ZeroMemory(json);
             ct.ThrowIfCancellationRequested();
+            onDispatch?.Invoke();
             return engine.CallBytes(id, terminated);
         }
         finally

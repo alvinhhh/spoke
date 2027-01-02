@@ -32,7 +32,8 @@ internal sealed partial class Workspace
 
     private bool VisibleLetter(Letter row)
     {
-        if (!PicturesActive || readerPane.Visibility != Visibility.Visible || !row.IsLoaded ||
+        if (!PicturesActive || !MailShown || composer != null || dialog != null ||
+            readerPane.Visibility != Visibility.Visible || !row.IsLoaded ||
             row.ActualHeight <= 0 || reading.ViewportHeight <= 0 || (panes && !ReaderMatchesSelection)) return false;
         double top = row.TransformToVisual(reading).TransformPoint(default).Y;
         return top < reading.ViewportHeight && top + row.ActualHeight > 0;
@@ -77,18 +78,27 @@ internal sealed partial class Workspace
             if (owner == null || !Needed(owner, message)) return;
             var visit = ReaderLocation();
             var hydration = formatted ? viewed.Hydrating(visit, message) : null;
+            ReaderVisit.HtmlAttempt? attempt = null;
             using var request = CancellationTokenSource.CreateLinkedTokenSource(work.Token);
             var ct = request.Token;
             void Left(object sender, RoutedEventArgs args) => request.Cancel();
-            bool SameVisit() => !closing && store == mail && !sample && MailShown && dialog == null && composer == null &&
+            bool SameReader() => !closing && store == mail && !sample && composer == null &&
                 (panes || detail) && shown?.Thread == key && visit?.Thread == key && visit == ReaderLocation() &&
                 results.Matches(store, accounts, AccountId, Query) && Scope.Any(a => ReferenceEquals(a, owner));
+            bool SameVisit() => MailShown && dialog == null && SameReader();
             bool Displayed() => !ct.IsCancellationRequested && SameVisit() && button.IsLoaded && row.Children.Contains(panel) &&
                 (reader.Children.Contains(row) || reader.Children.OfType<History>().Any(history => history.Children.Contains(row))) &&
                 row.Message.Id == message.Id && Needed(owner, row.Message);
             bool Current() => row.Message.Revision == message.Revision && Displayed() && (!formatted || VisibleLetter(row));
-            // A flag update or focus loss need not prevent a local reread.
-            bool Reread() => formatted ? Displayed() : Current();
+            bool Reread()
+            {
+                if (!formatted) return Current();
+                // The cached body can change behind a dialog or Settings.
+                // The visibility checks above still gate every remote picture.
+                if (!SameReader()) return false;
+                if (!MailShown) rereadAfterSettings = true;
+                return MailShown && !ct.IsCancellationRequested && button.IsLoaded && Needed(owner, row.Message);
+            }
 
             if (!Current()) return;
             busy = true;
@@ -103,9 +113,18 @@ internal sealed partial class Workspace
                 if (formatted && !string.IsNullOrWhiteSpace(message.ContentVersion) && message.ContentVersion == row.Message.ContentVersion)
                     message = row.Message;
                 if (!Current()) return;
-                if (formatted && !viewed.BeginHtml(visit, message, reason)) return;
+                if (formatted && (attempt = viewed.BeginHtml(visit, message, reason)) == null) return;
                 SyncPage result;
-                try { result = await store.LoadMessage(owner, key, message, secret, ct); }
+                try { result = await store.LoadMessage(owner, key, message, secret, ct, attempt); }
+                catch (MailException e) when (e.Code == "conflict" && attempt != null && reason != MessageLoadReason.Manual)
+                {
+                    // Sync may have changed a flag while this request waited for its account.
+                    await pages.RefreshWhenIdle(Reread, () => Load(reread: true));
+                    if (SameReader() && Letters.FirstOrDefault(letter => letter.Message.Id == message.Id) is { } updated &&
+                        viewed.RequeueHtml(ReaderLocation(), attempt, updated.Message)) ResumeHtml();
+                    else if (Displayed()) SetNote(problem, "This message changed. Try again.");
+                    return;
+                }
                 catch (MailException e) when (formatted && e.Code is "notFound" or "tooLarge" or "unavailable")
                 {
                     // The engine records permanent failures on the saved copy. Reread it even for an automatic attempt.
@@ -124,13 +143,24 @@ internal sealed partial class Workspace
                 if (images && Current()) SetNote(problem, "No images were found in this message.");
                 if (formatted && !automatic && Current()) SetNote(problem, issue.Length > 0 ? issue : "Only plain text is available.");
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                if (attempt != null && SameReader() && !work.IsCancellationRequested)
+                {
+                    // A collapsed letter has no panel yet. Its next expansion checks the stored copy again.
+                    var latest = Letters.FirstOrDefault(letter => letter.Message.Id == message.Id)?.Message ?? message;
+                    if (viewed.RequeueHtml(ReaderLocation(), attempt, latest)) ResumeHtml();
+                }
+            }
             catch (Exception e)
             {
-                if (!automatic && Current()) SetNote(problem, e switch
+                if (formatted && attempt == null && visit == ReaderLocation()) viewed.BeginHtml(visit, message, reason);
+                if (Displayed()) SetNote(problem, e switch
                 {
-                    MailException { Code: "conflict" } => "This message changed. Reopen the conversation.",
+                    MailException { Code: "conflict" } => "This message changed. Try again.",
                     MailException { Code: "unavailable" or "tooLarge" } => "The full message is unavailable or too large to load.",
                     MailException { Code: "rateLimited" } => "The mail provider asked Spoke to wait. Try again later.",
+                    MailException { Code: "syncBusy" } => "This account is syncing. Try again shortly.",
                     _ => Explain(e)
                 });
             }

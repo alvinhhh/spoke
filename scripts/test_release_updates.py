@@ -55,6 +55,16 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 updates.changes(self.version, broken)
 
+    def test_release_must_be_newer_than_the_embedded_history(self):
+        text = "# Changes\n\n## 1.0.10 - 2027-01-13\n\n- New release.\n"
+        for prior in ("1.0.10", "1.0.11", "1.1.0", "2.0.0"):
+            with self.subTest(prior=prior), self.assertRaisesRegex(ValueError, "newest first"):
+                updates.changes(self.version, text + f"\n## {prior} - 2027-01-11\n- Previous.\n")
+        for prior in ("1.0.09 - 2027-01-12\n- Note.", "1.0.9 - 2027-02-30\n- Note.",
+                      "1.0.9 - 2027-01-12\n", "1.0.9 - 2027-01-12\n- One.\n## 1.0.9 - 2027-01-12\n- Two."):
+            with self.subTest(history=prior), self.assertRaises(ValueError):
+                updates.changes(self.version, text + "\n## " + prior)
+
     def test_signed_files_contain_only_verified_names_and_escaped_notes(self):
         self.make_mac()
         updates.prepare(self.version, [self.setup, self.mac], self.notes, self.output, TestSigner())
@@ -118,18 +128,25 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "after verification"):
             updates.prepare(self.version, [self.setup, portable], self.notes, self.output, TestSigner(), files)
 
-    def test_android_uses_the_version_inside_the_signed_apk(self):
+    def test_android_signs_only_after_checking_the_installed_app_and_new_version(self):
         apk = self.root / f"Spoke-{self.version}-android-arm64.apk"
         apk.write_bytes(b"fixture")
-        with patch.object(subprocess, "check_output", return_value="Version 1.0.1, certificate SHA-1 fixture"):
-            with self.assertRaisesRegex(ValueError, "signed APK"):
-                updates.verify_packages(self.version, [apk])
-        validated = f"Version {self.version}, certificate SHA-1 fixture"
-        with patch.object(subprocess, "check_output", return_value=validated):
-            with self.assertRaisesRegex(ValueError, "direct update"):
-                updates.verify_packages(self.version, [apk])
-        with patch.object(subprocess, "check_output", return_value="Direct updates verified.\n" + validated):
-            self.assertIn(apk.name, updates.verify_packages(self.version, [apk]))
+        previous = self.root / "previous.apk"
+        for missing in (None, apk, previous):
+            with self.assertRaisesRegex(ValueError, "previous public Android"):
+                updates.verify_packages(self.version, [apk], previous_apk=missing)
+        previous.write_bytes(b"older build")
+        with self.assertRaisesRegex(ValueError, "only with a new Android"):
+            updates.verify_packages(self.version, [self.setup], previous_apk=previous)
+        with patch.object(subprocess, "run") as verify:
+            files = updates.verify_packages(self.version, [apk], previous_apk=previous)
+            verify.assert_called_once_with([updates.ROOT / "scripts/package-android.sh", "verify", apk.resolve(),
+                                            "--previous", previous.resolve(), "--update-version", self.version],
+                                           cwd=updates.ROOT, check=True)
+        self.assertEqual(list(files), [apk.name])
+        with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "verify")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                updates.verify_packages(self.version, [apk], previous_apk=previous)
 
     def test_mismatched_mac_builds_are_refused(self):
         for wrong in [{"CFBundleShortVersionString": "1.0.1"}, {"SUPublicEDKey": "other"},

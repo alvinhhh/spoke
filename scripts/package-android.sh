@@ -9,7 +9,7 @@ Usage:
   scripts/package-android.sh build registered|imap-pop [--with-writer] [--reuse-engine] [--offline]
   scripts/package-android.sh sign UNSIGNED_APK        registered builds, release key
   scripts/package-android.sh test-sign UNSIGNED_APK   IMAP/POP builds, discarded test key
-  scripts/package-android.sh verify APK [--previous PREVIOUS_APK]
+  scripts/package-android.sh verify APK [--previous PREVIOUS_APK [--update-version VERSION]]
   scripts/package-android.sh verify-test TEST_APK
 
 Use Python 3.11+ and set ANDROID_HOME and JAVA_HOME (JDK 21). SPOKE_ANDROID_OUTPUT replaces dist/android.
@@ -38,6 +38,7 @@ command="$1"
 subject="$2"
 shift 2
 previous=""
+update_version=""
 reuse=0
 offline=0
 with_writer=false
@@ -54,10 +55,14 @@ case "$command" in
       shift
     done ;;
   sign|test-sign|verify|verify-test)
-    if [ "$command" = verify ] && [ $# -eq 2 ] && [ "$1" = "--previous" ]; then
+    if [ "$command" = verify ] && [ $# -ge 2 ] && [ "$1" = "--previous" ]; then
       [ -f "$2" ] || fail "No previous APK at $2"
       previous="$(absolute "$2")"
       shift 2
+      if [ $# -eq 2 ] && [ "$1" = "--update-version" ] && [ -n "$2" ]; then
+        update_version="$2"
+        shift 2
+      fi
     fi
     [ $# -eq 0 ] || usage
     [ -f "$subject" ] || fail "No APK at $subject"
@@ -106,9 +111,10 @@ callback() { # attribute of MSAL's browser return activity
   sed -n "s|.*android:$1([^)]*)=||p" "$work/callback" | sed 's/ (Raw: .*//; s/^"//; s/"$//' | head -n 1
 }
 
-# Reads what is in the APK, not what a build was asked for. Sets version, providers and signature.
-inspect() { # apk [required providers]
-  local apk="$1" badge identity code client google enabled address expected writer
+# Both APKs must identify the same registered release app. An older build can
+# legitimately contain a different writer runtime, license notices and updater.
+inspect_identity() { # apk [required providers]
+  local apk="$1" badge identity code client google enabled address expected
   "$tools/aapt2" dump badging "$apk" > "$work/badging" || fail "Could not read the APK."
   "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" > "$work/manifest"
   "$tools/dexdump" "$apk" > "$work/dex" 2> "$work/dex-errors" || fail "Could not read the APK's code."
@@ -136,42 +142,6 @@ inspect() { # apk [required providers]
   [ "$(grep '^native-code:' "$work/badging")" = "native-code: 'arm64-v8a'" ] || fail "Expected only arm64-v8a libraries."
   "$tools/zipalign" -c -P 16 4 "$apk" > /dev/null || fail "The APK is not aligned for 16 KiB pages."
 
-  writer="$(field WRITER_INCLUDED)"
-  [[ "$writer" = true || "$writer" = false ]] || fail "Missing WRITER_INCLUDED setting."
-  if [ "$command" = build ] && [ "$writer" != "$with_writer" ]; then
-    fail "The APK does not have the requested writer setting."
-  fi
-  # The NDK compiler path in OpenSSL bypasses Rust's path remapping.
-  python3 -B - "$apk" "$work/manifest" "$writer" "$(field DIRECT_UPDATES)" <<'PYTHON'
-import re
-import sys
-from pathlib import Path
-from zipfile import ZipFile
-from scripts.android_writer import check_apk
-
-with ZipFile(sys.argv[1]) as apk:
-    engine = apk.read("lib/arm64-v8a/libspoke.so")
-if b"/Users/" in engine or b"compiler: /home/" in engine:
-    sys.exit("The mail engine contains a builder's home path. Rebuild without --reuse-engine.")
-manifest = Path(sys.argv[2]).read_text()
-check_apk(Path(sys.argv[1]), manifest, sys.argv[3] == "true")
-# Older APKs remain valid inputs to --previous but cannot start an in-app update.
-install = '="android.permission.REQUEST_INSTALL_PACKAGES"' in manifest
-if sys.argv[4] == "true":
-    providers = re.findall(r"(?m)^ +E: provider .*\n((?: +A: .*\n?)*)", manifest)
-    providers = [dict(re.findall(r'android:(\w+)\([^)]*\)="?([^"\s]+)', item)) for item in providers]
-    selected = [item for item in providers if item.get("name") == "org.spoke.mail.UpdateProvider"]
-    if (not install or len(selected) != 1 or selected[0].get("exported") != "false"
-            or selected[0].get("grantUriPermissions") != "true"
-            or selected[0].get("authorities") != "org.spoke.mail.updates"
-            or b"Java_org_spoke_mail_Native_updates\0" not in engine):
-        sys.exit("Expected the private Spoke update provider, installer permission and update engine.")
-    print("Direct updates verified.")
-elif install:
-    sys.exit("Unexpected installer permission in a build without direct updates.")
-PYTHON
-  echo "On-device writer included: $writer"
-
   version_code="$code"
   google="$(field GOOGLE_REGISTERED)"
   client="$(field MS_CLIENT)"
@@ -197,7 +167,50 @@ PYTHON
   fi
 }
 
-# Run inspect first. The certificate comes from the APK, so no keystore is needed.
+inspect() { # apk [required providers]
+  local apk="$1" writer
+  inspect_identity "$@"
+  if [ -n "$update_version" ]; then
+    [ "$version" = "$update_version" ] || fail "The signed APK version differs from the update version."
+    [ "$(field DIRECT_UPDATES)" = true ] || fail "The new APK must support direct updates."
+  fi
+  writer="$(field WRITER_INCLUDED)"
+  [[ "$writer" = true || "$writer" = false ]] || fail "Missing WRITER_INCLUDED setting."
+  if [ "$command" = build ] && [ "$writer" != "$with_writer" ]; then
+    fail "The APK does not have the requested writer setting."
+  fi
+  # The NDK compiler path in OpenSSL bypasses Rust's path remapping.
+  python3 -B - "$apk" "$work/manifest" "$writer" "$(field DIRECT_UPDATES)" <<'PYTHON'
+import re
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+from scripts.android_writer import check_apk
+
+with ZipFile(sys.argv[1]) as apk:
+    engine = apk.read("lib/arm64-v8a/libspoke.so")
+if b"/Users/" in engine or b"compiler: /home/" in engine:
+    sys.exit("The mail engine contains a builder's home path. Rebuild without --reuse-engine.")
+manifest = Path(sys.argv[2]).read_text()
+check_apk(Path(sys.argv[1]), manifest, sys.argv[3] == "true")
+install = '="android.permission.REQUEST_INSTALL_PACKAGES"' in manifest
+if sys.argv[4] == "true":
+    providers = re.findall(r"(?m)^ +E: provider .*\n((?: +A: .*\n?)*)", manifest)
+    providers = [dict(re.findall(r'android:(\w+)\([^)]*\)="?([^"\s]+)', item)) for item in providers]
+    selected = [item for item in providers if item.get("name") == "org.spoke.mail.UpdateProvider"]
+    if (not install or len(selected) != 1 or selected[0].get("exported") != "false"
+            or selected[0].get("grantUriPermissions") != "true"
+            or selected[0].get("authorities") != "org.spoke.mail.updates"
+            or b"Java_org_spoke_mail_Native_updates\0" not in engine):
+        sys.exit("Expected the private Spoke update provider, installer permission and update engine.")
+    print("Direct updates verified.")
+elif install:
+    sys.exit("Unexpected installer permission in a build without direct updates.")
+PYTHON
+  echo "On-device writer included: $writer"
+}
+
+# Run inspect_identity or inspect first. The certificate comes from the APK, so no keystore is needed.
 verify_signed() {
   local apk="$1" digest subject_name
   apksigner verify --verbose --print-certs --min-sdk-version 28 "$apk" > "$work/signer" 2> "$work/signer-errors" ||
@@ -346,7 +359,7 @@ case "$command" in
     publish "$work/signed.apk" "Spoke-$version-android-arm64-imap-pop-test.apk" ;;
   verify)
     if [ -n "$previous" ]; then
-      inspect "$previous" registered
+      inspect_identity "$previous" registered
       verify_signed "$previous"
       prior_code="$version_code"
       prior_signer="$signer_sha256"

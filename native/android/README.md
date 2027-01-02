@@ -206,9 +206,9 @@ These are local checks. They cannot tell whether Google and Microsoft hold the s
 
 ### Verify an update
 
-Compare the signed APK with the previous download. Both signatures must match the registered key. The new APK must have a higher version code.
+Compare the signed APK with the previous public download. Both signatures must match the registered key. The new APK must have a higher version code. Only the new APK is checked against the current writer runtime and notices. For [in-app updates](../../docs/updates.md), `--update-version` also checks the version inside the new APK and requires direct update support.
 
-    scripts/package-android.sh verify dist/android/Spoke-1.0.2-android-arm64.apk --previous dist/android/Spoke-1.0.1-android-arm64.apk
+    scripts/package-android.sh verify dist/android/Spoke-1.0.3-android-arm64.apk --previous dist/android/Spoke-1.0.2-android-arm64.apk --update-version 1.0.3
 
 ### IMAP and POP3 test build
 

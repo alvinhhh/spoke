@@ -58,6 +58,7 @@ class PackageAndroidTest(unittest.TestCase):
         folder = cls.shared / name
         source = folder / "org/spoke/mail/BuildConfig.java"
         source.parent.mkdir(parents=True)
+        writer_field = "" if writer is None else f"public static final boolean WRITER_INCLUDED = {str(writer).lower()};"
         source.write_text(f'''package org.spoke.mail;
 public final class BuildConfig {{
   public static final String ABSENT = "\\ud800";
@@ -65,12 +66,12 @@ public final class BuildConfig {{
   public static final boolean DEBUG = {str(debug).lower()};
   public static final boolean DIRECT_UPDATES = {str(updates).lower()};
   public static final boolean GOOGLE_REGISTERED = {str(google).lower()};
-  public static final boolean WRITER_INCLUDED = {str(writer).lower()};
+  {writer_field}
   public static final String MS_CLIENT = "{client}";
   public static final String MS_SIGNATURE = "{signature}";
 }}''')
         enabled = bool(client) if enabled is None else enabled
-        worker_enabled = writer if worker_enabled is None else worker_enabled
+        worker_enabled = bool(writer) if worker_enabled is None else worker_enabled
         if package is None:
             package = "org.spoke.mail" if google or client else "org.spoke.mail.imaptest"
         permission = '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />' if installer else ""
@@ -185,9 +186,25 @@ public final class BuildConfig {{
         self.package("sign", update, **self.signing)
         new = self.output / "Spoke-1.0.1-android-arm64.apk"
         self.assertIn("Direct updates verified.", self.package("verify", new, "--previous", old))
+        self.package("verify", new, "--previous", old, "--update-version", "1.0.1")
+        self.package("verify", new, "--previous", old, "--update-version", "1.0.2", error="differs from the update version")
+        self.package("verify", old, "--previous", old, "--update-version", "1.0.0", error="must support direct updates")
         self.package("verify", old, "--previous", old, error="must increase")
         self.package("verify", old, "--previous", new, error="must increase")
         self.package("verify-test", new, error="does not have the requested providers")
+
+    def test_previous_release_can_predate_writer_packaging_but_must_match_the_signer(self):
+        legacy = self.make_apk("legacy", True, CLIENT, self.signature, writer=None)
+        update = self.make_apk("next", True, CLIENT, self.signature, version="1.0.1", code=10001,
+                               updates=True, installer=True, engine=b"Java_org_spoke_mail_Native_updates\0")
+        self.package("sign", update, **self.signing)
+        new = self.output / "Spoke-1.0.1-android-arm64.apk"
+        for key, error in [(self.key, None), (self.other, "signing certificate does not match")]:
+            old = self.folder / (key.stem + ".apk")
+            run(JAVA / "bin/java", "-jar", TOOLS / "lib/apksigner.jar", "sign", "--ks", key,
+                "--ks-pass", f"file:{self.password}", "--out", old, legacy)
+            self.package("verify", old, error="Missing WRITER_INCLUDED")
+            self.package("verify", new, "--previous", old, "--update-version", "1.0.1", error=error)
 
     def test_rejects_incomplete_or_exposed_update_provider(self):
         for name, options, reason in [

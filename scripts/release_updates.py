@@ -31,18 +31,27 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def changes(version, text):
+def release_entry(section):
+    title, *lines = section.splitlines()
+    version, _, date = title.partition(" - ")
     match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version, re.ASCII)
     require(match and max(map(int, match.groups())) <= 65535, "Use a stable version like 1.0.3.")
-    entries = text.split("\n## ")[1:]
-    require(entries and entries[0].startswith(version + " - "), "Date the new release at the top of CHANGELOG.md.")
-    title, *lines = entries[0].splitlines()
-    date = title.removeprefix(version + " - ")
     require(datetime.date.fromisoformat(date).isoformat() == date, "Use a YYYY-MM-DD release date.")
     notes = [line[2:] for line in lines if line.startswith("- ")]
     require(0 < len(notes) <= 32 and all(0 < len(line.strip()) and len(line.encode()) <= 1000
             and line.isprintable() for line in notes), "Write 1–32 short, plain-text changes.")
     require(all(not line.strip() or line.startswith("- ") for line in lines), "Put each change on a single line.")
+    return tuple(map(int, match.groups())), notes
+
+
+def changes(version, text):
+    entries = text.split("\n## ")[1:]
+    require(entries and entries[0].startswith(version + " - "), "Date the new release at the top of CHANGELOG.md.")
+    newest, notes = release_entry(entries[0])
+    for section in entries[1:]:
+        older, _ = release_entry(section)
+        require(older < newest, "List each release once in CHANGELOG.md, newest first.")
+        newest = older
     return notes
 
 
@@ -61,10 +70,18 @@ def packages(version, paths):
     return files
 
 
-def verify_packages(version, paths):
+def verify_packages(version, paths, *, previous_apk=None):
     """Inspect the finished downloads before asking the Keychain to sign their hashes."""
     expected = packages(version, paths)
     assets = {path.name: path.resolve() for path in paths}
+    apk = assets.get(f"Spoke-{version}-android-arm64.apk")
+    if apk:
+        require(previous_apk and previous_apk.is_file() and not previous_apk.samefile(apk),
+                "Supply the previous public Android download with --previous-apk.")
+        subprocess.run([ROOT / "scripts/package-android.sh", "verify", apk,
+                        "--previous", previous_apk.resolve(), "--update-version", version], cwd=ROOT, check=True)
+    else:
+        require(previous_apk is None, "Use --previous-apk only with a new Android package.")
     if PORTABLE in assets:
         with zipfile.ZipFile(assets[PORTABLE]) as archive:
             deps = json.loads(archive.read("SpokeMail.deps.json"))
@@ -77,11 +94,6 @@ def verify_packages(version, paths):
                 "Keep setup beside the matching portable ZIP and include both Windows downloads.")
         subprocess.run(["pwsh", "-NoProfile", "-File", ROOT / "native/windows/installer/direct/verify.ps1",
                         "-Archive", assets[PORTABLE], "-Output", assets[WINDOWS].parent], cwd=ROOT, check=True)
-    apk = assets.get(f"Spoke-{version}-android-arm64.apk")
-    if apk:
-        output = subprocess.check_output([ROOT / "scripts/package-android.sh", "verify", apk], cwd=ROOT, text=True)
-        require(f"Version {version}, certificate SHA-1 " in output and "Direct updates verified." in output.splitlines(),
-                "Check the signed APK version and direct update support.")
     if MAC in assets:
         mac_build(assets[MAC], version, KEY)
         with tempfile.TemporaryDirectory() as tmp:
@@ -179,11 +191,12 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--sparkle-bin", type=Path, required=True, help="Sparkle 2.11.2 bin directory")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--previous-apk", type=Path, help="Previous public APK, required for an Android update")
     parser.add_argument("packages", type=Path, nargs="+")
     args = parser.parse_args()
     try:
         notes = changes(args.version, (ROOT / "CHANGELOG.md").read_text())
-        verified = verify_packages(args.version, args.packages)
+        verified = verify_packages(args.version, args.packages, previous_apk=args.previous_apk)
         prepare(args.version, args.packages, notes, args.output, Signer(args.sparkle_bin), verified)
     except (ValueError, KeyError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         parser.error(str(error))

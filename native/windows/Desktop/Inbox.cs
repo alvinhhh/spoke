@@ -176,7 +176,8 @@ internal sealed partial class Workspace
         AutomationProperties.SetName(item, provider == null ? account.Email : $"{account.Email}, {provider}");
         TrackChoice(item, () =>
         {
-            var note = pump.MailboxNote(account);
+            var page = AccountId == null || account.Id == AccountId ? CurrentCoveragePage : null;
+            var note = pump.MailboxNote(account, page, coverageRevision);
             if (pump.RefreshingMailbox(account)) note = note == null ? "Updating…" : "Updating…\n" + note;
             var detail = provider == null ? note : note == null ? provider : $"{provider} · {note}";
             string label = detail == null ? account.Email : account.Email + "\n" + detail;

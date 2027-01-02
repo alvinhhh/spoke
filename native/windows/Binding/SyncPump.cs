@@ -162,12 +162,14 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     }
 
     // A failed attempt can change the warning but is never a new Inbox check.
-    public string? MailboxNote(Account account)
+    public string? MailboxNote(Account account, MailPage? page = null, long pageRevision = 0)
     {
         if (account.Sample || CurrentLane(account) is not { } lane) return null;
         long now = clock.GetUtcNow().ToUnixTimeSeconds();
         var synced = lane.LastStatus?.LastSyncNote(account, now, CultureInfo.CurrentCulture);
-        var issue = MailboxIssue(account, lane, now).Issue ?? lane.LastStatus?.HistoryNote(now, CultureInfo.CurrentCulture);
+        var issue = MailboxIssue(account, lane, now).Issue;
+        if (issue == null && Disconnected(account.Id, lane, page, pageRevision)) issue = "Offline";
+        issue ??= lane.LastStatus?.HistoryNote(now, CultureInfo.CurrentCulture, PausedUntil(account.Id) != null);
         return issue == null ? synced : synced == null ? issue : issue + "\n" + synced;
     }
 
@@ -908,7 +910,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             if (lane.LastStatus is { } previous && (previous.HistoryPending || previous.HistoryRetryAfter != null))
                 lane.LastStatus = previous with
                 {
-                    HistoryPending = false, HistoryChecked = null, HistoryMessages = null,
+                    HistoryPending = false, HistoryChecked = null, HistoryMessages = null, HistoryResumeAt = null,
                     HistoryStalled = previous.HistoryFailure(clock.GetUtcNow().ToUnixTimeSeconds()), HistoryRetryAfter = null
                 };
             return null;

@@ -13,6 +13,7 @@ internal sealed partial class Workspace
     // Mailboxes the user opened or closed on the page.
     private readonly Dictionary<string, bool> mailboxFolds = [];
     private Action<string?>? refreshMailboxSettings;
+    private long? historySummaryExpiresAt;
     private bool rereadAfterSettings;
 
     private static readonly Uri PrivacyPage = new("https://spoke.alvinhua.ng/privacy");
@@ -159,6 +160,7 @@ internal sealed partial class Workspace
     private async Task CloseSettings()
     {
         refreshMailboxSettings = null;
+        historySummaryExpiresAt = null;
         settings.Visibility = Visibility.Collapsed;
         split.Visibility = Visibility.Visible;
         if (shown == null) detail = false;
@@ -307,8 +309,12 @@ internal sealed partial class Workspace
             if (!account.Sample)
             {
                 notes.Add(note);
-                if (snapshot.LastSyncNote(account, Now, CultureInfo.CurrentCulture) is string synced) notes.Add(synced);
-                if (snapshot.HistoryNote(Now, CultureInfo.CurrentCulture) is string progress) notes.Add(progress);
+                long now = Now;
+                if (snapshot.LastSyncNote(account, now, CultureInfo.CurrentCulture) is string synced) notes.Add(synced);
+                if (snapshot.HistoryResumeAt is long at && at > now)
+                    historySummaryExpiresAt = Math.Min(historySummaryExpiresAt ?? at, at);
+                if (snapshot.HistoryNote(now, CultureInfo.CurrentCulture, pump.PausedUntil(account.Id) != null) is string progress)
+                    notes.Add(progress);
                 else if (snapshot.Incomplete) notes.Add("Some mail may be missing on this device");
                 if (account.Standard) notes.Add(account.Kind == Provider.Pop3 ? "drafts and changes stay on this device" : "drafts stay on this device");
             }
@@ -428,9 +434,11 @@ internal sealed partial class Workspace
                 AutomationProperties.SetName(refresh, "Refresh " + account.Email +
                     (progress == null ? "" : ", " + progress));
             }
-            if (next == status) return;
+            if (next == status && next.State.HistoryResumeAt == null) return;
+            var text = Summary(next.State, next.Note);
+            if (next == status && summary.Text == text) return;
             status = next;
-            summary.Text = Summary(next.State, next.Note);
+            summary.Text = text;
             summary.FontWeight = change != null || next.State.Failed > 0 || next.State.LostEdits > 0 || next.NeedsSignIn
                 ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
             signInNeeded.Visibility = Shown(next.NeedsSignIn);

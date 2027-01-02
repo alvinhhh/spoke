@@ -98,6 +98,13 @@ internal sealed partial class Workspace : Window
                 return;
             }
             VisitAlerts();
+            // A brief import wait can expire while another mailbox is still syncing.
+            RefreshOpenChoices();
+            if (!MailShown && historySummaryExpiresAt <= Now)
+            {
+                historySummaryExpiresAt = null;
+                refreshMailboxSettings?.Invoke(null);
+            }
             _ = Run(Poll);
             _ = Run(Sync);
             CheckAlerts();

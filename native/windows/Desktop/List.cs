@@ -804,6 +804,7 @@ internal sealed partial class Workspace
             if (!append && query == "" && current == Inbox && page != null) CheckInbox(page);
             ShowCoverage(current.Kind, page, append);
             ShowHistoryProgress();
+            RefreshOpenChoices();
             bool visible = dialog == null && composer == null && MailShown && listPane.Visibility == Visibility.Visible;
             bool waiting = results.WaitingForRows;
             if (waiting && (!visible || !(searching ? HasFocus(search) : HasFocus(menu))))
@@ -1174,11 +1175,14 @@ internal sealed partial class Workspace
         historyLink.Visibility = Shown(caption.Length > 0);
     }
 
+    private MailPage? CurrentCoveragePage => coverageResult?.Page is { } page &&
+        results.Matches(mail, accounts, AccountId, Query) ? page : null;
+
     // A sync can replace the list's connection warning without changing rows.
     private void ShowHistoryProgress(bool reset = false)
     {
         string disconnected = "", history = "";
-        if (coverageResult?.Page is { } page && results.Matches(mail, accounts, AccountId, Query))
+        if (CurrentCoveragePage is { } page)
         {
             // The empty Inbox already describes a scope-wide outage.
             if (pump.DisconnectedNote(Scope, page, coverageRevision) is string issue &&

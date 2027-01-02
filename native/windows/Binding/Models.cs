@@ -314,7 +314,7 @@ public sealed class GoogleTokens
 public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool Offline, int Pending, long? RetryAfter, int LostEdits = 0, string? OutgoingError = null,
     AddressChange? AddressChange = null, long? LastSyncedAt = null, long? InboxCheckedAt = null,
     bool HistoryPending = false, long? HistoryMessages = null, long? HistoryChecked = null, bool HistoryStalled = false,
-    long? HistoryRetryAfter = null)
+    long? HistoryRetryAfter = null, long? HistoryResumeAt = null)
 {
     // A listing delay never blocks a fresh Inbox check or a queued send.
     internal bool HistoryFailure(long now) => HistoryStalled &&
@@ -328,15 +328,18 @@ public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool 
         return $"{title} {local.ToString("t", culture)}";
     }
 
-    public string? HistoryNote(long now, CultureInfo culture)
+    public string? HistoryNote(long now, CultureInfo culture, bool providerPaused = false)
     {
         if (!HistoryPending && !HistoryStalled) return null;
-        bool paused = Offline || RetryAfter > now;
+        bool paused = Offline || providerPaused || RetryAfter > now;
         var issue = HistoryFailure(now) ? "Some folders couldn’t update" : paused ? null : HistoryPause(now, culture);
         if (!HistoryPending && issue != null) return issue;
         bool checking = HistoryChecked >= 0;
-        var note = checking ? paused ? "Mail recheck paused" : "Mail recheck pending"
-            : paused ? "Older mail paused" : "Older mail pending";
+        var title = checking ? "Mail recheck" : "Older mail";
+        var note = paused ? $"{title} paused" : $"{title} pending";
+        if (HistoryPending && !paused && issue == null && HistoryResumeAt is long at &&
+            at > 0 && at > now && at - 60 <= now && Timeline.Local(at, culture) is DateTime local)
+            note = $"{title} resumes after {local.ToString("T", culture)}";
         if (HistoryPending && (checking ? HistoryChecked : HistoryMessages) is long count && count >= 0)
         {
             var noun = count == 1 ? "message" : "messages";

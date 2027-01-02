@@ -690,15 +690,284 @@ fn embedded_images_reject_invalid_data_without_remote_fallback() {
         "data:image/png;base64,PHN2Zy8+".into(),
         "data:image/jpeg;base64,//cdn.example.org/resource".into(),
     ] {
-        let msg = parse(&html(&format!(
-            "Order<img src='{uri}' srcset='https://cdn.example.org/other 1x'>"
-        )));
-        assert_eq!(msg.body, "Order");
-        assert!(msg.body_images.is_empty());
-        assert_eq!(msg.embedded_images.byte_len(), 0);
-        // The explicit HTTPS candidate still counts, but has no placement.
-        assert_eq!((msg.remote_images, msg.suspected_trackers), (1, 0));
-        assert_eq!(msg.reader_html.as_deref(), Some("Order"));
+        assert_no_embedded_fallback(&uri);
+    }
+}
+
+#[track_caller]
+fn assert_no_embedded_fallback(uri: &str) {
+    let msg = parse(&html(&format!(
+        "Order<img src='{uri}' srcset='https://cdn.example.org/other 1x'>"
+    )));
+    assert_eq!(msg.body, "Order");
+    assert!(msg.body_images.is_empty(), "{uri}");
+    assert_eq!(msg.embedded_images.byte_len(), 0);
+    // The explicit HTTPS candidate still counts, but has no placement.
+    assert_eq!((msg.remote_images, msg.suspected_trackers), (1, 0));
+    assert_eq!(msg.reader_html.as_deref(), Some("Order"));
+}
+
+// Solid blue 8 x 8 swatches. The GIF89a declares a transparent palette entry.
+const GIF87: &str = "R0lGODdhCAAIAIAAAChu3P///ywAAAAACAAIAAACB4SPqcvtXQAAOw==";
+const GIF89: &str = "R0lGODlhCAAIAIAAAChu3P///yH5BAEAAAEALAAAAAAIAAgAAAIHhI+py+1dAAA7";
+const VP8L: &str = "UklGRh4AAABXRUJQVlA4TBEAAAAvB8ABAAdQt6KUu/+BiOh/AAA=";
+const VP8: &str =
+    "UklGRjoAAABXRUJQVlA4IC4AAADQAQCdASoIAAgAAgA0JaACdLoB+AADsAD+694v/SbPIM+QZ+fv/8gvVvm2NAAA";
+
+// The same color at half opacity, with a compressed alpha plane.
+const VP8X: &str = concat!(
+    "UklGRl4AAABXRUJQVlA4WAoAAAAQAAAABwAABwAAQUxQSAoAAAABB9C/iAhERP8D",
+    "VlA4IC4AAADQAQCdASoIAAgAAgA0JaACdLoB+AADsAD+694v/SbPIM+QZ+fv/8gvVvm2NAAA",
+);
+
+#[track_caller]
+fn assert_local_swatch(kind: &str, encoded: &str) {
+    let uri = format!("data:image/{kind};base64,{encoded}");
+    let msg = parse(&html(&format!(
+        "Order<img alt='Blue' src='{uri}'><img hidden src='{uri}'><img width=1 src='{uri}'>"
+    )));
+    let [image] = msg.body_images.as_slice() else {
+        panic!("expected one visible {kind} swatch")
+    };
+    assert_eq!(
+        msg.embedded_images.get(&image.source).unwrap(),
+        STANDARD.decode(encoded).unwrap()
+    );
+    assert_eq!((msg.remote_images, msg.suspected_trackers), (0, 0));
+    let layout = msg.reader_html.unwrap();
+    assert!(layout.contains(r#"src="spoke-image://local/0""#));
+    assert!(!layout.contains("data:") && !layout.contains(encoded));
+}
+
+#[track_caller]
+fn reject_swatch(kind: &str, bytes: &[u8]) {
+    assert_no_embedded_fallback(&format!(
+        "data:image/{kind};base64,{}",
+        STANDARD.encode(bytes)
+    ));
+}
+
+#[test]
+fn embedded_images_gif_and_webp_stay_local() {
+    for (kind, encoded) in [
+        ("gif", GIF87),
+        ("GIF", GIF89),
+        ("WebP", VP8L),
+        ("webp", VP8),
+        ("webp", VP8X),
+    ] {
+        assert_local_swatch(kind, encoded);
+    }
+}
+
+#[test]
+fn embedded_gif_preserves_the_screen_around_an_inset_logo() {
+    // One 8 x 8 frame in a larger canvas, as exported for a padded logo.
+    let mut logo = STANDARD.decode(GIF87).unwrap();
+    logo[6..10].copy_from_slice(&[40, 0, 24, 0]);
+    logo[20..24].copy_from_slice(&[16, 0, 8, 0]);
+    assert_local_swatch("gif", &STANDARD.encode(&logo));
+    for (offset, value) in [(20, 33), (22, 17), (24, 2), (26, 0)] {
+        let mut bad = logo.clone();
+        bad[offset] = value;
+        reject_swatch("gif", &bad);
+    }
+    logo[20..22].copy_from_slice(&u16::MAX.to_le_bytes());
+    reject_swatch("gif", &logo);
+}
+
+#[test]
+fn embedded_images_gif_extensions_preserve_one_image() {
+    let mut gif = STANDARD.decode(GIF89).unwrap();
+    gif[4] = b'7'; // sips retains the old signature with graphic control.
+    for disposal in 0..=3 {
+        gif[22] = (disposal << 2) | 1;
+        assert_local_swatch("gif", &STANDARD.encode(&gif));
+    }
+    for control in [2, 0x10, 0x1c, 0x20, 0x40, 0x80] {
+        gif[22] = control;
+        reject_swatch("gif", &gif);
+    }
+
+    let gif = STANDARD.decode(GIF89).unwrap();
+    let looping = b"!\xff\x0bNETSCAPE2.0\x03\x01\0\0\0";
+    let comment = b"!\xfe\x03red\x02,;\0";
+    let with = |extension: &[u8]| [&gif[..19], extension, &gif[19..]].concat();
+    assert_local_swatch("gif", &STANDARD.encode(with(looping)));
+    let annotated = [
+        &gif[..19],
+        comment,
+        looping,
+        &gif[19..27],
+        comment,
+        &gif[27..47],
+        comment,
+        b";",
+    ]
+    .concat();
+    assert_local_swatch("gif", &STANDARD.encode(&annotated));
+    let metadata = [
+        &gif[..19],
+        b"!\xff\x0bICCRGBG1012\x04test\0",
+        &gif[19..47],
+        b"!\xff\x0bXMP DataXMP\x03xml\0;",
+    ]
+    .concat();
+    assert_local_swatch("gif", &STANDARD.encode(&metadata));
+    for invalid in [
+        &gif[19..27],   // Duplicate control.
+        &looping[..18], // No terminator.
+        b"!\xff\x0bNETSCAPE2.0\x03\x02\0\0\0",
+        b"!\xff\x0bICCRGBG1012\xffshort",
+        b"!\xff\x0aXMP DataXM\x03xml\0",
+        b"!\xfe\xffshort",
+        b"!\x01\x0cabcdefghijkl\0", // Plain text renders another graphic.
+    ] {
+        reject_swatch("gif", &with(invalid));
+    }
+    reject_swatch(
+        "gif",
+        &[&annotated[..annotated.len() - 1], &gif[27..]].concat(),
+    );
+}
+
+#[test]
+fn embedded_images_webp_requires_matching_static_chunks() {
+    let swatch = STANDARD.decode(VP8X).unwrap();
+    let extended = |flags: u8, chunks: &[&[u8]]| {
+        let mut bytes = swatch[..30].to_vec();
+        bytes[20] = flags;
+        for chunk in chunks {
+            bytes.extend_from_slice(chunk);
+        }
+        let size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        bytes
+    };
+    let alpha = &swatch[30..48];
+    let lossy = &swatch[48..];
+    let lossless = STANDARD.decode(VP8L).unwrap();
+    let lossless = &lossless[12..];
+    let raw = [b"ALPH\x41\0\0\0\0".as_slice(), &[127; 64], &[0]].concat();
+    // Metadata is opaque. Check its flags, placement, length and padding.
+    let icc = b"ICCP\x04\0\0\0prof";
+    let exif = b"EXIF\x02\0\0\0II";
+    let xmp = b"XMP \x05\0\0\0<x />\0";
+    for bytes in [
+        extended(0x10, &[&raw, lossy]),
+        extended(0x2c, &[icc, lossless, exif, xmp]),
+        extended(0x1c, &[alpha, lossy, xmp, exif]),
+    ] {
+        assert_local_swatch("webp", &STANDARD.encode(bytes));
+    }
+    for bytes in [
+        extended(0x10, &[lossy]),
+        extended(0, &[alpha, lossy]),
+        extended(0x10, &[alpha, lossless]),
+        extended(0x10, &[alpha, alpha, lossy]),
+        extended(0x10, &[b"ALPH\x01\0\0\0\x01\0", lossy]),
+        extended(0, &[lossy, lossless]),
+        extended(0x20, &[lossy, icc]),
+        extended(0x08, &[lossless]),
+        extended(0x04, &[lossless, xmp, xmp]),
+        extended(0x04, &[lossless, &xmp[..13]]),
+        extended(0, &[lossy, exif]),
+        extended(0, &[lossy, b"ANMF\0\0\0\0"]),
+    ] {
+        reject_swatch("webp", &bytes);
+    }
+    // Animation, reserved fields, canvas mismatch, raw alpha length,
+    // unsupported compression and preprocessing, and reserved alpha bits.
+    for (at, value) in [
+        (20, 0x12),
+        (20, 0x90),
+        (21, 1),
+        (24, 8),
+        (29, 1),
+        (38, 0),
+        (38, 2),
+        (38, 0x21),
+        (38, 0x41),
+    ] {
+        let mut bad = swatch.clone();
+        bad[at] = value;
+        reject_swatch("webp", &bad);
+    }
+    // A matching VP8X and VP8 header still cannot exceed the pixel budget.
+    let mut oversized = swatch;
+    oversized[24..30].copy_from_slice(&[0xff, 0x1f, 0, 0xff, 0x1f, 0]);
+    oversized[62..66].copy_from_slice(&[0, 0x20, 0, 0x20]);
+    reject_swatch("webp", &oversized);
+}
+
+#[test]
+fn embedded_images_gif_and_webp_require_complete_static_frames() {
+    for (kind, encoded) in [
+        ("gif", GIF87),
+        ("gif", GIF89),
+        ("webp", VP8L),
+        ("webp", VP8),
+        ("webp", VP8X),
+    ] {
+        let mut bytes = STANDARD.decode(encoded).unwrap();
+        reject_swatch(if kind == "gif" { "webp" } else { "gif" }, &bytes);
+        for end in 0..bytes.len() {
+            reject_swatch(kind, &bytes[..end]);
+        }
+        bytes.push(0);
+        reject_swatch(kind, &bytes);
+    }
+
+    let mut controlled = STANDARD.decode(GIF89).unwrap();
+    // Repeat the control block and image before the trailer.
+    reject_swatch("gif", &[&controlled[..47], &controlled[19..]].concat());
+    controlled[25] = 2; // Transparent index outside the two-color palette.
+    reject_swatch("gif", &controlled);
+    let gif = STANDARD.decode(GIF87).unwrap();
+    // Missing palette, out-of-bounds or tiny frame, invalid LZW header or sub-blocks.
+    for (at, value) in [
+        (10, 0),
+        (20, 1),
+        (24, 2),
+        (28, 8),
+        (29, 9),
+        (30, 8),
+        (31, 0),
+        (38, 1),
+    ] {
+        let mut bad = gif.clone();
+        bad[at] = value;
+        reject_swatch("gif", &bad);
+    }
+    for size in [[2, 0, 8, 0], [1, 64, 8, 0], [0, 32, 0, 32]] {
+        let mut bad = gif.clone();
+        bad[6..10].copy_from_slice(&size);
+        bad[24..28].copy_from_slice(&size);
+        reject_swatch("gif", &bad);
+    }
+
+    // Both swatches in an animated VP8X container.
+    let animation = concat!(
+        "UklGRqQAAABXRUJQVlA4WAoAAAACAAAABwAABwAAQU5JTQYAAAAAAAAAAABBTk1GRgAAAAAAAAAAAAcAAAcA",
+        "AGQAAABWUDggLgAAANABAJ0BKggACAACADQloAJ0ugH4AAOwAP7r3i/9Js8gz5Bn5+//yC9W+bY0AABBTk1G",
+        "KgAAAAAAAAAAAAcAAAcAAGQAAABWUDhMEQAAAC8HwAEAB1C3opS7/4GI6H8AAA==",
+    );
+    assert_no_embedded_fallback(&format!("data:image/webp;base64,{animation}"));
+    let mut doubled = STANDARD.decode(VP8L).unwrap();
+    doubled.extend_from_within(12..);
+    doubled[4] = (doubled.len() - 8) as u8;
+    reject_swatch("webp", &doubled);
+    // Invalid RIFF or chunk length, magic, tiny width, version and odd-byte padding.
+    for (at, value) in [(4, 29), (16, 15), (20, 0), (21, 1), (24, 32), (37, 1)] {
+        let mut bad = STANDARD.decode(VP8L).unwrap();
+        bad[at] = value;
+        reject_swatch("webp", &bad);
+    }
+    // Interframe, missing partition, bad start code, tiny height or scaled width.
+    for (at, value) in [(20, 0xd1), (22, 1), (23, 0), (28, 2), (27, 64)] {
+        let mut bad = STANDARD.decode(VP8).unwrap();
+        bad[at] = value;
+        reject_swatch("webp", &bad);
     }
 }
 
@@ -794,7 +1063,7 @@ fn embedded_picture_bytes_do_not_hide_the_order_total_in_a_large_receipt() {
 #[test]
 fn embedded_art_in_an_unavailable_format_never_replaces_the_receipt() {
     let page = format!(
-        "<img alt='Blue hat' src='data:image/webp;base64,{}' \
+        "<img alt='Blue hat' src='data:image/avif;base64,{}' \
          srcset='https://cdn.example.org/other 1x'><p>Total $18.00</p>",
         "A".repeat(4 * 1024 * 1024)
     );

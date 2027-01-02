@@ -157,7 +157,7 @@ Keep the shared password or both separate passwords in one protected native cred
 
 A thread message may contain `readerHtml`, a bounded fragment of supported text, structure and styling. Rebuild it without sender scripts, forms, navigation or external resource access. The `body` is always the plain text fallback. A `spoke-image://local/N` reference names a picture by index. A `data-spoke-link` value identifies a slot in `formattedLinks`, an optional array of `{slot,host,url}`. Slots may have gaps. Offer only validated destinations for review and recheck the current message and content version before acting.
 
-A thread message may include `pictures: {version, sender?, items}`. Each item has a UTF-16 `offset`, `alt` and `remote` flag. Keep the original zero-based index when hiding quoted content. The layout contains neither URLs nor file bytes. Local pictures include MIME parts and supported PNG and JPEG images encoded in HTML. The latter have no attachment entry. Load both through the picture index, even when remote images are off. The same index on another message or after a refresh can refer to a different image.
+A thread message may include `pictures: {version, sender?, items}`. Each item has a UTF-16 `offset`, `alt` and `remote` flag. Keep the original zero-based index when hiding quoted content. The layout contains neither URLs nor file bytes. Local pictures include MIME parts and supported PNG, JPEG, single-frame GIF and static WebP images encoded in HTML. The latter have no attachment entry. Load both through the picture index, even when remote images are off. The same index on another message or after a refresh can refer to a different image.
 
 Use `readerImages` with the receiving account. Run it off the UI thread.
 
@@ -178,7 +178,7 @@ Limit decoded dimensions and memory before display. Discard images after a selec
 
 For an older copy with `needsHtmlRefresh`, the visible reader may request the original once per explicit visit. A message that already has a layout needs both `needsHtmlRefresh` and `canRequestHtml` for automatic recovery. An earlier reader could omit a button while keeping the other links. Spoke checks the destinations in the text against the saved layout before requesting the original.
 
-With only `canRequestHtml`, offer **Refresh formatting** in message details for a text copy or a saved layout with `htmlVersion` 1 or 2. A short text alternative may have no trace of a missing button, and version 2 discarded pictures encoded directly in HTML. A blank copy can request recovery through `needsHtmlRefresh`. Revealing a saved layout through a sender exception does not request this optional refresh.
+With only `canRequestHtml`, offer **Refresh formatting** in message details for a text copy or a saved layout with `htmlVersion` 1 through 3. A short text alternative may have no trace of a missing button. Versions 2 and 3 omitted some pictures encoded directly in HTML. A blank copy can request recovery through `needsHtmlRefresh`. Revealing a saved layout through a sender exception does not request this optional refresh.
 
 If `htmlRefreshIssue` is present (`notFound`, `tooLarge` or `unavailable`), keep the saved text or layout visible and offer a manual retry. Keep optional layout retries inside details. After a refresh, allow automatic image loading only for the same open request, account, conversation and message, with a matching returned `readerImageVersion` and a fresh policy check.
 

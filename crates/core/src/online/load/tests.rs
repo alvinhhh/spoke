@@ -486,14 +486,30 @@ fn earlier_receipt_layouts_refresh_only_when_content_was_lost() {
 }
 
 #[test]
+fn cached_layouts_allow_manual_repair_without_redownloading_readable_mail() {
+    let case = Case::new(Provider::Gmail);
+    for version in [2, 3] {
+        let mut old = case.full.clone();
+        old.html_version = Some(version);
+        assert!(!old.can_request_html());
+        old.reader_html = Some("<p>Order complete</p>".into());
+        assert!(old.can_request_html() && !old.needs_html_refresh());
+        old.reader_html = None;
+        old.body.clear();
+        assert!(old.needs_html_refresh());
+    }
+    let current = Message {
+        reader_html: Some("<p>Order complete</p>".into()),
+        ..case.full.clone()
+    };
+    assert!(!current.can_request_html() && !current.needs_html_refresh());
+}
+
+#[test]
 fn blank_inline_mail_refreshes_once_when_formatting_is_allowed() {
     let case = Case::new(Provider::Gmail);
     let mut old = case.full.clone();
-    old.html_version = Some(2);
-    assert!(!old.needs_html_refresh() && !old.can_request_html());
-    old.reader_html = Some("<p>Renewal due Friday</p>".into());
-    assert!(old.can_request_html() && !old.needs_html_refresh());
-    old.reader_html = None;
+    old.html_version = Some(3);
     old.body.clear();
     assert!(old.can_request_html() && old.needs_html_refresh());
     old.attachments.push(spoke_model::Attachment {
@@ -527,9 +543,8 @@ fn blank_inline_mail_refreshes_once_when_formatting_is_allowed() {
     assert!(case.receipt().needs_html_refresh);
     let parsed = spoke_sync::parse_mime(
         concat!(
-            "Content-Type: text/html\r\n\r\n<img src='data:image/png;base64,",
-            "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAIAAABChommAAAAEUlEQVR4nGNQ9FhFEDGMKgIA",
-            "b71nISmMdNwAAAAASUVORK5CYII='>"
+            "Content-Type: text/html\r\n\r\n<img src='data:image/gif;base64,",
+            "R0lGODdhCAAIAIAAAChu3P///ywAAAAACAAIAAACB4SPqcvtXQAAOw=='>"
         )
         .as_bytes(),
     )

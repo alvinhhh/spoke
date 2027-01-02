@@ -66,7 +66,7 @@ When mail headers identify a sending app or an automated message, Spoke can disp
 
 ## Remote content and read receipts
 
-Spoke displays formatted email by default. It rebuilds supported text, lists, tables, links and pictures from the message and discards sender scripts and forms. Opening older mail may download the original message again from your mail provider to restore its layout. Embedded pictures work offline, including supported PNG and JPEG images stored directly in the email’s HTML. Spoke never sends a requested read receipt automatically.
+Spoke displays formatted email by default. It rebuilds supported text, lists, tables, links and pictures from the message and discards sender scripts and forms. Opening older mail may download the original message again from your mail provider to restore its layout. Embedded pictures work offline, including supported PNG, JPEG, single-frame GIF and static WebP images stored directly in the email’s HTML. Spoke never sends a requested read receipt automatically.
 
 **Show formatted email** and **Always load remote images** are separate settings in each mailbox. Both start on. Spoke keeps existing choices. Remote images load when you open a message, including in plain text if images are enabled. Junk and Trash always ask first.
 

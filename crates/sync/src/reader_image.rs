@@ -142,6 +142,8 @@ pub(crate) fn embedded_raster(kind: &str, bytes: &[u8]) -> bool {
     let dimensions = match (kind, sniff(bytes)) {
         ("image/png", Some(Format::Png)) => png_dimensions(&bytes[8..]),
         ("image/jpeg", Some(Format::Jpeg)) => jpeg_dimensions(&bytes[2..]),
+        ("image/gif", Some(Format::Gif)) => gif_dimensions(bytes),
+        ("image/webp", Some(Format::WebP)) => webp_dimensions(bytes),
         _ => None,
     };
     // Apply the same tiny-image cutoff as the HTML parser and stay within
@@ -149,6 +151,221 @@ pub(crate) fn embedded_raster(kind: &str, bytes: &[u8]) -> bool {
     dimensions.is_some_and(|(w, h)| {
         (3..=16_384).contains(&w) && (3..=16_384).contains(&h) && w * h <= 25_000_000
     })
+}
+
+// Comments and image data both use length-prefixed sub-blocks terminated by zero.
+fn gif_blocks(mut rest: &[u8]) -> Option<(usize, &[u8])> {
+    let mut total = 0;
+    loop {
+        let (&len, tail) = rest.split_first()?;
+        if len == 0 {
+            return Some((total, tail));
+        }
+        total += usize::from(len);
+        rest = tail.get(usize::from(len)..)?;
+    }
+}
+
+// Comments and application metadata can surround the frame. Some encoders
+// add a loop count even when only one image follows.
+fn gif_metadata<'a>(mut rest: &'a [u8], looped: &mut bool) -> Option<&'a [u8]> {
+    loop {
+        rest = match rest {
+            [0x21, 0xfe, tail @ ..] => gif_blocks(tail)?.1,
+            [0x21, 0xff, 11, tail @ ..] => {
+                let (name, data) = tail.split_first_chunk::<11>()?;
+                if name == b"NETSCAPE2.0" {
+                    let [3, 1, _, _, 0, tail @ ..] = data else {
+                        return None;
+                    };
+                    if *looped {
+                        return None;
+                    }
+                    *looped = true;
+                    tail
+                } else {
+                    gif_blocks(data)?.1
+                }
+            }
+            _ => return Some(rest),
+        };
+    }
+}
+
+fn gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let palette_len = |flags: u8| {
+        if flags & 0x80 == 0 {
+            0
+        } else {
+            2usize << (flags & 7)
+        }
+    };
+    let le = |a, b| u32::from(u16::from_le_bytes([a, b]));
+    let (&[w1, w2, h1, h2], rest) = bytes[6..].split_first_chunk::<4>()?;
+    let (width, height) = (le(w1, w2), le(h1, h2));
+    let (&[flags, background, _], rest) = rest.split_first_chunk::<3>()?;
+    let global = palette_len(flags);
+    if global != 0 && usize::from(background) >= global {
+        return None;
+    }
+    let mut looped = false;
+    let mut rest = gif_metadata(rest.get(3 * global..)?, &mut looped)?;
+    let mut transparent = None;
+    // macOS may use graphic control even with a GIF87a signature.
+    if let [0x21, 0xf9, 4, control, _, _, index, 0, tail @ ..] = rest {
+        if control & 0xf2 != 0 {
+            return None;
+        }
+        transparent = (control & 1 != 0).then_some(usize::from(*index));
+        rest = gif_metadata(tail, &mut looped)?;
+    }
+    // A padded logo may only encode the rectangle containing the artwork.
+    let (&[x1, x2, y1, y2, w1, w2, h1, h2], rest) =
+        rest.strip_prefix(b",")?.split_first_chunk::<8>()?;
+    let (w, h) = (le(w1, w2), le(h1, h2));
+    if w < 3 || h < 3 || le(x1, x2) + w > width || le(y1, y2) + h > height {
+        return None;
+    }
+    let (&flags, rest) = rest.split_first()?;
+    let local = palette_len(flags);
+    let colors = if local == 0 { global } else { local };
+    if flags & 0x18 != 0 || colors == 0 || transparent.is_some_and(|i| i >= colors) {
+        return None;
+    }
+    let (&code_size, rest) = rest.get(3 * local..)?.split_first()?;
+    if !(2..=8).contains(&code_size) {
+        return None;
+    }
+    // Require an initial LZW clear code, even if it spans two sub-blocks.
+    let start = match rest {
+        [1, lo, 1..=255, hi, ..] | [2..=255, lo, hi, ..] => u16::from_le_bytes([*lo, *hi]),
+        _ => return None,
+    };
+    let clear = 1u16 << code_size;
+    if start & (2 * clear - 1) != clear {
+        return None;
+    }
+    // Even a 3 x 3 image needs at least four data codes plus clear and end.
+    let (compressed, rest) = gif_blocks(rest)?;
+    if compressed * 8 < 6 * usize::from(code_size + 1) || gif_metadata(rest, &mut looped)? != b";" {
+        return None;
+    }
+    Some((width, height))
+}
+
+// RIFF lengths exclude the zero padding byte on odd-sized chunks.
+fn webp_chunk<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8; 4], &'a [u8])> {
+    let (kind, tail) = rest.split_first_chunk::<4>()?;
+    let (len, tail) = tail.split_first_chunk::<4>()?;
+    let len = usize::try_from(u32::from_le_bytes(*len)).ok()?;
+    let (data, tail) = tail.split_at_checked(len)?;
+    *rest = if len % 2 == 1 {
+        tail.strip_prefix(&[0])?
+    } else {
+        tail
+    };
+    Some((kind, data))
+}
+
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let (size, rest) = bytes[4..].split_first_chunk::<4>()?;
+    if usize::try_from(u32::from_le_bytes(*size)).ok()? != rest.len() {
+        return None;
+    }
+    let mut rest = &rest[4..];
+    let (kind, data) = webp_chunk(&mut rest)?;
+    if kind != b"VP8X" {
+        return rest.is_empty().then_some(webp_frame(kind, data)?);
+    }
+
+    // Static extended WebP: optional color profile, one image (possibly
+    // with a separate alpha plane), then the declared EXIF and XMP chunks.
+    let &[flags, 0, 0, 0, w1, w2, w3, h1, h2, h3] = data else {
+        return None;
+    };
+    if flags & !0x3c != 0 {
+        // Animation or reserved bits.
+        return None;
+    }
+    let width = u32::from_le_bytes([w1, w2, w3, 0]) + 1;
+    let height = u32::from_le_bytes([h1, h2, h3, 0]) + 1;
+    if flags & 0x20 != 0 {
+        let (kind, profile) = webp_chunk(&mut rest)?;
+        if kind != b"ICCP" || profile.is_empty() {
+            return None;
+        }
+    }
+    let (mut kind, mut data) = webp_chunk(&mut rest)?;
+    // VP8L carries its own alpha. Only lossy images use an ALPH chunk.
+    if flags & 0x10 != 0 && kind != b"VP8L" {
+        let (&header, alpha) = data.split_first()?;
+        // Reserved bits zero, preprocessing and compression 0 or 1.
+        // Uncompressed alpha has exactly one byte per pixel.
+        if kind != b"ALPH" || header & 0xe2 != 0 {
+            return None;
+        }
+        let valid_len = if header & 1 == 0 {
+            alpha.len() == usize::try_from(width.checked_mul(height)?).ok()?
+        } else {
+            alpha.len() >= 3
+        };
+        if !valid_len {
+            return None;
+        }
+        (kind, data) = webp_chunk(&mut rest)?;
+        if kind != b"VP8 " {
+            return None;
+        }
+    }
+    if webp_frame(kind, data)? != (width, height) {
+        return None;
+    }
+    let mut metadata = flags & 0x0c;
+    while !rest.is_empty() {
+        let (kind, data) = webp_chunk(&mut rest)?;
+        let flag = match kind {
+            b"EXIF" => 0x08,
+            b"XMP " => 0x04,
+            _ => return None,
+        };
+        if metadata & flag == 0 || data.is_empty() {
+            return None;
+        }
+        metadata &= !flag;
+    }
+    (metadata == 0).then_some((width, height))
+}
+
+fn webp_frame(kind: &[u8; 4], data: &[u8]) -> Option<(u32, u32)> {
+    let len = data.len();
+    match kind {
+        b"VP8L" if len >= 8 => {
+            let (header, _) = data.strip_prefix(&[0x2f])?.split_first_chunk::<4>()?;
+            let bits = u32::from_le_bytes(*header);
+            // Two 14-bit dimensions minus one, alpha hint, then version zero.
+            (bits >> 29 == 0).then_some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        b"VP8 " => {
+            let &[tag, mid, high, 0x9d, 0x01, 0x2a, w1, w2, h1, h2, ..] = data else {
+                return None;
+            };
+            // Visible key frame, version 0..3, no scaling. Both the control
+            // partition and the following coefficient data must be present.
+            let first = u32::from_le_bytes([tag, mid, high, 0]) >> 5;
+            if tag & 0x19 != 0x10
+                || (w2 | h2) & 0xc0 != 0
+                || first == 0
+                || first as usize >= len - 10
+            {
+                return None;
+            }
+            Some((
+                u32::from(u16::from_le_bytes([w1, w2])),
+                u32::from(u16::from_le_bytes([h1, h2])),
+            ))
+        }
+        _ => None,
+    }
 }
 
 // The signature and first chunk type/length were checked by sniff.

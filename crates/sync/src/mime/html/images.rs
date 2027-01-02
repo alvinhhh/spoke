@@ -169,6 +169,10 @@ fn decode_data_uri(src: &str) -> Option<Vec<u8>> {
         "image/png"
     } else if subtype.eq_ignore_ascii_case("jpeg") || subtype.eq_ignore_ascii_case("jpg") {
         "image/jpeg"
+    } else if subtype.eq_ignore_ascii_case("gif") {
+        "image/gif"
+    } else if subtype.eq_ignore_ascii_case("webp") {
+        "image/webp"
     } else {
         return None;
     };

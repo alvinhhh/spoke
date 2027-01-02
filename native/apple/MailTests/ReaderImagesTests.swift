@@ -53,11 +53,11 @@ final class ReaderImagesTests: XCTestCase {
         partial.needsHtmlRefresh = nil
         XCTAssertNil(MessageLoad(partial, account: owner))
         partial.needsHtmlRefresh = false
-        for version in [0, 1, 2, 3, 99] {
+        for version in [0, 1, 2, 3, 4, 99] {
             partial.htmlVersion = version
             let decoded = try JSONDecoder().decode(MailMessage.self, from: JSONEncoder().encode(partial))
             let request = MessageLoad(decoded, account: owner)
-            if version == 1 || version == 2 {
+            if (1...3).contains(version) {
                 let action = try XCTUnwrap(request)
                 XCTAssertTrue(action.hasSavedLayout && action.refreshFormatting)
                 XCTAssertTrue(action.manualLayoutRefresh)

@@ -985,9 +985,9 @@ class ReaderDisplayTest {
         for (folder in listOf("spam", "junk", "trash")) assertFalse(receipt.copy(folder = folder).autoRefreshHtml())
     }
 
-    @Test fun onlyVersionsOneAndTwoAllowManualRepairWithoutARefreshHint() {
+    @Test fun olderLayoutsAllowManualRepairWithoutARefreshHint() {
         val receipt = hydrated.copy(canRequestHtml = true)
-        for (version in listOf(1, 2)) {
+        for (version in 1..3) {
             val saved = receipt.copy(htmlVersion = version)
             assertTrue(saved.canLoad(owner))
             assertFalse(saved.autoRefreshHtml())
@@ -1000,7 +1000,7 @@ class ReaderDisplayTest {
                 assertFalse(blocked.wantsReaderHtml())
             }
         }
-        for (version in listOf(null, 0, 3, 99)) {
+        for (version in listOf(null, 0, 4, 99)) {
             val other = receipt.copy(htmlVersion = version)
             assertFalse(other.canLoad(owner))
             assertNull(other.copy(htmlRefreshIssue = "notFound").formattingProblem())
@@ -1009,7 +1009,7 @@ class ReaderDisplayTest {
     }
 
     @Test fun manualReceiptRequiresATapAndTheCurrentRevisionAndLayoutReceipt() = runTest {
-        for (htmlVersion in listOf(1, 2)) for (version in listOf(layout.version, "unrelated")) {
+        for (htmlVersion in 1..3) for (version in listOf(layout.version, "unrelated")) {
             val cached = old.copy(readerHtml = "<p>Tea</p>", htmlVersion = htmlVersion, needsHtmlRefresh = false,
                 canRequestHtml = true, pictures = layout.copy(version = "layout-1"))
             val host = testHost()
@@ -1025,7 +1025,7 @@ class ReaderDisplayTest {
             assertFalse(visit.triedHtml(shown))
             assertTrue(host.fake.operations("loadMessage").isEmpty())
 
-            val repaired = hydrated.copy(htmlVersion = 3, readerHtml = "<p>Tea</p><p>View order</p>")
+            val repaired = hydrated.copy(htmlVersion = 4, readerHtml = "<p>Tea</p><p>View order</p>")
             host.fake.answers["loadMessage"] = Json.parseToJsonElement(
                 """{"more":false,"changed":1,"readerImageVersion":"$version"}""")
             host.fake.deliver(repaired)

@@ -300,11 +300,15 @@ fn pictures_in_html_survive_reopen_without_a_file_or_a_network_permission() {
     // Two 12 x 8 PNGs with the same byte length and different pixels.
     let blue = "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAIAAABChommAAAAEUlEQVR4nGNQ9FhFEDGMKgIAb71nISmMdNwAAAAASUVORK5CYII=";
     let gray = "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAIAAABChommAAAAEUlEQVR4nGMo79pFEDGMKgIA+BmmIQOP+wcAAAAASUVORK5CYII=";
+    let gif = "R0lGODdhCAAIAIAAAChu3P///ywAAAAACAAIAAACB4SPqcvtXQAAOw==";
+    let webp = "UklGRh4AAABXRUJQVlA4TBEAAAAvB8ABAAdQt6KUu/+BiOh/AAA=";
     let deliver = |app: &App, png: &str| {
         let raw = format!(
             "From: {FROM}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
              <img src='data:image/png;base64,{png}' alt='Map'>\
-             <img src='{URL}' alt='Report'>"
+             <img src='{URL}' alt='Report'>\
+             <img src='data:image/gif;base64,{gif}' alt='Badge'>\
+             <img src='data:image/webp;base64,{webp}' alt='Shop'>"
         );
         let mut mail = spoke_sync::parse_mime(raw.as_bytes()).unwrap();
         mail.id = "receipt".into();
@@ -362,7 +366,7 @@ fn pictures_in_html_survive_reopen_without_a_file_or_a_network_permission() {
             .unwrap()
             .contains("spoke-image://local/0")
     );
-    for private in ["data:image/", blue, URL] {
+    for private in ["data:image/", blue, URL, gif, webp] {
         assert!(!initial.to_string().contains(private));
     }
     assert_eq!(initial["pictures"]["items"][0]["remote"], false);
@@ -370,6 +374,8 @@ fn pictures_in_html_survive_reopen_without_a_file_or_a_network_permission() {
     let version = &initial["pictures"]["version"];
     assert_eq!(load(&app, version, 0).unwrap()["data"], blue);
     assert_eq!(load(&app, version, 1), Err(Error::Denied));
+    assert_eq!(load(&app, version, 2).unwrap()["data"], gif);
+    assert_eq!(load(&app, version, 3).unwrap()["data"], webp);
     {
         let mut state = app.engine.lock().unwrap();
         let m = state.store.mailbox_mut("work").unwrap();
@@ -409,6 +415,8 @@ fn pictures_in_html_survive_reopen_without_a_file_or_a_network_permission() {
     );
     assert_eq!(load(&app, next, 0).unwrap()["data"], gray);
     assert_eq!(load(&app, next, 1), Err(Error::Denied));
+    assert_eq!(load(&app, next, 2).unwrap()["data"], gif);
+    assert_eq!(load(&app, next, 3).unwrap()["data"], webp);
     assert_eq!(
         app.act("work", json!({"action":"status"})).unwrap()["senders"],
         json!([])

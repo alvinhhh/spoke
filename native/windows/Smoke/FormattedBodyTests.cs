@@ -24,6 +24,7 @@ internal static class FormattedBodyTests
         ("receipt keeps its layout while missing links refresh", MissingLinks),
         ("version 1 receipts refresh only on click without a refresh hint", () => ManualLayout(1)),
         ("version 2 receipts refresh only on click without a refresh hint", () => ManualLayout(2)),
+        ("version 3 receipts refresh only on click without a refresh hint", () => ManualLayout(3)),
         ("receipt redrawn while waiting for sync", QueuedFormatting),
         ("receipt interrupted before the cache write", InterruptedFormatting),
         ("receipt changed flags while waiting for sync", ChangedFormatting),
@@ -567,11 +568,11 @@ internal static class FormattedBodyTests
         reader.Open(key);
         reader.Loaded(key, [old]);
         var here = ConversationVisit.Of(store, key, results, reader)!;
-        foreach (var version in new object?[] { null, -1, 0, 3, 99, "1", "2", 1.5, new { value = 1 } })
+        foreach (var version in new object?[] { null, -1, 0, 4, 99, "1", "2", "3", 1.5, new { value = 1 } })
         {
             var other = Letter(table, canRequestHtml: true, htmlVersion: version);
             That(!Mail.CanRefreshHtml(owner, key, other) && reader.BeginHtml(here, other, MessageLoadReason.Manual) == null &&
-                Read(other) is { Blocks: [Table] }, "Only numeric versions 1 and 2 allow manual recovery without a refresh hint");
+                Read(other) is { Blocks: [Table] }, "Only numeric versions 1 through 3 allow manual recovery without a refresh hint");
         }
         That(!Mail.CanRefreshHtml(owner, key, old with { CanRequestHtml = false }) &&
             !Mail.CanRefreshHtml(owner, key, old with { CanRequestHtml = false, NeedsHtmlRefresh = true }) &&
@@ -598,7 +599,7 @@ internal static class FormattedBodyTests
         var hydration = reader.Hydrating(here, failed) ?? throw new InvalidOperationException("Expected the opened receipt");
         var retry = reader.BeginHtml(here, failed, MessageLoadReason.Manual) ?? throw new InvalidOperationException("Expected a retry");
         var result = await store.LoadMessage(owner, key, failed, "synthetic", attempt: retry);
-        var cached = Letter(table.Replace("Collect", Anchor), formattedLinks: new[] { Target(0) }, htmlVersion: 3)
+        var cached = Letter(table.Replace("Collect", Anchor), formattedLinks: new[] { Target(0) }, htmlVersion: 4)
             with { Revision = "r2", Pictures = old.Pictures! with { Version = "updated" } };
         reader.Start(key);
         reader.Open(key);

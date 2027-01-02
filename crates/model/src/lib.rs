@@ -110,7 +110,7 @@ pub enum SendingApp {
 pub mod reader_links;
 
 /// Increment when changes to the reader can recover previously lost content.
-pub const READER_HTML_VERSION: u16 = 3;
+pub const READER_HTML_VERSION: u16 = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -190,7 +190,7 @@ impl Message {
             None | Some(0) => true,
             // A short text alternative may have no trace of a missing button.
             // Let the reader request the original from message details.
-            Some(1 | 2) => {
+            Some(1..=3) => {
                 self.reader_html.is_some() || self.has_html_parts() || self.empty_letter()
             }
             _ => false,
@@ -205,10 +205,9 @@ impl Message {
         if self.html_deferred || self.empty_letter() {
             return true;
         }
-        // Earlier readers discarded pictures encoded in the HTML. Offer
-        // a manual refresh for a working layout, but only retry a blank
-        // message automatically on this upgrade.
-        if self.html_version == Some(2) {
+        // Versions 2 and 3 omitted some embedded picture formats.
+        // Refresh a working layout only on request.
+        if matches!(self.html_version, Some(2 | 3)) {
             return false;
         }
         if self.html_version == Some(1)

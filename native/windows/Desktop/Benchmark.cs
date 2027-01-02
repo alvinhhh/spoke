@@ -269,6 +269,7 @@ internal sealed partial class Workspace
                 {
                     await CheckSearchPosition();
                     await CheckSavedSearches();
+                    await CheckHistoryLink();
                     await CheckMailboxAddress();
                     await CheckMenuSelection();
                     CheckQuickActions();
@@ -380,6 +381,40 @@ internal sealed partial class Workspace
                 address.EndsWith(tail, StringComparison.Ordinal);
             if (!matches || label.IsTextTrimmed || AutomationProperties.GetName(label) != address)
                 throw new BenchmarkStop("A mailbox label did not show its address.");
+        }
+
+        // The sample accounts don't import mail. Exercise the real status
+        // control with a caption, then retire it as a completed check would.
+        private async Task CheckHistoryLink()
+        {
+            const string caption = "Older mail in 2 accounts";
+            var button = app.historyLink;
+            app.SetHistoryLink(caption);
+            try
+            {
+                button.UpdateLayout();
+                if (!button.Focus(FocusState.Keyboard) || AutomationProperties.GetName(button) != caption ||
+                    button.Flyout is not MenuFlyout menu)
+                    throw new BenchmarkStop("The mail history caption was not keyboard accessible.");
+                var peer = FrameworkElementAutomationPeer.FromElement(button) ??
+                    FrameworkElementAutomationPeer.CreatePeerForElement(button);
+                if (peer?.GetPattern(PatternInterface.Invoke) is not IInvokeProvider show)
+                    throw new BenchmarkStop("The mail history caption was missing its action.");
+                show.Invoke();
+                await Settle(() => menu.IsOpen, "opening account status");
+                var choices = menu.Items.OfType<RadioMenuFlyoutItem>().ToArray();
+                if (choices.Length != 3 || !choices[0].IsChecked || app.AccountId != null ||
+                    app.accounts.Any(a => !choices.Any(item => item.Text.StartsWith(a.Email, StringComparison.Ordinal))))
+                    throw new BenchmarkStop("Opening mail history changed the scope or omitted a mailbox.");
+                app.SetHistoryLink("");
+                if (!menu.IsOpen || button.Visibility != Visibility.Visible)
+                    throw new BenchmarkStop("Finishing mail history interrupted the open account menu.");
+                menu.Hide();
+                await Settle(() => !menu.IsOpen && button.Visibility == Visibility.Collapsed, "closing account status");
+            }
+            finally { app.SetHistoryLink("", reset: true); }
+            if (app.HasFocus(button) || app.AccountId != null)
+                throw new BenchmarkStop("Completed mail history left a stale account action.");
         }
 
         // The top of the sidebar names the mailbox by its address, never by the short label of a message row.

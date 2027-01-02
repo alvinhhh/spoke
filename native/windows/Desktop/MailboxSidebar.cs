@@ -102,12 +102,10 @@ internal sealed partial class Workspace
         var head = new Grid();
         head.ColumnDefinitions.Add(new());
         head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        var choices = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
-        choices.Opening += (_, _) => FillMailboxChoices(choices);
         var arrow = Theme.Icon("\uE70D");
         arrow.FontSize = 10;
         arrow.Style = (Style)styles["MailboxIcon"];
-        accountSwitcher = MailboxRow(new Button { Flyout = choices }, "All accounts", "\uE8B7", arrow);
+        accountSwitcher = MailboxRow(new Button { Flyout = MailboxChoices() }, "All accounts", "\uE8B7", arrow);
         accountSwitcher.Label.FontWeight = FontWeights.SemiBold;
         AutomationProperties.SetHelpText(accountSwitcher.Button, "Switch account");
         // WinUI sets Label.Parent only after it attaches the button's content.
@@ -245,6 +243,13 @@ internal sealed partial class Workspace
     private static bool UnderMore(Location location) =>
         location.Kind == Kind.Outbox || location.View == View.Trash || Categories.Contains(location);
 
+    private MenuFlyout MailboxChoices()
+    {
+        var choices = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
+        choices.Opening += (_, _) => FillMailboxChoices(choices);
+        return choices;
+    }
+
     private void FillMailboxChoices(MenuFlyout choices)
     {
         choices.Items.Clear();
@@ -261,8 +266,9 @@ internal sealed partial class Workspace
             var id = accounts.Length > 1 ? account?.Id : null;
             choices.Items.Add(MailboxRadio(account, "sidebarMailbox", AccountId == id, () =>
             {
+                if (account != null && !accounts.Any(a => Mailboxes.SameMailbox(a, account))) return Task.CompletedTask;
                 CloseSidebarOverlays();
-                return PickMailbox(id);
+                return PickMailbox(accounts.Length > 1 ? account?.Id : null);
             }));
         }
     }

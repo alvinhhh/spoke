@@ -51,7 +51,9 @@ internal sealed partial class Workspace
     private readonly StackPanel notes = new() { Spacing = 4 }, strip = new() { Orientation = Orientation.Horizontal };
     private readonly TextBlock coverage = Theme.Text("", Theme.Secondary), syncNote = Theme.Text("", Theme.Secondary);
     private Flow syncRow = null!;
-    private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary), historyNote = Theme.Text("", Theme.Secondary);
+    private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary), disconnectedNote = Theme.Text("", Theme.Secondary);
+    private readonly TextBlock historyNote = Theme.Text("", Theme.Secondary);
+    private Button historyLink = null!;
     private (Location Place, MailPage? Page)? coverageResult;
     private long coverageRevision;
     private Button inboxLink = null!, newMail = null!;
@@ -146,11 +148,13 @@ internal sealed partial class Workspace
         syncRow = Line(syncNote);
         syncRow.Visibility = Visibility.Collapsed;
         syncNote.VerticalAlignment = VerticalAlignment.Center;
-        foreach (var note in new[] { coverage, providerNote, historyNote, syncNote })
+        historyLink = HistoryLink();
+        foreach (var note in new[] { coverage, providerNote, disconnectedNote, syncNote })
         {
             SetNote(note, "");
             AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
             notes.Children.Add(note == syncNote ? syncRow : note);
+            if (note == disconnectedNote) notes.Children.Add(historyLink);
         }
         inboxLink = Action("", FollowEmptyLink, quiet: true);
         inboxLink.AllowFocusWhenDisabled = true;
@@ -640,9 +644,7 @@ internal sealed partial class Workspace
         if (reset || mailboxChanged || days.Count > 0) Clear(reset || mailboxChanged);
         nextOffset = 0;
         more.Visibility = Visibility.Collapsed;
-        coverageResult = null;
-        ShowCoverage("");
-        SetNote(historyNote, "");
+        ClearCoverage();
         providerSearch = null;
         findMore.Visibility = Visibility.Collapsed;
         SetNote(providerNote, "");
@@ -862,15 +864,13 @@ internal sealed partial class Workspace
         {
             online.Cancel();
             results.CancelFocus();
-            coverageResult = null;
-            ShowCoverage("Finish the filter. Dates look like after:2026-12-24.");
+            ClearCoverage("Finish the filter. Dates look like after:2026-12-24.");
             return true;
         }
         catch
         {
             results.CancelFocus();
-            coverageResult = null;
-            ShowCoverage("Couldn’t load mail. Press F5 to try again.");
+            ClearCoverage("Couldn’t load mail. Press F5 to try again.");
             throw;
         }
         finally { pages.Finish(source); }
@@ -1062,6 +1062,13 @@ internal sealed partial class Workspace
         return InboxEmptyState.Describe(activity.Page, activity.Unavailable, activity.Syncing, ConfirmedInbox(page));
     }
 
+    private void ClearCoverage(string message = "")
+    {
+        coverageResult = null;
+        ShowCoverage(message);
+        ShowHistoryProgress(reset: true);
+    }
+
     private void ShowCoverage(Kind kind, MailPage? page, bool append = false)
     {
         if (kind == Kind.Mail && place == Inbox && Query == "" && !Rows.Any())
@@ -1121,20 +1128,67 @@ internal sealed partial class Workspace
         inboxLink.Visibility = Shown(action != InboxEmptyAction.None);
     }
 
-    // A sync can replace the list's connection warning without changing rows.
-    private void ShowHistoryProgress()
+    // The caption stays quiet between pages. The same account menu as the
+    // sidebar shows each mailbox's live counts without leaving the list.
+    private Button HistoryLink()
     {
-        var text = "";
+        var content = new Grid { ColumnSpacing = 6 };
+        content.ColumnDefinitions.Add(new());
+        content.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        historyNote.TextWrapping = TextWrapping.Wrap;
+        Place(content, historyNote, 0);
+        var arrow = Theme.Icon("\uE70D");
+        arrow.FontSize = 10;
+        arrow.VerticalAlignment = VerticalAlignment.Center;
+        Place(content, arrow, 0, 1);
+        var button = new Button
+        {
+            Content = content, Style = Theme.Get<Style>(Theme.Subtle), Flyout = MailboxChoices(),
+            HorizontalAlignment = HorizontalAlignment.Left, Padding = new(4), Visibility = Visibility.Collapsed
+        };
+        AutomationProperties.SetLiveSetting(button, AutomationLiveSetting.Polite);
+        AutomationProperties.SetHelpText(button, "Show account status");
+        ToolTipService.SetToolTip(button, "Show account status");
+        button.Flyout.Closed += (_, _) =>
+        {
+            if (!closing && !button.Flyout.IsOpen) ShowHistoryProgress();
+        };
+        return button;
+    }
+
+    private void SetHistoryLink(string caption, bool reset = false)
+    {
+        if (historyNote.Text == caption) return;
+        if (caption.Length == 0)
+        {
+            bool open = historyLink.Flyout.IsOpen;
+            // A completed import shouldn't take the menu away while someone
+            // is reading it. Only leaving the list dismisses it immediately.
+            if (open && !reset) return;
+            bool focused = open || HasFocus(historyLink);
+            if (open) historyLink.Flyout.Hide();
+            if (focused && MailShown && listPane.Visibility == Visibility.Visible) Enter(searching ? search : menu);
+        }
+        historyNote.Text = caption;
+        AutomationProperties.SetName(historyLink, caption);
+        historyLink.Visibility = Shown(caption.Length > 0);
+    }
+
+    // A sync can replace the list's connection warning without changing rows.
+    private void ShowHistoryProgress(bool reset = false)
+    {
+        string disconnected = "", history = "";
         if (coverageResult?.Page is { } page && results.Matches(mail, accounts, AccountId, Query))
         {
             // The empty Inbox already describes a scope-wide outage.
             if (pump.DisconnectedNote(Scope, page, coverageRevision) is string issue &&
                 !(ShowingInboxCoverage && !Rows.Any() && pump.InboxActivity(Scope.ToArray(), page, coverageRevision).Page.Offline))
-                text = issue + ".";
+                disconnected = issue + ".";
             if (place.Kind == Kind.Mail && Query == "" && pump.HistoryNote(Scope, page, coverageRevision) is string progress)
-                text += (text.Length == 0 ? "" : "\n") + progress + ".";
+                history = progress;
         }
-        if (historyNote.Text != text) SetNote(historyNote, text);
+        if (disconnectedNote.Text != disconnected) SetNote(disconnectedNote, disconnected);
+        SetHistoryLink(history, reset);
     }
 
     private string Coverage(Kind kind, MailPage? page)

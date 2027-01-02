@@ -3833,7 +3833,8 @@ extension Workspace {
         // a disconnected warning or suppress pictures until that snapshot.
         offlineAccounts.remove(account.id)
         syncIssues[account.id] = data.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
-        syncRecovery.succeeded(account, more: data.more, resumeAt: data.resumeAt, at: now)
+        syncRecovery.succeeded(account, more: data.more, resumeAt: data.resumeAt, at: now,
+                               advancing: PageContinuation.productive.accepts(data))
     }
 
     func syncFailed(_ account: MailAccount, _ error: Error, status: MailStatus? = nil, now: Date = .now,

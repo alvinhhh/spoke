@@ -1113,6 +1113,49 @@ final class SyncRecoveryTests: XCTestCase {
         XCTAssertEqual(recovery.takeDue(at: at(120)), ["work"])
     }
 
+    func testHistoryContinuesOnTheNextTickWithoutWakingAPausedMailbox() {
+        let work = account("work"), home = account("home"), limited = account("limited")
+        for background in [false, true] {
+            var recovery = SyncRecovery()
+            recovery.succeeded(work, more: true, resumeAt: nil, at: at(0.4), advancing: true)
+            recovery.succeeded(home, more: true, resumeAt: epoch(60), at: at(0.6))
+            recovery.failed(limited, code: "rateLimited", retryAfter: epoch(90), at: at(0.7))
+            func due(_ second: Double) -> Set<String> {
+                let now = at(second)
+                let ready = recovery.due([work, home, limited], at: now, background: background, returning: false)
+                return ready.union(recovery.takeDue(at: now))
+            }
+            XCTAssertEqual(due(0.8), [])
+            XCTAssertEqual(due(5), ["work"])
+            recovery.succeeded(work, more: true, resumeAt: nil, at: at(7.4), advancing: true)
+            XCTAssertEqual(due(10), ["work"])
+            recovery.succeeded(work, more: false, resumeAt: nil, at: at(10.8))
+            XCTAssertEqual(due(15), [])
+            XCTAssertEqual(recovery.takeDue(at: at(59)), [])
+            XCTAssertEqual(recovery.takeDue(at: at(60)), ["home"])
+            XCTAssertEqual(recovery.takeDue(at: at(90)), ["limited"])
+        }
+    }
+
+    func testOnlyAdvancingHistoryShortensThePageWait() {
+        let work = account("work"), home = account("home")
+        let ready = ProviderResult(more: true, changed: 0, incomplete: true, historyReady: true)
+        mail.syncSucceeded(work, ready, now: at(0.4))
+        mail.syncSucceeded(home, .init(more: true, changed: 0, incomplete: true), now: at(0.5))
+        XCTAssertEqual(mail.dueForRecovery(at: at(2)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(5)), ["work"])
+        XCTAssertEqual(mail.dueForRecovery(at: at(5.5)), ["home"])
+        for held in [
+            ProviderResult(more: true, changed: 1, incomplete: false),
+            ProviderResult(more: true, changed: 1, incomplete: true, limited: true),
+            ProviderResult(more: true, changed: 1, incomplete: true, outgoingError: "smtpLogin")
+        ] {
+            mail.syncSucceeded(work, held, now: at(10.4))
+            XCTAssertEqual(mail.dueForRecovery(at: at(15)), [])
+            XCTAssertEqual(mail.dueForRecovery(at: at(15.5)), ["work"])
+        }
+    }
+
     func testOfflineCheckAfterAnExpiredPageWaitGetsOneEarlyRetry() {
         let work = account("work")
         var recovery = SyncRecovery()
@@ -1296,8 +1339,9 @@ final class SyncRecoveryTests: XCTestCase {
         XCTAssertEqual(mail.dueForRecovery(at: at(10)), ["work"])
         let more = ProviderResult(more: true, changed: 1, incomplete: true)
         mail.syncSucceeded(account("work"), more, now: at(12))
-        XCTAssertEqual(mail.dueForRecovery(at: at(16)), [])
-        XCTAssertEqual(mail.dueForRecovery(at: at(17)), ["work"])
+        XCTAssertEqual(mail.dueForRecovery(at: at(13)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(14)), ["work"])
+        XCTAssertEqual(mail.dueForRecovery(at: at(17)), [])
         mail.syncSucceeded(account("work"), page(), now: at(18))
         XCTAssertEqual(mail.dueForRecovery(at: at(9000)), [])
     }

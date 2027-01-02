@@ -801,12 +801,15 @@ struct SyncRecovery {
         return due
     }
 
-    mutating func succeeded(_ account: MailAccount, more: Bool, resumeAt: Int64?, at now: Date) {
+    mutating func succeeded(_ account: MailAccount, more: Bool, resumeAt: Int64?, at now: Date, advancing: Bool = false) {
         checks[account.id] = Check(email: account.email, intervalStart: now, outcome: .success)
         if let resumeAt { wait(account, until: resumeAt, reason: .budget, at: now) }
         else if more {
-            // The app can become inactive just as a foreground pass runs out of pages.
-            waits[account.id] = Wait(email: account.email, at: now.addingTimeInterval(5), reason: .budget)
+            // The five-second timer starts before a page finishes. Leave room
+            // for the next tick after a productive burst, without spinning on
+            // a quiet folder rotation or shortening an explicit provider wait.
+            let pause: TimeInterval = advancing ? 2 : 5
+            waits[account.id] = Wait(email: account.email, at: now.addingTimeInterval(pause), reason: .budget)
         }
         else { waits[account.id] = nil }
     }

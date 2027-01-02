@@ -128,6 +128,7 @@ impl Page {
         {
             return;
         }
+        let preserve_lines = self.white_space() != WhiteSpace::Normal;
         let Some(fragment) = &mut self.fragment else {
             return;
         };
@@ -149,13 +150,18 @@ impl Page {
             }
             // Only the first retained character can touch the previous run.
             if let Line::Word { end, caption: prev } = fragment.line {
-                if (prev || caption) && self.preserve_lines == 0 && c.is_alphanumeric() {
+                // Keep literal columns inside a preformatted block. A
+                // wrapped span can still sit flush against a missing photo.
+                if (prev || caption)
+                    && c.is_alphanumeric()
+                    && !(preserve_lines && self.open.iter().any(|e| e.name == "pre"))
+                {
                     fragment.insert_separator(end, " ");
                 }
                 fragment.line = Line::Content;
             }
             last = Some(c);
-            if self.preserve_lines != 0 && c == '\n' {
+            if preserve_lines && c == '\n' {
                 fragment.line = Line::Empty;
             } else if (!matches!(fragment.line, Line::Content) || fragment.pending_link.is_some())
                 && !c.is_whitespace()
@@ -165,7 +171,7 @@ impl Page {
             }
             escape_char(&mut fragment.html, c);
         }
-        if self.preserve_lines == 0 && last.is_some_and(char::is_alphanumeric) {
+        if last.is_some_and(char::is_alphanumeric) {
             fragment.line = Line::Word {
                 end: fragment.html.len(),
                 caption,
@@ -204,8 +210,12 @@ struct PendingLink {
 }
 
 impl Fragment {
+    pub(super) fn has_inline_text(&self) -> bool {
+        matches!(self.line, Line::Content | Line::Word { .. })
+    }
+
     pub(super) fn boundary(&mut self) {
-        if matches!(self.line, Line::Content | Line::Word { .. }) {
+        if self.has_inline_text() {
             self.line = Line::Break(self.html.len());
         }
     }
@@ -277,7 +287,13 @@ impl Fragment {
         }
     }
 
-    pub(super) fn open(&mut self, name: &'static str, tag: &Tag, style: &str) {
+    pub(super) fn open(
+        &mut self,
+        name: &'static str,
+        tag: &Tag,
+        style: &str,
+        spacing: Option<WhiteSpace>,
+    ) {
         if self.html.len() > MAX_BYTES {
             return;
         }
@@ -293,7 +309,7 @@ impl Fragment {
                 }
             }
         }
-        let css = presentation(tag, style);
+        let css = presentation(tag, style, spacing);
         if !css.is_empty() {
             let _ = write!(out, " style=\"{css}\"");
         }
@@ -366,7 +382,7 @@ fn pixels(value: &str) -> Option<u16> {
 pub(super) fn image_dimension(tag: &Tag, style: &str, key: &str) -> Option<u16> {
     let mut size = tag.get(key).and_then(|v| pixels(&v));
     let mut maximum = None;
-    for (property, value) in declarations(style) {
+    for (property, value, _) in declarations(style) {
         if property.eq_ignore_ascii_case(key) {
             size = pixels(value).or(size);
         } else if property
@@ -383,22 +399,48 @@ pub(super) fn image_dimension(tag: &Tag, style: &str, key: &str) -> Option<u16> 
         .map(|n| n.clamp(3, 1024))
 }
 
-fn declarations(style: &str) -> impl Iterator<Item = (&str, &str)> {
+fn declarations(style: &str) -> impl Iterator<Item = (&str, &str, bool)> {
     style.split(';').take(64).filter_map(|rule| {
         let (key, value) = rule.split_once(':')?;
-        let (value, _) = value.split_once('!').unwrap_or((value, ""));
-        (key.len() <= 40 && value.len() <= 64).then_some((key.trim(), value.trim()))
+        let (value, flag) = value.split_once('!').unwrap_or((value, ""));
+        (key.len() <= 40 && value.len() <= 64).then_some((
+            key.trim(),
+            value.trim(),
+            flag.trim().eq_ignore_ascii_case("important"),
+        ))
     })
 }
 
-pub(super) fn preserves_lines(style: &str) -> bool {
-    declarations(style).any(|(key, value)| {
-        key.eq_ignore_ascii_case("white-space")
-            && (value.eq_ignore_ascii_case("pre-line") || value.eq_ignore_ascii_case("pre-wrap"))
-    })
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) enum WhiteSpace {
+    #[default]
+    Normal,
+    PreLine,
+    PreWrap,
 }
 
-fn presentation(tag: &Tag, style: &str) -> String {
+// Resolve one rule for both the plain text and the inert fragment. Never
+// forward a sender's no-wrap rule to a narrow reader.
+pub(super) fn white_space(style: &str) -> Option<WhiteSpace> {
+    let mut spacing = None;
+    let mut important = false;
+    for (key, value, priority) in declarations(style) {
+        if !key.eq_ignore_ascii_case("white-space") || (important && !priority) {
+            continue;
+        }
+        spacing = match value.to_ascii_lowercase().as_str() {
+            "normal" | "initial" | "nowrap" => Some(WhiteSpace::Normal),
+            "pre" | "pre-wrap" => Some(WhiteSpace::PreWrap),
+            "pre-line" => Some(WhiteSpace::PreLine),
+            "inherit" | "unset" => None,
+            _ => continue,
+        };
+        important = priority;
+    }
+    spacing
+}
+
+fn presentation(tag: &Tag, style: &str, spacing: Option<WhiteSpace>) -> String {
     let mut css = String::new();
     if tag.name == "center" {
         css.push_str("text-align:center;");
@@ -415,12 +457,19 @@ fn presentation(tag: &Tag, style: &str) -> String {
             property(&mut css, key, &value.to_ascii_lowercase());
         }
     }
-    for (key, value) in declarations(style) {
+    for (key, value, _) in declarations(style) {
         property(
             &mut css,
             &key.to_ascii_lowercase(),
             &value.to_ascii_lowercase(),
         );
+    }
+    if let Some(spacing) = spacing {
+        css.push_str(match spacing {
+            WhiteSpace::Normal => "white-space:normal;",
+            WhiteSpace::PreLine => "white-space:pre-line;",
+            WhiteSpace::PreWrap => "white-space:pre-wrap;",
+        });
     }
     css
 }
@@ -440,7 +489,6 @@ fn property(out: &mut String, key: &str, value: &str) {
             ) => {}
         "font-style" if value == "italic" => {}
         "text-decoration" if matches!(value, "underline" | "line-through") => {}
-        "white-space" if matches!(value, "pre-wrap" | "pre-line") => {}
         "color" | "background-color"
             if value.strip_prefix('#').is_some_and(|hex| {
                 matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())

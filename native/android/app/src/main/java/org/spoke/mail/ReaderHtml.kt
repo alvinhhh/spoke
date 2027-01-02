@@ -39,6 +39,7 @@ private val cellSpan = Regex("""\s(?:colspan|rowspan)\b""", RegexOption.IGNORE_C
 private val source = Regex("""spoke-image://local/(0|[1-9][0-9]?)""")
 private val anchor = Regex("""a data-spoke-link="([0-9]|[12][0-9]|3[01])"""")
 private val whitespace = Regex("[ \\t\\r\\n]+")
+private val preLineWhitespace = Regex("[ \\t]*(?:\\r\\n?|\\n)[ \\t]*|[ \\t]+")
 private val entity = Regex("""&(#x[\da-fA-F]{1,6}|#\d{1,7}|amp|lt|gt|quot|apos|nbsp);""")
 private fun String.unescapeText() = entity.replace(this) {
     when (val name = it.groupValues[1]) {
@@ -59,7 +60,10 @@ private val headings = setOf("h1", "h2", "h3", "h4", "h5", "h6")
 private val containers = headings + setOf("div", "p", "section", "article", "header", "footer", "address",
     "blockquote", "pre", "ul", "ol", "li", "dl", "dt", "dd", "center", "table", "thead", "tbody", "tfoot", "caption", "tr", "th", "td")
 private val inlines = setOf("span", "b", "strong", "i", "em", "u", "s", "del", "strike", "code", "kbd", "samp", "small", "sub", "sup", "a", "font")
-private class Format(val tag: String, val style: SpanStyle, val align: TextAlign, val pre: Boolean, val slot: Int? = null) {
+private enum class WhiteSpace { Normal, PreLine, Preserve }
+
+private class Format(val tag: String, val style: SpanStyle, val align: TextAlign,
+                     val whiteSpace: WhiteSpace = WhiteSpace.Normal, val slot: Int? = null) {
     var nextItem = 1
     var marker: String? = null
 }
@@ -105,7 +109,13 @@ private fun Format.child(tag: String, attributes: Map<String, String>, link: Int
             else -> align
         }
     }
-    return Format(tag, childStyle, alignment, pre || tag == "pre" || css["white-space"] == "pre-wrap", link)
+    val mode = when (css["white-space"]) {
+        "normal" -> WhiteSpace.Normal
+        "pre-line" -> WhiteSpace.PreLine
+        "pre", "pre-wrap" -> WhiteSpace.Preserve
+        else -> if (tag == "pre") WhiteSpace.Preserve else whiteSpace
+    }
+    return Format(tag, childStyle, alignment, mode, link)
 }
 
 private class ReceiptRow(val parent: MutableList<ReaderBlock>) {
@@ -187,10 +197,9 @@ private fun List<ReaderBlock>.isBillValue(): Boolean {
 private fun footerLabel(cells: List<List<ReaderBlock>>): Int? {
     val filled = cells.indices.filter { cells[it].isNotEmpty() }
     if (filled.size != 2 || !cells[filled.last()].isBillValue()) return null
-    val label = cells[filled.first()].singleLine()?.text?.text?.trim() ?: return null
+    val label = cells[filled.first()].singleLine()?.text?.text?.captionText() ?: return null
     return filled.first().takeIf {
-        label.length in 1..24 && label.any(Char::isLetter) && (label.none(Char::isDigit) || label.endsWith('%')) &&
-            '\n' !in label && '\r' !in label
+        label.length in 1..24 && label.any(Char::isLetter) && (label.none(Char::isDigit) || label.endsWith('%'))
     }
 }
 
@@ -346,7 +355,7 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
     val rows = ArrayDeque<ReceiptRow>()
     val tables = ArrayDeque<ReceiptTable>()
     val stack = ArrayDeque<Format>()
-    stack.addLast(Format("", SpanStyle(), TextAlign.Unspecified, false))
+    stack.addLast(Format("", SpanStyle(), TextAlign.Unspecified))
     var target = root
     var line = AnnotatedString.Builder()
     var ranges = mutableListOf<ReaderRange>()
@@ -360,11 +369,36 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
     var tokens = 0
     var characters = 0
     var lineBreaks = 0
+    var trimLeading = true
+    var pendingSpace: Format? = null
+    val pendingBreaks = mutableListOf<Pair<Int, Format>>()
+    fun appendStyled(text: String, format: Format) {
+        val start = line.length
+        line.append(text)
+        line.addStyle(format.style, start, line.length)
+        format.slot?.let { slot ->
+            // A style change inside one label should not create another tap target.
+            val last = ranges.lastOrNull()
+            if (last != null && last.slot == slot && last.end == start) {
+                ranges[ranges.lastIndex] = ReaderRange(slot, last.start, line.length)
+            } else ranges.add(ReaderRange(slot, start, line.length))
+        }
+    }
     fun flush() {
+        trimLeading = true
+        pendingSpace = null
+        pendingBreaks.clear()
         if (line.length > 0) {
             val text = line.toAnnotatedString()
             if (text.text.isNotBlank()) {
-                val visible = ranges.filter { !text.text.substring(it.start, it.end).isBlank() }
+                // Keep internal breaks in a single label, but leave gaps at its edges untappable.
+                val visible = ranges.mapNotNull { range ->
+                    var start = range.start
+                    var end = range.end
+                    while (start < end && text[start] == '\n') start++
+                    while (end > start && text[end - 1] == '\n') end--
+                    if (text.text.substring(start, end).isBlank()) null else ReaderRange(range.slot, start, end)
+                }
                 visible.mapTo(slots) { it.slot }
                 target.add(ReaderBlock.Line(text, align, visible))
                 count++
@@ -380,10 +414,20 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
             val end = html.indexOf('<', offset).let { if (it == -1) html.length else it }
             val raw = html.substring(offset, end).unescapeText()
             offset = end
-            val text = if (format.pre) raw else whitespace.replace(raw, " ").let {
-                if (line.length == 0) it.trimStart(' ') else it
+            val mode = format.whiteSpace
+            val normalized = when (mode) {
+                WhiteSpace.Preserve -> raw
+                WhiteSpace.Normal -> whitespace.replace(raw, " ")
+                WhiteSpace.PreLine -> preLineWhitespace.replace(raw) {
+                    if ('\n' in it.value || '\r' in it.value) "\n" else " "
+                }
             }
-            if (text.isEmpty() || !format.pre && line.length == 0 && text.isBlank()) continue
+            val text = when {
+                mode == WhiteSpace.PreLine && line.length == 0 -> normalized.trimStart(' ', '\n')
+                trimLeading && mode != WhiteSpace.Preserve -> normalized.trimStart(' ')
+                else -> normalized
+            }
+            if (text.isEmpty() || mode != WhiteSpace.Preserve && line.length == 0 && text.isBlank()) continue
             if (format.tag == "tr" && text.isNotBlank()) tables.lastOrNull()?.canPairPhotos = false
             if (line.length == 0) {
                 align = format.align
@@ -393,18 +437,31 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
                     item.marker = null
                 }
             }
-            characters += text.length
-            lineBreaks += text.count { it == '\n' || it == '\r' }
-            if (lineBreaks > 256 || line.length + text.length > 8192) return null
-            val start = line.length
-            line.append(text)
-            line.addStyle(format.style, start, line.length)
-            format.slot?.let { slot ->
-                // A style change inside one label should not create another tap target.
-                val last = ranges.lastOrNull()
-                if (last != null && last.slot == slot && last.end == start) {
-                    ranges[ranges.lastIndex] = ReaderRange(slot, last.start, line.length)
-                } else ranges.add(ReaderRange(slot, start, line.length))
+            // A pre-line break can discard a space even across a normal inline override.
+            val space = pendingSpace?.takeUnless { text.first() == '\n' || text.first() == '\r' }
+            pendingSpace = format.takeIf {
+                mode != WhiteSpace.Preserve && text.endsWith(' ') && stack.any { it.whiteSpace == WhiteSpace.PreLine }
+            }
+            trimLeading = text.endsWith('\n') || text.endsWith('\r') || (mode != WhiteSpace.Preserve && text.endsWith(' '))
+            // Only charge trailing pre-line breaks if more text follows in this block.
+            val content = when {
+                pendingSpace != null -> text.dropLast(1)
+                mode == WhiteSpace.PreLine -> text.trimEnd('\n')
+                else -> text
+            }
+            if (content.isNotEmpty()) {
+                val breaks = pendingBreaks.sumOf { it.first }
+                val length = content.length + breaks + if (space == null) 0 else 1
+                characters += length
+                lineBreaks += breaks + content.count { it == '\n' || it == '\r' }
+                if (lineBreaks > 256 || line.length + length > 8192) return null
+                for ((size, owner) in pendingBreaks) appendStyled("\n".repeat(size), owner)
+                pendingBreaks.clear()
+                if (space != null) appendStyled(" ", space)
+                appendStyled(content, format)
+            }
+            if (mode == WhiteSpace.PreLine && text.endsWith('\n')) {
+                pendingBreaks.add((text.length - content.length) to format)
             }
             continue
         }

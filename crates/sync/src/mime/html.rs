@@ -10,6 +10,7 @@ mod body;
 mod fragment;
 mod images;
 pub(super) use body::Body;
+use fragment::WhiteSpace;
 pub(super) use images::Images;
 
 const MAX_HTML: usize = 4 * 1024 * 1024;
@@ -200,6 +201,26 @@ pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Bod
             Token::Text(text) => {
                 if show || page.fragment.is_some() {
                     let text = decode(text, true);
+                    // Indentation between rows and cells is not part of a
+                    // label, even inside a pre-wrapped mail template.
+                    if page.open.last().is_some_and(|e| {
+                        matches!(e.name.as_str(), "table" | "colgroup" | "tbody" | "tr")
+                    }) && text.bytes().all(|c| c.is_ascii_whitespace())
+                    {
+                        // Some senders put text directly in a row. Keep a
+                        // word boundary there without preserving indentation.
+                        if show && page.hidden == 0 {
+                            page.space(Gap::Space);
+                        }
+                        if page
+                            .fragment
+                            .as_ref()
+                            .is_some_and(fragment::Fragment::has_inline_text)
+                        {
+                            page.visible_text(" ");
+                        }
+                        continue;
+                    }
                     if show {
                         page.text(&text);
                     }
@@ -473,13 +494,12 @@ struct Element {
     name: String,
     presentation: Option<&'static str>,
     own_line: bool,
-    preserve_lines: bool,
+    white_space: Option<WhiteSpace>,
     omit: bool,
     tiny_text: bool,
     style: u8,
     hidden: bool,
     image_visibility: Visibility,
-    pre: bool,
     foreign: bool,
     scope: bool,
     special: bool,
@@ -502,12 +522,10 @@ struct Page {
     fragment: Option<fragment::Fragment>,
     gap: Gap,
     open: Vec<Element>,
-    /// How many open elements hide their contents, keep white space or are foreign.
+    /// How many open elements hide their contents or are foreign.
     hidden: usize,
     suppress_images: bool,
     in_head: bool,
-    pre: usize,
-    preserve_lines: usize,
     foreign: usize,
     link: Option<Link>,
     /// Where the last link destination ended.
@@ -515,6 +533,14 @@ struct Page {
 }
 
 impl Page {
+    fn white_space(&self) -> WhiteSpace {
+        self.open
+            .iter()
+            .rev()
+            .find_map(|e| e.white_space)
+            .unwrap_or_default()
+    }
+
     fn start(&mut self, tag: &Tag, images: &mut Images, render: bool, fallback: &mut Page) {
         let name = tag.name.as_str();
         // The first HTML element ends a drawing that was left open.
@@ -686,9 +712,8 @@ impl Page {
                 .presentation
                 .filter(|&tag| !omit && !(tiny_text && tag == "span"));
             // Links retain a destination index but no inline style.
+            let spacing = presentation.and_then(|_| fragment::white_space(&style));
             let pre = matches!(name, "plaintext" | "pre" | "textarea" | "xmp");
-            let preserve_lines =
-                pre || (presentation.is_some() && fragment::preserves_lines(&style));
             if let Some(fragment) = &mut self.fragment {
                 if name == "a" && !omit {
                     if self.open.iter().any(|e| e.presentation == Some("a")) {
@@ -699,18 +724,16 @@ impl Page {
                         presentation = fragment.open_link(tag);
                     }
                 } else if let Some(name) = presentation {
-                    fragment.open(name, tag, &style);
+                    fragment.open(name, tag, &style, spacing);
                 }
             }
             self.hidden += usize::from(hidden);
-            self.pre += usize::from(pre);
-            self.preserve_lines += usize::from(preserve_lines);
             self.foreign += usize::from(foreign);
             self.open.push(Element {
                 name: name.into(),
                 presentation,
                 own_line,
-                preserve_lines,
+                white_space: spacing.or(pre.then_some(WhiteSpace::PreWrap)),
                 omit,
                 tiny_text,
                 style: match name {
@@ -727,7 +750,6 @@ impl Page {
                 } else {
                     visibility
                 },
-                pre,
                 foreign,
                 scope: scope(name),
                 special: special(name),
@@ -856,8 +878,6 @@ impl Page {
             }
         }
         self.hidden -= usize::from(e.hidden);
-        self.pre -= usize::from(e.pre);
-        self.preserve_lines -= usize::from(e.preserve_lines);
         self.foreign -= usize::from(e.foreign);
         if !e.hidden {
             self.surround(&e.name, e.own_line);
@@ -981,10 +1001,11 @@ impl Page {
             return;
         }
         let start = self.body.text.len();
+        let spacing = self.white_space();
         for c in text.chars() {
             match c {
-                '\n' if self.preserve_lines != 0 => self.line(),
-                ' ' | '\t' if self.pre > 0 => self.write(c),
+                '\n' if spacing != WhiteSpace::Normal => self.line(),
+                ' ' | '\t' if spacing == WhiteSpace::PreWrap => self.write(c),
                 _ if c.is_whitespace() => self.space(Gap::Space),
                 // Joiners shape the letters around them and mean nothing alone.
                 '\u{200c}' | '\u{200d}' if self.gap != Gap::None || self.body.text.is_empty() => {}

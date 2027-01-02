@@ -353,7 +353,7 @@ internal suspend fun Lifecycle.readerRequest(visible: () -> Boolean, request: su
     return remember(blocks, width, measurer, style, density) {
         with(density) {
             receiptColumns(blocks, (width * fontScale).roundToPx(), 8.dp.roundToPx(), 112.sp.roundToPx()) {
-                measurer.measure(it, style, softWrap = false, maxLines = 1).size.width
+                measurer.measure(it, style, softWrap = false).size.width
             }.mapValues { (_, sizes) -> sizes.map { it.toDp() } }
         }
     }
@@ -374,7 +374,9 @@ internal fun receiptColumns(
                 val cell = row.columns[i]
                 if (cell.isEmpty()) continue
                 val value = cell.singleLine()?.text ?: return@forEachIndexed
-                if (value.length > 32 || '\n' in value) return@forEachIndexed
+                // A footer label may wrap deliberately. Measure its widest line
+                // without treating a multi-line amount as a single price.
+                if (value.length > 32 || (i != row.summaryLabel && '\n' in value)) return@forEachIndexed
                 sizes[i] = maxOf(sizes[i], measure(value))
             }
             end++

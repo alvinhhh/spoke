@@ -406,6 +406,118 @@ class ReaderHtmlTest {
         assertEquals(2, lines[3].text.spanStyles.count { it.item.fontFamily == FontFamily.Monospace })
     }
 
+    @Test fun preLineKeepsBreaksAndLinkOffsetsAcrossInlineStyles() {
+        val html = "<p style=\"white-space:pre-line\">📦  \t<a data-spoke-link=\"7\">" +
+            "Track \t<b>  order \t</b>\r\n  <span>Gate&nbsp;B</span>&#10;&#10;Desk\t 4</a> today</p>"
+        val doc = requireNotNull(parseReaderHtml(html, emptySet()))
+        val line = requireNotNull(doc.blocks.singleLine())
+        val label = "Track order\nGate\u00a0B\n\nDesk 4"
+        assertEquals("📦 $label today", line.text.text)
+        assertEquals(setOf(7), doc.slots)
+        val range = line.ranges.single()
+        assertEquals(7, range.slot)
+        assertEquals(label, line.text.text.substring(range.start, range.end))
+    }
+
+    @Test fun normalResetsNestedWhiteSpaceAndClosingSpansRestoreTheParent() {
+        val html = "<p style=\"white-space:pre-wrap\">Route  A\n" +
+            "<span style=\"white-space:normal\">  Stop\t 1\n<b>North   gate</b></span>" +
+            "\n  Stop\t2</p><p>Next\n  day</p>" +
+            "<pre>Bay  3<span style=\"white-space:pre-line\">\n  Dock   A</span>\n  Exit</pre>" +
+            "<p style=\"white-space:pre\">A\t  B\n  C</p>"
+        val lines = blocks(html).map { (it as ReaderBlock.Line).text.text }
+        assertEquals(listOf("Route  A\nStop 1 North gate\n  Stop\t2", "Next day",
+            "Bay  3\nDock A\n  Exit", "A\t  B\n  C"), lines)
+    }
+
+    @Test fun preLineReceiptKeepsMultilineLabelsAndLinksInsideTheirCells() {
+        val html = "<table style=\"white-space:pre-line\">\n<tr><th>Item</th><th>Pack\n  size</th><th>Price</th></tr>\n" +
+            "<tr><td>Tea \t<a data-spoke-link=\"2\">Mint\n  <b>Loose  leaf</b></a></td>\n" +
+            "<td style=\"white-space:normal\">2\n  oz</td><td>USD\n  5.00</td></tr>\n</table>"
+        val rows = blocks(html).map { it as ReaderBlock.Cells }
+        assertEquals(2, rows.size)
+        assertEquals(listOf("Item", "Pack\nsize", "Price"), rows.last().labels)
+        val cells = rows.last().columns.map { requireNotNull(it.singleLine()) }
+        assertEquals(listOf("Tea Mint\nLoose leaf", "2 oz", "USD\n5.00"), cells.map { it.text.text })
+        val range = cells.first().ranges.single()
+        assertEquals(2, range.slot)
+        assertEquals("Mint\nLoose leaf", cells.first().text.text.substring(range.start, range.end))
+        assertTrue(cells.drop(1).all { it.ranges.isEmpty() })
+    }
+
+    @Test fun preLineCellIndentationDoesNotConsumeBreaks() {
+        val cell = "\n    Tea\n    "
+        val html = "<table style=\"white-space:pre-line\">" + row(cell, cell, cell, cell).repeat(33) + "</table>"
+        val rows = blocks(html).map { it as ReaderBlock.Cells }
+        assertEquals(33, rows.size)
+        rows.forEach { row -> assertEquals(List(4) { "Tea" }, row.columns.map { it.singleLine()?.text?.text }) }
+    }
+
+    @Test fun preLineListIndentationKeepsMarkersWithStyledAndPlainText() {
+        val html = "<ol style=\"white-space:pre-line\"><li>\n<b>Tea</b></li>" +
+            "<li>\n    Milk\n    </li><li>&nbsp;<b>Water</b><br>Cold</li></ol>"
+        val lines = blocks(html).map { it as ReaderBlock.Line }
+        assertEquals(listOf("1. Tea", "2. Milk", "3. Water", "Cold"), lines.map { it.text.text })
+        assertEquals(3, lines.first().text.spanStyles.single().start)
+    }
+
+    @Test fun preLineWrappedFooterKeepsTheAmountWithItsLabelAtBothWidths() {
+        val rows = blocks("""<table style="white-space:pre-line"><thead><tr>
+            <th>Item</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead>
+            <tr><td>Tea</td><td>2</td><td>$4</td><td>$8</td></tr>
+            <tfoot><tr><td></td><td></td><td><b>Grand
+                total</b></td><td>$9</td></tr></tfoot></table>""")
+            .map { it as ReaderBlock.Cells }
+        val footer = rows.last()
+        val (label, amount) = requireNotNull(footer.billLine(compact = true))
+        assertEquals("Grand\ntotal" to "$9", label.text.text to amount.text.text)
+        assertEquals(FontWeight.Bold, label.text.spanStyles.single().item.fontWeight)
+        val sizes = receiptColumns(rows, 400, 8, 112) { value -> value.text.lines().maxOf { it.length } * 8 }
+        assertEquals(listOf(3, 5, 5).map { it * 8 }, sizes.getValue(0).drop(1))
+        assertEquals(sizes[0], sizes[2])
+        assertTrue(receiptColumns(rows, 200, 8, 112) { it.length * 8 }.isEmpty())
+    }
+
+    @Test fun preLineLinkEdgesExcludeBreaksButKeepInternalBlankLines() {
+        val html = "<p style=\"white-space:pre-line\">📦<a data-spoke-link=\"4\">\n  Track" +
+            "<b>\r\n</b>\n order\n</a>  Today</p>"
+        val line = requireNotNull(blocks(html).singleLine())
+        assertEquals("📦\nTrack\n\norder\nToday", line.text.text)
+        val range = line.ranges.single()
+        assertEquals(4, range.slot)
+        assertEquals("Track\n\norder", line.text.text.substring(range.start, range.end))
+    }
+
+    @Test fun preLineTrimsAroundNormalOverridesAndPreservesExplicitBreaks() {
+        val html = "<p style=\"white-space:pre-line\">\n Tea <span style=\"white-space:normal\">" +
+            "  and\n  milk </span>\n  Toast\n<i>\n</i></p>" +
+            "<pre>\n  Tea\n</pre><p style=\"white-space:pre-wrap\">\n  Milk\n</p>"
+        assertEquals(listOf("Tea and milk\nToast", "\n  Tea\n", "\n  Milk\n"),
+            blocks(html).map { (it as ReaderBlock.Line).text.text })
+    }
+
+    @Test fun preLineBreaksShareTheDocumentLimitWithPreformattedText() {
+        fun message(breaks: Int) = "<pre>Order\nSummary</pre><p style=\"white-space:pre-line\">" +
+            "Item\n".repeat(breaks) + "Total</p>"
+        assertEquals(2, blocks(message(255)).size)
+        assertNull(parseReaderHtml(message(256), emptySet()))
+    }
+
+    @Test fun preLineDeferredBreaksCountOnlyBetweenInlineRuns() {
+        fun message(size: Int, breaks: Int) = "<p style=\"white-space:pre-line\">" +
+            "A".repeat(size) + "<i>" + "\n".repeat(breaks) + "</i><b>B</b>\n</p>"
+        assertEquals(8192, blocks(message(7935, 256)).singleLine()?.text?.length)
+        assertNull(parseReaderHtml(message(7936, 256), emptySet()))
+        assertNull(parseReaderHtml(message(1, 257), emptySet()))
+    }
+
+    @Test fun preLineCountsCollapsedSpacesAcrossSpansTowardLineLength() {
+        fun reference(size: Int) = "<p style=\"white-space:pre-line\">" +
+            "A".repeat(size) + " \t<span>  B</span></p>"
+        assertEquals(8192, blocks(reference(8190)).singleLine()?.text?.length)
+        assertNull(parseReaderHtml(reference(8191), emptySet()))
+    }
+
     @Test fun listMarkersBelongToTheFirstParagraphAndStayOutsideLinks() {
         val html = """<ol><li><p><a data-spoke-link="3">Tea</a></p><p>Hot</p>
             <ul><li><p>Mint</p></li></ul></li><li>Milk</li></ol><ol><li>New</li></ol>"""

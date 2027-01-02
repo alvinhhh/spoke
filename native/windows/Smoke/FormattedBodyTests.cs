@@ -11,6 +11,8 @@ internal static class FormattedBodyTests
         ("native receipt layout, emphasis and image slots", Receipt),
         ("centered receipt tables keep names and amounts aligned", ReceiptAlignment),
         ("receipt gutters, amounts and blank lines", Spacing),
+        ("receipt addresses and pickup codes inherit whitespace", ReceiptWhitespace),
+        ("receipt photo breaks and linked slices", PhotoBreaks),
         ("narrow receipts keep headings, actions and totals in order", ReceiptFields),
         ("statement columns and ambiguous receipt layouts", ReceiptBoundaries),
         ("photo rows keep captions, prices and links together", PhotoCaptions),
@@ -126,6 +128,48 @@ internal static class FormattedBodyTests
             "A column containing only a picture still counts");
         That(Read(Letter("Start" + string.Concat(Enumerable.Repeat("<br>", 8200)) + "End"))?.Blocks is
             [Paragraph, Blank, Blank, Blank, Paragraph], "Limit a run of breaks without dropping the surrounding text");
+        return Task.CompletedTask;
+    }
+
+    private static Task ReceiptWhitespace()
+    {
+        var layout = Read(Letter(
+            "<table style=\"white-space:pre-wrap;\"><tr><td>Order   43\nBay\t2</td>" +
+            "<td style=\"white-space:normal;\">  Blue  mug\n  set</td></tr></table>" +
+            "<div style=\"white-space:pre-line;\">  Ship\t  to <b>  Fern   Hill </b>\r\n  " +
+            "8   Oak\tLane  \n \t\n  Suite&#160;  4\n<span style=\"white-space:normal;\">  Leave\n  at   desk</span>" +
+            "\n  Before   noon</div>" +
+            "<pre>SKU    Qty\nMUG\t  1</pre><p style=\"white-space:pre;\">Code   04\t39</p>"))!;
+        That(layout.Blocks is [
+            Table { Cells: [{ Content: [Paragraph { Parts: [{ Text: "Order   43\nBay\t2" }] }] },
+                { Content: [Paragraph { Parts: [{ Text: "Blue mug set" }] }] }] },
+            Paragraph { Parts: [{ Text: "Ship to " }, { Text: "Fern Hill", Style.Flags: BodyRun.Bold },
+                { Text: "\n8 Oak Lane\n\nSuite\u00a0 4\n" }, { Text: "Leave at desk" }, { Text: "\nBefore noon" }] },
+            Paragraph { Parts: [{ Text: "SKU    Qty\nMUG\t  1", Style.Flags: BodyRun.Monospace }] },
+            Paragraph { Parts: [{ Text: "Code   04\t39" }] }],
+            "Collapse spaces across emphasis, keep address lines and restore inherited spacing after a normal span");
+        return Task.CompletedTask;
+    }
+
+    private static Task PhotoBreaks()
+    {
+        const string top = """<img src="spoke-image://local/0" alt="Order summary" width="480">""";
+        const string bottom = """<img src="spoke-image://local/1" alt="Pickup code" width="480">""";
+        var message = Letter($"""
+            <table><tr><td><br><a data-spoke-link="2">{top}</a>
+            <br>
+            <a data-spoke-link="31">{bottom}</a><br></td></tr></table>
+            """, formattedLinks: new[] { Target(2), Target(31, Url + "1") });
+        var layout = Read(message)!;
+        That(layout.Blocks is [Blank, Picture { Index: 0, LinkIndex: 0 }, Picture { Index: 1, LinkIndex: 1 }, Blank] &&
+            layout.Links.Resolve(message, message, 0)?.OriginalString == Url &&
+            layout.Links.Resolve(message, message, 1)?.OriginalString == Url + "1",
+            "Keep both slice destinations and the outer spacing without inserting a blank between slices");
+        That(Read(Letter($"{top}<br>{bottom}"))?.Blocks is [Picture, Picture] &&
+            Read(Letter($"{top}<br><br>{bottom}"))?.Blocks is [Picture, Blank, Blank, Picture] &&
+            Read(Letter($"{top}<div><br></div>{bottom}"))?.Blocks is [Picture, Blank, Picture] &&
+            Read(Letter($"{top}<br>Pickup details<br>{bottom}"))?.Blocks is [Picture, Blank, Paragraph, Picture],
+            "Only a single inline break directly between photos is redundant");
         return Task.CompletedTask;
     }
 

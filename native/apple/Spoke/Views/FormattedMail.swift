@@ -430,6 +430,21 @@ private extension LetterController {
       }
       table.products>*>tr.summary>td:last-child { flex:none }
     }
+    table.statement>*>tr.summary>:is(td,th) { background:none }
+    td.item>div { display:flow-root }
+    td.item .picture:has(img:not([hidden])) {
+      float:inline-start; margin-inline-end:.72rem; max-width:min(var(--photo-width, 100%), var(--limit, 5rem), 5rem)
+    }
+    td.item .picture:has(>span:not([hidden])) { display:block }
+    td.illustrated .picture:has(>span:not([hidden])) { max-width:100%; contain:none }
+    td.illustrated .picture>span { text-align:start; padding:0; background:none; min-height:0!important }
+    @container (width > 37rem) {
+      table.statement .number, table.statement .number *, table.statement tr.summary * { text-align:end!important }
+      table.statement>*>tr.summary>:is(td,th) { padding-block:.16em; border:0 }
+      table.statement>*>tr.summary:not(.summary + .summary)>:is(td,th) {
+        padding-top:.45em; border-top:1px solid var(--line)
+      }
+    }
     @container (max-width:37rem) {
       table.statement, table.statement>:is(thead,tbody,tfoot), table.statement>:is(thead,tbody,tfoot)>tr { display:block }
       table.statement>*>tr.legend { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
@@ -441,14 +456,8 @@ private extension LetterController {
       table.statement>*>tr.line>td::before { content:attr(data-label); color:var(--quiet); font-weight:500 }
       table.statement>caption { display:block }
       table.statement>*>tr.line>td>div>.amount { max-width:100%!important }
-      table.statement>*>tr.line.item>td:first-child { display:block; padding-bottom:.36rem!important }
-      table.statement>*>tr.line.item>td:first-child::before { display:block; font-size:.82rem }
-      table.statement>*>tr.line.item>td:first-child>div { display:flow-root }
-      tr.item>td:first-child .picture:has(img:not([hidden])) {
-        float:inline-start; margin-inline-end:.72rem; max-width:min(24%, var(--limit, 5rem), 5rem)
-      }
-      tr.item>td:first-child .picture:has(>span:not([hidden])) { display:block; max-width:100%; contain:none }
-      tr.item>td:first-child .picture>span { text-align:start; padding:0; background:none }
+      table.statement>*>tr.line>td.illustrated { display:block; padding-bottom:.36rem!important; --photo-width:24% }
+      table.statement>*>tr.line>td.illustrated::before { display:block; font-size:.82rem }
       table.statement>*>tr.line>td:has(>div>.amount:only-child) {
         grid-template-columns:minmax(0,1fr) fit-content(62%)
       }
@@ -529,7 +538,7 @@ private extension LetterController {
       if (/^(bold|normal|[4-9]00)$/.test(s.fontWeight)) t.fontWeight = s.fontWeight;
       if (s.fontStyle === 'italic') t.fontStyle = 'italic';
       if (/^(underline|line-through)$/.test(s.textDecorationLine)) t.textDecorationLine = s.textDecorationLine;
-      if (/^(pre-wrap|pre-line)$/.test(s.whiteSpace)) t.whiteSpace = s.whiteSpace;
+      if (/^(normal|pre-wrap|pre-line)$/.test(s.whiteSpace)) t.whiteSpace = s.whiteSpace;
       for (const side of ['Top','Right','Bottom','Left']) {
         for (const box of ['margin','padding']) {
           const key = box + side;
@@ -615,6 +624,28 @@ private extension LetterController {
       }
       return true;
     }
+    // Float only a single leading item photo with a name in the same cell.
+    // A link may enclose the photo, the name or both. Check actual text nodes
+    // so a break after the name still separates it from the next line.
+    function sizeItem(cell) {
+      const [photo, second] = cell.querySelectorAll('.picture');
+      if (!photo || second) return;
+      const content = document.createTreeWalker(cell, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      let found = false, separator;
+      for (let n; (n = content.nextNode());) {
+        if (n === photo) { found = true; continue }
+        if (photo.contains(n)) continue;
+        if (n.localName === 'br') {
+          if (!found || separator) return;
+          separator = n;
+        } else if (n.nodeType === 3 && hasLabel(n.data)) {
+          if (!found) return;
+          cell.classList.add('item');
+          if (separator) separator.hidden = true;
+          return;
+        }
+      }
+    }
     function sizeTable(table) {
       const rows = Array.from(table.rows);
       if (!rows.length) return;
@@ -696,11 +727,28 @@ private extension LetterController {
       if (end === 1) return;
       table.classList.add('statement');
       rows[0].classList.add('legend');
+      // A bare number may be a room or an ID. Look for prices or a totals
+      // section before treating pictures throughout the table as thumbnails.
+      const items = allCells.slice(1, end);
+      const order = end < rows.length || items.some(row => row.slice(1).some(c =>
+        amount(c) && /[\p{L}\p{Sc}]/u.test(c.textContent)));
+      for (let j = 1; j < width; j++) {
+        const cells = items.map(row => row[j]);
+        const totals = j === width - 1 && end < rows.length;
+        if (totals || (cells.some(amount) && cells.every(cell => !cell.textContent.trim() || amount(cell)))) {
+          headings[j].classList.add('number');
+          for (const cell of cells) cell.classList.add('number');
+        }
+      }
       for (let i = 1; i < rows.length; i++) {
         const row = rows[i];
         if (i >= end) { row.classList.add('summary'); continue }
         row.classList.add('line');
-        if (allCells[i][0].querySelector('.picture')) row.classList.add('item');
+        const first = allCells[i][0];
+        if (first.querySelector('.picture')) {
+          first.classList.add('illustrated');
+          if (order) sizeItem(first);
+        }
         Array.from(row.cells).forEach((cell, i) => {
           cell.setAttribute('data-label', headings[i].textContent.trim());
           const value = document.createElement('div');

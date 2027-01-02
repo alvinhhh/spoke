@@ -129,6 +129,46 @@ final class FormattedMailTests: XCTestCase {
     }
 
     @MainActor
+    func testReceiptLineBreaksResumeAfterAWrappingLabel() async throws {
+        let page = Page("""
+            <div style="white-space:pre-line;">Items
+            <span style="white-space:normal;">Sage
+            Notebook</span>
+            Total
+            $48</div>
+            """)
+        defer { page.close() }
+        try await page.loaded()
+        let lines = try await page.check(#"""
+            const receipt = document.querySelector('main div');
+            return receipt.innerText === 'Items\nSage Notebook\nTotal\n$48';
+            """#)
+        XCTAssertTrue(lines, "Only the product name wraps as ordinary prose")
+    }
+
+    @MainActor
+    func testStackedReceiptArtworkDoesNotAcquireABlankRowBetweenPictures() async throws {
+        let page = Page("""
+            <a data-spoke-link="0"><img src="spoke-image://local/0" alt="Header" width="600"></a><br>\
+            <a data-spoke-link="1"><img src="spoke-image://local/1" alt="Details" width="600"></a>
+            """, links: [0, 1])
+        defer { page.close() }
+        try await page.loaded()
+        let pictures = try [picture(600, height: 180, index: 0), picture(600, height: 120, index: 1)]
+        page.controller.update(pictures: pictures, dark: true, pointSize: 20)
+        try await page.wait { try await page.check("""
+            return document.querySelectorAll('main img').length === 2 &&
+                Array.from(document.querySelectorAll('main img')).every(i => i.naturalWidth > 0);
+            """) }
+        let adjoining = try await page.check("""
+            const [top, bottom] = [...document.querySelectorAll('main [role=link] img')];
+            return top && bottom &&
+                Math.abs(top.getBoundingClientRect().bottom - bottom.getBoundingClientRect().top) <= 1;
+            """)
+        XCTAssertTrue(adjoining, "Two linked parts of one graphic should meet")
+    }
+
+    @MainActor
     func testReceiptBannersAndColumnsFitBeforeAndAfterLoadingAndResizing() async throws {
         let page = Page("""
             <table><tr><td style="padding:12px">
@@ -653,6 +693,136 @@ final class FormattedMailTests: XCTestCase {
                 rows[1].cells[2].offsetLeft === rows[3].cells[1].offsetLeft && rows[3].cells[0].colSpan === 2;
             """)
         XCTAssertTrue(wide)
+    }
+
+    @MainActor
+    func testOrderLinesKeepPicturesNearNamesAndAlignAmountsAsTheReaderResizes() async throws {
+        let page = Page(#"""
+            <table><thead><tr><th>Item</th><th>Quantity</th><th>Refund</th></tr></thead>
+            <tbody><tr><td><a data-spoke-link="1"><img src="spoke-image://local/0" width="86"
+                alt="Sage"><br>Linen notebook</a></td><td>2</td><td>$64.00</td></tr></tbody>
+            <tfoot><tr><th colspan="2">Shipping</th><td>Free</td></tr>
+              <tr><td></td><td>Tax</td><td>$4.30</td></tr>
+              <tr><th colspan="2">Total</th><td><strong>$68.30</strong></td></tr></tfoot></table>
+            """#, links: [1])
+        defer { page.close() }
+        try await page.loaded()
+        let photo = try picture(172, height: 172, index: 0)
+        for (width, loaded) in [(340, false), (736, true), (340, true), (736, false)] {
+            page.window.setContentSize(NSSize(width: CGFloat(width), height: 140))
+            page.controller.update(pictures: loaded ? [photo] : [], dark: true, pointSize: 16)
+            try await page.wait {
+                try await page.check("""
+                    return innerWidth === \(width) && document.images.length === \(loaded ? 1 : 0) &&
+                        [...document.images].every(i => !i.hidden && i.naturalWidth > 0);
+                    """)
+            }
+            try await page.assertReceiptLink("Order width \(width), photo \(loaded)", """
+                const rect = node => {
+                    const range = document.createRange();
+                    range.selectNodeContents(node);
+                    return range.getBoundingClientRect();
+                };
+                const art = picture.getBoundingClientRect(), name = rect(link.lastChild);
+                const beside = name.left > art.right && Math.abs(name.top - art.top) < 10;
+                const below = name.top >= art.bottom && name.top - art.bottom < 10;
+                check(\(loaded) ? beside : below, 'photo and name', [art.toJSON(), name.toJSON()]);
+                check(document.body.scrollWidth <= innerWidth, 'width', document.body.scrollWidth);
+                const [header, item, ...footer] = document.querySelector('table').rows;
+                const prices = [item.cells[2].querySelector('.amount'), ...footer.map(r => r.cells[r.cells.length-1])];
+                if (innerWidth > 600) {
+                    prices.push(header.cells[2]);
+                    const labels = footer.map(r => rect(r.cells[r.cells.length-2]).right);
+                    check(Math.max(...labels) - Math.min(...labels) < 2, 'summary labels', labels);
+                }
+                const edges = prices.map(p => rect(p).right);
+                check(Math.max(...edges) - Math.min(...edges) < 2, 'amounts', edges);
+                """)
+        }
+    }
+
+    @MainActor
+    func testOnlyTheBreakBetweenALeadingPhotoAndItsNameCanCollapse() async throws {
+        let page = Page(#"""
+            <table><tr><th>Item</th><th>Qty</th><th>Price</th></tr>
+              <tr><td><a data-spoke-link="1"><img src="spoke-image://local/0" alt="Pens"
+                width="56" height="56"></a> <br>Fine point pens<br>Black</td><td>2</td><td>$6.00</td></tr>
+              <tr><td><img src="spoke-image://local/1" alt="Book" width="86"> Linen notebook<br>Sage, A5</td>
+                <td>1</td><td>$10.00</td></tr>
+              <tr><td>Large <img src="spoke-image://local/2" alt="Box" width="16"><br>Gift box</td>
+                <td>1</td><td>Free</td></tr></table>
+            """#, links: [1])
+        defer { page.close() }
+        try await page.loaded()
+        let photos = try (0..<3).map { try picture(172, height: 172, index: $0) }
+        for (width, loaded) in [(736, false), (340, false), (736, true), (340, true)] {
+            page.window.setContentSize(NSSize(width: CGFloat(width), height: 140))
+            page.controller.update(pictures: loaded ? photos : [], dark: false, pointSize: 16)
+            try await page.wait {
+                try await page.check("""
+                    return innerWidth === \(width) && document.images.length === \(loaded ? 3 : 0) &&
+                        [...document.images].every(i => !i.hidden && i.naturalWidth > 0);
+                    """)
+            }
+            try await page.assertReceiptLink("Line breaks at \(width), loaded \(loaded)", """
+                const [,pens,book,box] = [...main.querySelector('table').rows].map(r => r.cells[0]);
+                const shown = br => getComputedStyle(br).display !== 'none';
+                const [before, after] = pens.querySelectorAll('br');
+                check(!shown(before) && shown(after), 'name breaks', pens.innerText);
+                check(book.innerText.includes('Linen notebook\\nSage, A5'), 'description', book.innerText);
+                check(shown(box.querySelector('br')), 'after inline icon', box.innerText);
+                if (!\(loaded)) check(label.offsetHeight < 35, 'offline label', label.offsetHeight);
+                check(link.tabIndex === 0, 'photo link', link.tabIndex);
+                """)
+        }
+    }
+
+    @MainActor
+    func testWideStatementKeepsPhotoColumnsAndAlignsMixedPrices() async throws {
+        let page = Page(#"""
+            <table><tr><th>Photo</th><th>Product</th><th style="text-align:left"><p style="text-align:left">Refund</p></th></tr>
+              <tr><td><a data-spoke-link="1"><img src="spoke-image://local/0" alt="Sage linen notebook with elastic band" width="86"></a></td>
+                <td>Linen notebook with a refillable cover</td><td style="text-align:left">$64.00</td></tr>
+              <tr><td></td><td>Gift wrap</td><td><div style="text-align:center">Included</div></td></tr>
+              <tr><th colspan="2">Total</th><td>$64.00</td></tr></table>
+            <table><tr><th>Speaker</th><th>Session</th><th>Room</th></tr>
+              <tr><td><img src="spoke-image://local/1" width="180" alt="Mina"><br>Mina Park</td>
+                <td>Opening talk</td><td>204</td></tr></table>
+            """#, links: [1])
+        defer { page.close() }
+        page.window.setContentSize(NSSize(width: 736, height: 220))
+        page.controller.update(pictures: try (0..<2).map { try picture(360, height: 360, index: $0) },
+                               dark: true, pointSize: 16)
+        try await page.loaded()
+        try await page.wait {
+            try await page.check("""
+                return innerWidth === 736 && document.images.length === 2 &&
+                    [...document.images].every(i => !i.hidden && i.naturalWidth > 0);
+                """)
+        }
+        try await page.assertReceiptLink("Wide photo columns", """
+            const [order,schedule] = main.querySelectorAll('table');
+            check(picture.offsetWidth >= 76, 'photo', picture.offsetWidth);
+            const portrait = schedule.querySelector('.picture');
+            check(portrait.offsetWidth > 130 && getComputedStyle(portrait).float === 'none',
+                  'portrait', portrait.offsetWidth);
+            const edges = [...order.rows].map(row => {
+                const range = document.createRange();
+                let value = row.lastElementChild;
+                while (value.firstElementChild) value = value.firstElementChild;
+                range.selectNodeContents(value);
+                return range.getBoundingClientRect().right;
+            });
+            check(Math.max(...edges) - Math.min(...edges) < 2, 'price edges', edges);
+            check(main.scrollWidth <= main.clientWidth, 'width', main.scrollWidth);
+            """)
+        page.controller.update(pictures: [], dark: false, pointSize: 16)
+        page.window.setContentSize(NSSize(width: 340, height: 220))
+        try await page.wait { try await page.check("return innerWidth === 340 && !document.images.length;") }
+        try await page.assertReceiptLink("Narrow photo without a picture", """
+            checkCaption('Sage linen notebook with elastic band');
+            check(getComputedStyle(label).textAlign === 'start', 'alignment', getComputedStyle(label).textAlign);
+            """)
     }
 
     @MainActor

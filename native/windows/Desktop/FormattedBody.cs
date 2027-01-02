@@ -9,7 +9,8 @@ namespace Spoke.Desktop;
 // picture and link ordinals. No markup, resource address or sender-supplied type reaches WinUI.
 internal sealed class FormattedBody
 {
-    internal readonly record struct Style(int Flags, int Size, string Align, bool Preserve = false,
+    internal enum WhiteSpace { Normal, PreLine, PreWrap }
+    internal readonly record struct Style(int Flags, int Size, string Align, WhiteSpace Spacing = WhiteSpace.Normal,
         bool Underline = false, bool Strike = false, int Heading = 0, int Indent = 0, int? LinkIndex = null);
     internal abstract record Block;
     internal sealed record Span(string Text, Style Style);
@@ -332,6 +333,7 @@ internal sealed class FormattedBody
 
     private static readonly Regex Voids = new("<(br|hr|img [^<>]*)>", RegexOptions.NonBacktracking);
     private static readonly Regex Spaces = new(@"[ \r\n\t]+", RegexOptions.NonBacktracking);
+    private static readonly Regex HorizontalSpaces = new(@"[ \t]+", RegexOptions.NonBacktracking);
     private readonly HashSet<int> placed = [];
     private bool visible;
     internal List<Block> Blocks { get; } = [];
@@ -458,7 +460,8 @@ internal sealed class FormattedBody
                 { Flags = style.Flags | BodyRun.Bold, Heading = tag[1] - '0', Size = Math.Max(16, 28 - 3 * (tag[1] - '0')) },
             "b" or "strong" or "th" or "dt" => style with { Flags = style.Flags | BodyRun.Bold },
             "em" or "i" => style with { Flags = style.Flags | BodyRun.Italic },
-            "pre" or "code" or "kbd" or "samp" => style with { Flags = style.Flags | BodyRun.Monospace, Preserve = tag == "pre" || style.Preserve },
+            "pre" or "code" or "kbd" or "samp" => style with
+                { Flags = style.Flags | BodyRun.Monospace, Spacing = tag == "pre" ? WhiteSpace.PreWrap : style.Spacing },
             "blockquote" or "dd" or "ol" or "ul" => style with { Indent = Math.Min(4, style.Indent + 1) },
             "s" or "del" => style with { Strike = true },
             "u" => style with { Underline = true },
@@ -479,7 +482,9 @@ internal sealed class FormattedBody
                 ("font-style", "italic") => style with { Flags = style.Flags | BodyRun.Italic },
                 ("text-decoration", "underline") => style with { Underline = true },
                 ("text-decoration", "line-through") => style with { Strike = true },
-                ("white-space", "pre-wrap" or "pre-line") => style with { Preserve = true },
+                ("white-space", "normal") => style with { Spacing = WhiteSpace.Normal },
+                ("white-space", "pre-line") => style with { Spacing = WhiteSpace.PreLine },
+                ("white-space", "pre" or "pre-wrap") => style with { Spacing = WhiteSpace.PreWrap },
                 ("font-size", _) when value.EndsWith("px", StringComparison.Ordinal) &&
                     int.TryParse(value.AsSpan(0, value.Length - 2), NumberStyles.None, CultureInfo.InvariantCulture, out int size)
                     => style with { Size = Math.Clamp(size, 12, 40) },
@@ -496,12 +501,22 @@ internal sealed class FormattedBody
     private void Flow(XElement container, Style inherited, List<Block> blocks, string?[] names)
     {
         Paragraph? line = null;
+        int inlineStart = blocks.Count;
         void Text(string text, Style style)
         {
-            if (!style.Preserve)
+            if (style.Spacing != WhiteSpace.PreWrap)
             {
-                text = Spaces.Replace(text, " ");
-                if (line == null || line.Parts[^1].Text.EndsWith(' ')) text = text.TrimStart(' ');
+                text = style.Spacing == WhiteSpace.PreLine
+                    ? HorizontalSpaces.Replace(text, " ").Replace(" \n", "\n").Replace("\n ", "\n")
+                    : Spaces.Replace(text, " ");
+                if (line == null || line.Parts[^1].Text[^1] is ' ' or '\n') text = text.TrimStart(' ');
+                // A preserved newline can follow a collapsible space in another inline run.
+                if (text.StartsWith('\n') && line?.Parts[^1] is { } last &&
+                    last.Style.Spacing != WhiteSpace.PreWrap && last.Text.EndsWith(' '))
+                {
+                    if (last.Text.Length == 1) line.Parts.RemoveAt(line.Parts.Count - 1);
+                    else line.Parts[^1] = last with { Text = last.Text[..^1] };
+                }
             }
             if (text.Length == 0) return;
             if (line == null) blocks.Add(line = new([], style));
@@ -543,18 +558,23 @@ internal sealed class FormattedBody
                             throw new InvalidDataException();
                         if ((string?)element.Attribute("alt") is { Length: > 0 } alt) names[index] = alt;
                         int? height = element.Attribute("height") == null ? null : Number(element, "height", 1024, 1024);
+                        // Pictures already occupy separate lines. Keep repeated breaks and blank paragraphs.
+                        if (blocks.Count >= inlineStart + 2 && blocks is [.., Picture, Blank])
+                            blocks.RemoveAt(blocks.Count - 1);
                         blocks.Add(new Picture(index, Number(element, "width", 1024, 1024), height, style.Align, style.LinkIndex));
                         visible = true;
-                        break;
+                        continue;
                     case "table":
                         Grid(element, style, blocks, names);
                         break;
                     default:
+                        inlineStart = blocks.Count;
                         if (tag == "li") Text(parent.Name == "ol" ? $"{++item}. " : "• ", style);
                         Visit(element, style);
                         line = null;
                         break;
                 }
+                inlineStart = blocks.Count;
             }
         }
         Visit(container, inherited);

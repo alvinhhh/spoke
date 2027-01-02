@@ -647,6 +647,88 @@ fn visible_form_text_and_flexible_receipt_rows_survive_without_controls() {
 }
 
 #[test]
+fn preserved_lines_ignore_table_indentation_but_keep_breaks_inside_receipt_cells() {
+    let receipt = parse(&html(concat!(
+        "<div style='white-space:pre-wrap'><table>\n  <thead>\n    <tr>\n",
+        "<th>Item</th>\n<th>Price</th>\n</tr>\n</thead>\n<tbody>\n",
+        "<tr>\n<td>Sage\nNotebook</td>\n<td>$48</td>\n</tr>\n</tbody>\n</table></div>",
+    )));
+    assert_eq!(receipt.body, "Item\nPrice\nSage\nNotebook\n$48");
+    assert_eq!(
+        receipt.reader_html.as_deref(),
+        Some(concat!(
+            "<div style=\"white-space:pre-wrap;\"><table><thead><tr>",
+            "<th>Item</th><th>Price</th></tr></thead><tbody>",
+            "<tr><td>Sage\nNotebook</td><td>$48</td></tr></tbody></table></div>"
+        ))
+    );
+}
+
+#[test]
+fn preserved_lines_follow_the_visible_rule_and_resume_after_an_inner_reset() {
+    let receipt = parse(&html(concat!(
+        "<div style='white-space:pre-line!important;white-space:normal'>",
+        "Items\n<span style='white-space:pre-wrap; WHITE-SPACE: normal'>Blue\nMug</span>",
+        "\nTotal\n$48</div><p style='white-space:pre-line;white-space:normal'>Paid\nToday</p>",
+    )));
+    assert_eq!(receipt.body, "Items\nBlue Mug\nTotal\n$48\nPaid Today");
+    let layout = receipt.reader_html.unwrap();
+    assert!(
+        layout.contains("<div style=\"white-space:pre-line;\">"),
+        "{layout}"
+    );
+    assert!(
+        layout.contains("<span style=\"white-space:normal;\">"),
+        "{layout}"
+    );
+    assert!(!layout.contains("pre-wrap"), "{layout}");
+}
+
+#[test]
+fn preserved_lines_end_before_a_blocked_card_caption() {
+    let receipt = parse(&html(concat!(
+        "<span style='white-space:pre-wrap'>Paid</span>",
+        "<img src='http://cdn.example.org/card.png' alt='Visa'>",
+        "<strong>ending in 4242</strong>"
+    )));
+    assert_eq!(
+        receipt.reader_html.as_deref(),
+        Some(
+            "<span style=\"white-space:pre-wrap;\">Paid</span> Visa <strong>ending in 4242</strong>"
+        )
+    );
+}
+
+#[test]
+fn preserved_lines_keep_a_card_label_distinct_from_the_next_styled_run() {
+    let receipt = parse(&html(concat!(
+        "<a href='https://shop.example/card'><img src='http://cdn.example.org/card.png' alt='Visa'></a>",
+        "<span style='white-space:pre-wrap'>ending in 4242</span>",
+        "<p style='white-space:pre-line'>From<img src='http://cdn.example.org/store.png' ",
+        "alt='Northwind'>Store\nJanuary</p>",
+    )));
+    assert_eq!(receipt.html_targets, ["https://shop.example/card"]);
+    assert_eq!(
+        receipt.reader_html.as_deref(),
+        Some(concat!(
+            r#"<a data-spoke-link="0">Visa</a> <span style="white-space:pre-wrap;">ending in 4242</span>"#,
+            "<p style=\"white-space:pre-line;\">From Northwind Store\nJanuary</p>"
+        ))
+    );
+}
+
+#[test]
+fn preserved_lines_separate_labels_in_malformed_rows_and_keep_authored_tabs() {
+    let receipt = parse(&html(concat!(
+        "<div style='white-space:pre-wrap'>Part\tQty\nBox  3<table><colgroup>\n <col>\n <col>\n",
+        "</colgroup><tr><b>Subtotal</b> <i>$40</i></tr></table></div>",
+    )));
+    assert_eq!(receipt.body, "Part\tQty\nBox  3\nSubtotal $40");
+    let layout = receipt.reader_html.unwrap();
+    assert!(layout.contains("<b>Subtotal</b> <i>$40</i>"), "{layout}");
+}
+
+#[test]
 fn local_receipt_caption_separates_words_without_padding_cells() {
     let receipt = parse(&html(concat!(
         "<table role='presentation' aria-hidden='true'><tr><td>",

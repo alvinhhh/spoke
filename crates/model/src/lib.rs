@@ -2,7 +2,9 @@
 //! Identifiers are opaque and unique only within a mailbox. Dates are UTC Unix seconds.
 use serde::{Deserialize, Serialize};
 
+mod embedded;
 mod formatting;
+pub use embedded::{EMBEDDED_IMAGE_START, EmbeddedImages, MAX_EMBEDDED_IMAGE_BYTES};
 pub use formatting::{DraftAlignment, DraftFont, DraftFormat};
 
 /// A larger message can still be indexed by envelope and fetched on demand.
@@ -108,7 +110,7 @@ pub enum SendingApp {
 pub mod reader_links;
 
 /// Increment when changes to the reader can recover previously lost content.
-pub const READER_HTML_VERSION: u16 = 2;
+pub const READER_HTML_VERSION: u16 = 3;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -131,6 +133,8 @@ pub struct Message {
     pub body_runs: Vec<BodyRun>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_images: Vec<BodyImage>,
+    #[serde(skip)]
+    pub embedded_images: EmbeddedImages,
     /// Inert presentation rebuilt from the HTML alternative. The canonical body
     /// remains the source for replies, indexing and message comparisons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,7 +190,9 @@ impl Message {
             None | Some(0) => true,
             // A short text alternative may have no trace of a missing button.
             // Let the reader request the original from message details.
-            Some(1) => self.reader_html.is_some() || self.has_html_parts(),
+            Some(1 | 2) => {
+                self.reader_html.is_some() || self.has_html_parts() || self.empty_letter()
+            }
             _ => false,
         }
     }
@@ -196,16 +202,25 @@ impl Message {
         if !self.can_request_html() {
             return false;
         }
+        if self.html_deferred || self.empty_letter() {
+            return true;
+        }
+        // Earlier readers discarded pictures encoded in the HTML. Offer
+        // a manual refresh for a working layout, but only retry a blank
+        // message automatically on this upgrade.
+        if self.html_version == Some(2) {
+            return false;
+        }
         if self.html_version == Some(1)
-            && !self.html_deferred
             && let Some(layout) = &self.reader_html
         {
             return reader_links::missing_action(&self.body, layout, &self.html_targets);
         }
-        self.html_deferred
-            || self.reader_html.is_some()
-            || self.has_html_parts()
-            || self.body.contains("\n\n\n\n")
+        self.reader_html.is_some() || self.has_html_parts() || self.body.contains("\n\n\n\n")
+    }
+
+    fn empty_letter(&self) -> bool {
+        self.body.trim().is_empty() && self.body_images.is_empty() && self.attachments.is_empty()
     }
 
     fn has_html_parts(&self) -> bool {

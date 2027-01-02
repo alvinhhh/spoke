@@ -215,6 +215,9 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
     let (mut body, attachments) = mail.content(&mut images)?;
     let (reader_html, html_targets) = body.take_reader_html();
     let (body, body_runs, body_images) = body.finish();
+    // HTML alternatives share the image collector. Keep only final placements,
+    // including those anchored to the selected plain text.
+    images.embedded.retain_referenced(&body_images);
     let receipt_requested = mail.receipt_requested;
     let auto_submitted = mail.auto_submitted;
     let sent_with = mail.sent_with;
@@ -246,12 +249,13 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
             .collect(),
         body,
         body_runs,
+        images_scanned: images.remote > 0 || !attachments.is_empty() || !body_images.is_empty(),
         body_images,
+        embedded_images: images.embedded,
         reader_html,
         html_targets,
         html_version: Some(spoke_model::READER_HTML_VERSION),
         html_deferred: false,
-        images_scanned: images.remote > 0 || !attachments.is_empty(),
         attachments,
         remote_images: images.remote,
         suspected_trackers: images.suspected,

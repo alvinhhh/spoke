@@ -170,6 +170,7 @@ pub(crate) fn placeholder(mut message: Message) -> Message {
     message.body = String::new();
     message.body_runs = Vec::new();
     message.body_images = Vec::new();
+    message.embedded_images = Default::default();
     message.reader_html = None;
     message.html_targets.clear();
     message.html_version = None;
@@ -212,10 +213,19 @@ impl Budget {
 
     pub(super) fn admit(&mut self, mut message: Message) -> Message {
         // Optional formatting must never displace a readable body or its files.
-        if message.reader_html.is_some() && size(&message) > self.0 {
+        if (message.reader_html.is_some() || message.embedded_images.byte_len() > 0)
+            && size(&message) > self.0
+        {
             message.reader_html = None;
             message.html_targets.clear();
             message.html_deferred = true;
+            if size(&message) > self.0 {
+                message.embedded_images = Default::default();
+                // Removing picture slots invalidates the original HTML indices.
+                message
+                    .body_images
+                    .retain(|image| image.source.embedded_position().is_none());
+            }
         }
         if message.body.len() > spoke_model::MAX_BODY_BYTES
             || message.attachments.len() > spoke_model::MAX_ATTACHMENT_COUNT
@@ -239,6 +249,7 @@ fn size(m: &Message) -> usize {
     ];
     let files = m.attachments.iter();
     m.body.len()
+        + m.embedded_images.byte_len()
         + m.reader_html.as_ref().map_or(0, String::len)
         + std::mem::size_of_val(m.body_runs.as_slice())
         + m.subject.len()
@@ -264,6 +275,38 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn embedded_bytes_count_once_and_never_displace_text_or_real_attachments() {
+        use spoke_model::{BodyImage, ImageSource};
+        let mut receipt = mail("receipt", 100, 20);
+        receipt.reader_html = Some(r#"<img src="spoke-image://local/0">"#.into());
+        let picture = receipt.embedded_images.insert(vec![1; 300]).unwrap();
+        receipt.body_images = [picture.clone(), picture, ImageSource::Attachment(0)]
+            .into_iter()
+            .map(|source| BodyImage {
+                offset: 0,
+                alt: String::new(),
+                source,
+            })
+            .collect();
+        let total = size(&receipt);
+        let full = Budget(total).admit(receipt.clone());
+        assert_eq!(full, receipt);
+        let partial = Budget(total - 1).admit(receipt.clone());
+        assert!(partial.reader_html.is_none() && partial.html_deferred);
+        assert_eq!(partial.embedded_images.byte_len(), 300);
+        let saved = Budget(225).admit(receipt.clone());
+        assert_eq!(saved.body, receipt.body);
+        assert_eq!(saved.attachments, receipt.attachments);
+        assert!(saved.reader_html.is_none() && saved.needs_html_refresh());
+        assert_eq!(saved.embedded_images.byte_len(), 0);
+        assert_eq!(saved.body_images, receipt.body_images[2..]);
+        let header = Budget(1).admit(receipt);
+        assert!(body_unavailable(&header));
+        assert_eq!(header.embedded_images.byte_len(), 0);
+        assert!(header.body_images.is_empty());
     }
 
     #[test]

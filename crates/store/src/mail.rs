@@ -395,14 +395,38 @@ fn store_message(
     if !placeholder && old.is_none_or(|m| m.labels.iter().any(|l| l == "spoke:body-unavailable")) {
         crate::rules::observe(db, &mail)?;
     }
-    db.prepare_cached("DELETE FROM files WHERE uid=?1")?
-        .execute([&mail.id])?;
-    for (idx, bytes) in data.into_iter().enumerate() {
+    // A metadata refresh can retain the original layout without carrying
+    // the embedded bytes again. Never reuse them across a replacement.
+    mail.embedded_images.retain_referenced(&mail.body_images);
+    let keep_pictures = mail.embedded_images.byte_len() == 0
+        && mail
+            .body_images
+            .iter()
+            .any(|p| p.source.embedded_position().is_some())
+        && file_source.is_some_and(|prior| {
+            prior.body_images == mail.body_images && prior.reader_html == mail.reader_html
+        });
+    if keep_pictures {
+        db.prepare_cached("DELETE FROM files WHERE uid=?1 AND position<?2")?
+            .execute(params![mail.id, spoke_model::EMBEDDED_IMAGE_START as i64])?;
+    } else {
+        db.prepare_cached("DELETE FROM files WHERE uid=?1")?
+            .execute([&mail.id])?;
+    }
+    let save_file = |idx: usize, bytes: &[u8], version: &[u8]| -> Result<()> {
+        let idx = idx as i64;
         db.prepare_cached("INSERT INTO files VALUES(?1,?2,?3)")?
-            .execute(params![mail.id, idx as i64, bytes])?;
-        let version = file_version(&account.id, idx, &mail.attachments[idx], &bytes)?;
+            .execute(params![mail.id, idx, bytes])?;
         db.prepare_cached("INSERT INTO file_versions(uid,position,version) VALUES(?1,?2,?3)")?
-            .execute(params![mail.id, idx as i64, &version[..]])?;
+            .execute(params![mail.id, idx, version])?;
+        Ok(())
+    };
+    for (idx, bytes) in data.into_iter().enumerate() {
+        let version = file_version(&account.id, idx, &mail.attachments[idx], &bytes)?;
+        save_file(idx, &bytes, &version)?;
+    }
+    for (idx, bytes) in mail.embedded_images.iter() {
+        save_file(idx, bytes, &Sha256::digest(bytes))?;
     }
     db.prepare_cached("INSERT OR REPLACE INTO search(rowid,sender,recipients,subject,body,filename) VALUES(?1,?2,?3,?4,?5,?6)")?
         .execute(params![rid,format!("{} {}",mail.from,sender),format!("{} {}",mail.to.join(" "),mail.cc.join(" ")),mail.subject,mail.body,mail.attachments.iter().map(|a|a.name.as_str()).collect::<Vec<_>>().join(" ")])?;
@@ -1327,6 +1351,9 @@ impl Mailbox {
         expected: Option<&str>,
         limit: i64,
     ) -> Result<(Attachment, Vec<u8>)> {
+        if index >= spoke_model::EMBEDDED_IMAGE_START {
+            return Err(Error::Unavailable);
+        }
         // Refuse an oversized preview before copying the blob into memory.
         let (body, data): (String, Option<Vec<u8>>) = self
             .db

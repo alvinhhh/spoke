@@ -92,6 +92,21 @@ impl Mailbox {
             &mail.body_images,
             files,
         ))?);
+        if mail
+            .body_images
+            .iter()
+            .any(|p| p.source.embedded_position().is_some())
+        {
+            let mut statement = self.db.prepare_cached(
+                "SELECT position,version FROM file_versions WHERE uid=?1 AND position>=?2 ORDER BY position",
+            )?;
+            let mut rows =
+                statement.query(params![mail.id, spoke_model::EMBEDDED_IMAGE_START as i64])?;
+            while let Some(row) = rows.next()? {
+                hash.update(row.get::<_, i64>(0)?.to_le_bytes());
+                hash.update(row.get::<_, Vec<u8>>(1)?);
+            }
+        }
         if let Some(html) = &mail.reader_html {
             hash.update(json(html)?);
             hash.update(json(&mail.html_targets)?);
@@ -144,6 +159,18 @@ impl Mailbox {
         let image = verified.mail.body_images.get(index).ok_or(Error::Invalid)?;
         let source = match &image.source {
             ImageSource::Remote(url) => PictureSource::Remote(url.clone()),
+            ImageSource::Attachment(i) if image.source.embedded_position().is_some() => {
+                let (bytes, version): (Vec<u8>, Vec<u8>) = self.db.query_row(
+                    "SELECT f.data,v.version FROM files f JOIN file_versions v USING(uid,position)
+                     WHERE f.uid=?1 AND f.position=?2 AND length(f.data) BETWEEN 1 AND ?3",
+                    params![id, *i as i64, spoke_model::MAX_EMBEDDED_IMAGE_BYTES as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?.ok_or(Error::Unavailable)?;
+                if version != Sha256::digest(&bytes)[..] {
+                    return Err(Error::Conflict);
+                }
+                PictureSource::Embedded(bytes)
+            }
             ImageSource::Attachment(i) => {
                 let file = verified
                     .files

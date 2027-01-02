@@ -492,21 +492,28 @@ impl<'a> Node<'a> {
                     }
                 }
                 let plain = !selected.text.is_empty();
+                // Each alternative starts with the same surrounding pictures.
+                // Keep counting remote images across all parts, but a discarded
+                // version must not exhaust the selected version's local slots.
+                let inherited = images.embedded.clone();
                 for node in nodes.iter().rev().filter(html) {
-                    // Count every version. Only one HTML counterpart can
-                    // contribute images to the sender's preferred plain text.
+                    let previous = std::mem::replace(&mut images.embedded, inherited.clone());
                     let part = node.text(images, show && selected.text.is_empty())?;
                     if !part.text.trim().is_empty() {
                         selected = part;
+                        continue;
                     } else if !selected.has_images() && (part.has_images() || part.has_fragment()) {
                         if plain {
                             selected.use_images(part);
+                            continue;
                         } else if selected.text.is_empty()
                             && (part.has_images() || !selected.has_fragment())
                         {
                             selected = part;
+                            continue;
                         }
                     }
+                    images.embedded = previous;
                 }
                 Ok(selected)
             }

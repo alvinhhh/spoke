@@ -66,10 +66,10 @@ fn tiny(value: &str) -> bool {
     (0.0..=2.0).contains(&(n * scale))
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Visibility {
     Visible,
-    TextOnly,
+    LocalOnly,
     Hidden,
 }
 
@@ -100,9 +100,9 @@ fn visibility(tag: &Tag, style: &str) -> Visibility {
                 .is_ok_and(|n| n <= 0.0),
             "content-visibility" => value.eq_ignore_ascii_case("hidden"),
             // Outlook-only hiding often surrounds a standard button or table.
-            // Restore the text and links without permitting new image requests.
+            // Show the contents without permitting new image requests.
             "mso-hide" if value.eq_ignore_ascii_case("all") => {
-                visibility = Visibility::TextOnly;
+                visibility = Visibility::LocalOnly;
                 continue;
             }
             _ => continue,
@@ -129,10 +129,49 @@ fn inline_style<'a>(tag: &Tag<'a>) -> Cow<'a, str> {
     Cow::Owned(clean)
 }
 
+// A few inline photos can exceed the markup limit before the end of a
+// short letter. Only discount encoded picture payloads in actual image
+// tags. Keep a hard limit on total input and the normal tag count.
+fn markup_prefix(html: &str) -> &str {
+    if html.len() <= MAX_HTML {
+        return html;
+    }
+    if html.len() <= super::MAX_MIME && html.match_indices('<').nth(MAX_TAGS).is_none() {
+        let mut left = html.len() - MAX_HTML;
+        let mut reader = Reader { rest: html };
+        while let Some(token) = reader.next() {
+            let Token::Start(tag) = token else { continue };
+            match tag.name.as_str() {
+                "plaintext" => break,
+                name if unseen(name) || matches!(name, "textarea" | "xmp") => {
+                    reader.raw(name);
+                }
+                "img" => {
+                    if let Some(src) = tag.get("src")
+                        && let Some((_, payload)) = images::encoded_image(src.trim_ascii())
+                        && payload.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || b.is_ascii_whitespace()
+                                || matches!(b, b'+' | b'/' | b'=')
+                        })
+                    {
+                        left = left.saturating_sub(payload.len());
+                        if left == 0 {
+                            return html;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    super::prefix_bytes(html, MAX_HTML)
+}
+
 pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Body> {
     // Large alternate versions must not prevent reading a usable plain body.
     // Inspect only their bounded prefix, ending before any incomplete tag.
-    let prefix = super::prefix_bytes(html, MAX_HTML);
+    let prefix = markup_prefix(html);
     let end = prefix
         .match_indices('<')
         .nth(MAX_TAGS)
@@ -141,7 +180,12 @@ pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Bod
         return Err(Error::TooLarge);
     }
     let truncated = end < html.len();
-    let html = newlines(&prefix[..end]);
+    let input = &prefix[..end];
+    let html = if input.contains(['\r', '\0']) {
+        Cow::Owned(newlines(input))
+    } else {
+        Cow::Borrowed(input)
+    };
     let mut reader = Reader { rest: &html };
     let mut page = Page {
         suppress_images: truncated,
@@ -231,10 +275,32 @@ impl<'a> Tag<'a> {
     }
 
     fn label(&self) -> Option<Cow<'a, str>> {
+        fn contains_data_uri(label: &str) -> bool {
+            const SCHEME: &[u8] = b"data:";
+            const IMAGE: &[u8] = b"image/";
+            let bytes = label.as_bytes();
+            let separator = bytes.iter().rposition(|&b| b == b',');
+            bytes.windows(SCHEME.len()).enumerate().any(|(i, s)| {
+                if !s.eq_ignore_ascii_case(SCHEME) {
+                    return false;
+                }
+                let start = i + SCHEME.len();
+                let rest = &bytes[start..];
+                // Keep prose like "Data: 42, 43" but reject even incomplete image URIs.
+                rest.trim_ascii_start()
+                    .get(..IMAGE.len())
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case(IMAGE))
+                    || (!rest.starts_with(b" ") && separator.is_some_and(|end| end >= start))
+            })
+        }
+
         ["alt", "aria-label", "title"]
             .iter()
             .filter_map(|name| self.get(name))
-            .find(|label| !label.trim().is_empty())
+            .find(|label| {
+                // Captions also become plain text for image-only bodies and links.
+                !label.trim().is_empty() && !contains_data_uri(label)
+            })
     }
 
     fn hidden(&self, style: &str) -> bool {
@@ -244,9 +310,6 @@ impl<'a> Tag<'a> {
                 "annotation" | "annotation-xml" | "datalist" | "svg" | "template"
             )
             || self.get("hidden").is_some()
-            || self
-                .get("aria-hidden")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
             || conceals(style)
     }
 }
@@ -405,7 +468,7 @@ struct Element {
     tiny_text: bool,
     style: u8,
     hidden: bool,
-    conceals_images: bool,
+    image_visibility: Visibility,
     pre: bool,
     foreign: bool,
     scope: bool,
@@ -452,10 +515,19 @@ impl Page {
         }
         self.imply(name);
         let style = inline_style(tag);
-        let hidden = tag.hidden(&style);
+        // Presentation tables and decorative art can be marked aria-hidden
+        // even when they carry the only visible receipt. Show their local
+        // contents, but never authorize a remote request on that basis.
+        let aria_hidden = tag
+            .get("aria-hidden")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let hidden = tag.hidden(&style)
+            || (aria_hidden && !matches!(name, "table" | "tbody" | "tr" | "td" | "img"));
         let shown = !hidden && self.hidden == 0;
-        let visibility = visibility(tag, &style);
-        let concealed_images = visibility != Visibility::Visible;
+        let mut visibility = visibility(tag, &style);
+        if aria_hidden {
+            visibility = visibility.max(Visibility::LocalOnly);
+        }
         let omit = !shown
             || self.in_head
             || self.open.last().is_some_and(|e| e.omit)
@@ -467,17 +539,23 @@ impl Page {
                     .get("type")
                     .is_some_and(|s| s.eq_ignore_ascii_case("image")))
         {
-            let concealed =
-                !shown || concealed_images || self.open.iter().any(|e| e.conceals_images);
+            let pictures = self
+                .open
+                .iter()
+                .fold(visibility, |level, e| level.max(e.image_visibility));
+            let concealed = !shown || pictures != Visibility::Visible;
             let suspicious = images.inspect(tag, concealed);
             if name != "source" {
+                let mut describe = !concealed;
                 if name == "img"
-                    && !concealed
+                    && shown
+                    && pictures != Visibility::Hidden
                     && !self.suppress_images
                     && !self.in_head
                     && !suspicious
                     && self.body.image_room()
-                    && let Some(source) = images.source(tag, &style)
+                    && let Some(source) = images.source(tag, &style, omit)
+                    && (!concealed || matches!(source, spoke_model::ImageSource::Attachment(_)))
                 {
                     let alt = images::alt(tag);
                     let slot = self
@@ -495,6 +573,7 @@ impl Page {
                         );
                     }
                     self.body.image(self.image_offset(), alt, source, slot);
+                    describe = true;
                 } else if name == "img" && !omit && !self.suppress_images {
                     // A product name can look like a tracker. Keep the caption
                     // of a visibly sized photo without retaining its URL.
@@ -515,7 +594,7 @@ impl Page {
                         }
                     }
                 }
-                if render && !concealed {
+                if render && describe {
                     self.image(tag, suspicious, fallback);
                 }
             }
@@ -530,7 +609,7 @@ impl Page {
             }
             "html" | "body" => {
                 self.in_head = false;
-                self.suppress_images |= hidden || concealed_images;
+                self.suppress_images |= hidden || visibility != Visibility::Visible;
                 if hidden || visibility == Visibility::Hidden || fragment::omit(tag, &style) {
                     self.fragment = None;
                 }
@@ -596,7 +675,11 @@ impl Page {
                     _ => 0,
                 },
                 hidden,
-                conceals_images: name == "noscript" || concealed_images,
+                image_visibility: if name == "noscript" {
+                    Visibility::Hidden
+                } else {
+                    visibility
+                },
                 pre,
                 foreign,
                 scope: scope(name),
@@ -1165,7 +1248,34 @@ fn reference(text: &str, plain: bool) -> Option<(char, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Images, to_text};
+    use super::{Images, MAX_HTML, markup_prefix, to_text};
+
+    #[test]
+    fn only_image_attributes_can_extend_the_markup_budget() {
+        let image = format!("<img src='data:image/png;base64,{}'>", "A".repeat(512));
+        let mut source = " ".repeat(MAX_HTML - 100);
+        let prefix = source.len();
+        for (open, close) in [
+            ("<!--", "-->"),
+            ("<script>", "</script>"),
+            ("<style>", "</style>"),
+            ("<textarea>", "</textarea>"),
+            ("<xmp>", "</xmp>"),
+            ("<plaintext>", ""),
+            ("<div title=\"", "\"></div>"),
+        ] {
+            source.truncate(prefix);
+            source.push_str(open);
+            source.push_str(&image);
+            source.push_str(close);
+            assert_eq!(markup_prefix(&source).len(), MAX_HTML, "{open}");
+        }
+        source.truncate(prefix);
+        source.push_str(&image);
+        assert_eq!(markup_prefix(&source).len(), source.len());
+        source.push_str(&" ".repeat(MAX_HTML));
+        assert_eq!(markup_prefix(&source).len(), MAX_HTML);
+    }
 
     #[test]
     fn remote_sources_use_fetch_policy_and_count_trackers_in_srcset() {

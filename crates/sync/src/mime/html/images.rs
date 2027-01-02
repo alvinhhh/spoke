@@ -1,8 +1,12 @@
 use super::{MAX_LINK, Tag, reorders};
 use crate::mime::{MAX_ID, prefix_bytes};
 use crate::reader_image;
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use percent_encoding::percent_decode_str;
-use spoke_model::ImageSource;
+use spoke_model::{EmbeddedImages, ImageSource, MAX_EMBEDDED_IMAGE_BYTES};
 use std::collections::HashMap;
 use url::Url;
 
@@ -15,6 +19,7 @@ pub(in crate::mime) struct Images {
     pub remote: u32,
     pub suspected: u32,
     pub scope: Vec<usize>,
+    pub embedded: EmbeddedImages,
     inline: HashMap<String, Option<(usize, Vec<usize>)>>,
 }
 
@@ -27,7 +32,10 @@ impl Images {
         let mut suspicious = false;
         let mut inspect = |src: &str| {
             let src = src.trim_ascii();
-            // A data URI or query string can be as large as the entire body.
+            if data_uri(src) {
+                return;
+            }
+            // A query string can be as large as the entire body.
             // Only inspect a bounded prefix for a remote origin and pixel hints.
             let src = prefix_bytes(src, MAX_LINK);
             let absolute;
@@ -73,7 +81,7 @@ impl Images {
             .or_insert_with(|| index.map(|index| (index, scope.to_vec())));
     }
 
-    pub(super) fn source(&self, tag: &Tag, style: &str) -> Option<ImageSource> {
+    pub(super) fn source(&mut self, tag: &Tag, style: &str, omitted: bool) -> Option<ImageSource> {
         let variant = |original: Option<&Url>| {
             let set = tag.get("srcset")?;
             let width = super::fragment::image_dimension(tag, style, "width");
@@ -83,6 +91,13 @@ impl Images {
             return Some(ImageSource::Remote(variant(None)?.into()));
         };
         let src = src.trim_ascii();
+        // A malformed inline image must never fall back to a remote srcset.
+        if data_uri(src) {
+            if omitted {
+                return None;
+            }
+            return self.embedded.insert(decode_data_uri(src)?);
+        }
         if !bounded(src) {
             return None;
         }
@@ -109,6 +124,79 @@ impl Images {
         let url = variant(Some(&original)).unwrap_or(original);
         Some(ImageSource::Remote(url.into()))
     }
+}
+
+fn data_uri(src: &str) -> bool {
+    src.get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+}
+
+// Count encoded picture data separately from the rest of the letter, even
+// for formats the reader can't display. Only decode the supported types.
+pub(super) fn encoded_image(src: &str) -> Option<(&str, &str)> {
+    let (header, payload) = src.split_once(',')?;
+    if header.len() > MAX_URL {
+        return None;
+    }
+    let mut parts = header.split(';').map(str::trim_ascii);
+    let (media, subtype) = parts.next()?.split_once('/')?;
+    if !media.eq_ignore_ascii_case("data:image")
+        || subtype.is_empty()
+        || !subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+        || !parts.next_back()?.eq_ignore_ascii_case("base64")
+    {
+        return None;
+    }
+    let (mut charset, mut named) = (false, false);
+    for part in parts {
+        let (name, value) = part.split_once('=')?;
+        if !charset && name.eq_ignore_ascii_case("charset") && value.eq_ignore_ascii_case("utf-8") {
+            charset = true;
+        } else if !named && name.eq_ignore_ascii_case("name") && !value.is_empty() {
+            named = true;
+        } else {
+            return None;
+        }
+    }
+    Some((subtype, payload))
+}
+
+fn decode_data_uri(src: &str) -> Option<Vec<u8>> {
+    let (subtype, payload) = encoded_image(src)?;
+    let kind = if subtype.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else if subtype.eq_ignore_ascii_case("jpeg") || subtype.eq_ignore_ascii_case("jpg") {
+        "image/jpeg"
+    } else {
+        return None;
+    };
+    // Allow MIME line wrapping, but bound both the copy and decoded allocation.
+    const MAX_ENCODED: usize = MAX_EMBEDDED_IMAGE_BYTES.div_ceil(3) * 4;
+    let compact;
+    let encoded = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        compact = payload
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .take(MAX_ENCODED + 1)
+            .collect::<Vec<_>>();
+        compact.as_slice()
+    } else {
+        payload.as_bytes()
+    };
+    if encoded.len() > MAX_ENCODED {
+        return None;
+    }
+    // If any padding is supplied it must be complete and canonical.
+    let engine = if encoded.ends_with(b"=") {
+        STANDARD
+    } else {
+        STANDARD_NO_PAD
+    };
+    let bytes = engine.decode(encoded).ok()?;
+    (bytes.len() <= MAX_EMBEDDED_IMAGE_BYTES && reader_image::embedded_raster(kind, &bytes))
+        .then_some(bytes)
 }
 
 fn bounded(src: &str) -> bool {

@@ -486,6 +486,75 @@ fn earlier_receipt_layouts_refresh_only_when_content_was_lost() {
 }
 
 #[test]
+fn blank_inline_mail_refreshes_once_when_formatting_is_allowed() {
+    let case = Case::new(Provider::Gmail);
+    let mut old = case.full.clone();
+    old.html_version = Some(2);
+    assert!(!old.needs_html_refresh() && !old.can_request_html());
+    old.reader_html = Some("<p>Renewal due Friday</p>".into());
+    assert!(old.can_request_html() && !old.needs_html_refresh());
+    old.reader_html = None;
+    old.body.clear();
+    assert!(old.can_request_html() && old.needs_html_refresh());
+    old.attachments.push(spoke_model::Attachment {
+        name: "Renewal.txt".into(),
+        mime: "text/plain".into(),
+        data: "VGVzdA==".into(),
+    });
+    assert!(!old.needs_html_refresh());
+    old.attachments.clear();
+    case.read(&Cancel::default(), || Ok(old.clone())).unwrap();
+    assert!(case.receipt().needs_html_refresh);
+    {
+        let state = case.engine.lock().unwrap();
+        state
+            .store
+            .mailbox(&case.target.account_id)
+            .unwrap()
+            .set_reader_formatted(false)
+            .unwrap();
+    }
+    assert!(!case.receipt().needs_html_refresh);
+    {
+        let state = case.engine.lock().unwrap();
+        state
+            .store
+            .mailbox(&case.target.account_id)
+            .unwrap()
+            .set_formatted_sender(&old.from, true)
+            .unwrap();
+    }
+    assert!(case.receipt().needs_html_refresh);
+    let parsed = spoke_sync::parse_mime(
+        concat!(
+            "Content-Type: text/html\r\n\r\n<img src='data:image/png;base64,",
+            "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAIAAABChommAAAAEUlEQVR4nGNQ9FhFEDGMKgIA",
+            "b71nISmMdNwAAAAASUVORK5CYII='>"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let updated = Message {
+        body_images: parsed.body_images,
+        embedded_images: parsed.embedded_images,
+        reader_html: parsed.reader_html,
+        html_version: parsed.html_version,
+        ..old
+    };
+    let result = case.read(&Cancel::default(), || Ok(updated)).unwrap();
+    let saved = case.receipt();
+    assert!(saved.message.reader_html.is_some());
+    assert!(!saved.can_request_html && !saved.needs_html_refresh);
+    assert_eq!(
+        saved.pictures.unwrap().version,
+        result["readerImageVersion"]
+    );
+    assert!(saved.attachment_info.is_empty());
+    case.read(&Cancel::default(), || panic!("image already cached"))
+        .unwrap();
+}
+
+#[test]
 fn embedded_picture_alone_triggers_one_legacy_layout_refresh_for_allowed_senders() {
     let case = Case::new(Provider::Gmail);
     let mut receipt = case.full.clone();

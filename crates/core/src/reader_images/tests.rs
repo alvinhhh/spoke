@@ -296,6 +296,126 @@ fn stored_switch_without_sites_is_respected_and_malformed_settings_fail_closed()
 }
 
 #[test]
+fn pictures_in_html_survive_reopen_without_a_file_or_a_network_permission() {
+    // Two 12 x 8 PNGs with the same byte length and different pixels.
+    let blue = "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAIAAABChommAAAAEUlEQVR4nGNQ9FhFEDGMKgIAb71nISmMdNwAAAAASUVORK5CYII=";
+    let gray = "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAIAAABChommAAAAEUlEQVR4nGMo79pFEDGMKgIA+BmmIQOP+wcAAAAASUVORK5CYII=";
+    let deliver = |app: &App, png: &str| {
+        let raw = format!(
+            "From: {FROM}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+             <img src='data:image/png;base64,{png}' alt='Map'>\
+             <img src='{URL}' alt='Report'>"
+        );
+        let mut mail = spoke_sync::parse_mime(raw.as_bytes()).unwrap();
+        mail.id = "receipt".into();
+        mail.thread_id = "order".into();
+        mail.account_id = "work".into();
+        mail.folder = "inbox".into();
+        mail.at = 123456;
+        assert!(mail.attachments.is_empty());
+        assert_eq!(mail.remote_images, 1);
+        app.engine
+            .lock()
+            .unwrap()
+            .store
+            .mailbox_mut("work")
+            .unwrap()
+            .apply(
+                &Page {
+                    messages: vec![mail],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+    };
+    let read = |app: &App| {
+        app.engine
+            .execute(Request::Thread {
+                account_id: "work".into(),
+                thread_id: "order".into(),
+            })
+            .unwrap()[0]
+            .clone()
+    };
+    let load = |app: &App, version: &Value, index| {
+        app.engine.reader_images(
+            "work",
+            Command::Load {
+                message_id: "receipt".into(),
+                index,
+                version: version.as_str().unwrap().to_owned(),
+                once: false,
+            },
+            &Cancel::default(),
+            |_| panic!("no network needed"),
+        )
+    };
+    let app = App::new();
+    app.disable("work");
+    deliver(&app, blue);
+    let app = app.reopen();
+    let initial = read(&app);
+    assert!(
+        initial["readerHtml"]
+            .as_str()
+            .unwrap()
+            .contains("spoke-image://local/0")
+    );
+    for private in ["data:image/", blue, URL] {
+        assert!(!initial.to_string().contains(private));
+    }
+    assert_eq!(initial["pictures"]["items"][0]["remote"], false);
+    assert_eq!(initial["pictures"]["items"][1]["remote"], true);
+    let version = &initial["pictures"]["version"];
+    assert_eq!(load(&app, version, 0).unwrap()["data"], blue);
+    assert_eq!(load(&app, version, 1), Err(Error::Denied));
+    {
+        let mut state = app.engine.lock().unwrap();
+        let m = state.store.mailbox_mut("work").unwrap();
+        let copy = m.message("receipt").unwrap();
+        assert!(copy.attachments.is_empty());
+        assert_eq!(copy.embedded_images.byte_len(), 0);
+        assert!(
+            m.attachment("receipt", spoke_model::EMBEDDED_IMAGE_START)
+                .is_err()
+        );
+        // A same-revision flags refresh has no separate picture payload.
+        m.apply(
+            &Page {
+                messages: vec![Message {
+                    starred: true,
+                    ..copy
+                }],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    }
+    app.act("work", json!({"action":"setFormatted","formatted":false}))
+        .unwrap();
+    let plain = read(&app);
+    assert!(plain.get("readerHtml").is_none());
+    assert_eq!(plain["pictures"], initial["pictures"]);
+    assert_eq!(load(&app, version, 0).unwrap()["data"], blue);
+    deliver(&app, gray);
+    let updated = read(&app);
+    let next = &updated["pictures"]["version"];
+    assert_ne!(version, next);
+    assert_eq!(
+        load(&app, version, 0),
+        Err(Error::Store(spoke_store::Error::Conflict))
+    );
+    assert_eq!(load(&app, next, 0).unwrap()["data"], gray);
+    assert_eq!(load(&app, next, 1), Err(Error::Denied));
+    assert_eq!(
+        app.act("work", json!({"action":"status"})).unwrap()["senders"],
+        json!([])
+    );
+}
+
+#[test]
 fn embedded_works_offline_and_once_never_grants_future_access() {
     let app = App::new();
     app.disable("work");

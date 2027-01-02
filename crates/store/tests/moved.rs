@@ -1,7 +1,7 @@
 //! Synthetic IMAP replies continue to point to the right message after MOVE.
 use serde_json::json;
-use spoke_model::{Account, Attachment, Draft, Message, Mutation, Page, Provider};
-use spoke_store::{Error, Mailbox, Store, View};
+use spoke_model::{Account, Attachment, BodyImage, Draft, Message, Mutation, Page, Provider};
+use spoke_store::{Error, Mailbox, PictureSource, Store, View};
 use std::sync::Arc;
 
 const KEY: [u8; 32] = [52; 32];
@@ -85,6 +85,65 @@ fn check_copy(m: &Mailbox, uid: &str) {
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].thread_id, "order");
+}
+
+#[test]
+fn a_receipt_keeps_its_embedded_picture_through_a_move_and_a_headers_only_refresh() {
+    let (dir, mut first) = mailbox();
+    let m = first.mailbox_mut("work").unwrap();
+    let mut order = message(SOURCE, "order");
+    let bytes = b"local picture";
+    order.body_images.push(BodyImage {
+        source: order.embedded_images.insert(bytes.to_vec()).unwrap(),
+        offset: 0,
+        alt: "Notebook".into(),
+    });
+    order.reader_html = Some(r#"<img src="spoke-image://local/0" alt="Notebook">"#.into());
+    let save = |m: &mut Mailbox, mail: Message| {
+        m.apply(
+            &Page {
+                messages: vec![mail],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    };
+    save(m, order);
+    let old = m.reader_image_version(SOURCE).unwrap().unwrap();
+    m.mutate(&["order".into()], &Mutation::Archive, "receipt")
+        .unwrap();
+    let moving = m.take_pending().unwrap().unwrap();
+    m.complete_pending_with_id(moving.seq, true, false, Some(ARCHIVED))
+        .unwrap();
+    assert!(m.reader_picture(SOURCE, &old, 0).is_err());
+    let check_picture = |m: &Mailbox| {
+        let version = m.reader_image_version(ARCHIVED).unwrap().unwrap();
+        let (context, photo) = m.reader_picture(ARCHIVED, &version, 0).unwrap();
+        assert!(context.origins.is_empty());
+        assert!(matches!(photo, PictureSource::Embedded(data) if data == bytes));
+        check_copy(m, ARCHIVED);
+    };
+    check_picture(m);
+    // A delayed header-only update hides the picture until the body is
+    // available again. It must not discard the bytes or create an attachment.
+    let mut headers = m.message(ARCHIVED).unwrap();
+    headers.body.clear();
+    headers.reader_html = None;
+    headers.body_images.clear();
+    headers.attachments.clear();
+    headers.labels.push("spoke:body-unavailable".into());
+    save(m, headers);
+    assert!(m.reader_image_version(ARCHIVED).unwrap().is_none());
+    drop(first);
+    let mut next = Store::open(dir.path(), &KEY).unwrap();
+    let m = next.mailbox_mut("work").unwrap();
+    let mut restored = m.message(ARCHIVED).unwrap();
+    restored.labels.retain(|l| l != "spoke:body-unavailable");
+    assert_eq!(restored.attachments.len(), 1);
+    assert_eq!(restored.embedded_images.byte_len(), 0);
+    save(m, restored);
+    check_picture(m);
 }
 
 #[test]

@@ -1,5 +1,6 @@
-use spoke_model::{ImageSource, Message};
-use spoke_sync::parse_mime;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use spoke_model::{ImageSource, MAX_EMBEDDED_IMAGE_BYTES, Message};
+use spoke_sync::{html_to_text, parse_mime};
 
 fn parse(raw: &str) -> Message {
     parse_mime(raw.as_bytes()).unwrap()
@@ -452,4 +453,382 @@ fn hidden_containers_and_suppressed_html_do_not_supply_sources() {
         "<body hidden><img src='//cdn.example.org/private'></body>",
     ));
     assert!(msg.body_images.is_empty());
+}
+
+// Two encodings of a solid blue 12 x 8 rectangle.
+const PNG: &str = concat!(
+    "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAIAAABChommAAAAEUlEQVR4nGNwzHxIEDGMKgIA",
+    "bKOUIVKtDCwAAAAASUVORK5CYII=",
+);
+const JPEG: &str = concat!(
+    "/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgH",
+    "BwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABMAAEBAAAAAAAAAAAAAAAAAAAABQEB",
+    "AQAAAAAAAAAAAAAAAAAABQcQAQAAAAAAAAAAAAAAAAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAAR",
+    "CAAIAAwDASIAAhEAAxEA/9oADAMBAAIRAxEAPwCUAoYF/9k=",
+);
+
+#[test]
+fn embedded_images_share_reader_slots_with_cid_and_remote_images() {
+    let wrapped = format!("{} \r\n\t{}", &PNG[..37], &PNG[37..]);
+    let page = html(&format!(
+        "📦<img src='DaTa:ImAgE/PnG;BaSe64,{wrapped}' alt='Blue &amp; green'>\
+         <img src='cid:Product@example.test'>\
+         <img src='//cdn.example.org/shirt.jpg'>\
+         <img src='data:image/JPEG;base64,{JPEG}'>Order"
+    ));
+    let msg = parse(&multipart("related", "r", &[&page, PRODUCT]));
+    assert_eq!(msg.body, "📦Order");
+    assert_eq!((msg.remote_images, msg.suspected_trackers), (1, 0));
+    assert_eq!(msg.attachments.len(), 1);
+    let [png, cid, remote, jpeg] = msg.body_images.as_slice() else {
+        panic!()
+    };
+    assert_eq!(png.offset, 2);
+    assert_eq!(png.alt, "Blue & green");
+    assert_eq!(cid.source, ImageSource::Attachment(0));
+    assert_eq!(
+        remote.source,
+        ImageSource::Remote("https://cdn.example.org/shirt.jpg".into())
+    );
+    for (image, encoded) in [(png, PNG), (jpeg, JPEG)] {
+        assert_eq!(
+            msg.embedded_images.get(&image.source).unwrap(),
+            STANDARD.decode(encoded).unwrap()
+        );
+    }
+    let fragment = msg.reader_html.as_deref().unwrap();
+    for index in 0..4 {
+        assert!(fragment.contains(&format!(r#"src="spoke-image://local/{index}""#)));
+    }
+    assert!(msg.html_targets.is_empty());
+    let json = serde_json::to_string(&msg).unwrap().to_ascii_lowercase();
+    for private in ["data:image", &PNG[..32], &JPEG[..32], "embeddedImages"] {
+        assert!(!json.contains(&private.to_ascii_lowercase()));
+    }
+}
+
+#[test]
+fn embedded_images_accept_jpg_utf8_and_unpadded_base64() {
+    for (header, encoded) in [
+        ("DaTa:ImAgE/JpG;BaSe64", JPEG),
+        ("data:image/jpeg;CHARSET=utf-8;BASE64", JPEG),
+        ("data:image/png;charset=UTF-8;base64", PNG),
+        ("data:image/png; base64", PNG),
+        ("data:image/jpeg; name=product.jpg; base64", JPEG),
+    ] {
+        for payload in [encoded, encoded.trim_end_matches('=')] {
+            let msg = parse(&html(&format!("<img src='{header},{payload}'>")));
+            let [image] = msg.body_images.as_slice() else {
+                panic!("expected a single image for {header}")
+            };
+            assert_eq!(
+                msg.embedded_images.get(&image.source).unwrap(),
+                STANDARD.decode(encoded).unwrap()
+            );
+        }
+    }
+
+    // One comment changes the length so that the canonical encoding ends in ==.
+    let jpeg = STANDARD.decode(JPEG).unwrap();
+    let bytes = [&jpeg[..2], &[0xff, 0xfe, 0, 3, b'A'], &jpeg[2..]].concat();
+    let encoded = STANDARD.encode(&bytes);
+    let bare = encoded.strip_suffix("==").unwrap();
+    for (suffix, expected) in [("", 1), ("=", 0), ("==", 1), ("===", 0)] {
+        let msg = parse(&html(&format!(
+            "<img src='data:image/jpg;charset=utf-8;base64,{bare}{suffix}'>"
+        )));
+        assert_eq!(msg.body_images.len(), expected);
+        if expected == 1 {
+            assert_eq!(
+                msg.embedded_images.get(&msg.body_images[0].source).unwrap(),
+                bytes
+            );
+        } else {
+            assert_eq!(msg.embedded_images.byte_len(), 0);
+        }
+    }
+}
+
+#[test]
+fn embedded_images_omit_data_uri_labels_from_layout_and_text() {
+    let page = format!(
+        "<img src='data:image/png;base64,{PNG}' alt='DaTa:text/plain,private'>\
+         <img src='data:,bad' alt='Logo (data&#58;,private)'>\
+         <img src='data:image/png;base64,{PNG}' alt='data:;base64,cHJpdmF0ZQ==' \
+              aria-label='data:application/octet-stream,private' title='Data: 42, 43'>"
+    );
+    let msg = parse(&html(&page));
+    assert_eq!(msg.body, "Data: 42, 43");
+    assert_eq!(html_to_text(&page), "Data: 42, 43");
+    let [first, second] = msg.body_images.as_slice() else {
+        panic!()
+    };
+    assert!(first.alt.is_empty());
+    assert_eq!(second.alt, "Data: 42, 43");
+    assert_eq!(
+        msg.reader_html.as_deref(),
+        Some(
+            r#"<img src="spoke-image://local/0" alt=""><img src="spoke-image://local/1" alt="Data: 42, 43">"#
+        )
+    );
+}
+
+#[test]
+fn embedded_image_only_mail_deduplicates_bytes_and_omits_uri_labels() {
+    let uri = format!("data:image/png;base64,{PNG}");
+    let msg = parse(&html(&format!(
+        "<a href='{uri}'><img src='{uri}' alt='{uri}'></a><img src='{uri}' alt='Blue'>"
+    )));
+    assert_eq!(msg.body, "Blue");
+    assert!(msg.images_scanned);
+    assert_eq!((msg.remote_images, msg.suspected_trackers), (0, 0));
+    assert!(msg.attachments.is_empty() && msg.html_targets.is_empty());
+    let [first, second] = msg.body_images.as_slice() else {
+        panic!()
+    };
+    assert!(first.alt.is_empty());
+    assert_eq!(first.source, second.source);
+    assert_eq!(
+        msg.embedded_images.byte_len(),
+        STANDARD.decode(PNG).unwrap().len()
+    );
+    assert_eq!(
+        msg.reader_html.as_deref(),
+        Some(
+            r#"<img src="spoke-image://local/0" alt=""><img src="spoke-image://local/1" alt="Blue">"#
+        )
+    );
+}
+
+#[test]
+fn embedded_images_retain_only_the_selected_alternative() {
+    let chosen = html(&format!(
+        "<img src='data:image/png;base64,{PNG}' alt='Blue'>"
+    ));
+    let other = html(&format!("<img src='data:image/jpeg;base64,{JPEG}'>"));
+    let msg = parse(&multipart(
+        "alternative",
+        "a",
+        &[
+            "Content-Type: text/plain\r\n\r\nOrder Blue",
+            &other,
+            &chosen,
+        ],
+    ));
+    assert_eq!(msg.body, "Order Blue");
+    assert_eq!(msg.body_images.len(), 1);
+    let image = &msg.body_images[0];
+    assert_eq!(image.offset, 6);
+    let png = STANDARD.decode(PNG).unwrap();
+    assert_eq!(msg.embedded_images.get(&image.source).unwrap(), png);
+    assert_eq!(msg.embedded_images.byte_len(), png.len());
+
+    let msg = parse(&multipart("alternative", "a", &[&other, &html("Selected")]));
+    assert_eq!(msg.body, "Selected");
+    assert!(msg.body_images.is_empty());
+    assert_eq!(msg.embedded_images.byte_len(), 0);
+}
+
+#[test]
+fn embedded_images_require_a_visible_img_src() {
+    let uri = format!("data:image/png;base64,{PNG}");
+    let msg = parse(&html(&format!(
+        "<head><img src='{uri}'></head><body>Receipt\
+         <div hidden><img src='{uri}'></div><img style='display:none' src='{uri}'>\
+         <img width=1 src='{uri}'><img src='{uri}' style='opacity:0'>\
+         <noscript><img src='{uri}'></noscript><input type=image src='{uri}'>\
+         <span style='background-image:url({uri})'></span>\
+         <source srcset='{uri} 1x'><img srcset='{uri} 1x'></body>"
+    )));
+    assert_eq!(msg.body, "Receipt");
+    assert!(msg.body_images.is_empty());
+    assert_eq!(msg.embedded_images.byte_len(), 0);
+    assert_eq!((msg.remote_images, msg.suspected_trackers), (0, 0));
+    assert!(!serde_json::to_string(&msg).unwrap().contains(PNG));
+}
+
+#[test]
+fn embedded_images_reject_invalid_data_without_remote_fallback() {
+    let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNwzHwIAAJ6AYyVbL89AAAAAElFTkSuQmCC";
+    let mut png = STANDARD.decode(PNG).unwrap();
+    let truncated = STANDARD.encode(&png[..png.len() - 12]);
+    let trailing_png = STANDARD.encode([png.as_slice(), &[0]].concat());
+    png[23] ^= 1; // Plausible height, but the original IHDR checksum.
+    let mut jpeg = STANDARD.decode(JPEG).unwrap();
+    let trailing_jpeg = STANDARD.encode([jpeg.as_slice(), &[0]].concat());
+    let no_end = STANDARD.encode(&jpeg[..jpeg.len() - 2]);
+    let scan = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    let no_scan = STANDARD.encode([&jpeg[..scan], &[0xff, 0xd9]].concat());
+    let frame = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+    jpeg[frame + 5..frame + 9].copy_from_slice(&[0x40, 0, 0x40, 0]);
+    let oversized = STANDARD.encode(&jpeg);
+    jpeg[frame + 5..frame + 9].copy_from_slice(&[0, 1, 0, 12]);
+    for uri in [
+        format!("data:image/jpeg;base64,{PNG}"),
+        format!("data:image/jpg;charset=UTF-8;base64,{PNG}"),
+        format!("data:image/png;base64,{JPEG}"),
+        format!("data:image/png;charset=utf-8;base64,{trailing_png}"),
+        format!("data:image/jpg;base64,{trailing_jpeg}"),
+        format!("data:image/png;base64,{pixel}"),
+        format!("data:image/png;base64,{truncated}"),
+        format!("data:image/png;base64,{}", STANDARD.encode(png)),
+        format!("data:image/jpeg;base64,{no_end}"),
+        format!("data:image/jpeg;base64,{no_scan}"),
+        format!("data:image/jpeg;base64,{oversized}"),
+        format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)),
+        format!("data:image/png,{PNG}"),
+        format!("data:image/png;charset=ascii;base64,{PNG}"),
+        format!("data:image/png;charset=utf-8;charset=utf-8;base64,{PNG}"),
+        format!("data:image/png;name=a.png;name=b.png;base64,{PNG}"),
+        format!("data:image/png;base64;charset=utf-8,{PNG}"),
+        format!("data:image/png;;base64,{PNG}"),
+        format!("data:image/png;base64,{PNG}="),
+        format!("data:image/png;base64,{}J", PNG.strip_suffix("I=").unwrap()),
+        format!("data:image/png;base64,{}=A", &PNG[..PNG.len() - 2]),
+        format!("data:image/png;base64,{PNG}!"),
+        "data:image/svg+xml;base64,PHN2Zy8+".into(),
+        "data:image/png;base64,PHN2Zy8+".into(),
+        "data:image/jpeg;base64,//cdn.example.org/resource".into(),
+    ] {
+        let msg = parse(&html(&format!(
+            "Order<img src='{uri}' srcset='https://cdn.example.org/other 1x'>"
+        )));
+        assert_eq!(msg.body, "Order");
+        assert!(msg.body_images.is_empty());
+        assert_eq!(msg.embedded_images.byte_len(), 0);
+        // The explicit HTTPS candidate still counts, but has no placement.
+        assert_eq!((msg.remote_images, msg.suspected_trackers), (1, 0));
+        assert_eq!(msg.reader_html.as_deref(), Some("Order"));
+    }
+}
+
+fn padded_jpeg(length: usize, comment: u8) -> Vec<u8> {
+    // Pad a complete JPEG with legal comment segments, well past the URL cap.
+    let jpeg = STANDARD.decode(JPEG).unwrap();
+    let mut data = jpeg[..2].to_vec();
+    let mut extra = length - jpeg.len();
+    while extra > 0 {
+        let n = extra.min(64_000);
+        data.extend_from_slice(&[0xff, 0xfe]);
+        data.extend_from_slice(&((n - 2) as u16).to_be_bytes());
+        data.resize(data.len() + n - 4, comment);
+        extra -= n;
+    }
+    data.extend_from_slice(&jpeg[2..]);
+    data
+}
+
+#[test]
+fn embedded_pictures_in_an_unused_alternative_do_not_consume_the_selected_limit() {
+    let mut chosen = "Receipt".to_owned();
+    for num in 0..64 {
+        let jpeg = STANDARD.encode(padded_jpeg(512, num));
+        chosen.push_str(&format!("<img src='data:image/jpeg;base64,{jpeg}'>"));
+    }
+    let other = html(&format!("<img src='data:image/png;base64,{PNG}'>"));
+    let message = parse(&multipart(
+        "alternative",
+        "parts",
+        &[&html(&chosen), &other],
+    ));
+    assert_eq!(message.body, "Receipt");
+    assert_eq!(message.body_images.len(), 64);
+    assert_eq!(message.embedded_images.byte_len(), 64 * 512);
+    for (num, picture) in message.body_images.iter().enumerate() {
+        assert_eq!(
+            message.embedded_images.get(&picture.source).unwrap(),
+            padded_jpeg(512, num as u8)
+        );
+    }
+}
+
+#[test]
+fn embedded_photos_and_prices_survive_presentation_only_receipt_markup() {
+    let receipt = html(&format!(
+        "<table aria-hidden='TRUE' role='presentation'><tr><td>\
+         <img alt='Blue hat' src='data:image/png;base64,{PNG}'>\
+         <img src='https://example.org/hidden'>Total $24.50</td></tr></table>\
+         <div style='mso-hide:all'><img alt='Blue scarf' src='cid:Product@example.test'>\
+         <img src='https://example.org/beacon'>\
+         <span style='display:none'><img alt='Invisible' src='data:image/png;base64,{PNG}'></span></div>\
+         <img aria-hidden='true' alt='Logo' src='data:image/png;base64,{PNG}'>\
+         <img aria-hidden='true' src='https://example.org/logo'>\
+         <img alt='Small' width='1' style='mso-hide:all' src='data:image/png;base64,{PNG}'>"
+    ));
+    let m = parse(&multipart("related", "parts", &[&receipt, PRODUCT]));
+    assert!(m.body.contains("Total $24.50"));
+    assert_eq!((m.remote_images, m.suspected_trackers), (3, 3));
+    assert_eq!(m.body_images.len(), 3);
+    assert!(m.body_images[0].source.embedded_position().is_some());
+    assert_eq!(m.body_images[1].source, ImageSource::Attachment(0));
+    assert!(m.body_images[2].source.embedded_position().is_some());
+    let layout = m.reader_html.unwrap();
+    for text in ["Blue hat", "Blue scarf", "Logo", "Total $24.50"] {
+        assert!(layout.contains(text), "{layout}");
+    }
+    for text in ["Invisible", "Small", "example.org", "aria-hidden", "base64"] {
+        assert!(!layout.contains(text), "{layout}");
+    }
+}
+
+#[test]
+fn embedded_picture_bytes_do_not_hide_the_order_total_in_a_large_receipt() {
+    let mut page = String::from("<p>Receipt</p>");
+    for num in 0..6 {
+        let jpeg = STANDARD.encode(padded_jpeg(MAX_EMBEDDED_IMAGE_BYTES, num));
+        page.push_str(&format!(
+            "<img alt='Package {num}' src='data:image/jpeg;base64,{jpeg}'>"
+        ));
+    }
+    page.push_str("<p>Total $24.50</p>");
+    assert!(page.len() > 8 * 1024 * 1024);
+    let m = parse(&html(&page));
+    assert!(m.body.contains("Total $24.50"));
+    assert_eq!(m.embedded_images.byte_len(), 2 * MAX_EMBEDDED_IMAGE_BYTES);
+    assert_eq!(m.body_images.len(), 2);
+    let layout = m.reader_html.unwrap();
+    assert!(layout.contains("Package 5") && layout.contains("Total $24.50"));
+    assert!(!layout.contains("base64"));
+}
+
+#[test]
+fn embedded_art_in_an_unavailable_format_never_replaces_the_receipt() {
+    let page = format!(
+        "<img alt='Blue hat' src='data:image/webp;base64,{}' \
+         srcset='https://cdn.example.org/other 1x'><p>Total $18.00</p>",
+        "A".repeat(4 * 1024 * 1024)
+    );
+    let m = parse(&html(&page));
+    assert!(m.body.contains("Total $18.00"));
+    assert!(m.body_images.is_empty());
+    assert_eq!(m.embedded_images.byte_len(), 0);
+    let layout = m.reader_html.unwrap();
+    assert!(layout.contains("Blue hat") && layout.contains("Total $18.00"));
+    assert!(!layout.contains("example.org") && !layout.contains("base64"));
+}
+
+#[test]
+fn embedded_images_obey_byte_and_placement_limits() {
+    for length in [MAX_EMBEDDED_IMAGE_BYTES, MAX_EMBEDDED_IMAGE_BYTES + 1] {
+        let data = padded_jpeg(length, b' ');
+        let msg = parse(&html(&format!(
+            "<img src='data:image/jpeg;base64,{}'>",
+            STANDARD.encode(data)
+        )));
+        if length == MAX_EMBEDDED_IMAGE_BYTES {
+            assert_eq!(msg.body_images.len(), 1);
+            assert_eq!(msg.embedded_images.byte_len(), length);
+        } else {
+            assert!(msg.body_images.is_empty());
+            assert_eq!(msg.embedded_images.byte_len(), 0);
+        }
+    }
+    let many = format!("<img src='data:image/png;base64,{PNG}'>").repeat(65);
+    let msg = parse(&html(&many));
+    assert_eq!(msg.body_images.len(), 64);
+    assert_eq!(msg.reader_html.unwrap().matches("<img ").count(), 64);
+    assert_eq!(
+        msg.embedded_images.byte_len(),
+        STANDARD.decode(PNG).unwrap().len()
+    );
 }

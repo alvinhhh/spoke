@@ -136,6 +136,143 @@ fn sniff(bytes: &[u8]) -> Option<Format> {
     }
 }
 
+/// Data URIs have no separate MIME part. Check their declared type, framing
+/// and intrinsic size before keeping any bytes. Native readers decode pixels.
+pub(crate) fn embedded_raster(kind: &str, bytes: &[u8]) -> bool {
+    let dimensions = match (kind, sniff(bytes)) {
+        ("image/png", Some(Format::Png)) => png_dimensions(&bytes[8..]),
+        ("image/jpeg", Some(Format::Jpeg)) => jpeg_dimensions(&bytes[2..]),
+        _ => None,
+    };
+    // Apply the same tiny-image cutoff as the HTML parser and stay within
+    // the most restrictive native reader's source dimensions.
+    dimensions.is_some_and(|(w, h)| {
+        (3..=16_384).contains(&w) && (3..=16_384).contains(&h) && w * h <= 25_000_000
+    })
+}
+
+// The signature and first chunk type/length were checked by sniff.
+fn png_dimensions(mut rest: &[u8]) -> Option<(u32, u32)> {
+    let mut size = None;
+    let mut indexed = false;
+    let mut palette = false;
+    let mut compressed = 0;
+    while !rest.is_empty() {
+        let (length, tail) = rest.split_first_chunk::<4>()?;
+        let len = usize::try_from(u32::from_be_bytes(*length)).ok()?;
+        let (chunk, tail) = tail.split_at_checked(len.checked_add(4)?)?;
+        let (crc, tail) = tail.split_first_chunk::<4>()?;
+        if png_crc(chunk) != u32::from_be_bytes(*crc) {
+            return None;
+        }
+        let (name, data) = chunk.split_first_chunk::<4>()?;
+        match name {
+            b"IHDR" if size.is_none() => {
+                let (w, data) = data.split_first_chunk::<4>()?;
+                let (h, fields) = data.split_first_chunk::<4>()?;
+                let &[depth, color, 0, 0, 0..=1] = fields else {
+                    return None;
+                };
+                match (color, depth) {
+                    (3, 1 | 2 | 4 | 8) => indexed = true,
+                    (0, 1 | 2 | 4) | (0 | 2 | 4 | 6, 8 | 16) => {}
+                    _ => return None,
+                }
+                size = Some((u32::from_be_bytes(*w), u32::from_be_bytes(*h)));
+            }
+            b"PLTE" if !palette && compressed == 0 => {
+                if !(3..=768).contains(&len) || !len.is_multiple_of(3) {
+                    return None;
+                }
+                palette = true;
+            }
+            b"IDAT" if !indexed || palette => compressed += len,
+            b"IEND" if len == 0 && compressed >= 8 && tail.is_empty() => return size,
+            _ if name[0].is_ascii_lowercase() => {} // Ancillary chunk.
+            _ => return None,
+        }
+        rest = tail;
+    }
+    None
+}
+
+fn png_crc(chunk: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in chunk {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ if crc & 1 == 1 { 0xedb8_8320 } else { 0 };
+        }
+    }
+    !crc
+}
+
+// Walk marker boundaries so a thumbnail or an EOI inside metadata cannot
+// stand in for the main image. Progressive JPEGs can have several scans.
+fn jpeg_dimensions(mut rest: &[u8]) -> Option<(u32, u32)> {
+    let mut size = None;
+    let mut scanned = false;
+    let mut quantization = false;
+    let mut huffman = false;
+    while !rest.is_empty() {
+        rest = rest.strip_prefix(&[0xff])?;
+        while let Some(tail) = rest.strip_prefix(&[0xff]) {
+            rest = tail;
+        }
+        let (&marker, tail) = rest.split_first()?;
+        if marker == 0xd9 {
+            return if scanned && tail.is_empty() {
+                size
+            } else {
+                None
+            };
+        }
+        let (length, tail) = tail.split_first_chunk::<2>()?;
+        let len = usize::from(u16::from_be_bytes(*length)).checked_sub(2)?;
+        let (segment, tail) = tail.split_at_checked(len)?;
+        rest = tail;
+        match marker {
+            0xc0..=0xc2 if size.is_none() => {
+                let &[8, h1, h2, w1, w2, components @ 1..=4, ..] = segment else {
+                    return None;
+                };
+                if len != 6 + 3 * usize::from(components) {
+                    return None;
+                }
+                let width = u16::from_be_bytes([w1, w2]);
+                let height = u16::from_be_bytes([h1, h2]);
+                size = Some((u32::from(width), u32::from(height)));
+            }
+            0xdb if len >= 65 => quantization = true,
+            0xc4 if len >= 18 => huffman = true,
+            0xdd if len == 2 => {} // Restart interval.
+            0xe0..=0xef | 0xfe => {}
+            0xda if size.is_some() && quantization && huffman => {
+                let &components = segment.first()?;
+                if !(1..=4).contains(&components) || len != 4 + 2 * usize::from(components) {
+                    return None;
+                }
+                let start = rest.len();
+                loop {
+                    let at = rest.iter().position(|&b| b == 0xff)?;
+                    rest = &rest[at..];
+                    // Escaped data bytes and restart markers stay in the scan.
+                    if !matches!(rest.get(1)?, 0x00 | 0xd0..=0xd7) {
+                        break;
+                    }
+                    rest = &rest[2..];
+                }
+                if start == rest.len() {
+                    return None;
+                }
+                scanned = true;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Checks the image URL without resolving the host or making a request.
 /// Consent and the public addresses of the host are checked separately.
 pub fn eligible_url(url: &str) -> bool {

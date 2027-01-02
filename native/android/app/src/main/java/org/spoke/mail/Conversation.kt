@@ -813,13 +813,15 @@ private class ReaderParse(val document: ReaderDocument?)
             }
         }
         if (expanded && highlighted != null) {
-            if (canFormat && canLoad && body != null && message.autoRefreshHtml() &&
+            if (canFormat && canLoad && body != null && message.autoRefreshHtml() && !plain &&
                 images.current() && inView() && showBody) {
-                // Claiming the attempt updates the retry action. Keep the effect alive until the row leaves.
+                // Restart only for recovery. Claiming the retry must not cancel its own effect.
+                val recovered = body.htmlRetry?.let { it.claimed || it.ready() } == true
                 val lifecycle = LocalLifecycleOwner.current.lifecycle
-                LaunchedEffect(visit, images, source, body, lifecycle) {
+                LaunchedEffect(visit, images, source, body, lifecycle, recovered) {
                     val reading = {
-                        images.current() && inView() && showBody && showQuote == quoted && visit.openBody(message) === body
+                        images.current() && inView() && showBody && !showPlain && showQuote == quoted &&
+                            visit.openBody(message) === body
                     }
                     lifecycle.readerRequest(reading) { vm.refreshReaderHtml(visit, message, reading) }
                 }

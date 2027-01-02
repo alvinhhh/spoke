@@ -230,6 +230,51 @@ class ForegroundRefreshTest {
         visible.cancelAndJoin()
     }
 
+    @Test fun readerRecoveryRequiresANewUnpausedCheckOfTheSameLoginWithNoPartialPage() = runTest {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val office = fake.accounts.single { it.id == "work" }
+        val personal = fake.accounts.single { it.id == "personal" }
+        val sync = Sync(host, host.engine, { fake.accounts }) {}
+        val gate = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { gate.await() }
+        val good = SyncResult(false, 0, incomplete = true)
+        fake.sync = { good }
+        val visible = backgroundScope.launch { sync.run() }
+        runCurrent()
+        val recovered = sync.afterNextCheck(office)
+        gate.complete(Unit)
+        runCurrent()
+        assertFalse(recovered())
+        sync.refreshAccount(personal); runCurrent()
+        sync.reread(office.id)
+        assertFalse(recovered())
+
+        var pages = 0
+        fake.sync = {
+            if (++pages == 1) Json.decodeFromString<SyncResult>(
+                """{"more":true,"changed":0,"incomplete":true,"partial":true}""") else good
+        }
+        sync.refreshAccount(office); runCurrent()
+        assertEquals(2, pages)
+        assertFalse(recovered())
+        fake.sync = { throw MailError("offline") }
+        sync.refreshAccount(office); runCurrent()
+        assertFalse(recovered())
+        fake.sync = { fake.retryAfter = NOW + 25; good }
+        sync.refreshAccount(office); runCurrent()
+        assertFalse(sync.canRefresh(office))
+        assertFalse(recovered())
+        fake.retryAfter = null
+        fake.sync = { good }
+        advanceTimeBy(25_000); runCurrent()
+        sync.refreshAccount(office); runCurrent()
+        assertTrue(recovered())
+        fake.accounts.replaceAll { if (it === office) office.copy() else it }
+        assertFalse(recovered())
+        visible.cancelAndJoin()
+    }
+
     @Test fun incompletePassesPickUpChangesToOnlyTheInboxCheck() = runTest {
         val host = testHost()
         val fake = host.withOutlookSecond()

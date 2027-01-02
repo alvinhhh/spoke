@@ -254,6 +254,8 @@ enum class Group(val title: String) {
     val resumeAt: Long? = null,
     /** Only loadMessage can identify the picture layout it just stored. */
     val readerImageVersion: String? = null,
+    /** A folder read failed. A successful page with older mail left is only incomplete. */
+    val partial: Boolean = false,
 )
 /** [failed] counts changes the provider refused. [retryAfter] is when the provider accepts requests again. */
 @Serializable data class Status(

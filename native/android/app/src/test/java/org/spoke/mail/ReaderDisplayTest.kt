@@ -291,6 +291,103 @@ class ReaderDisplayTest {
         return vm
     }
 
+    @Test fun offlineTokenRefreshCanRecoverTheOriginalOnceAfterAHealthyRead() = runTest {
+        val host = testHost()
+        val vm = reader(host)
+        val visit = requireNotNull(vm.visit)
+        host.google.beforeSilent = { throw MailError("offline") }
+        launch { vm.refreshReaderHtml(visit, old) { true } }
+        runCurrent()
+        assertTrue(host.fake.operations("loadMessage").isEmpty())
+        assertFalse(visit.canAutoRefresh(old))
+        host.google.beforeSilent = {}
+        vm.sync.refreshAccount(owner); runCurrent()
+        assertTrue(visit.canAutoRefresh(old))
+        host.fake.failures["loadMessage"] = "offline"
+        launch { vm.refreshReaderHtml(visit, old) { true } }
+        runCurrent()
+        vm.sync.refreshAccount(owner); runCurrent()
+        assertEquals(1, host.fake.operations("loadMessage").size)
+        assertFalse(visit.canAutoRefresh(old))
+    }
+
+    @Test fun aFailedLocalReadWaitsForTheSavedCopyBeforeRetryingFormatting() = runTest {
+        val host = testHost()
+        val vm = reader(host)
+        val visit = requireNotNull(vm.visit)
+        host.fake.failures["loadMessage"] = "offline"
+        launch { vm.refreshReaderHtml(visit, old) { true } }
+        runCurrent()
+        host.fake.failures.remove("loadMessage")
+        vm.sync.refreshAccount(owner); runCurrent()
+        assertTrue(visit.canAutoRefresh(old))
+        host.fake.loseReply += "thread"
+        launch { vm.refreshReaderHtml(visit, old) { true } }
+        runCurrent()
+        assertEquals("storage", vm.threadProblem)
+        assertFalse(visit.canAutoRefresh(old))
+        assertEquals(1, host.fake.operations("loadMessage").size)
+        vm.retryThread(visit); runCurrent()
+        assertNull(vm.threadProblem)
+        assertTrue(visit.canAutoRefresh(old))
+        launch { vm.refreshReaderHtml(visit, old) { true } }
+        runCurrent()
+        assertEquals(2, host.fake.operations("loadMessage").size)
+    }
+
+    @Test fun recoveredFormattingWaitsForVisibilityAndKeepsTheImageReceiptCheck() = runTest {
+        val host = testHost()
+        val cached = old.copy(readerHtml = "<p>Saved</p>", canRequestHtml = true,
+            pictures = layout.copy(version = "layout-1"))
+        val vm = reader(host, cached)
+        val visit = requireNotNull(vm.visit)
+        host.fake.failures["loadMessage"] = "rateLimited"
+        launch { vm.refreshReaderHtml(visit, cached) { true } }
+        runCurrent()
+        assertFalse(visit.canAutoRefresh(cached))
+        assertEquals(cached.readerHtml, vm.messages.single().readerHtml)
+        host.fake.failures.remove("loadMessage")
+        host.fake.sync = { SyncResult(false, 0, incomplete = true) }
+        vm.sync.refreshAccount(owner); runCurrent()
+        assertTrue(visit.canAutoRefresh(cached))
+        vm.refreshReaderHtml(visit, cached) { false }
+        assertEquals(1, host.fake.operations("loadMessage").size)
+        host.google.beforeSilent = { host.fake.deliver(hydrated) }
+        launch { vm.refreshReaderHtml(visit, cached) { true } }
+        runCurrent()
+        assertEquals(List(2) { JsonPrimitive(cached.id) },
+            host.fake.operations("loadMessage").map { it["messageId"] })
+        assertEquals(hydrated.readerHtml, vm.messages.single().readerHtml)
+        assertTrue(visit.openedWith(hydrated))
+        assertFalse(visit.openedWith(hydrated.copy(pictures = layout.copy(version = "other"))))
+    }
+
+    @Test fun readerRecoveryCannotFollowCollapseReplacementManualLoadOrDisabledFormatting() = runTest {
+        for (change in listOf("collapse", "replace", "manual", "disabled", "permanent")) {
+            val host = testHost()
+            val vm = reader(host)
+            val visit = requireNotNull(vm.visit)
+            host.fake.failures["loadMessage"] = if (change == "permanent") "unavailable" else "offline"
+            launch { vm.refreshReaderHtml(visit, old) { true } }
+            runCurrent()
+            assertEquals(1, host.fake.operations("loadMessage").size)
+            host.fake.failures.remove("loadMessage")
+            when (change) {
+                "collapse" -> { visit.closedBody(old); visit.openedBody(old) }
+                "replace" -> host.fake.deliver(old.copy(body = "Other purchase", revision = "new"))
+                "manual" -> { vm.loadMessage(visit, old) { true }; runCurrent() }
+                "disabled" -> host.fake.answers["readerImages"] = Json.parseToJsonElement(
+                    """{"always":false,"formatted":false,"senders":[]}""")
+            }
+            host.fake.sync = { SyncResult(false, 0) }
+            vm.sync.refreshAccount(owner); runCurrent()
+            launch { vm.refreshReaderHtml(visit, vm.messages.single()) { true } }
+            runCurrent()
+            if (change == "replace") assertEquals("Other purchase", vm.messages.single().body)
+            assertEquals(change, if (change == "manual") 2 else 1, host.fake.operations("loadMessage").size)
+        }
+    }
+
     private suspend fun checkBlocked(host: TestHost, prefs: ImagePreferences, message: Message, onceOnly: Boolean = false) {
         host.fake.answers["readerImages"] = buildJsonObject {
             put("allowed", false); put("onceOnly", onceOnly)

@@ -260,6 +260,8 @@ internal class Sync(
         var blockedUntil = 0L
         var readAfter = 0L
         var lastCheck: Long? = null
+        var checksStarted = 0L
+        var successfulCheck by mutableStateOf(0L)
         // The early offline check must not move an existing ordinary retry later.
         var regularRetryAt: Long? = null
         var requested = false
@@ -325,6 +327,17 @@ internal class Sync(
         if (account.sample || account !in accounts() || (manual && account.id in refreshingAccounts)) return false
         val turn = turns[account.id] ?: return true
         return turn.readsAllowedAt <= host.elapsed()
+    }
+
+    // A check already underway when a reader request failed cannot confirm recovery.
+    fun afterNextCheck(account: Account): () -> Boolean {
+        val turn = turn(account.id)
+        val failedAfter = turn.checksStarted
+        return {
+            turn.successfulCheck > failedAfter && accounts().any { it === account } &&
+                (health[account.id]?.status?.retryAfter ?: 0L) <= host.now() &&
+                turn.readsAllowedAt <= host.elapsed()
+        }
     }
     /** An account tap joins its current pass or moves just that mailbox ahead of local backoff. */
     fun refreshAccount(account: Account, manual: Boolean = true) {
@@ -488,6 +501,7 @@ internal class Sync(
             val wait = (saved?.retryAfter ?: 0L) - host.now()
             if (saved == null || wait > 0) turn.inboxFirst = null
             if (wait > 0) {
+                turn.successfulCheck = 0L
                 turn.renewed = false
                 turn.blockedUntil = host.elapsed() + wait
                 health = health + (account.id to Health("rateLimited", saved?.forAccount(account), health[account.id]?.incomplete == true))
@@ -504,6 +518,8 @@ internal class Sync(
         val mailVersion = turn.mailVersion
         var problem: String? = null
         var result: SyncResult? = null
+        val check = ++turn.checksStarted
+        var partial = false
         for (page in 1..PAGES) {
             if (page > 1) {
                 // Lend this slot to due mail between pages without restarting the import.
@@ -534,6 +550,7 @@ internal class Sync(
                     changed()
                 }
                 result = part
+                partial = partial || part.partial
                 if (!part.more || part.resumeAt != null) break
             } catch (e: CancellationException) {
                 // A provider can cancel its own request while this window is still active.
@@ -616,5 +633,9 @@ internal class Sync(
         if (problem == null) turn.due = minOf(turn.due, turn.mail.minOrNull() ?: turn.due)
         val incomplete = result?.incomplete ?: (health[account.id]?.incomplete == true)
         health = health + (account.id to Health(problem, status?.forAccount(account), incomplete))
+        // Older history can still be incomplete after a good check. A failed folder on
+        // any page, or a provider pause, cannot authorize another reader request.
+        turn.successfulCheck = if (problem == null && result != null && !partial && status != null &&
+            retry == 0L && resumeAt == null && connected.any { it === account }) check else 0L
     }
 }

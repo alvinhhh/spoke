@@ -923,6 +923,34 @@ class ReaderFallbackScreenTest {
         assertTrue(fake.operations("loadMessage").isEmpty())
     }
 
+    @Test fun offlineFormattingRetriesOnceInTheOpenReaderAcrossRepeatedMailChecks() {
+        val checks = AtomicLong()
+        open {
+            fake.failures["loadMessage"] = "offline"
+            fake.sync = { id ->
+                if (id == "work") checks.incrementAndGet()
+                SyncResult(false, 0, incomplete = true)
+            }
+            copy(needsHtmlRefresh = true)
+        }
+        awaitText("Retry formatting")
+        assertEquals(1, fake.operations("loadMessage").size)
+        repeat(2) {
+            val previous = checks.get()
+            activity.onActivity { screen ->
+                val vm = requireNotNull(ViewModelProvider(screen)[Shell::class.java].mailbox)
+                vm.sync.refreshAccount(requireNotNull(vm.account("work")))
+            }
+            // The check publishes state. Let Compose restart the open row before counting loads.
+            rule.waitForIdle()
+            rule.waitUntil(5_000) { checks.get() > previous && fake.operations("loadMessage").size >= 2 }
+            rule.waitForIdle()
+            awaitText("Retry formatting")
+            assertEquals(2, fake.operations("loadMessage").size)
+            rule.onNodeWithText("Saved text").assertExists()
+        }
+    }
+
     @Test fun unchangedAutomaticLoadLeavesOneManualRetry() {
         open { copy(needsHtmlRefresh = true) }
         awaitText("Retry formatting")

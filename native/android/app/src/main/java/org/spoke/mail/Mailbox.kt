@@ -185,10 +185,15 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
     var hit by mutableStateOf(match?.takeIf { fromSearch && it.folder != "drafts" }); private set
     val matchId get() = hit?.messageId
     private var openingContent: Map<String, ReaderContent>? = null
+    class HtmlRetry(val ready: () -> Boolean) {
+        var claimed by mutableStateOf(false)
+    }
     class OpenBody(message: Message, manual: Boolean) {
         var content = message.readerContent()
             private set
         var manualOnly by mutableStateOf(manual)
+        // Only this expansion can retry. A collapse or replacement discards the opportunity.
+        var htmlRetry by mutableStateOf<HtmlRetry?>(null)
         var refreshedContent by mutableStateOf<ReaderContent?>(null)
             private set
         private var pendingVersion: String? = null
@@ -237,12 +242,16 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
         if (openBody(message) != null) openedBodies.remove(message.id)
     }
     fun triedHtml(message: Message) = message.id in htmlAttempts
-    fun canAutoRefresh(message: Message) = message.autoRefreshHtml() && openBody(message)?.manualOnly == false &&
-        !triedHtml(message)
+    fun canAutoRefresh(message: Message): Boolean {
+        val body = openBody(message) ?: return false
+        return message.autoRefreshHtml() && !body.manualOnly &&
+            (!triedHtml(message) || body.htmlRetry?.let { !it.claimed && it.ready() } == true)
+    }
 
     fun claimHtmlRefresh(message: Message): Boolean {
         if (!canAutoRefresh(message)) return false
-        attemptedHtml(message)
+        val retry = openBody(message)?.htmlRetry
+        if (retry == null) attemptedHtml(message) else retry.claimed = true
         return true
     }
 
@@ -256,7 +265,10 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
     }
 
     fun attemptedHtml(message: Message) {
-        if (message.accountId == key.accountId && message.threadId == key.threadId) htmlAttempts[message.id] = true
+        if (message.accountId == key.accountId && message.threadId == key.threadId) {
+            openBody(message)?.htmlRetry = null
+            htmlAttempts[message.id] = true
+        }
     }
 
     private var knownBodies: Map<String, Boolean>? = null
@@ -1628,12 +1640,13 @@ internal class Mailbox(
         val owner = account(source.key.accountId) ?: return null
         val load = MessageLoad(message, automatic)
         val body = source.openBody(message)
+        val retry = if (automatic) body?.htmlRetry else null
         fun selected() = scope.isActive && account(owner.id) == owner && canLoadMessage(source, message)
         fun stillReading() = body != null && source.openBody(message) === body && visible &&
             contactPreview == null && !changingAddress && reading()
         fun eligible() = selected() && messages.singleOrNull { it.id == message.id }?.let {
             load.matches(it) && it.canLoad(owner) &&
-                (!automatic || it.autoRefreshHtml() && stillReading()) &&
+                (!automatic || it.autoRefreshHtml() && stillReading() && (retry == null || retry.ready())) &&
                 (!senderRequest || it.wantsReaderHtml() && reading())
         } == true
         fun current() = eligible() && (!automatic || owner.id !in savingDisplay)
@@ -1653,6 +1666,12 @@ internal class Mailbox(
                         onDispatch = { load.dispatched = true }, needed = ::needed) else null
                     if (!blockedBySave) return result
                 } catch (e: MailError) {
+                    // Silent sign-in can be the first request to hit an outage.
+                    if (retry == null && (e.code == "offline" || e.code == "rateLimited") &&
+                        currentCoroutineContext().isActive && current() && account(owner.id) === owner) {
+                        val recovered = sync.afterNextCheck(owner)
+                        body?.htmlRetry = ThreadVisit.HtmlRetry { threadProblem == null && recovered() }
+                    }
                     // The engine reports a veto on its refresh lane as a conflict.
                     if (!blockedBySave || e.code != "conflict") throw e
                 }
@@ -1667,6 +1686,12 @@ internal class Mailbox(
         val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val receipt = CompletableDeferred<String?>()
             try {
+                if (retry != null) {
+                    // The successful check may have replaced the saved body before the watch runs.
+                    loadThread()
+                    reader?.join()
+                    if (threadProblem != null || !eligible()) return@launch
+                }
                 if (automatic && (!engine.imageSettings(owner.id).formats(message) || !eligible())) return@launch
                 if (body != null && message.wantsReaderHtml()) {
                     // A watch read can observe the write before the provider call returns, or
@@ -1700,7 +1725,7 @@ internal class Mailbox(
             catch (e: Exception) {
                 receipt.complete(null)
                 if (!isActive || !selected()) return@launch
-                if (automatic && load.dispatched && e.code == "conflict" && stillReading()) {
+                if (automatic && retry == null && load.dispatched && e.code == "conflict" && stillReading()) {
                     loadThread()
                     reader?.join()
                     if (threadProblem == null && selected() && stillReading()) {
@@ -1728,7 +1753,7 @@ internal class Mailbox(
                 receipt.complete(null)
                 load.beforeShow = null
                 if (messageLoad === load && automatic && !load.dispatched && (!isActive || !eligible())) {
-                    source.releaseHtmlRefresh(message)
+                    if (retry == null) source.releaseHtmlRefresh(message) else retry.claimed = false
                 }
                 if (messageLoad === load && load.problem == null) messageLoad = null
             }

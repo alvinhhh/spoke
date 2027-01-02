@@ -66,6 +66,21 @@ class ScreenTest {
 
     // List
 
+    @Test fun retryOpensTheSameConversationAfterLocalStorageRecovers() {
+        start()
+        fake.loseReply += "thread"
+        quote.performClick()
+        shown("Cannot open local mail")
+        assertTrue(fake.operations("markViewedRead").isEmpty())
+        tap("Try again")
+        shown("The new quote is USD 650")
+        rule.onAllNodesWithText("Cannot open local mail", substring = true).assertCountEquals(0)
+        assertEquals(1, fake.operations("markViewedRead").size)
+        assertTrue(fake.operations("loadMessage").isEmpty())
+        back()
+        quote.assertIsDisplayed()
+    }
+
     @Test fun rowOpensItsThreadAndBackReturns() {
         start()
         quote.performClick()

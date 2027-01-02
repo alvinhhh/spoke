@@ -628,7 +628,7 @@ internal class Engine internal constructor(
         receiveFrom(mailbox, credential)
     }
     suspend fun loadMessage(mailbox: Account, message: Message, credential: String, needed: () -> Boolean = { true }) =
-        request<SyncResult>("loadMessage", refresh, eligible = {
+        request<SyncResult>("loadMessage", refresh, syncAccount = mailbox.id, eligible = {
             // A viewport or account can change while waiting for the engine's refresh lane.
             val snapshot = Snapshot.takeSnapshot()
             try { snapshot.enter { needed() } } finally { snapshot.dispose() }

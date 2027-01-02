@@ -15,6 +15,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
@@ -253,7 +254,7 @@ class ReaderDisplayTest {
         runCurrent()
         assertEquals(1, host.fake.operations("loadMessage").size)
         assertNull(vm.messageLoad)
-        assertFalse(next.canAutoRefresh(old))
+        assertTrue(next.canAutoRefresh(old))
         assertTrue(vm.canLoadMessage(next, old))
         vm.loadMessage(next, old) { true }
         runCurrent()
@@ -477,6 +478,152 @@ class ReaderDisplayTest {
         fun release() = checkNotNull(edit).also { edit = null }.run()
     }
 
+    @Test fun oneFailedLocalReadKeepsTheFormattingReceiptWithoutAnotherDownload() = runTest {
+        for (permanent in listOf(false, true)) {
+            val host = testHost()
+            val vm = reader(host)
+            val visit = requireNotNull(vm.visit)
+            val reads = host.fake.operations("thread").size
+            host.google.beforeSilent = {
+                host.fake.deliver(hydrated)
+                if (permanent) host.fake.lostReplies += "thread" else host.fake.loseReply += "thread"
+            }
+            val load = launch { vm.refreshReaderHtml(visit, old) { true } }
+            runCurrent()
+            assertTrue(load.isCompleted)
+            assertEquals(1, host.fake.operations("loadMessage").size)
+            assertEquals(reads + 2, host.fake.operations("thread").size)
+            if (permanent) {
+                assertEquals("storage", vm.threadProblem)
+                assertNull(vm.messages.single().readerHtml)
+                host.fake.lostReplies.clear()
+                vm.retryThread(visit)
+                runCurrent()
+                assertNull(vm.threadProblem)
+                assertTrue(visit.openedWith(vm.messages.single()))
+                assertEquals(1, host.fake.operations("loadMessage").size)
+            } else {
+                assertNull(vm.threadProblem)
+                assertEquals(hydrated.readerHtml, vm.messages.single().readerHtml)
+                assertTrue(visit.openedWith(vm.messages.single()))
+            }
+        }
+    }
+
+    @Test fun retryAfterStorageFailureRequiresTheSameLayoutAndExpansion() = runTest {
+        for (collapse in listOf(false, true)) {
+            val host = testHost()
+            val vm = reader(host)
+            val visit = requireNotNull(vm.visit)
+            host.google.beforeSilent = {
+                host.fake.deliver(hydrated)
+                host.fake.lostReplies += "thread"
+            }
+            launch { vm.refreshReaderHtml(visit, old) { true } }
+            runCurrent()
+            assertEquals("storage", vm.threadProblem)
+            if (collapse) {
+                visit.closedBody(old)
+                visit.openedBody(old)
+            } else {
+                host.fake.deliver(hydrated.copy(pictures = layout.copy(version = "replacement")))
+            }
+            host.fake.lostReplies.clear()
+            vm.retryThread(visit)
+            runCurrent()
+            assertNull(vm.threadProblem)
+            assertEquals(hydrated.readerHtml, vm.messages.single().readerHtml)
+            assertFalse(visit.openedWith(vm.messages.single()))
+            assertEquals(1, host.fake.operations("loadMessage").size)
+        }
+    }
+
+    @Test fun initialReadFailureRecoveredByWatchMarksOnlyTheOriginalOpen() = runTest {
+        val host = testHost()
+        host.fake.accounts += owner
+        val unread = old.copy(unread = true, needsHtmlRefresh = false)
+        host.fake.deliver(unread)
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false, markReadOnOpen = true), listOf(owner)) {}
+        backgroundScope.launch { vm.foreground() }
+        runCurrent()
+        host.fake.loseReply += "thread"
+        vm.open(key)
+        runCurrent()
+        assertEquals("storage", vm.threadProblem)
+        assertTrue(host.fake.operations("markViewedRead").isEmpty())
+        for (letter in listOf(unread, unread.copy(id = "late", at = NOW + 1))) {
+            host.fake.deliver(letter)
+            advanceTimeBy(2500)
+            runCurrent()
+            assertNull(vm.threadProblem)
+            assertEquals(1, host.fake.operations("markViewedRead").size)
+        }
+    }
+
+    @Test fun collapsingBeforeDispatchAllowsOnlyAnExplicitReopenToRetry() = runTest {
+        val host = testHost()
+        val vm = reader(host)
+        val visit = requireNotNull(vm.visit)
+        val gate = CompletableDeferred<Unit>()
+        host.google.beforeSilent = { gate.await() }
+        val first = launch { vm.refreshReaderHtml(visit, old) { true } }
+        runCurrent()
+        assertNotNull(vm.messageLoad)
+        visit.closedBody(old)
+        first.cancel()
+        gate.complete(Unit)
+        runCurrent()
+        assertFalse(visit.canAutoRefresh(old))
+        assertTrue(host.fake.operations("loadMessage").isEmpty())
+        visit.openedBody(old)
+        launch { vm.refreshReaderHtml(visit, old) { true } }
+        runCurrent()
+        assertEquals(1, host.fake.operations("loadMessage").size)
+    }
+
+    @Test fun aStoredFlagChangeCanResolveOneConflictBeforeTheWatchCatchesUp() = runTest {
+        for (replace in listOf(false, true)) {
+            val host = testHost()
+            val receipt = old.copy(contentVersion = "same")
+            val vm = reader(host, receipt)
+            val visit = requireNotNull(vm.visit)
+            val changed = receipt.copy(starred = true, revision = "starred", contentVersion = if (replace) "new" else "same")
+            host.google.beforeSilent = {
+                host.fake.deliver(changed)
+                host.fake.failures["loadMessage"] = "conflict"
+                host.google.beforeSilent = {
+                    host.fake.deliver(changed.copy(revision = "changed-again"))
+                }
+            }
+            launch { vm.refreshReaderHtml(visit, receipt) { true } }
+            runCurrent()
+            val requests = host.fake.operations("loadMessage")
+            assertEquals(if (replace) 1 else 2, requests.size)
+            assertEquals(JsonPrimitive("v1"), requests.first()["messageRevision"])
+            if (!replace) assertEquals(JsonPrimitive("starred"), requests.last()["messageRevision"])
+            assertFalse(visit.canAutoRefresh(vm.messages.single()))
+        }
+    }
+
+    @Test fun cancellingAfterDispatchDoesNotAllowAnotherAutomaticRequest() = runTest {
+        val main = HeldEdit()
+        val host = TestHost(backgroundScope + main, StandardTestDispatcher(testScheduler)) { 0 }
+        val vm = reader(host)
+        val visit = requireNotNull(vm.visit)
+        main.holdWhen = { host.fake.operations("loadMessage").isNotEmpty() }
+        val refresh = launch { vm.refreshReaderHtml(visit, old) { true } }
+        runCurrent()
+        assertNull(main.holdWhen)
+        refresh.cancel()
+        runCurrent()
+        main.release()
+        runCurrent()
+        assertFalse(visit.canAutoRefresh(old))
+        launch { vm.refreshReaderHtml(visit, old) { true } }
+        runCurrent()
+        assertEquals(1, host.fake.operations("loadMessage").size)
+    }
+
     @Test fun watchCanReadBeforeTheReceiptOrReplaceItsRereadOnlyForTheSameExpansion() = runTest {
         for (beforeReceipt in listOf(true, false)) for (collapse in listOf(false, true)) {
             val main = HeldEdit()
@@ -558,7 +705,7 @@ class ReaderDisplayTest {
             runCurrent()
             assertEquals(collapse == old, first.isCompleted)
             if (collapse == old) assertNull(vm.messageLoad)
-            assertTrue(visit.triedHtml(old))
+            assertEquals(collapse != old, visit.triedHtml(old))
             assertTrue(host.fake.operations("loadMessage").isEmpty())
             assertFalse(waiting.isCompleted)
             assertFalse(visit.triedHtml(second))
@@ -762,10 +909,52 @@ class ReaderDisplayTest {
         assertTrue(host.fake.operations("loadMessage").isEmpty())
     }
 
+    @Test fun flagChangeBeforeDispatchCanLoadOnlyTheCurrentReceipt() = runTest {
+        for (replaceBody in listOf(false, true)) {
+            val host = testHost()
+            val vm = reader(host)
+            val visit = requireNotNull(vm.visit)
+            val wait = CompletableDeferred<Unit>()
+            host.google.beforeSilent = { wait.await() }
+            val first = launch { vm.refreshReaderHtml(visit, old) { true } }
+            runCurrent()
+            assertNotNull(vm.messageLoad)
+            val flagged = old.copy(revision = "starred", starred = true,
+                body = if (replaceBody) "Different purchase" else old.body)
+            host.fake.deliver(flagged)
+            advanceTimeBy(2500)
+            runCurrent()
+            val current = vm.messages.single()
+            assertEquals(flagged.revision, current.revision)
+            // Replace the panel while the first request is still waiting for authorization.
+            first.cancel()
+            val retry = launch { vm.refreshReaderHtml(visit, current) { true } }
+            runCurrent()
+            assertTrue(host.fake.operations("loadMessage").isEmpty())
+            host.fake.deliver(hydrated)
+            wait.complete(Unit)
+            runCurrent()
+            Snapshot.sendApplyNotifications()
+            runCurrent()
+            assertTrue(retry.isCompleted)
+            val requests = host.fake.operations("loadMessage")
+            if (replaceBody) {
+                assertTrue(requests.isEmpty())
+                assertFalse(visit.openedWith(hydrated))
+            } else {
+                assertEquals(JsonPrimitive("starred"), requests.single()["messageRevision"])
+                assertEquals(hydrated.readerHtml, vm.messages.single().readerHtml)
+                assertTrue(visit.openedWith(vm.messages.single()))
+            }
+        }
+    }
+
     @Test fun flagsKeepTheSameRenderingButNeverRetargetAProviderRequest() {
         val flagged = hydrated.copy(revision = "flagged", starred = true, unread = true)
         assertEquals(hydrated.readerContent(), flagged.readerContent())
-        assertFalse(MessageLoad(hydrated).matches(flagged))
+        val load = MessageLoad(hydrated, automatic = true)
+        assertTrue(load.sameBody(flagged))
+        assertFalse(load.matches(flagged))
         val visit = ThreadVisit(key, false, null)
         visit.checkNewMessages(listOf(hydrated))
         assertTrue(visit.openedWith(flagged))
@@ -773,6 +962,7 @@ class ReaderDisplayTest {
             hydrated.copy(id = "other"), hydrated.copy(at = NOW + 1), hydrated.copy(folder = "spam"),
             hydrated.copy(pictures = layout.copy(version = "changed")))) {
             assertNotEquals(hydrated.readerContent(), replacement.readerContent())
+            assertFalse(load.sameBody(replacement))
             assertFalse(visit.openedWith(replacement))
         }
         for (replacement in listOf(hydrated.copy(body = "Coffee"), hydrated.copy(readerHtml = "<p>Other</p>"),
@@ -1047,6 +1237,53 @@ class ReaderDisplayTest {
 @Config(application = TestApp::class)
 class ReaderDisplayEffectTest {
     @get:Rule val rule = createEmptyComposeRule()
+
+    @Test fun queuedFormattingResumesWhenVisibilityReturnsBeforeTheNextFrame() {
+        val scope = (RuntimeEnvironment.getApplication() as TestApp).host.scope
+        val host = TestHost(scope, Dispatchers.Main.immediate) { 0 }
+        val fake = host.fake.install(sample = false)
+        fake.accounts.replaceAll { if (it.id == "work") it.copy(provider = Provider.gmail) else it }
+        val owner = fake.accounts.first { it.id == "work" }
+        val key = ThreadKey(owner.id, "quote")
+        val message = fake.thread(key).last().copy(body = "Receipt", revision = "v1", imagesScanned = true,
+            needsHtmlRefresh = true, attachments = emptyList())
+        fake.deliver(message)
+        fake.answers["readerImages"] = Json.parseToJsonElement("""{"formatted":true,"always":false,"senders":[]}""")
+        fake.answers["loadMessage"] = Json.parseToJsonElement("""{"more":false,"changed":0}""")
+        val vm = Mailbox(host, host.engine, scope, Settings(sample = false, markReadOnOpen = false), listOf(owner)) {}
+        val gate = CompletableDeferred<Unit>()
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            var foreground = scope.launch { vm.foreground() }
+            try {
+                activity.onActivity {
+                    vm.open(key)
+                    host.google.beforeSilent = { gate.await() }
+                    it.setContent { SpokeTheme { Conversation(vm, key, back = {}, commands = {}) } }
+                }
+                rule.waitForIdle()
+                assertNotNull(vm.messageLoad)
+                rule.mainClock.autoAdvance = false
+                rule.runOnUiThread { foreground.cancel() }
+                rule.mainClock.advanceTimeBy(1, ignoreFrameDuration = true)
+                rule.runOnUiThread {
+                    assertFalse(vm.visible)
+                    gate.complete(Unit)
+                }
+                rule.mainClock.advanceTimeBy(1, ignoreFrameDuration = true)
+                rule.runOnUiThread {
+                    assertTrue(fake.operations("loadMessage").isEmpty())
+                    foreground = scope.launch { vm.foreground() }
+                }
+                rule.mainClock.autoAdvance = true
+                rule.waitForIdle()
+                assertEquals(1, fake.operations("loadMessage").size)
+            } finally {
+                rule.mainClock.autoAdvance = true
+                foreground.cancel()
+                gate.complete(Unit)
+            }
+        }
+    }
 
     @Test fun policyAndQueuedPicturesResumeWhenVisibilityReturnsBeforeTheNextFrame() {
         val host = (RuntimeEnvironment.getApplication() as TestApp).host

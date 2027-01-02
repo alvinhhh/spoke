@@ -123,7 +123,7 @@ private const val ImageDisclosure = "Remote images can reveal when you open a me
 
 // A window can stop, or a sheet can cover the reader, before Compose removes the
 // effect. Only an interruption leaves the request unfinished, even on the same frame.
-private suspend fun Lifecycle.readerRequest(visible: () -> Boolean, request: suspend () -> Boolean) {
+internal suspend fun Lifecycle.readerRequest(visible: () -> Boolean, request: suspend () -> Boolean) {
     var finished = false
     repeatOnLifecycle(Lifecycle.State.STARTED) {
         while (!finished) {

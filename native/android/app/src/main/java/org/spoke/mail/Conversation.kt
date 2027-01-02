@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -258,7 +259,9 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                         key(item.draftId) { FollowUpLine(vm, key, item, clock, inList = false) }
                     }
                     if (vm.followUpProblem) Problem("Couldn’t load follow-ups.", action = "Try again", perform = vm::loadFollowUps)
-                    vm.threadProblem?.let { Problem(MailError(it).description) }
+                    vm.threadProblem?.let {
+                        Problem(MailError(it).description, action = "Try again", perform = { visit?.let(vm::retryThread) })
+                    }
                     if (draftOnly != null) Text("No sent or received messages.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     else if (thread.isEmpty() && vm.threadProblem == null) Waiting()
                     Summary(vm, clock)
@@ -749,7 +752,7 @@ private class ReaderParse(val document: ReaderDocument?)
     val plain = showPlain
     val issue = message.formattingProblem()
     val load = vm.messageLoad
-    val refreshing = load != null && load.matches(message) && load.automatic
+    val refreshing = load?.automatic == true && load.sameBody(message)
     val canLoad = expanded && visit != null && vm.canLoadMessage(visit, message)
     val manualFormat = canFormat && canLoad && !refreshing && message.wantsReaderHtml() &&
         (visit?.canAutoRefresh(message) == false || load?.problem != null)
@@ -812,10 +815,12 @@ private class ReaderParse(val document: ReaderDocument?)
             if (canFormat && canLoad && body != null && message.autoRefreshHtml() &&
                 images.current() && inView() && showBody) {
                 // Claiming the attempt updates the retry action. Keep the effect alive until the row leaves.
-                LaunchedEffect(visit, images, source, message.revision, body) {
-                    vm.refreshReaderHtml(visit, message) {
+                val lifecycle = LocalLifecycleOwner.current.lifecycle
+                LaunchedEffect(visit, images, source, body, lifecycle) {
+                    val reading = {
                         images.current() && inView() && showBody && showQuote == quoted && visit.openBody(message) === body
                     }
+                    lifecycle.readerRequest(reading) { vm.refreshReaderHtml(visit, message, reading) }
                 }
             }
             val reading = { images != null && images.current() && inView() && showBody && showQuote == quoted }

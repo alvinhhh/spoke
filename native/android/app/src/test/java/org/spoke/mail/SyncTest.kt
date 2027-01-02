@@ -935,6 +935,79 @@ class SyncTest {
         assertEquals(1, host.fake.operations("backgroundSync").size)
     }
 
+    private fun incompleteMessage(owner: Account) = Message(owner.id, "earlier", "thread", from = "lee@example.org",
+        senderName = "Lee", to = listOf(owner.email), cc = emptyList(), subject = "Review", body = "", at = NOW,
+        unread = true, starred = false, folder = "inbox", labels = listOf("spoke:body-unavailable"),
+        attachments = emptyList(), revision = "1")
+
+    @Test fun messageLoadWaitsOnlyForItsOwnMailboxDuringSignIn() = runTest {
+        val host = testHost()
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        val third = host.atServers()
+        host.fake.answers["loadMessage"] = Json.parseToJsonElement("""{"more":false,"changed":1}""")
+        val homeGate = CompletableDeferred<Unit>()
+        val officeGate = CompletableDeferred<Unit>()
+        var homeStarts = 0
+        host.google.beforeSilent = { homeStarts++; homeGate.await() }
+        host.microsoft.beforeSilent = { officeGate.await() }
+        val sync = launch { host.auth.refresh(host.engine, account) }
+        runCurrent()
+        var needed = true
+        val same = async { host.auth.loadMessage(host.engine, account, incompleteMessage(account)) { needed } }
+        val other = async { host.auth.loadMessage(host.engine, office, incompleteMessage(office)) { true } }
+        val thirdSync = launch { host.auth.refresh(host.engine, third) }
+        val replies = launch { host.auth.checkReplies(host.engine, office) { true } }
+        runCurrent()
+        assertEquals(1, homeStarts)
+        assertTrue(host.fake.operations("syncStandard").isEmpty())
+        officeGate.complete(Unit); runCurrent()
+        assertTrue(other.isCompleted && thirdSync.isCompleted)
+        assertEquals(SyncResult(false, 1), other.await())
+        assertEquals(JsonPrimitive(office.id), host.fake.operations("loadMessage").single()["accountId"])
+        assertTrue(sync.isActive && same.isActive && replies.isActive)
+        assertTrue(host.fake.operations("checkReplies").isEmpty())
+
+        needed = false
+        homeGate.complete(Unit); runCurrent()
+        assertNull(same.await())
+        assertEquals(1, homeStarts)
+        assertEquals(1, host.fake.operations("loadMessage").size)
+        assertEquals(1, host.fake.operations("checkReplies").size)
+    }
+
+    @Test fun engineMessageLoadUsesTheFreeSlotAndRechecksEligibilityAfterSameMailboxSync() = runTest {
+        val io = PausableDispatcher(StandardTestDispatcher(testScheduler))
+        val host = TestHost(backgroundScope, io) { currentTime / 1000 }
+        val office = host.addOutlook()
+        host.fake.accounts += account
+        host.fake.answers["loadMessage"] = Json.parseToJsonElement("""{"more":false,"changed":1}""")
+        io.holdNext = true
+        val sync = launch { host.engine.sync(account.id, "fixture") }
+        runCurrent()
+        var needed = true
+        val same = async {
+            runCatching { host.engine.loadMessage(account, incompleteMessage(account), "fixture") { needed } }
+        }
+        val other = async { host.engine.loadMessage(office, incompleteMessage(office), "fixture") }
+        val replies = launch { host.engine.checkReplies(office, "fixture") }
+        try {
+            runCurrent()
+            assertTrue(sync.isActive && same.isActive && replies.isActive)
+            assertTrue(other.isCompleted)
+            assertEquals(SyncResult(false, 1), other.await())
+            assertEquals(JsonPrimitive(office.id), host.fake.operations("loadMessage").single()["accountId"])
+            assertTrue(host.fake.operations("checkReplies").isEmpty())
+        } finally {
+            needed = false
+            io.resume?.invoke()
+            runCurrent()
+        }
+        assertEquals("conflict", same.await().exceptionOrNull()?.code)
+        assertEquals(1, host.fake.operations("loadMessage").size)
+        assertEquals(1, host.fake.operations("checkReplies").size)
+    }
+
     @Test fun aWorkerWakeCannotBlockOutlookBehindAStalledForegroundSignIn() = runTest {
         val host = testHost()
         host.fake.accounts += account
@@ -1465,18 +1538,19 @@ class SyncTest {
         checkSimultaneousSends(download = true)
     }
 
-    private suspend fun TestScope.checkSimultaneousSends(download: Boolean) {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val io = object : CoroutineDispatcher() {
-            var holdNext = false
-            var resume: (() -> Unit)? = null
-            override fun dispatch(context: CoroutineContext, block: Runnable) {
-                if (holdNext) {
-                    holdNext = false
-                    resume = { dispatcher.dispatch(context, block) }
-                } else dispatcher.dispatch(context, block)
-            }
+    private class PausableDispatcher(private val dispatcher: CoroutineDispatcher) : CoroutineDispatcher() {
+        var holdNext = false
+        var resume: (() -> Unit)? = null
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (holdNext) {
+                holdNext = false
+                resume = { dispatcher.dispatch(context, block) }
+            } else dispatcher.dispatch(context, block)
         }
+    }
+
+    private suspend fun TestScope.checkSimultaneousSends(download: Boolean) {
+        val io = PausableDispatcher(StandardTestDispatcher(testScheduler))
         val host = TestHost(backgroundScope, io) { currentTime / 1000 }
         host.fake.accounts += account
         val office = host.addOutlook()

@@ -177,6 +177,7 @@ private fun ReaderContent.samePictures(other: ReaderContent) = this == other ||
 
 /** Only a tap chooses a message. A list refresh must never retarget an open conversation. */
 internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: SearchMatch?) {
+    var markOnFirstRead = false
     // A watch read can supersede the reread started by a formatting save.
     var afterFormattingRead: ((List<Message>) -> Unit)? = null
     // The inbox row can lag a local save or disappear from a filtered list.
@@ -190,6 +191,7 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
         var manualOnly by mutableStateOf(manual)
         var refreshedContent by mutableStateOf<ReaderContent?>(null)
             private set
+        private var pendingVersion: String? = null
 
         fun redisplayed(message: Message) = OpenBody(message, manualOnly).also { next ->
             next.refreshedContent = refreshedContent?.takeIf { it.samePictures(next.content) }
@@ -203,7 +205,18 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
 
         // Only a receipt for this expansion can carry permission into the newly stored layout.
         fun refreshed(request: Message, version: String?, thread: List<Message>) {
-            if (version.isNullOrBlank() || !request.wantsReaderHtml() || request.readerContent() != content) return
+            if (!request.wantsReaderHtml() || request.readerContent() != content) return
+            pendingVersion = version
+            finishRead(thread)
+        }
+
+        // A storage error can outlive the download. Keep only the version
+        // for this expansion until its next successful local read.
+        fun awaitRead(version: String?) { pendingVersion = version }
+        fun finishRead(thread: List<Message>) {
+            val version = pendingVersion ?: return
+            pendingVersion = null
+            if (version.isBlank()) return
             val saved = candidate(thread)?.takeIf { it.pictures?.version == version } ?: return
             content = saved.readerContent()
             refreshedContent = content
@@ -211,6 +224,7 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
     }
     private val openedBodies = mutableStateMapOf<String, OpenBody>()
     private val htmlAttempts = mutableStateMapOf<String, Boolean>()
+    private val retriedFlags = mutableSetOf<String>()
 
     // Expanding an arrival permits an explicit action, never an automatic download.
     fun openedBody(message: Message) {
@@ -230,6 +244,15 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
         if (!canAutoRefresh(message)) return false
         attemptedHtml(message)
         return true
+    }
+
+    fun releaseHtmlRefresh(message: Message) { htmlAttempts.remove(message.id) }
+
+    fun retryFlagChange(previous: Message, saved: Message) {
+        if (!previous.contentVersion.isNullOrBlank() && previous.revision != saved.revision &&
+            previous.readerContent() == saved.readerContent() && retriedFlags.add(previous.id)) {
+            releaseHtmlRefresh(previous)
+        }
     }
 
     fun attemptedHtml(message: Message) {
@@ -276,6 +299,7 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
             // Retire the old expansion even if a later refresh restores the same message ID.
             for ((id, body) in openedBodies.toMap()) {
                 val message = current[id]
+                body.finishRead(messages)
                 if (message == null || message.readerContent() != body.content) {
                     openedBodies.remove(id)
                     if (message != null && body.content.samePictures(message.readerContent())) {
@@ -329,9 +353,11 @@ internal class ReplyAnchor(val visit: ThreadVisit, val owner: Account, val sourc
 internal class MessageLoad(message: Message, val automatic: Boolean = false) {
     private val content = message.readerContent()
     private val revision = message.revision
+    @Volatile var dispatched = false
     var problem by mutableStateOf<String?>(null)
     var beforeShow: (suspend (List<Message>) -> Unit)? = null
-    fun matches(message: Message) = message.revision == revision && message.readerContent() == content
+    fun sameBody(message: Message) = message.readerContent() == content
+    fun matches(message: Message) = message.revision == revision && sameBody(message)
 }
 
 internal class ThreadDraftSource(val visit: ThreadVisit, val owner: Account)
@@ -1543,8 +1569,17 @@ internal class Mailbox(
     private fun open(next: ThreadVisit) {
         closeThread()
         visit = next
-        loadThread(opening = visible && settings.markReadOnOpen)
+        next.markOnFirstRead = visible && settings.markReadOnOpen
+        loadThread()
     }
+    fun retryThread(source: ThreadVisit) {
+        if (visit !== source || threadProblem == null || reader?.isActive == true || !visible ||
+            place != Place.Mail || editor != null || setup != null || labeling != null || removing || changingAddress ||
+            account(source.key.accountId) == null || filter != null && filter != source.key.accountId) return
+        threadProblem = null
+        loadThread()
+    }
+
     fun closeThread() {
         contactPreview = null
         clearCompose()
@@ -1565,17 +1600,27 @@ internal class Mailbox(
         startMessageLoad(source, message, automatic = false, reading = reading)
     }
 
-    suspend fun refreshReaderHtml(source: ThreadVisit, message: Message, reading: () -> Boolean) {
-        val body = source.openBody(message) ?: return
-        if (!source.canAutoRefresh(message)) return
-        // A disappearing row cancels only its own request, never a manual download.
-        // Marking the opening message read can change its revision before dispatch.
-        reader?.join()
-        snapshotFlow { messageLoad?.let { it.problem == null } == true }.first { !it }
-        awaitDisplay(source.key.accountId)
-        if (messageLoad != null || source.openBody(message) !== body || !source.canAutoRefresh(message)) return
-        val job = startMessageLoad(source, message, automatic = true, reading = reading) ?: return
-        try { job.join() } finally { job.cancel() }
+    // False means the effect was interrupted and can resume when visible.
+    suspend fun refreshReaderHtml(source: ThreadVisit, message: Message, reading: () -> Boolean): Boolean {
+        val body = source.openBody(message) ?: return true
+        if (!source.canAutoRefresh(message) && messageLoad?.automatic != true) return true
+        while (true) {
+            reader?.join()
+            snapshotFlow { messageLoad?.let { it.problem == null } == true }.first { !it }
+            awaitDisplay(source.key.accountId)
+            // Another expansion may have resumed after the same settings write.
+            if (messageLoad != null && messageLoad?.problem == null) continue
+            val shown = messages.singleOrNull { it.id == message.id } ?: return true
+            if (messageLoad != null || visit !== source || source.openBody(shown) !== body ||
+                !source.canAutoRefresh(shown)) return true
+            if (!visible || !reading()) return false
+            val job = startMessageLoad(source, shown, automatic = true, reading = reading) ?: return true
+            // A disappearing row cancels only its own request, never a manual download.
+            try { job.join() } finally { job.cancel() }
+            if (source.openBody(shown) !== body || !source.canAutoRefresh(shown)) return true
+            if (messages.singleOrNull { it.id == shown.id }?.revision == shown.revision) return false
+            // A flag edit changed the revision, but not the displayed content.
+        }
     }
 
     private fun startMessageLoad(source: ThreadVisit, message: Message, automatic: Boolean, reading: () -> Boolean,
@@ -1593,7 +1638,7 @@ internal class Mailbox(
         } == true
         fun current() = eligible() && (!automatic || owner.id !in savingDisplay)
         suspend fun request(): SyncResult? {
-            if (!automatic) return host.auth.loadMessage(engine, owner, message, ::current)
+            if (!automatic) return host.auth.loadMessage(engine, owner, message, needed = ::current)
             while (true) {
                 // Only a veto before dispatch can wait and retry. A provider conflict is final.
                 var blockedBySave = false
@@ -1604,7 +1649,8 @@ internal class Mailbox(
                     return false
                 }
                 try {
-                    val result = if (needed()) host.auth.loadMessage(engine, owner, message, ::needed) else null
+                    val result = if (needed()) host.auth.loadMessage(engine, owner, message,
+                        onDispatch = { load.dispatched = true }, needed = ::needed) else null
                     if (!blockedBySave) return result
                 } catch (e: MailError) {
                     // The engine reports a veto on its refresh lane as a conflict.
@@ -1647,10 +1693,22 @@ internal class Mailbox(
                 reader?.join()
                 // Follow a superseding read only while it still owes this expansion a check.
                 while (load.beforeShow != null) (reader?.takeIf { it.isActive } ?: break).join()
+                if (threadProblem == "storage" && load.beforeShow != null && current() && stillReading()) {
+                    body?.awaitRead(result.readerImageVersion)
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 receipt.complete(null)
-                if (!isActive || !current()) return@launch
+                if (!isActive || !selected()) return@launch
+                if (automatic && load.dispatched && e.code == "conflict" && stillReading()) {
+                    loadThread()
+                    reader?.join()
+                    if (threadProblem == null && selected() && stillReading()) {
+                        messages.singleOrNull { it.id == message.id }?.let { source.retryFlagChange(message, it) }
+                    }
+                    return@launch
+                }
+                if (!current()) return@launch
                 // A permanent error can still update the issue on the saved message.
                 if (message.wantsReaderHtml()) {
                     loadThread()
@@ -1669,6 +1727,9 @@ internal class Mailbox(
                 // A cancelled request must also release a waiting watch read.
                 receipt.complete(null)
                 load.beforeShow = null
+                if (messageLoad === load && automatic && !load.dispatched && (!isActive || !eligible())) {
+                    source.releaseHtmlRefresh(message)
+                }
                 if (messageLoad === load && load.problem == null) messageLoad = null
             }
         }
@@ -1720,7 +1781,7 @@ internal class Mailbox(
         }.await()
     }
 
-    private fun loadThread(opening: Boolean = false) {
+    private fun loadThread() {
         val current = visit ?: return
         val key = current.key
         val owner = account(key.accountId)
@@ -1743,10 +1804,19 @@ internal class Mailbox(
             try {
                 awaitDisplay(key.accountId)
                 if (!isActive || visit !== current || account(key.accountId) != owner) return@launch
-                val thread = engine.thread(key)
+                val thread = try {
+                    engine.thread(key)
+                } catch (e: MailError) {
+                    // Read the saved body once more before losing its image
+                    // receipt. This never requests a second provider download.
+                    if (e.code != "storage" || !sameVisit() || !visible || messageLoad?.beforeShow == null) throw e
+                    engine.thread(key)
+                }
                 if (!isActive || visit !== current || account(key.accountId) != owner) return@launch
                 messageLoad?.beforeShow?.invoke(thread)
                 if (!isActive || visit !== current || account(key.accountId) != owner) return@launch
+                val opening = current.markOnFirstRead
+                current.markOnFirstRead = false
                 showMessages(thread)
                 val onRead = current.afterFormattingRead
                 current.afterFormattingRead = null
@@ -1771,6 +1841,7 @@ internal class Mailbox(
             catch (e: Exception) {
                 if (isActive && visit === current) {
                     current.afterFormattingRead = null
+                    if (e.code != "storage") current.markOnFirstRead = false
                     threadProblem = e.code
                 }
             }

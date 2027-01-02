@@ -218,12 +218,20 @@ internal class Authorization(
     suspend fun checkReplies(engine: Engine, account: Account, needed: suspend () -> Boolean) =
         receive(engine, account, needed) { engine.checkReplies(account, it) }
 
-    suspend fun loadMessage(engine: Engine, account: Account, message: Message, needed: () -> Boolean) =
-        receive(engine, account, { message.canLoad(account) && needed() }) { engine.loadMessage(account, message, it, needed) }
+    suspend fun loadMessage(engine: Engine, account: Account, message: Message, onDispatch: () -> Unit = {},
+                            needed: () -> Boolean) =
+        receive(engine, account, { message.canLoad(account) && needed() }, syncAccount = account.id) {
+            // Only the last eligibility check runs on the engine's mailbox lane.
+            engine.loadMessage(account, message, it) {
+                needed().also { accepted -> if (accepted) onDispatch() }
+            }
+        }
 
     /** A reminder or an open message can disappear while waiting for the lock or for a silent sign-in. */
-    private suspend fun receive(engine: Engine, account: Account, needed: suspend () -> Boolean,
-                                request: suspend (String) -> SyncResult): SyncResult? = lock.withLock {
+    private suspend fun receive(
+        engine: Engine, account: Account, needed: suspend () -> Boolean,
+        syncAccount: String? = null, request: suspend (String) -> SyncResult,
+    ): SyncResult? = lock.withLock(syncAccount) {
         suspend fun current() = !account.sample && engine.accounts().any {
             it.id == account.id && !it.sample && it.provider == account.provider && it.email == account.email
         } && needed()

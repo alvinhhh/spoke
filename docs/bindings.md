@@ -123,6 +123,10 @@ When a listing repeatedly expires or loops through the same pages, the engine pa
 
 The list’s `incomplete` flag also covers missing bodies and gaps in search. It can remain true after all listings finish. Keep those warnings in search and account details. Use `checked` on a sync response to recognize a productive recheck when `changed` is zero. A page that lists a message but cannot read it can commit its ID for a later repair. That repair retains any usable cached copy and has its own retry time.
 
+When Outlook restarts a listing, Spoke checks each continuation item against its current metadata. It can reuse a complete local copy if the account, folder, revision and message state still match. The engine checks that copy again when saving the page. A missing item stays on the device until the provider confirms its removal.
+
+A quiet foreground response can include `historyReady: true` when Outlook has a saved listing ready to continue. A client with time left in its refresh round can request another page if `more` and `incomplete` are both true. Keep the usual page limit, interruption rules and provider pauses. The hint expires with the round.
+
 ## Gmail import pauses
 
 When the next page would exceed the mailbox’s local read budget, the engine returns `more: false`, `incomplete: true` and `resumeAt` in Unix seconds. Keep the inbox marked incomplete. Schedule the next read for that mailbox at or after that time. Other accounts can continue. A background call can include changes from pages it finished before the pause.

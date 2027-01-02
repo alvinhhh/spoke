@@ -169,11 +169,101 @@ fn mailbox(entries: Value, lookup: Option<Result<Value>>, more: bool) -> Client<
     }
 }
 
+#[test]
+fn an_archive_page_uses_its_own_folder_even_when_inbox_lookups_fail() {
+    let mut client = mailbox(json!([]), None, false);
+    client.folder_ids.get_mut().unwrap().clear();
+    client.cache_folder("archive", "Out").unwrap();
+    client.transport.failure = Some(("/v1.0/me/mailFolders/inbox", Err(Error::Offline)));
+
+    assert_eq!(client.visible_folder("Out").unwrap(), "archive");
+    assert!(client.transport.requests.lock().unwrap().is_empty());
+    // A different ID can mean a move. Never guess its current folder.
+    assert_eq!(client.visible_folder("Elsewhere"), Err(Error::Offline));
+}
+
 fn item(folder: &str, revision: &str) -> Value {
     json!({
         "id":"m", "conversationId":"thread", "parentFolderId":folder,
         "isRead":true, "flag":null, "categories":[], "changeKey":revision, "bccRecipients":[]
     })
+}
+
+#[test]
+fn a_saved_body_requires_a_complete_match_after_an_outlook_restart() {
+    let mut row = item("In", "key");
+    row["flag"] = json!({"flagStatus": "notFlagged"});
+    row["receivedDateTime"] = json!("2025-05-01T12:00:00Z");
+    row["categories"] = json!(["Yellow", "Blue"]);
+    let known = CachedRevision {
+        id: "m".into(),
+        account_id: "work".into(),
+        folder: "inbox".into(),
+        revision: "key".into(),
+        thread_id: "thread".into(),
+        at: received_at(&row).unwrap(),
+        unread: false,
+        starred: false,
+        labels: vec!["Blue".into(), "Yellow".into()],
+    };
+    let read = |fresh: Value, cached: &CachedRevision| {
+        // The saved page always lists the old state. Only the second response is current.
+        let client = mailbox(json!([row]), Some(Ok(fresh)), false);
+        let page = client
+            .graph_listing_continuation("inbox", NEXT, 12, &|_| {
+                HashMap::from([("m".into(), cached.clone())])
+            })
+            .unwrap();
+        assert!(client.transport.lookup.lock().unwrap().is_none());
+        assert_eq!(page.cursor.as_deref(), Some(NEW));
+        page
+    };
+    let same = read(row.clone(), &known);
+    assert!(same.messages.is_empty());
+    assert_eq!(same.revalidated, std::slice::from_ref(&known));
+    assert!(
+        serde_json::to_value(&same)
+            .unwrap()
+            .get("revalidated")
+            .is_none()
+    );
+
+    for (field, value) in [
+        ("conversationId", json!("another")),
+        ("changeKey", json!("revised")),
+        ("receivedDateTime", json!("2025-05-01T12:00:01Z")),
+        ("isRead", json!(false)),
+        ("categories", json!(["Blue"])),
+        ("flag", json!({"flagStatus":"flagged"})),
+        ("flag", json!({"flagStatus":"unknownFutureValue"})),
+        (
+            "bccRecipients",
+            json!([{"emailAddress":{"address":"desk@example.test"}}]),
+        ),
+        ("parentFolderId", json!("Out")),
+    ] {
+        let mut current = row.clone();
+        current[field] = value;
+        let page = read(current, &known);
+        assert_eq!(page.messages.len(), 1, "{field}");
+        assert!(page.revalidated.is_empty(), "{field}");
+    }
+    for previous in [
+        CachedRevision {
+            id: "different".into(),
+            ..known.clone()
+        },
+        CachedRevision {
+            account_id: "personal".into(),
+            ..known.clone()
+        },
+        CachedRevision {
+            folder: "archive".into(),
+            ..known.clone()
+        },
+    ] {
+        assert_eq!(read(row.clone(), &previous).messages.len(), 1);
+    }
 }
 
 fn search_item(id: &str, subject: &str) -> Value {

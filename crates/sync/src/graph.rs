@@ -242,11 +242,10 @@ struct InboxWindow {
 /// Only IDs in the previous window can tell us where to stop.
 type InboxCache<'a> = &'a dyn Fn(&[&str]) -> HashSet<String>;
 
-type RevisionCache<'a> = &'a dyn Fn(&[&str]) -> HashMap<String, spoke_model::InboxRevision>;
-
-enum InboxRead<'a> {
+enum GraphRead<'a> {
     Head(InboxPage<'a>),
-    Changes(RevisionCache<'a>),
+    Changes(Rechecks<'a>),
+    Relist(&'a str, Rechecks<'a>),
 }
 
 struct InboxPage<'a> {
@@ -419,17 +418,24 @@ impl InboxWindow {
     }
 }
 
-fn same_revision(item: &Value, cached: &spoke_model::InboxRevision) -> bool {
-    item["changeKey"] == cached.revision
-        && item["conversationId"] == cached.thread
+fn same_revision(item: &Value, cached: &CachedRevision) -> bool {
+    item["id"] == cached.id
+        && !cached.revision.is_empty()
+        && item["changeKey"] == cached.revision
+        && item["conversationId"] == cached.thread_id
         && received_at(item) == Some(cached.at)
         && item["isRead"].as_bool() == Some(!cached.unread)
-        && item["flag"]["flagStatus"]
-            .as_str()
-            .is_some_and(|flag| (flag == "flagged") == cached.starred)
+        && match item["flag"]["flagStatus"].as_str() {
+            Some("flagged") => cached.starred,
+            Some("notFlagged" | "complete") => !cached.starred,
+            _ => false,
+        }
         && item["bccRecipients"].as_array().is_some_and(Vec::is_empty)
         && !cached.labels.iter().any(|label| label == BODY_UNAVAILABLE)
-        && categories(item).is_ok_and(|labels| labels == cached.labels)
+        && categories(item).is_ok_and(|mut labels| {
+            labels.sort_unstable();
+            labels == cached.labels
+        })
 }
 
 fn received_at(item: &Value) -> Option<i64> {
@@ -678,6 +684,18 @@ impl<T: Transport> Client<T> {
     }
 
     fn folder_key(&self, id: &str) -> Result<String> {
+        // An Archive page already resolved Archive. Don't make every message
+        // on that page depend on unrelated folders being reachable as well.
+        // Only use a positive match from this client's own folder lookups.
+        if !id.is_empty() {
+            let ids = self.folder_ids.lock().map_err(|_| Error::Protocol)?;
+            if let Some((key, _)) = WELL_KNOWN
+                .into_iter()
+                .find(|(key, _)| *key != id && ids.get(*key).is_some_and(|known| known == id))
+            {
+                return Ok(key.into());
+            }
+        }
         for (key, _) in WELL_KNOWN {
             match self.resolve_folder(key) {
                 Ok(value) if value == id => return Ok(key.into()),
@@ -1078,12 +1096,13 @@ impl<T: Transport> Client<T> {
         next: Option<&str>,
         listing: Listing,
         limit: u16,
-        read: Option<InboxRead<'_>>,
+        read: Option<GraphRead<'_>>,
     ) -> Result<(Page, usize)> {
-        let (head_cache, revisions) = match read {
-            Some(InboxRead::Head(cache)) => (Some(cache), None),
-            Some(InboxRead::Changes(cache)) => (None, Some(cache)),
-            None => (None, None),
+        let (head_cache, revisions, relist) = match read {
+            Some(GraphRead::Head(cache)) => (Some(cache), None, None),
+            Some(GraphRead::Changes(cache)) => (None, Some(cache), None),
+            Some(GraphRead::Relist(folder, cache)) => (None, Some(cache), Some(folder)),
+            None => (None, None, None),
         };
         let delta = matches!(listing, Listing::Delta(_) | Listing::DeltaContinuation);
         let head_rows = head_cache.as_ref().map(|_| INBOX_HEAD_ROWS);
@@ -1203,11 +1222,12 @@ impl<T: Transport> Client<T> {
         // Read the local state once per page. A move, conflicting duplicate
         // or continuation must still be resolved by immutable ID *before*
         // comparing versions. The earlier listing might be out of date.
-        let cached = revisions
+        let mut cached = revisions
             .filter(|_| !ids.is_empty())
             .map(|read| read(&ids))
             .unwrap_or_default();
-        let resolve = |id: &str, retry: Option<&mut coverage::ImportRetry>| {
+        let mut verified = Vec::new();
+        let mut resolve = |id: &str, retry: Option<&mut coverage::ImportRetry>| {
             use std::borrow::Cow;
             let item = match current_item(id) {
                 Some(item) => Cow::Borrowed(item),
@@ -1223,7 +1243,15 @@ impl<T: Transport> Client<T> {
                 }
             };
             let folder = self.visible_folder(required(&item, "parentFolderId")?)?;
-            if folder == "inbox" && cached.get(id).is_some_and(|old| same_revision(&item, old)) {
+            if folder == relist.unwrap_or("inbox")
+                && let Some(old) = cached.remove(id)
+                && old.account_id == self.account.id
+                && old.folder == folder
+                && same_revision(&item, &old)
+            {
+                if relist.is_some() {
+                    verified.push(old);
+                }
                 return Ok(None);
             }
             Ok(Some((item, folder)))
@@ -1290,6 +1318,7 @@ impl<T: Transport> Client<T> {
         }
         if delta {
             page.messages.reverse();
+            page.revalidated = verified;
         }
         Ok((page, items.len()))
     }
@@ -1403,7 +1432,7 @@ impl<T: Transport> Client<T> {
             None,
             next.as_deref(),
             limit.clamp(1, 100),
-            Some(InboxRead::Head(InboxPage {
+            Some(GraphRead::Head(InboxPage {
                 known,
                 window,
                 cached,
@@ -1420,7 +1449,7 @@ impl<T: Transport> Client<T> {
         anchor: &str,
         next: Option<&str>,
         limit: u16,
-        cached: RevisionCache<'_>,
+        cached: Rechecks<'_>,
     ) -> Result<Page> {
         if self.account.provider != Provider::Graph {
             return Err(Error::Unsupported);
@@ -1430,7 +1459,28 @@ impl<T: Transport> Client<T> {
             Some(anchor),
             next,
             limit.clamp(1, 100),
-            Some(InboxRead::Changes(cached)),
+            Some(GraphRead::Changes(cached)),
+        )
+    }
+
+    /// The first page establishes the Inbox boundary. Later pages must check
+    /// current metadata by immutable ID before reusing any previously saved body.
+    pub fn graph_listing_continuation(
+        &self,
+        folder: &str,
+        next: &str,
+        limit: u16,
+        cached: Rechecks<'_>,
+    ) -> Result<Page> {
+        if self.account.provider != Provider::Graph {
+            return Err(Error::Unsupported);
+        }
+        self.graph_delta_page(
+            folder,
+            None,
+            Some(next),
+            limit.clamp(1, 100),
+            Some(GraphRead::Relist(folder, cached)),
         )
     }
 
@@ -1440,7 +1490,7 @@ impl<T: Transport> Client<T> {
         cursor: Option<&str>,
         next: Option<&str>,
         limit: u16,
-        read: Option<InboxRead<'_>>,
+        read: Option<GraphRead<'_>>,
     ) -> Result<Page> {
         let id = self.resolve_folder(folder)?;
         self.cache_folder(&id, &id)?;

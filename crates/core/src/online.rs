@@ -600,6 +600,16 @@ impl SyncState {
         !self.streams.is_empty() && self.streams.iter().all(|s| s.retry_after > clock)
     }
 
+    // A quiet Inbox check can leave a saved listing ready for the next
+    // foreground round. A pending retry or a routine folder turn cannot.
+    fn history_ready(&self, poll: Poll, clock: i64) -> bool {
+        matches!(poll, Poll::Foreground(_))
+            && self
+                .streams
+                .iter()
+                .any(|stream| stream.failures == 0 && stream.listing_ready(clock))
+    }
+
     fn reading_history(&self, poll: Poll) -> bool {
         let Some(history) = &self.gmail_history else {
             return false;
@@ -830,7 +840,7 @@ fn settling(m: &Mailbox, clock: i64) -> Result<bool> {
 }
 
 fn verified_items(page: &model::Page) -> u64 {
-    (page.messages.len() + page.removed.len() + page.gmail_revalidated.len()) as u64
+    (page.messages.len() + page.removed.len() + page.revalidated.len()) as u64
 }
 
 #[derive(Default)]
@@ -1532,7 +1542,7 @@ impl Engine {
             }
             let mut state = self.lock()?;
             check(cancel)?;
-            let (changed, _) = commit_mail_page(
+            let (changed, pending) = commit_mail_page(
                 &mut state,
                 id,
                 &page,
@@ -1541,7 +1551,11 @@ impl Engine {
                 Some(&|message| live(message.at)),
             )?;
             let more = !cursor.listings_paused(clock) || cursor.inbox_scan.is_some();
-            return Ok(json!({"more":more,"changed":changed,"incomplete":true}));
+            let mut response = json!({"more":more,"changed":changed,"incomplete":true});
+            if more && changed == 0 && pending == 0 && cursor.history_ready(poll, clock) {
+                response["historyReady"] = true.into();
+            }
+            return Ok(response);
         } else if graph
             && !read_first
             && !sent_yielded
@@ -1707,6 +1721,11 @@ impl Engine {
         };
         let inbox_delta = graph && stream.folder == "inbox" && stream.cursor.is_some();
         let mut added = HashSet::new();
+        let rechecks = |ids: &[&str]| {
+            self.lock()
+                .and_then(|state| Ok(state.store.mailbox(id)?.listing_rechecks(ids)?))
+                .unwrap_or_default()
+        };
         let fetched = if let Some(anchor) = stream.cursor.as_deref() {
             if graph && stream.folder == "inbox" {
                 client.graph_inbox_changes_cached(anchor, stream.next.as_deref(), limit, &|ids| {
@@ -1725,11 +1744,9 @@ impl Engine {
                 client.changes(&stream.folder, Some(anchor), stream.next.as_deref(), limit)
             }
         } else if a.provider == Provider::Gmail {
-            client.gmail_backfill_cached(stream.next.as_deref(), limit, &|ids| {
-                self.lock()
-                    .and_then(|state| Ok(state.store.mailbox(id)?.gmail_rechecks(ids)?))
-                    .unwrap_or_default()
-            })
+            client.gmail_backfill_cached(stream.next.as_deref(), limit, &rechecks)
+        } else if graph && let Some(next) = stream.next.as_deref() {
+            client.graph_listing_continuation(&stream.folder, next, limit, &rechecks)
         } else {
             client.backfill(&stream.folder, stream.next.as_deref(), limit)
         };
@@ -2072,8 +2089,17 @@ impl Engine {
         let mut response =
             json!({"more":more||writes||remains,"changed":n+repaired,"incomplete":incomplete});
         // A whole page can be verified without rewriting a single message.
-        if !page.gmail_revalidated.is_empty() {
+        if !page.revalidated.is_empty() {
             response["checked"] = verified_items(&page).into();
+        } else if graph
+            && more
+            && n + repaired == 0
+            && !writes
+            && !remains
+            && page.deferred.is_empty()
+            && cursor.history_ready(poll, clock)
+        {
+            response["historyReady"] = true.into();
         }
         Ok(response)
     }

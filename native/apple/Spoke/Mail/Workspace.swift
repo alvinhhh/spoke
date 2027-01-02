@@ -3936,7 +3936,8 @@ extension Workspace {
             case .full: return true
             case .productive:
                 // "more" can also mean pending writes or a routine folder rotation.
-                return page.incomplete == true && (page.changed > 0 || (page.checked ?? 0) > 0) && page.resumeAt == nil
+                let progress = page.changed > 0 || (page.checked ?? 0) > 0 || page.historyReady == true
+                return page.incomplete == true && progress && page.resumeAt == nil
                     && page.limited != true && page.outgoingError == nil
             }
         }

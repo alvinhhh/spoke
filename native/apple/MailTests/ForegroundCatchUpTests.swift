@@ -64,6 +64,48 @@ final class ForegroundCatchUpTests: XCTestCase {
         XCTAssertEqual(pages, ["work": 3, "personal": 1])
     }
 
+    func testDecodedHistoryReadyAdvancesOnlyTheReadyMailboxForThreeRounds() async throws {
+        let decoder = JSONDecoder()
+        let ready = try decoder.decode(ProviderResult.self, from: Data(
+            #"{"more":true,"changed":0,"incomplete":true,"checked":0,"historyReady":true}"#.utf8))
+        let quiet = try decoder.decode(ProviderResult.self, from: Data(
+            #"{"more":true,"changed":0,"incomplete":true,"checked":0}"#.utf8))
+        XCTAssertEqual(ready.historyReady, true)
+        XCTAssertNil(quiet.historyReady)
+
+        let mail = try await combined()
+        let start = ContinuousClock.now
+        var pages = [String: Int]()
+        mail.checkForMail(background: false, clock: .init(instant: { start })) { _, account, _, _ in
+            pages[account.id, default: 0] += 1
+            return account.id == "work" ? ready : quiet
+        }
+        await mail.waitForRefresh()
+        XCTAssertEqual(pages, ["work": 3, "personal": 1])
+    }
+
+    func testHistoryReadyDoesNotOverrideContinuationGuards() async throws {
+        let pairs = [
+            (ProviderResult(more: false, changed: 0, incomplete: true, historyReady: true),
+             ProviderResult(more: true, changed: 0, incomplete: false, historyReady: true)),
+            (ProviderResult(more: true, changed: 0, incomplete: nil, historyReady: true),
+             ProviderResult(more: true, changed: 0, incomplete: true, limited: true, historyReady: true)),
+            (ProviderResult(more: true, changed: 0, incomplete: true, resumeAt: Date.now.unixSeconds + 120, historyReady: true),
+             ProviderResult(more: true, changed: 0, incomplete: true, outgoingError: "sendFailed", historyReady: true))
+        ]
+        for (work, personal) in pairs {
+            let mail = try await combined()
+            let start = ContinuousClock.now
+            var pages = [String: Int]()
+            mail.checkForMail(background: false, clock: .init(instant: { start })) { _, account, _, _ in
+                pages[account.id, default: 0] += 1
+                return account.id == "work" ? work : personal
+            }
+            await mail.waitForRefresh()
+            XCTAssertEqual(pages, ["work": 1, "personal": 1], "\(work), \(personal)")
+        }
+    }
+
     func testQuietBusyAndLimitedResultsDoNotSpin() async throws {
         let mail = try await combined()
         var pages = [String: Int]()

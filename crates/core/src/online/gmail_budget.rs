@@ -65,7 +65,7 @@ impl Reads {
                     + METADATA
                         * (envelopes
                             + page.removed.len()
-                            + page.gmail_revalidated.len()
+                            + page.revalidated.len()
                             + page.gmail_extra_metadata)
                     + (RAW + METADATA) * page.deferred.len()
             }

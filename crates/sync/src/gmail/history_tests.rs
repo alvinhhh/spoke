@@ -374,7 +374,7 @@ fn history_requires_inbox_changes_at_the_reported_revision() {
 #[test]
 fn gmail_relist_requires_matching_metadata_before_skipping_raw() {
     let cached = |_: &[&str]| {
-        let revision = GmailRevision {
+        let revision = CachedRevision {
             account_id: "work".into(),
             id: "m".into(),
             thread_id: "t".into(),
@@ -413,7 +413,7 @@ fn gmail_relist_requires_matching_metadata_before_skipping_raw() {
             ("messages/m?format=raw", message("m", "88", &["INBOX"])),
         ]);
         let page = sync.gmail_backfill_cached(None, 1, &cached).unwrap();
-        assert!(page.gmail_revalidated.is_empty(), "{key}");
+        assert!(page.revalidated.is_empty(), "{key}");
         assert_eq!(page.gmail_extra_metadata, 1);
         assert_eq!(page.messages[0].revision, "88");
         assert!(sync.transport.0.lock().unwrap().is_empty());

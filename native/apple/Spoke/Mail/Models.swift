@@ -702,6 +702,8 @@ struct ProviderResult: Decodable, Sendable {
     var resumeAt: Int64?
     /// Cached messages may be verified without changing any thread.
     var checked: Int?
+    /// A saved history page can be requested immediately after a quiet check.
+    var historyReady: Bool?
     var readerImageVersion: String?
 }
 

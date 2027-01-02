@@ -10,10 +10,7 @@ use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
 use serde_json::json;
-use spoke_model::GmailRevision;
 use std::collections::HashSet;
-
-type Rechecks<'a> = &'a dyn Fn(&[&str]) -> HashMap<String, GmailRevision>;
 
 const FOLDERS: [(&str, &str); 5] = [
     ("TRASH", "trash"),
@@ -435,7 +432,7 @@ impl<T: Transport> Client<T> {
         Ok(page)
     }
 
-    fn gmail_revision(&self, item: &Value) -> Result<GmailRevision> {
+    fn gmail_revision(&self, item: &Value) -> Result<CachedRevision> {
         // Start with no MIME date. Only Gmail's internalDate can verify it.
         let mut state = self.gmail_state(Message::default(), item)?;
         history_number(&state.revision)?;
@@ -443,7 +440,7 @@ impl<T: Transport> Client<T> {
             return Err(Error::Protocol);
         }
         state.labels.sort_unstable();
-        Ok(GmailRevision {
+        Ok(CachedRevision {
             account_id: state.account_id,
             id: state.id,
             thread_id: state.thread_id,
@@ -460,7 +457,7 @@ impl<T: Transport> Client<T> {
         &self,
         page: &mut Page,
         ids: &[&str],
-        cached: &HashMap<String, GmailRevision>,
+        cached: &HashMap<String, CachedRevision>,
     ) -> Result<()> {
         let mut verified = Vec::new();
         let mut prepare = |id: &str| {
@@ -497,7 +494,7 @@ impl<T: Transport> Client<T> {
                     .map(Some)
             })?;
         }
-        page.gmail_revalidated = verified;
+        page.revalidated = verified;
         // Removals and placeholders already include a metadata read.
         page.gmail_extra_metadata = page
             .messages

@@ -25,7 +25,9 @@ pub use transport::{Http, Method, Request, Response, Transport};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use spoke_model::{Account, Draft, Message, Mutation, Page, Provider, SentProgress};
+use spoke_model::{
+    Account, CachedRevision, Draft, Message, Mutation, Page, Provider, SentProgress,
+};
 use std::{collections::HashMap, sync::Mutex};
 use thiserror::Error;
 
@@ -73,6 +75,8 @@ impl<T> From<Option<T>> for SentLookup<T> {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+type Rechecks<'a> = &'a dyn Fn(&[&str]) -> HashMap<String, CachedRevision>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum Error {

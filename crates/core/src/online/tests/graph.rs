@@ -1,7 +1,7 @@
 //! Synthetic Microsoft Graph exchanges over the actual scheduler, store and adapter.
 //!
 //! Standing facts are answered at any time: the profile, the folders, the content of known mail
-//! and a change feed without news. Any other request has to be the next one in the script, or the
+//! registered pages, and a change feed without news. Other requests must match the next step or the
 //! test fails. There is no network fallback. A test that leaves the order open turns on `lookups`.
 use super::super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -318,6 +318,8 @@ struct Server {
     folders: Vec<Folder>,
     /// What the mailbox holds, by message ID.
     mail: BTreeMap<String, Mail>,
+    /// Reusable GET responses for listings that can interleave in any order.
+    pages: BTreeMap<String, Value>,
     /// Whether messages can be read by ID or Message-ID at any time.
     lookups: bool,
     paired_reads: bool,
@@ -373,6 +375,9 @@ impl Server {
             && call.path().replace("%3D", "=").contains(part)
         {
             return Some(error(status, code));
+        }
+        if let Some(page) = self.pages.get(call.target()) {
+            return Some(ok(page.clone()));
         }
         if call.query("$deltatoken").is_some() {
             return Some(ok(complete(&[], call.url.to_string())));
@@ -454,6 +459,7 @@ impl Fixture {
                 .filter(|f| f.0 == DELETIONS || folders.contains(&f.0))
                 .collect(),
             mail: BTreeMap::new(),
+            pages: BTreeMap::new(),
             lookups: false,
             paired_reads: false,
             broken: None,
@@ -791,6 +797,159 @@ fn a_stale_cursor_restarts_one_folder_and_spares_mail_until_it_is_looked_up() {
     assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "9")));
     assert_eq!(f.status()["incomplete"], false);
     assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_restarted_inbox_relist_checks_current_state_before_reusing_cached_mail() {
+    let head = mail("front", DESK, "Front", "Latest.");
+    let same = mail("fixed", DESK, "Unchanged", "Keep this.");
+    let edit = mail("edit", DESK, "Deadline", "Monday.");
+    let read = mail("read", DESK, "Notice", "Read elsewhere.");
+    let moved = mail("filed", DESK, "Filed", "Keep on file.");
+    let missing = mail("omitted", DESK, "Omitted", "Still cached.");
+    let initial = [&head, &same, &edit, &read, &moved, &missing];
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &initial);
+    f.expect([holds(INBOX, &initial), holds(ARCHIVE, &[])]);
+    f.settle();
+    f.expect([step(
+        Method::GET,
+        delta(INBOX, "1"),
+        error(410, "SyncStateNotFound"),
+    )]);
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    f.restart();
+    assert_eq!(f.status()["historyChecked"], 0);
+    assert_eq!(f.cursor("inbox"), None);
+    let ids = initial.map(|item| item.id.as_str());
+    let pending = |f: &Fixture| f.mailbox(|m| m.listing_rechecks(&ids).unwrap());
+    assert_eq!(pending(&f).len(), initial.len());
+
+    // The first page establishes the Inbox boundary and settles only its own ID.
+    let next = skip(INBOX, "older");
+    f.expect([get(listing(INBOX), partial(&[head.state()], next.clone()))]);
+    f.sync().unwrap();
+    f.done();
+    f.restart();
+    assert_eq!(f.status()["historyChecked"], 1);
+    let remaining = pending(&f);
+    assert_eq!(remaining.len(), initial.len() - 1);
+    assert!(!remaining.contains_key(&head.id));
+
+    // The continuation repeats the settled boundary and predates all three changes.
+    // Even a matching change key is insufficient if the read state or folder differs.
+    let rows = [&head, &same, &edit, &read, &moved].map(Mail::state);
+    f.know(&edit.rewritten("Friday."));
+    f.know(&Mail {
+        read: true,
+        ..read.clone()
+    });
+    f.know(&Mail {
+        folder: ARCHIVE,
+        ..moved.clone()
+    });
+    f.server().lookups = true;
+    let start = f.server().calls.len();
+    f.expect([get(next, partial(&rows, skip(INBOX, "last")))]);
+    let page = f.sync().unwrap();
+    f.server().lookups = false;
+    f.done();
+    let mut requests = names(&f.server().calls[start..]);
+    requests.retain(|name| name.starts_with("GET messages/"));
+    let mut expected = Vec::new();
+    for item in [&head, &same, &edit, &read, &moved] {
+        expected.push(format!("GET {}", item.path()));
+        if item.id != same.id {
+            expected.push(format!("GET {}/$value", item.path()));
+        }
+    }
+    requests.sort();
+    expected.sort();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|url| url.ends_with("/$value"))
+            .count(),
+        4
+    );
+    assert_eq!(requests, expected);
+    assert_eq!(page["checked"], 5);
+    assert_eq!(page["changed"], 4);
+
+    f.restart();
+    assert_eq!(f.status()["historyChecked"], 6);
+    assert_eq!(pending(&f).len(), 1);
+    f.mailbox(|m| {
+        let current = m.message(&edit.id).unwrap();
+        assert_eq!(current.revision, change_key(2));
+        assert_eq!(current.body.trim(), "Friday.");
+        assert!(!m.message(&read.id).unwrap().unread);
+        assert_eq!(m.message(&same.id).unwrap().body.trim(), "Keep this.");
+        assert_eq!(m.next_recheck(i64::MAX).unwrap(), Some(missing.id.clone()));
+    });
+    assert_eq!(f.places("filed"), ["archive"]);
+    assert_eq!(f.places("omitted"), ["inbox"]);
+
+    // Absence from every page still requires a separate lookup before deletion.
+    f.expect([
+        get(skip(INBOX, "last"), complete(&[], delta(INBOX, "2"))),
+        step(Method::GET, missing.path(), error(404, "ErrorItemNotFound")),
+    ]);
+    f.settle();
+    f.done();
+    f.restart();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "2")));
+    assert_eq!(f.mailbox(|m| m.next_recheck(i64::MAX)).unwrap(), None);
+    assert!(f.places("omitted").is_empty());
+    assert_eq!(f.mailbox(|m| m.count()), Ok(5));
+    assert!(f.status()["historyChecked"].is_null());
+    assert_eq!(f.status()["incomplete"], false);
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_full_page_of_unchanged_outlook_mail_advances_without_downloading_bodies() {
+    let messages: Vec<_> = (0..13)
+        .map(|i| mail(&format!("memo{i}"), DESK, "Memo", "Already on this device."))
+        .collect();
+    let initial: Vec<_> = messages.iter().collect();
+    let mut f = Fixture::new(&[INBOX], &initial);
+    f.server().paired_reads = true;
+    f.server().lookups = true;
+    f.expect([holds(INBOX, &initial)]);
+    f.settle();
+    f.expect([step(
+        Method::GET,
+        delta(INBOX, "1"),
+        error(410, "SyncStateNotFound"),
+    )]);
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    let next = skip(INBOX, "older");
+    f.expect([get(
+        listing(INBOX),
+        partial(&[messages[0].state()], next.clone()),
+    )]);
+    f.sync().unwrap();
+    f.restart();
+
+    let start = f.server().calls.len();
+    let older = &messages[1..];
+    let rows: Vec<_> = older.iter().map(Mail::state).collect();
+    f.expect([get(next, complete(&rows, delta(INBOX, "2")))]);
+    let page = f.sync().unwrap();
+    f.done();
+    let mut gets = names(&f.server().calls[start..]);
+    gets.retain(|name| name.starts_with("GET messages/"));
+    let mut expected: Vec<_> = older.iter().map(|m| format!("GET {}", m.path())).collect();
+    gets.sort();
+    expected.sort();
+    assert_eq!(gets, expected);
+    assert_eq!(page["checked"], older.len());
+    assert_eq!(page["changed"], 0);
+    f.restart();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "2")));
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), messages.len() as i64);
+    assert_eq!(f.mailbox(|m| m.next_recheck(i64::MAX)).unwrap(), None);
+    assert_eq!(f.status()["historyPending"], false);
 }
 
 #[test]
@@ -2737,6 +2896,32 @@ fn parallel_listings() -> Fixture {
 }
 
 #[test]
+fn a_quiet_foreground_check_only_hands_off_to_ready_mail_history() {
+    let mut f = Fixture::new(&[INBOX], &[]);
+    let older = skip(INBOX, "older");
+    f.expect([get(listing(INBOX), partial(&[], older.clone()))]);
+    let first = f.sync().unwrap();
+    assert_eq!(first["changed"], 0);
+    assert_eq!(first["historyReady"], true);
+    f.tune(|s| {
+        s.discovered = now();
+        s.last_inbox_check -= 60;
+    });
+    f.restart();
+    f.expect([get(listing(INBOX), complete(&[], delta(INBOX, "front")))]);
+    let front = f.sync().unwrap();
+    assert_eq!(front["changed"], 0);
+    assert_eq!(front["more"], true);
+    assert_eq!(front["historyReady"], true);
+    f.expect([get(older, complete(&[], delta(INBOX, "1")))]);
+    let finished = f.sync().unwrap();
+    assert_eq!(finished["more"], false);
+    assert!(finished.get("historyReady").is_none());
+    assert_eq!(f.status()["historyPending"], false);
+    f.done();
+}
+
+#[test]
 fn a_paused_inbox_listing_still_receives_new_mail() {
     let mut f = Fixture::new(&[INBOX], &[]);
     f.expect([holds(INBOX, &[])]);
@@ -2760,6 +2945,7 @@ fn a_paused_inbox_listing_still_receives_new_mail() {
     let front = f.check(SyncMode::BackgroundInboxFirst).unwrap();
     assert_eq!(front["more"], false);
     assert!(front.get("resumeAt").is_none());
+    assert!(front.get("historyReady").is_none());
     assert_eq!(f.places("receipt"), ["inbox"]);
     assert_eq!(f.status()["historyStalled"], true);
     assert!(f.cursor("inbox").is_none());
@@ -3407,6 +3593,132 @@ fn inbox_listing_gets_five_pages_after_an_explicit_front_check() {
             skip(INBOX, "4"),
         ]
     );
+}
+
+#[test]
+fn inbox_and_archive_history_drain_across_restart_and_recurring_inbox_checks() {
+    const PAGES: usize = 10;
+    let busy = [("inbox", INBOX), ("archive", ARCHIVE)];
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT, TRASH, FILINGS, DRAFTS], &[]);
+    f.server().lookups = true;
+    for folder in [SENT, TRASH, FILINGS, DRAFTS] {
+        f.server()
+            .pages
+            .insert(listing(folder), complete(&[], delta(folder, "1")));
+    }
+    let mut arrival = mail("newfiling", DESK, "New filing", "Received during import.");
+    arrival.at = "2025-12-02T08:00:00Z";
+    let mut front = vec![arrival.state()];
+    let link = |folder: &str, n: usize| skip(folder, &n.to_string());
+    for (name, folder) in busy {
+        let mut target = listing(folder);
+        for n in 0..PAGES {
+            let id = format!("{name}{n}");
+            let mut item = mail(&id, DESK, &id, "Earlier filing.");
+            item.folder = folder;
+            item.at = if n == 0 {
+                "2025-12-01T08:00:00Z"
+            } else {
+                "2025-11-01T08:00:00Z"
+            };
+            if folder == INBOX && n < 2 {
+                front.push(item.state());
+            }
+            f.know(&item);
+            let next = link(folder, n + 1);
+            let page = if n + 1 == PAGES {
+                complete(&[item.state()], delta(folder, "end"))
+            } else {
+                partial(&[item.state()], next.clone())
+            };
+            f.server().pages.insert(target, page);
+            target = next;
+        }
+    }
+
+    // Wait for both listings to have saved pages, regardless of the folder rotation.
+    let saved = |f: &Fixture| {
+        let state = f.mailbox(|m| m.get::<SyncState>("sync")).unwrap().unwrap();
+        state
+            .streams
+            .into_iter()
+            .filter_map(|s| s.next)
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..PAGES {
+        assert_eq!(f.sync().unwrap()["more"], true);
+        if saved(&f).len() == busy.len() {
+            break;
+        }
+    }
+    let before = saved(&f);
+    assert_eq!(before.len(), busy.len());
+    f.restart();
+    assert_eq!(saved(&f), before);
+    f.know(&arrival);
+    f.server()
+        .pages
+        .insert(listing(INBOX), partial(&front, skip(INBOX, "front")));
+
+    // Other accounts take long enough to make Inbox due between groups of pulls.
+    f.tune(|s| s.last_inbox_check -= 60);
+    for _ in 0..3 {
+        assert_eq!(f.sync().unwrap()["more"], true);
+    }
+    assert_eq!(f.status()["historyPending"], true);
+    let inbox = f
+        .engine()
+        .execute(Request::List {
+            account_id: None,
+            view: Some(View::Inbox),
+            query: None,
+            limit: None,
+            offset: None,
+        })
+        .unwrap();
+    let rows = inbox["rows"].as_array().unwrap();
+    let new = rows
+        .iter()
+        .find(|row| row["threadId"] == arrival.thread)
+        .unwrap();
+    assert!(new["inboxArrival"].is_number());
+
+    let mut quiet_handoffs = 0;
+    let drained = (0..6 * PAGES).any(|pull| {
+        if pull < 2 * PAGES && pull % 3 == 0 {
+            f.tune(|s| s.last_inbox_check -= 60);
+        }
+        let page = f.sync().unwrap();
+        if page["historyReady"] == true {
+            assert_eq!(page["changed"], 0);
+            assert_eq!(page["more"], true);
+            assert_eq!(page["incomplete"], true);
+            quiet_handoffs += 1;
+        }
+        page["more"] == false
+    });
+    let feeds = f.feeds(0);
+    for (name, folder) in busy {
+        let prefix = skip(folder, "");
+        let links = feeds.iter().filter(|url| url.starts_with(&prefix));
+        let expected: Vec<_> = (1..PAGES).map(|n| link(folder, n)).collect();
+        assert_eq!(links.cloned().collect::<Vec<_>>(), expected, "{name}");
+        assert_eq!(f.cursor(name), Some(delta(folder, "end")));
+    }
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), (2 * PAGES + 1) as i64);
+    assert_eq!(f.status()["historyPending"], false);
+    let inbox_start = listing(INBOX);
+    // One initial listing and at least two checks for new mail during the import.
+    assert!(
+        f.server()
+            .calls
+            .iter()
+            .filter(|call| call.path() == inbox_start)
+            .count()
+            >= 3
+    );
+    assert!(quiet_handoffs > 0);
+    assert!(drained, "the scheduler never came to rest");
 }
 
 #[test]

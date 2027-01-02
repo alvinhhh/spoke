@@ -163,16 +163,6 @@ pub struct Message {
     pub revision: String,
 }
 
-/// Complete cached Inbox state used to avoid downloading an unchanged body.
-pub struct InboxRevision {
-    pub thread: String,
-    pub revision: String,
-    pub at: i64,
-    pub unread: bool,
-    pub starred: bool,
-    pub labels: Vec<String>,
-}
-
 impl Message {
     pub fn is_unsent(&self) -> bool {
         self.folder.eq_ignore_ascii_case("drafts") || self.folder.eq_ignore_ascii_case("outbox")
@@ -233,10 +223,11 @@ pub enum Mutation {
     Label { label: String, value: bool },
 }
 
-/// Gmail state compared before skipping a raw read and again at page commit.
+/// Local state compared with the provider before skipping a body download.
+/// A listing checks it again when it commits a change to the repair queue.
 /// Labels are sorted because their order is not part of the revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GmailRevision {
+pub struct CachedRevision {
     pub account_id: String,
     pub id: String,
     pub thread_id: String,
@@ -259,7 +250,7 @@ pub struct Page {
     pub deferred: Vec<String>,
     /// Only a live relist can attest to a cached revision.
     #[serde(skip)]
-    pub gmail_revalidated: Vec<GmailRevision>,
+    pub revalidated: Vec<CachedRevision>,
     /// Successful full reads that also used a metadata probe.
     #[serde(skip)]
     pub gmail_extra_metadata: usize,

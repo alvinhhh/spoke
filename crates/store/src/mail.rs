@@ -2,7 +2,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use spoke_model::{Attachment, GmailRevision, Message, Page};
+use spoke_model::{Attachment, CachedRevision, Message, Page};
 use std::collections::{BTreeSet, HashMap};
 
 mod pictures;
@@ -535,67 +535,89 @@ enum PageSource<'a> {
     },
 }
 
-// Use the same test before the GET and under the cursor transaction. Check
-// each attachment position without reading the blobs into memory.
-fn gmail_rechecks(
+fn cached_revision(
+    row: &rusqlite::Row<'_>,
+    account: &Account,
+    revision: String,
+) -> Result<CachedRevision> {
+    let mut labels: Vec<String> = parse(&row.get::<_, String>(6)?)?;
+    labels.sort_unstable();
+    Ok(CachedRevision {
+        account_id: account.id.clone(),
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        at: row.get(2)?,
+        folder: row.get(3)?,
+        unread: row.get(4)?,
+        starred: row.get(5)?,
+        labels,
+        revision,
+    })
+}
+
+// Use the same test before the GET and under the cursor transaction. Probe
+// recheck before touching payloads, and check file positions without loading blobs.
+fn listing_rechecks(
     db: &Connection,
     account: &Account,
     ids: &[&str],
-) -> Result<HashMap<String, GmailRevision>> {
+) -> Result<HashMap<String, CachedRevision>> {
     let mut cached = HashMap::new();
-    if account.provider != spoke_model::Provider::Gmail || ids.is_empty() {
+    if account.provider.is_standard() || ids.is_empty() {
         return Ok(cached);
     }
+    let graph = account.provider == spoke_model::Provider::Graph;
     let mut stmt = db.prepare_cached(
         "SELECT m.uid,m.tid,m.sent_at,m.folder,m.unread,m.starred,m.labels,
                 json_extract(m.payload,'$.revision')
          FROM json_each(?1) ids CROSS JOIN recheck r CROSS JOIN messages m
          WHERE r.uid=ids.value AND m.uid=r.uid
-           AND m.folder NOT IN ('drafts','outbox') AND m.sent_at>0 AND m.tid<>''
+           AND m.folder COLLATE NOCASE NOT IN ('','drafts','outbox') AND m.sent_at>0 AND m.tid<>''
            AND NOT EXISTS(SELECT 1 FROM missing_content WHERE uid=m.uid)
            AND NOT EXISTS(SELECT 1 FROM changes WHERE uid=m.uid
-                          AND status IN ('pending','applying','checking','failed'))
+                          AND status IN ('pending','applying','checking','failed','lost'))
            AND json_extract(m.payload,'$.accountId')=?2 AND json_extract(m.payload,'$.id')=m.uid
+           AND json_extract(m.payload,'$.threadId')=m.tid AND json_extract(m.payload,'$.at')=m.sent_at
+           AND json_extract(m.payload,'$.folder')=m.folder AND json_extract(m.payload,'$.labels')=m.labels
+           AND json_extract(m.payload,'$.unread')=m.unread AND json_extract(m.payload,'$.starred')=m.starred
+           AND json_type(m.payload,'$.revision')='text'
            AND json_type(m.payload,'$.body')='text' AND json_type(m.payload,'$.attachments')='array'
+           AND (?3=0 OR (json_type(m.payload,'$.htmlVersion')='integer'
+                         AND json_extract(m.payload,'$.htmlVersion')=?4
+                         AND coalesce(json_type(m.payload,'$.htmlDeferred'),'false')='false'
+                         AND json_type(m.payload,'$.bcc')='array' AND json_array_length(m.payload,'$.bcc')=0))
+           AND (json_array_length(m.payload,'$.attachments')>0)=m.has_files
            AND NOT EXISTS(SELECT 1 FROM json_each(m.payload,'$.attachments') a
                           WHERE NOT EXISTS(SELECT 1 FROM files WHERE uid=m.uid AND position=a.key))",
     )?;
-    let mut rows = stmt.query(params![json(&ids)?, account.id])?;
+    let mut rows = stmt.query(params![
+        json(&ids)?,
+        account.id,
+        graph,
+        spoke_model::READER_HTML_VERSION
+    ])?;
     while let Some(row) = rows.next()? {
-        let Some(revision) = row.get::<_, Option<String>>(7)? else {
+        let revision: String = row.get(7)?;
+        // Graph changeKeys are opaque. Only Gmail history IDs are numbers.
+        if revision.trim().is_empty() || (!graph && !revision.parse::<u64>().is_ok_and(|n| n > 0)) {
             continue;
-        };
-        let mut labels: Vec<String> = parse(&row.get::<_, String>(6)?)?;
-        if !revision.parse::<u64>().is_ok_and(|n| n > 0)
-            || labels
-                .iter()
-                .any(|s| matches!(s.as_str(), "DRAFT" | "spoke:body-unavailable"))
+        }
+        let state = cached_revision(row, account, revision)?;
+        if state
+            .labels
+            .iter()
+            .any(|s| s == "spoke:body-unavailable" || (!graph && s == "DRAFT"))
         {
             continue;
         }
-        labels.sort_unstable();
-        let id: String = row.get(0)?;
-        cached.insert(
-            id.clone(),
-            GmailRevision {
-                account_id: account.id.clone(),
-                id,
-                thread_id: row.get(1)?,
-                at: row.get(2)?,
-                folder: row.get(3)?,
-                unread: row.get(4)?,
-                starred: row.get(5)?,
-                labels,
-                revision,
-            },
-        );
+        cached.insert(state.id.clone(), state);
     }
     Ok(cached)
 }
 
 impl Mailbox {
-    pub fn gmail_rechecks(&self, ids: &[&str]) -> Result<HashMap<String, GmailRevision>> {
-        gmail_rechecks(&self.db, &self.account, ids)
+    pub fn listing_rechecks(&self, ids: &[&str]) -> Result<HashMap<String, CachedRevision>> {
+        listing_rechecks(&self.db, &self.account, ids)
     }
 
     /// Record the IDs affected by an expired checkpoint. A subsequent page
@@ -837,15 +859,11 @@ impl Mailbox {
         let imap = self.account.provider == spoke_model::Provider::Imap;
         let tx = self.db.transaction()?;
         let mut touched = BTreeSet::new();
-        if matches!(source, PageSource::Sync { .. }) && !page.gmail_revalidated.is_empty() {
-            let ids: Vec<_> = page
-                .gmail_revalidated
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect();
-            let current = gmail_rechecks(&tx, &self.account, &ids)?;
+        if matches!(source, PageSource::Sync { .. }) && !page.revalidated.is_empty() {
+            let ids: Vec<_> = page.revalidated.iter().map(|m| m.id.as_str()).collect();
+            let current = listing_rechecks(&tx, &self.account, &ids)?;
             let mut retire = tx.prepare_cached("DELETE FROM recheck WHERE uid=?1")?;
-            for verified in &page.gmail_revalidated {
+            for verified in &page.revalidated {
                 if current.get(&verified.id) == Some(verified) {
                     retire.execute([&verified.id])?;
                 }
@@ -1281,12 +1299,9 @@ impl Mailbox {
 
     /// The front of an Inbox and its change feed can cover the same arrivals.
     /// Never let a local edit, a missing body or an unresolved gap count as a hit.
-    pub fn inbox_revisions(
-        &self,
-        ids: &[&str],
-    ) -> Result<std::collections::HashMap<String, spoke_model::InboxRevision>> {
+    pub fn inbox_revisions(&self, ids: &[&str]) -> Result<HashMap<String, CachedRevision>> {
         let mut stmt = self.db.prepare_cached(
-            "SELECT m.uid,m.tid,m.sent_at,m.unread,m.starred,m.labels,json_extract(m.payload,'$.revision')
+            "SELECT m.uid,m.tid,m.sent_at,m.folder,m.unread,m.starred,m.labels,json_extract(m.payload,'$.revision')
              FROM json_each(?1) AS ids CROSS JOIN messages AS m
              WHERE m.uid=ids.value AND m.folder='inbox'
                AND NOT EXISTS(SELECT 1 FROM recheck WHERE uid=m.uid)
@@ -1294,21 +1309,12 @@ impl Mailbox {
                AND NOT EXISTS(SELECT 1 FROM changes WHERE uid=m.uid AND status IN ('pending','applying','checking','failed'))",
         )?;
         let mut rows = stmt.query([serde_json::to_string(ids)?])?;
-        let mut cached = std::collections::HashMap::new();
+        let mut cached = HashMap::new();
         while let Some(row) = rows.next()? {
-            let revision: String = row.get(6)?;
+            let revision: String = row.get(7)?;
             if !revision.is_empty() {
-                cached.insert(
-                    row.get(0)?,
-                    spoke_model::InboxRevision {
-                        thread: row.get(1)?,
-                        at: row.get(2)?,
-                        unread: row.get(3)?,
-                        starred: row.get(4)?,
-                        labels: parse(&row.get::<_, String>(5)?)?,
-                        revision,
-                    },
-                );
+                let state = cached_revision(row, &self.account, revision)?;
+                cached.insert(state.id.clone(), state);
             }
         }
         Ok(cached)

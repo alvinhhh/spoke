@@ -1,11 +1,15 @@
 use super::*;
 
 fn open(dir: &tempfile::TempDir) -> Store {
+    open_account(dir, "personal")
+}
+
+fn open_account(dir: &tempfile::TempDir, id: &str) -> Store {
     let mut store = Store::open(dir.path(), &[71; 32]).unwrap();
     if store.accounts().is_empty() {
         let accounts: Vec<Account> =
             serde_json::from_str(include_str!("../../../../fixtures/accounts.json")).unwrap();
-        let mut account = accounts.into_iter().find(|a| a.id == "personal").unwrap();
+        let mut account = accounts.into_iter().find(|a| a.id == id).unwrap();
         account.sample = false;
         store.register(account).unwrap();
     }
@@ -225,12 +229,12 @@ fn gmail_relist_rechecks_cache_eligibility_inside_the_cursor_transaction() {
         }
         m.apply(&page, None).unwrap();
     }
-    assert!(m.gmail_rechecks(&["same"]).unwrap().is_empty());
+    assert!(m.listing_rechecks(&["same"]).unwrap().is_empty());
     m.mark_gap(None).unwrap();
-    let initial = m.gmail_rechecks(&ids).unwrap();
+    let initial = m.listing_rechecks(&ids).unwrap();
     assert_eq!(initial.len(), 4);
     let page = Page {
-        gmail_revalidated: initial.into_values().collect(),
+        revalidated: initial.into_values().collect(),
         ..Default::default()
     };
     // Changes made while the provider GETs were in flight.
@@ -253,13 +257,13 @@ fn gmail_relist_rechecks_cache_eligibility_inside_the_cursor_transaction() {
     )
     .unwrap();
     m.mark_gap(None).unwrap();
-    let eligible = m.gmail_rechecks(&ids).unwrap();
+    let eligible = m.listing_rechecks(&ids).unwrap();
     assert_eq!(eligible.len(), 2);
     assert_eq!(eligible["stale"].revision, "22");
     assert!(eligible.contains_key("same"));
     // An invalid checkpoint rolls back even the successful comparison.
     assert!(m.apply_sync(&page, "invalid", true).is_err());
-    assert!(m.gmail_rechecks(&ids).unwrap().contains_key("same"));
+    assert!(m.listing_rechecks(&ids).unwrap().contains_key("same"));
     assert!(m.apply_sync(&page, "42", true).unwrap().is_empty());
     for id in ids {
         let queued =
@@ -272,4 +276,125 @@ fn gmail_relist_rechecks_cache_eligibility_inside_the_cursor_transaction() {
     assert_eq!(m.message("stale").unwrap().revision, "22");
     assert!(m.message("pending").unwrap().starred);
     assert!(m.status().unwrap().0);
+}
+
+fn graph_copy(id: &str) -> Message {
+    Message {
+        id: id.into(),
+        account_id: "work".into(),
+        thread_id: format!("thread-{id}"),
+        from: "sender@example.test".into(),
+        folder: "inbox".into(),
+        revision: "AQ+/z==".into(),
+        at: 1234,
+        unread: true,
+        labels: vec!["Zulu".into(), "Alpha".into()],
+        body: "Complete".into(),
+        html_version: Some(spoke_model::READER_HTML_VERSION),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn graph_relist_requires_current_complete_mail_without_local_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_account(&dir, "work");
+    let m = store.mailbox_mut("work").unwrap();
+    let ids = [
+        "good", "legacy", "future", "deferred", "bcc", "draft", "unsent", "partial", "empty",
+        "pending", "applying", "checking", "failed", "lost",
+    ];
+    let mut page = Page::default();
+    for id in ids {
+        let mut mail = graph_copy(id);
+        match id {
+            "legacy" => mail.html_version = None,
+            "future" => mail.html_version = Some(spoke_model::READER_HTML_VERSION + 1),
+            "deferred" => mail.html_deferred = true,
+            "bcc" => mail.bcc.push("blind@example.test".into()),
+            "draft" => mail.folder = "drafts".into(),
+            "unsent" => mail.folder = "Outbox".into(),
+            "partial" => mail.labels.push("spoke:body-unavailable".into()),
+            "empty" => mail.revision.clear(),
+            _ => {}
+        }
+        page.messages.push(mail);
+    }
+    m.apply(&page, None).unwrap();
+    for status in ["pending", "applying", "checking", "failed", "lost"] {
+        m.db.execute(
+            "INSERT INTO changes(receipt,tid,uid,inverse,status)
+             SELECT uid,tid,uid,'{}',?1 FROM messages WHERE uid=?1",
+            [status],
+        )
+        .unwrap();
+    }
+    let inbox = m.inbox_revisions(&["good"]).unwrap();
+    let good = &inbox["good"];
+    assert_eq!(good.account_id, "work");
+    assert_eq!(good.id, "good");
+    assert_eq!(good.thread_id, "thread-good");
+    assert_eq!(good.folder, "inbox");
+    assert_eq!(good.labels, ["Alpha", "Zulu"]);
+    assert_eq!(good.revision, "AQ+/z==");
+    assert!(m.listing_rechecks(&ids).unwrap().is_empty());
+    m.mark_gap(None).unwrap();
+    assert!(m.inbox_revisions(&ids).unwrap().is_empty());
+    assert_eq!(m.listing_rechecks(&ids).unwrap(), inbox);
+}
+
+#[test]
+fn graph_relist_rechecks_state_account_and_files_before_clearing_a_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_account(&dir, "work");
+    let m = store.mailbox_mut("work").unwrap();
+    let ids = [
+        "same", "changed", "key", "account", "file", "body", "html", "foreign",
+    ];
+    let mut page = Page::default();
+    for id in ids {
+        let mut mail = graph_copy(id);
+        mail.attachments.push(Attachment {
+            name: "file".into(),
+            mime: "application/octet-stream".into(),
+            data: "AQI=".into(),
+        });
+        page.messages.push(mail);
+    }
+    m.apply(&page, None).unwrap();
+    m.mark_gap(Some("inbox")).unwrap();
+    let mut verified = m.listing_rechecks(&ids).unwrap();
+    assert_eq!(verified.len(), ids.len());
+    verified.get_mut("foreign").unwrap().account_id = "other".into();
+    let proof = Page {
+        revalidated: verified.into_values().collect(),
+        ..Default::default()
+    };
+    // An import cannot certify even the matching row.
+    m.apply(&proof, None).unwrap();
+    assert_eq!(m.listing_rechecks(&ids).unwrap().len(), ids.len());
+    m.db.execute_batch(
+        "UPDATE messages SET unread=0,payload=json_set(payload,'$.unread',json('false')) WHERE uid='changed';
+         UPDATE messages SET payload=json_set(payload,'$.revision','new-key') WHERE uid='key';
+         UPDATE messages SET payload=json_set(payload,'$.accountId','other') WHERE uid='account';
+         UPDATE messages SET payload=json_remove(payload,'$.body') WHERE uid='body';
+         UPDATE messages SET payload=json_set(payload,'$.htmlDeferred',json('true')) WHERE uid='html';
+         DELETE FROM files WHERE uid='file';",
+    )
+    .unwrap();
+    let current = m.listing_rechecks(&ids).unwrap();
+    assert_eq!(current.len(), 4);
+    assert!(!current["changed"].unread);
+    assert_eq!(current["key"].revision, "new-key");
+    let changes = m
+        .apply_inbox_changes(&proof, "42", true, &|_| true)
+        .unwrap();
+    assert!(changes.threads.is_empty() && changes.arrivals.is_empty());
+    assert_eq!(m.get::<i64>("sync").unwrap(), Some(42));
+    assert!(m.status().unwrap().0);
+    let mut queued = m.db.prepare("SELECT 1 FROM recheck WHERE uid=?1").unwrap();
+    for id in ids {
+        assert_eq!(queued.exists([id]).unwrap(), id != "same", "{id}");
+    }
+    assert_eq!(m.attachment("same", 0).unwrap().data, "AQI=");
 }

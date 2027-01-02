@@ -20,6 +20,120 @@ internal sealed class FormattedBody
     internal sealed record Cell(int Row, int Column, int Rows, int Columns, List<Block> Content);
     internal sealed record Table(int Rows, int Columns, List<Cell> Cells) : Block
     {
+        private List<Cell>? grouped;
+        internal IReadOnlyList<Cell> ReadingOrder() => grouped ?? Cells;
+
+        // Commit the alternative traversal only if the entire grid consists of
+        // complete product bands. A trailing summary can change the meaning of a row.
+        internal void GroupPhotos(string?[] names)
+        {
+            if (Rows < 2 || Columns < 2 || Photo(Cells[0]) == null) return;
+            var rows = Cells.GroupBy(c => c.Row).Select(group => group.ToArray()).ToArray();
+            if (rows.Length != Rows) return;
+            for (int i = 0; i < rows.Length; i++)
+            for (int j = 0; j < rows[i].Length; j++)
+            {
+                var cell = rows[i][j];
+                if (cell.Rows != 1 || cell.Columns != 1 || cell.Row != i || cell.Column != j) return;
+            }
+
+            var order = new List<Cell>(Cells.Count);
+            for (int row = 0; row < rows.Length;)
+            {
+                var photos = rows[row++];
+                if (row >= rows.Length) return;
+                var captions = rows[row++];
+                var prices = row < rows.Length && Photo(rows[row][0]) == null ? rows[row++] : null;
+                // Empty cells were removed during parsing. Only the last band
+                // can have fewer products, with the same trailing gap on every row.
+                if ((photos.Length != Columns && row != rows.Length) || photos.Length != captions.Length ||
+                    (prices != null && photos.Length != prices.Length)) return;
+                // Require one interpretation shared by every column. In particular,
+                // a bare amount can never pair with a label, even one containing digits.
+                var common = prices != null ? Caption.Name : Caption.Product | Caption.PricedName | Caption.Amount;
+                for (int column = 0; column < photos.Length; column++)
+                {
+                    var photo = photos[column];
+                    var caption = captions[column];
+                    if (Photo(photo) is not { } picture) return;
+                    // Order details often share one destination across the row.
+                    int? link = picture.LinkIndex;
+                    if (link != null && photos.Count(cell => Photo(cell)?.LinkIndex == link) != 1) link = null;
+                    common &= Classify(caption, names[picture.Index], link);
+                    if (common == Caption.Invalid) return;
+                    order.Add(photo);
+                    order.Add(caption);
+                    if (prices != null)
+                    {
+                        var price = prices[column];
+                        if (Classify(price, null) != Caption.Amount) return;
+                        order.Add(price);
+                    }
+                }
+            }
+            grouped = order;
+        }
+
+        private static Picture? Photo(Cell cell)
+        {
+            Picture? photo = null;
+            foreach (var block in cell.Content)
+            {
+                if (block is Blank) continue;
+                if (block is not Picture picture || photo != null) return null;
+                photo = picture;
+            }
+            return photo;
+        }
+
+        // Arbitrary three-letter prefixes also match labels such as "TAX 2".
+        private const string Code = @"(?:USD|CAD|AUD|NZD|EUR|GBP|CHF|JPY|CNY|INR|HKD|SGD|SEK|NOK|DKK|MXN|PLN|BRL|ZAR|CZK|KRW|TWD|kr|zł|Kč)";
+        private const string Symbol = @"[A-Z]{0,2}\p{Sc}";
+        private const string NumberText = @"\d+(?:[.,'’ \u00a0\u202f]\d{2,3})*";
+        private static readonly Regex Price = new(
+            $@"(?:\A|\s)[-+−(]?(?:{Symbol}\s*[-+−]?{NumberText}(?:\s*{Code})?|{Code}\s*{NumberText}|{NumberText}\s*(?:{Symbol}|{Code})|\d+[.,]\d\d)\)?\z",
+            RegexOptions.NonBacktracking);
+
+        [Flags]
+        private enum Caption { Invalid = 0, Name = 1, Product = 2, PricedName = 4, Amount = 8 }
+
+        private static Caption Classify(Cell cell, string? alt, int? photoLink = null)
+        {
+            var text = new System.Text.StringBuilder();
+            int linkedLetter = -1;
+            foreach (var block in cell.Content)
+            {
+                if (block is Blank) continue;
+                if (block is not Paragraph paragraph) return Caption.Invalid;
+                if (text.Length > 0) text.Append(' ');
+                foreach (var part in paragraph.Parts)
+                {
+                    if (part.Text.Length > 512 - text.Length) return Caption.Invalid;
+                    if (linkedLetter < 0 && photoLink != null && part.Style.LinkIndex == photoLink)
+                    {
+                        for (int i = 0; i < part.Text.Length; i++)
+                            if (char.IsLetter(part.Text[i])) { linkedLetter = text.Length + i; break; }
+                    }
+                    text.Append(part.Text);
+                }
+            }
+            string value = text.ToString().TrimEnd();
+            var price = Price.Match(value);
+            int end = price.Success ? price.Index : value.Length;
+            string title = value[..end].Trim();
+            if (title.Length == 0) return price.Success ? Caption.Amount : Caption.Invalid;
+            if (!title.Any(char.IsLetter)) return Caption.Invalid;
+            // A currency conversion is still an amount, not a product name.
+            if (price.Success && Price.Match(title.TrimEnd(' ', '/', '|', '·')) is { Success: true, Index: 0 })
+                return Caption.Invalid;
+            var kind = Caption.Name;
+            if (price.Success) kind |= Caption.PricedName;
+            if ((linkedLetter >= 0 && linkedLetter < end) ||
+                (title.Count(char.IsLetter) >= 2 && title.Equals(alt?.Trim(), StringComparison.OrdinalIgnoreCase)))
+                kind |= Caption.Product;
+            return kind;
+        }
+
         // Short labels, quantities, thumbnails and prices can use their natural width.
         // Leave at least one flexible track for descriptions and spanning headings.
         internal int[] CompactWidths()
@@ -57,7 +171,6 @@ internal sealed class FormattedBody
     private static readonly Regex Voids = new("<(br|hr|img [^<>]*)>", RegexOptions.NonBacktracking);
     private static readonly Regex Spaces = new(@"[ \r\n\t]+", RegexOptions.NonBacktracking);
     private readonly HashSet<int> placed = [];
-    private readonly int pictures;
     private bool visible;
     internal List<Block> Blocks { get; } = [];
 
@@ -65,7 +178,6 @@ internal sealed class FormattedBody
 
     private FormattedBody(Message message, uint slots)
     {
-        pictures = message.ReaderPictures()?.Items.Length ?? 0;
         Links = new(message, slots);
     }
 
@@ -118,7 +230,8 @@ internal sealed class FormattedBody
                 }
             }
             var body = new FormattedBody(message, LinkSlots(root, html));
-            body.Flow(root, new(0, 15, "left"), body.Blocks);
+            var names = message.ReaderPictures()?.Items.Select(item => item.Alt).ToArray() ?? [];
+            body.Flow(root, new(0, 15, "left"), body.Blocks, names);
             // Formatting tags and wrapper tables cost little once flattened. Bound
             // the actual native layout separately from the input document.
             int remaining = 8192;
@@ -218,7 +331,7 @@ internal sealed class FormattedBody
         int.TryParse((string?)element.Attribute(key), NumberStyles.None, CultureInfo.InvariantCulture, out int n)
             ? Math.Clamp(n, 1, limit) : fallback;
 
-    private void Flow(XElement container, Style inherited, List<Block> blocks)
+    private void Flow(XElement container, Style inherited, List<Block> blocks, string?[] names)
     {
         Paragraph? line = null;
         void Text(string text, Style style)
@@ -264,14 +377,15 @@ internal sealed class FormattedBody
                         string? source = (string?)element.Attribute("src");
                         if (element.Nodes().Any() || source == null || !source.StartsWith(prefix, StringComparison.Ordinal) ||
                             !int.TryParse(source.AsSpan(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out int index) ||
-                            index >= pictures || source != prefix + index.ToString(CultureInfo.InvariantCulture) || !placed.Add(index))
+                            index >= names.Length || source != prefix + index.ToString(CultureInfo.InvariantCulture) || !placed.Add(index))
                             throw new InvalidDataException();
+                        if ((string?)element.Attribute("alt") is { Length: > 0 } alt) names[index] = alt;
                         int? height = element.Attribute("height") == null ? null : Number(element, "height", 1024, 1024);
                         blocks.Add(new Picture(index, Number(element, "width", 1024, 1024), height, style.Align, style.LinkIndex));
                         visible = true;
                         break;
                     case "table":
-                        Grid(element, style, blocks);
+                        Grid(element, style, blocks, names);
                         break;
                     default:
                         if (tag == "li") Text(parent.Name == "ol" ? $"{++item}. " : "• ", style);
@@ -284,11 +398,12 @@ internal sealed class FormattedBody
         Visit(container, inherited);
     }
 
-    private void Grid(XElement table, Style style, List<Block> blocks)
+    private void Grid(XElement table, Style style, List<Block> blocks, string?[] names)
     {
         // A rowspan reserves its columns in subsequent rows, including across row groups.
         int[] until = new int[32];
         int row = 0, width = 0;
+        bool plainRows = true;
         List<Cell> cells = [];
         void Rows(XElement section, Style group)
         {
@@ -299,14 +414,19 @@ internal sealed class FormattedBody
                 var next = Apply(child, group);
                 switch (child.Name.LocalName)
                 {
-                    case "caption": Flow(child, next, blocks); break;
-                    case "thead" or "tbody" or "tfoot": Rows(child, next); break;
+                    case "caption": Flow(child, next, blocks, names); break;
+                    case "thead" or "tbody" or "tfoot":
+                        if (child.Name != "tbody") plainRows = false;
+                        Rows(child, next);
+                        break;
                     case "tr":
                         int col = 0;
                         foreach (var entry in child.Nodes())
                         {
                             if (entry is XText space && string.IsNullOrWhiteSpace(space.Value)) continue;
                             if (entry is not XElement cell || cell.Name.LocalName is not ("td" or "th")) throw new InvalidDataException();
+                            if (cell.Name == "th" || cell.Attribute("colspan") != null || cell.Attribute("rowspan") != null)
+                                plainRows = false;
                             int across = Number(cell, "colspan", 1, 16), down = Number(cell, "rowspan", 1, 16);
                             while (col < until.Length && until[col] > row) col++;
                             if (col + across > until.Length) throw new InvalidDataException();
@@ -316,7 +436,7 @@ internal sealed class FormattedBody
                                 until[i] = row + down;
                             }
                             var content = new List<Block>();
-                            Flow(cell, Apply(cell, next), content);
+                            Flow(cell, Apply(cell, next), content, names);
                             cells.Add(new(row, col, down, across, content));
                             col += across;
                             width = Math.Max(width, col);
@@ -328,6 +448,8 @@ internal sealed class FormattedBody
             }
         }
         Rows(table, style);
+        // Check the source width before empty gutters and clipped spans disappear.
+        plainRows &= cells.Count == row * width;
         // Resolve rowspans before removing gutters. A heading across the entire
         // table should not keep the empty padding cells beside its body.
         static bool Empty(Block block) => block is Blank ||
@@ -348,9 +470,11 @@ internal sealed class FormattedBody
             foreach (var cell in cells) blocks.AddRange(cell.Content);
             return;
         }
-        blocks.Add(new Table(Math.Max(row, until.Max()), offsets[width], [.. cells.Select(cell => cell with
+        var grid = new Table(Math.Max(row, until.Max()), offsets[width], [.. cells.Select(cell => cell with
         {
             Column = offsets[cell.Column], Columns = offsets[cell.Column + cell.Columns] - offsets[cell.Column]
-        })]));
+        })]);
+        if (plainRows) grid.GroupPhotos(names);
+        blocks.Add(grid);
     }
 }

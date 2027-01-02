@@ -10,6 +10,161 @@ import org.junit.Test
 class ReaderHtmlTest {
     private fun blocks(html: String) = requireNotNull(parseReaderHtml(html, emptySet())).blocks
 
+    private val photos = """<tr><td><a data-spoke-link="0"><img src="spoke-image://local/0" alt="Sage" width="160"></a></td>
+        <td><a data-spoke-link="1"><img src="spoke-image://local/1" alt="Brass" width="160"></a></td></tr>"""
+    private val captions = """<tr><td align="center"><a data-spoke-link="2"><b>Sage notebook</b></a><br>CA$32.00</td>
+        <td><a data-spoke-link="3">Brass pen</a> CA$18.00</td></tr>"""
+
+    @Test fun pairedPhotosKeepTheirOwnCaptionStylesPricesAndLinkSlots() {
+        val html = "<table><tr><td><table><tbody>$photos$captions</tbody></table></td></tr></table>"
+        val doc = requireNotNull(parseReaderHtml(html, setOf(0, 1)))
+        val row = doc.blocks.single() as ReaderBlock.Cells
+        assertTrue(row.pairedPhotos)
+        assertEquals(setOf(0, 1, 2, 3), doc.slots)
+        assertEquals(2, row.columns.size)
+        row.columns.forEachIndexed { i, column ->
+            val picture = column.first() as ReaderBlock.Picture
+            assertEquals(i, picture.index)
+            assertEquals(i, picture.slot)
+            val label = column[1] as ReaderBlock.Line
+            val range = label.ranges.single()
+            assertEquals(i + 2, range.slot)
+            assertEquals(if (i == 0) "Sage notebook" else "Brass pen", label.text.text.substring(range.start, range.end))
+        }
+        val name = row.columns.first()[1] as ReaderBlock.Line
+        assertEquals(TextAlign.Center, name.align)
+        assertEquals(FontWeight.Bold, name.text.spanStyles.single().item.fontWeight)
+        assertEquals("CA$32.00", (row.columns.first().last() as ReaderBlock.Line).text.text)
+        assertEquals("Brass pen CA$18.00", (row.columns.last().last() as ReaderBlock.Line).text.text)
+    }
+
+    @Test fun onlyCompletePhotoAndCaptionTablesArePaired() {
+        val total = "<tr><td>Total</td><td>CA$50.00</td></tr>"
+        for (rows in listOf(
+            "$photos$total", "$photos$captions$total", "$photos</table><table>$captions",
+            "$photos<tr><td>&nbsp;</td><td></td></tr>$captions",
+            "$photos<tr><td>Sage</td><td>&nbsp;</td></tr>",
+            photos.replaceFirst("<td>", """<td rowspan="2">""") + captions,
+            photos + captions.replaceFirst("<td ", """<td colspan="2" """),
+            photos + captions.replaceFirst("<td ", "<td colspan=2 "),
+            photos + captions.replaceFirst("</td>", "</td>extra"),
+            "<thead>$photos</thead>$captions", "$photos<tfoot>$captions</tfoot>",
+            photos + captions.replaceFirst("<td ", "<th ").replaceFirst("</td>", "</th>"),
+            photos.replaceFirst("<td>", "<td>Item") + captions,
+            photos + captions.replaceFirst("Sage notebook", "<table><tr><td>Sage notebook</td></tr></table>"),
+        )) {
+            val doc = requireNotNull(parseReaderHtml("<table>$rows</table>", setOf(0, 1)))
+            assertTrue(rows, doc.blocks.size >= 2)
+            assertFalse(rows, doc.blocks.filterIsInstance<ReaderBlock.Cells>().any { it.pairedPhotos })
+        }
+    }
+
+    private fun row(vararg cells: String) = cells.joinToString("", "<tr>", "</tr>") { "<td>$it</td>" }
+    private fun photo(index: Int, hints: String = "") = """<img src="spoke-image://local/$index"$hints>"""
+    private fun photoRows(rows: String) =
+        requireNotNull(parseReaderHtml("<table>$rows</table>", (0..5).toSet())).blocks.map { it as ReaderBlock.Cells }
+
+    @Test fun labelsAndSingleAmountsStayTogetherBelowPhotos() {
+        for ((label, value) in listOf(
+            "Total (2 items)" to "CA$50.00", "Order 1042" to "CAD 50.00",
+            "Total 2" to "CAD 50", "Order 1042" to "50 kr", "Visa 4242" to "US$12",
+            "Discount 10%" to "-CA$5.00", "Discount 2" to "($5.00)", "Shipping" to "Free",
+            "Item" to "Price", "Order 1042" to "Invoice 4242", "Sage notebook" to "Free",
+            "Brass pen" to "Sage notebook", "Sage notebook CA$32.00" to "CA$18.00",
+            "PEN 2" to "CA$12.00", "1 CUP" to "CA$4.00", "Order total CA$50.00" to "US$37.00 EUR 34.00",
+            "Order total CA$50.00" to "CA$50.00 / (US$37.00)",
+        )) {
+            val rows = photoRows(photos + row(label, value))
+            assertEquals(label, 2, rows.size)
+            assertFalse(label, rows.any { it.pairedPhotos })
+            assertEquals(listOf(label, value), rows.last().columns.map { it.singleLine()?.text?.text })
+        }
+        val linked = row("""<a data-spoke-link="2">Visa 4242</a>""", """<a data-spoke-link="3">US$12</a>""")
+        assertEquals(2, photoRows(photos + linked).size)
+    }
+
+    @Test fun photoCaptionsNeedEvidenceInEveryColumnEvenWhenOnlyOneIncludesAPrice() {
+        val images = row(photo(0), photo(1))
+        val names = row("Sage notebook CA$32.00", "Brass pen")
+        assertEquals(2, photoRows(images + names).size)
+        assertTrue(photoRows(photos + names).single().pairedPhotos)
+        val matching = row(photo(0, " alt=\"Sage notebook\""), photo(1, " alt=\"brass\""))
+        assertTrue(photoRows(matching + names).single().pairedPhotos)
+        val linked = row("""<a data-spoke-link="0">Carnet</a>""", """<a data-spoke-link="1">Stylo</a>""")
+        assertTrue(photoRows(photos + linked).single().pairedPhotos)
+        val linkedPrice = row("""<a data-spoke-link="0">Carnet</a>""", """Total <a data-spoke-link="1">CA$20.00</a>""")
+        assertEquals(2, photoRows(photos + linkedPrice).size)
+        assertEquals(2, photoRows(images + linked).size)
+        assertEquals(2, photoRows(photos + linked.replace("data-spoke-link=\"1\"", "")).size)
+        val nested = linked.replace("Stylo", """<a data-spoke-link="2">Stylo</a>""")
+        assertEquals(2, photoRows(images + nested).size)
+        val priced = row("Carnet<br>CA$32.00", "Stylo 18,00 €")
+        assertTrue(photoRows(images + priced).single().pairedPhotos)
+    }
+
+    @Test fun orderLinksCannotIdentifyProductsOrSplitTotals() {
+        for ((label, value) in listOf(
+            "Shipping" to "Free", "Order" to "INV-1042", "Total (2 items)" to "$50.00 USD",
+            "Shipping" to "MXN 50.00", "Discount" to "-CA$5.00",
+        )) {
+            fun links(a: Int, b: Int) = row("""<a data-spoke-link="$a">$label</a>""",
+                """<a data-spoke-link="$b">$value</a>""")
+            val shared = photos.replace("data-spoke-link=\"1\"", "data-spoke-link=\"0\"")
+            for (source in listOf(photos + links(2, 3), shared + links(0, 0), photos + links(1, 0))) {
+                assertEquals(source, 2, photoRows(source).size)
+            }
+        }
+    }
+
+    @Test fun pricesCanIncludeACurrencyCodeAndSymbolOrLocalSeparators() {
+        val images = row(photo(0), photo(1)) + row("Paper", "Ink")
+        for ((a, b) in listOf("$32.00 USD" to "CA$18.00 CAD", "CHF 1’200.00" to "₹1,00,000.00",
+            "MXN 50.00" to "50,00 PLN", "-CA$5.00" to "12.50", "12,50" to "240 Kč")) {
+            val bands = photoRows(images + row(a, b))
+            assertTrue("$a / $b", bands.size == 1 && bands.single().pairedPhotos)
+        }
+    }
+
+    @Test fun lastProductCanHaveEmptyColumnsButNotAnUnmatchedPrice() {
+        val full = row(photo(0), photo(1), photo(2), photo(3)) + row("$5", "$6", "$7", "$8")
+        val more = row(photo(4), "", "", "") + row("Refill", "", "", "")
+        val bands = photoRows(full + more + row("$9", "", "", ""))
+        assertEquals(listOf(4, 1), bands.map { it.columns.size })
+        assertEquals(4, (bands.last().columns.single().first() as ReaderBlock.Picture).index)
+        assertFalse(photoRows(full + more + row("$9", "", "", "$10")).any { it.pairedPhotos })
+    }
+
+    @Test fun repeatedPhotoBandsKeepNamesAndPricesAcrossAlignedGutters() {
+        val first = row(photo(0), "&nbsp;", photo(1)) + row("Carnet", "", "Stylo") +
+            row("<b>CAD 32</b>", "", "18&nbsp;kr")
+        val second = row(photo(2), "", photo(3)) + row("CA$15.00", "&#160;", "12.50")
+        val bands = photoRows(first + second)
+        assertEquals(2, bands.size)
+        assertTrue(bands.all { it.pairedPhotos && it.columns.size == 2 })
+        val products = bands.flatMap { it.columns }
+        assertEquals(listOf(0, 1, 2, 3), products.map { (it.first() as ReaderBlock.Picture).index })
+        assertEquals(listOf(listOf("Carnet", "CAD 32"), listOf("Stylo", "18\u00a0kr"),
+            listOf("CA$15.00"), listOf("12.50")), products.map { cell ->
+            cell.drop(1).map { (it as ReaderBlock.Line).text.text }
+        })
+        assertEquals(FontWeight.Bold, (products.first().last() as ReaderBlock.Line).text.spanStyles.single().item.fontWeight)
+        for (invalid in listOf(first + second.replace("12.50", "Free"), first.replace("18&nbsp;kr", ""),
+            first.replace("Carnet</td><td></td>", "Carnet</td>"), first.replace("&nbsp;</td>", "Qty</td>"),
+            first.replace("CAD 32", "Total"), first + row(photo(2), "", photo(3)))) {
+            assertFalse(invalid, photoRows(invalid).any { it.pairedPhotos })
+        }
+    }
+
+    @Test fun threePhotoColumnsKeepTheirOwnStandaloneAmounts() {
+        val images = row(photo(0), photo(1), photo(2))
+        val prices = listOf("CA$32.00", "18 kr", "CAD 50")
+        val band = photoRows(images + row(*prices.toTypedArray())).single()
+        assertTrue(band.pairedPhotos)
+        assertNull(band.compactFields())
+        assertEquals(prices, band.columns.map { (it.last() as ReaderBlock.Line).text.text })
+        assertEquals(2, photoRows(images + row("CA$32.00", "Total", "CAD 50")).size)
+    }
+
     @Test fun conventionalColumnsUseTheWidestAmountAndKeepBlankQuantitiesInPlace() {
         val rows = blocks("""<table><tr><th>Item</th><th>Qty</th><th>Price</th><th>Total</th></tr>
             <tr><td>Linen journal with dot grid paper</td><td>2</td><td>$16.00</td><td>$32.00</td></tr>

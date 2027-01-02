@@ -16,7 +16,7 @@ internal sealed interface ReaderBlock {
         override fun toString() = "Picture(index=$index)"
     }
     data class Cells(val columns: List<List<ReaderBlock>>, val header: Boolean = false,
-                     val labels: List<String> = emptyList()) : ReaderBlock {
+                     val labels: List<String> = emptyList(), val pairedPhotos: Boolean = false) : ReaderBlock {
         override fun toString() = "Cells(count=${columns.size})"
     }
     data object Rule : ReaderBlock
@@ -30,6 +30,7 @@ internal class ReaderDocument(
 // The engine has already reconstructed this fragment. Interpret only display hints. Neither
 // attribute values nor displayed URLs ever go to a browser, an Intent or an image decoder.
 private val attribute = Regex(""" ([a-z]+)="([^"]*)"""")
+private val cellSpan = Regex("""\s(?:colspan|rowspan)\b""", RegexOption.IGNORE_CASE)
 private val source = Regex("""spoke-image://local/(0|[1-9][0-9]?)""")
 private val anchor = Regex("""a data-spoke-link="([0-9]|[12][0-9]|3[01])"""")
 private val whitespace = Regex("[ \\t\\r\\n]+")
@@ -109,15 +110,123 @@ private class ReceiptRow(val parent: MutableList<ReaderBlock>) {
 
 internal fun List<ReaderBlock>.singleLine() = singleOrNull() as? ReaderBlock.Line
 
+// A short label such as "1 CUP" or "PEN 2" can also be an ISO code.
+// When uncertain, leave the label and its value together in source order.
+private val currencyCodes = setOf(
+    "USD", "CAD", "AUD", "NZD", "EUR", "GBP", "CHF", "JPY", "CNY", "INR", "HKD", "SGD", "SEK", "NOK",
+    "DKK", "MXN", "PLN", "BRL", "ZAR", "CZK", "KRW", "TWD", "kr", "zł", "Kč",
+)
+private val amount = Regex(
+    """([A-Z]{0,2}\p{Sc}|[A-Z]{3}|kr|zł|Kč)? ?[-−+]? ?\d+(?:(?:,\d{2})+,\d{3}|(?:[.,'’ ]\d{3})*)([.,]\d{2})? ?(\p{Sc}|[A-Z]{3}|kr|zł|Kč)?"""
+)
+private val captionSpaces = Regex("""[\s\p{Zs}]+""")
+private fun String.captionText() = captionSpaces.replace(this, " ").trim()
+
+// Only inspect a short price at the end of a caption. A bare integer can just
+// as easily be an order number or the last digits of a card.
+private fun String.priceStart(): Int? {
+    for (start in maxOf(0, length - 48) until length) {
+        if (start > 0 && this[start - 1] != ' ') continue
+        val value = substring(start).removeSurrounding("(", ")").trimStart('-', '−', '+', ' ')
+        val (prefix, decimal, suffix) = amount.matchEntire(value)?.destructured ?: continue
+        if (prefix.isNotEmpty() && suffix.isNotEmpty()) {
+            if (prefix.last().category == CharCategory.CURRENCY_SYMBOL && suffix in currencyCodes) return start
+            continue
+        }
+        val unit = prefix + suffix
+        if (unit.isEmpty()) {
+            if (decimal.isNotEmpty()) return start
+        } else if (unit.last().category == CharCategory.CURRENCY_SYMBOL || unit in currencyCodes) {
+            return start
+        }
+    }
+    return null
+}
+
+private fun String.matchesName(name: String): Boolean {
+    val label = captionText()
+    return label.count(Char::isLetter) >= 2 && name.startsWith(label, ignoreCase = true) &&
+        (name.length == label.length || name[label.length] == ' ')
+}
+
+private fun ReaderBlock.Line.linksName(slot: Int, name: String): Boolean = ranges.any { range ->
+    if (range.slot != slot) return@any false
+    val label = text.text.substring(range.start, range.end).captionText()
+    val title = label.take(label.priceStart() ?: label.length).trimEnd()
+    title.any(Char::isLetter) && title in name
+}
+
 // Decide which columns are gutters across rows of the same shape. A blank tax or
 // quantity on one item must never move its price under the preceding heading.
 private class ReceiptTable(val parent: MutableList<ReaderBlock>) {
     val blocks = mutableListOf<ReaderBlock>()
+    var canPairPhotos = true
+
+    // Validate the entire table before changing reading order. Only columns
+    // blank in every row may be skipped, including between successive bands.
+    private fun pairedPhotos(indices: List<Int>): List<ReaderBlock.Cells>? {
+        if (indices.size < 2 || blocks.size < 2) return null
+        val rows = blocks.map { (it as? ReaderBlock.Cells)?.columns ?: return null }
+        val bands = mutableListOf<ReaderBlock.Cells>()
+        var row = 0
+        while (row < rows.size) {
+            val photos = rows[row++]
+            val captions = rows.getOrNull(row++) ?: return null
+            val products = indices.takeWhile { photos[it].isNotEmpty() }
+            if (products.isEmpty()) return null
+            val prices = rows.getOrNull(row)?.takeUnless { it[indices.first()].singleOrNull() is ReaderBlock.Picture }
+            if (prices != null) {
+                if (products.any { prices[it].singleLine()?.text?.text?.captionText()?.priceStart() != 0 }) return null
+                row++
+            }
+            // An odd last item can have empty cells to its right. A missing
+            // name or a value in any of those cells makes the grid ambiguous.
+            if (products.size < indices.size && (row != rows.size || indices.drop(products.size).any {
+                photos[it].isNotEmpty() || captions[it].isNotEmpty() || !prices?.get(it).isNullOrEmpty()
+            })) return null
+            var amounts = 0
+            var identified = 0
+            var priced = 0
+            for (i in products) {
+                val picture = photos[i].singleOrNull() as? ReaderBlock.Picture ?: return null
+                val lines = captions[i].map { it as? ReaderBlock.Line ?: return null }
+                val text = lines.joinToString(" ") { it.text.text }.captionText()
+                val price = text.priceStart()
+                if (price == 0) {
+                    amounts++
+                    continue
+                }
+                val name = text.take(price ?: text.length).trimEnd()
+                if (name.none(Char::isLetter)) return null
+                if (price != null && name.trimEnd(' ', '/', '|', '·').priceStart() == 0) return null
+                if (price != null) priced++
+                // A shared order link can also wrap a shipping label and value.
+                val linked = picture.slot != null && products.none { j ->
+                    i != j && (photos[j].singleOrNull() as? ReaderBlock.Picture)?.slot == picture.slot
+                } && lines.any { it.linksName(picture.slot, name) }
+                if (linked || picture.alt.matchesName(name)) identified++
+            }
+            // A single amount belongs with its label, even if both are linked.
+            if (amounts > 0) {
+                if (amounts != products.size || prices != null) return null
+            } else if (prices == null && identified != products.size && priced != products.size) return null
+            bands.add(ReaderBlock.Cells(products.map { i ->
+                photos[i] + captions[i] + prices?.get(i).orEmpty()
+            }, pairedPhotos = true))
+        }
+        return bands
+    }
 
     fun finish() {
         val rows = blocks.filterIsInstance<ReaderBlock.Cells>().groupBy { it.columns.size }
         val positions = rows.mapValues { (_, group) ->
             group.first().columns.indices.filter { i -> group.any { it.columns[i].isNotEmpty() } }
+        }
+        if (canPairPhotos && positions.size == 1) {
+            pairedPhotos(positions.values.single())?.let {
+                parent.addAll(it)
+                return
+            }
         }
         val labels = mutableMapOf<Int, List<String>>()
         for (block in blocks) {
@@ -198,6 +307,7 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
                 if (line.length == 0) it.trimStart(' ') else it
             }
             if (text.isEmpty() || !format.pre && line.length == 0 && text.isBlank()) continue
+            if (format.tag == "tr" && text.isNotBlank()) tables.lastOrNull()?.canPairPhotos = false
             if (line.length == 0) {
                 align = format.align
                 val item = stack.lastOrNull { it.tag == "li" }
@@ -243,7 +353,7 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
                     }
                     target.add(ReaderBlock.Cells(cells, row.allHeadings || stack.last().tag == "thead"))
                     count++
-                }
+                } else tables.last().canPairPhotos = false
             } else if (tag == "table") {
                 val table = tables.removeLast()
                 table.finish()
@@ -252,6 +362,9 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
             continue
         }
         val attrs = attribute.findAll(token).associate { it.groupValues[1] to it.groupValues[2] }
+        if (format.tag == "tr" && tag != "td" || tag == "tr" && format.tag != "table" && format.tag != "tbody") {
+            tables.lastOrNull()?.canPairPhotos = false
+        }
         when (tag) {
             "br" -> flush()
             "hr" -> { flush(); target.add(ReaderBlock.Rule); count++ }
@@ -266,6 +379,10 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
                 count++
             }
             in containers, in inlines -> {
+                if (tag == "table" || tag == "caption" || tag == "thead" || tag == "tfoot" || tag == "th" ||
+                    tag == "td" && cellSpan.containsMatchIn(token)) {
+                    tables.lastOrNull()?.canPairPhotos = false
+                }
                 if (tag == "table") {
                     val table = ReceiptTable(target)
                     tables.addLast(table)
@@ -283,7 +400,10 @@ internal fun parseReaderHtml(html: String, pictures: Set<Int>): ReaderDocument? 
                     row.columns.add(target)
                 }
                 val slot = if (tag != "a") format.slot else {
-                    if (stack.any { it.tag == "a" }) ambiguousAnchors = true
+                    if (stack.any { it.tag == "a" }) {
+                        ambiguousAnchors = true
+                        tables.lastOrNull()?.canPairPhotos = false
+                    }
                     anchor.matchEntire(rawTag)?.groupValues?.get(1)?.toInt()
                 }
                 val child = format.child(tag, attrs, slot)

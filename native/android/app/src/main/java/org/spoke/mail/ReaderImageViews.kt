@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -301,14 +302,20 @@ internal suspend fun Lifecycle.readerRequest(visible: () -> Boolean, request: su
                             }
                         } else {
                             cells.forEachIndexed { i, cell ->
-                                if (cell.isNotEmpty()) ReceiptBlocks(cell, width, i == cells.lastIndex, picture)
+                                if (cell.isNotEmpty()) ReceiptBlocks(cell, width, !block.pairedPhotos && i == cells.lastIndex, picture)
                             }
                         }
                     } else HStack(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         cells.forEachIndexed { index, cell ->
-                            val share = if (cells.size != 2) 1f / cells.size else if (index == 0) 0.58f else 0.42f
-                            Column(Modifier.weight(share)) {
-                                if (cell.isNotEmpty()) ReceiptBlocks(cell, available * share, index == cells.lastIndex, picture)
+                            val share = when {
+                                block.pairedPhotos || cells.size != 2 -> 1f / cells.size
+                                index == 0 -> 0.58f
+                                else -> 0.42f
+                            }
+                            val column = Modifier.weight(share)
+                            Column(if (block.pairedPhotos) column.semantics { isTraversalGroup = true } else column) {
+                                val trailingCell = !block.pairedPhotos && index == cells.lastIndex
+                                if (cell.isNotEmpty()) ReceiptBlocks(cell, available * share, trailingCell, picture)
                             }
                         }
                     }
@@ -387,7 +394,7 @@ internal fun receiptColumns(
 // Preserve the original annotations on values. Labels copied from the heading
 // are display text only, and an empty field never shifts another value's label.
 internal fun ReaderBlock.Cells.compactFields(): List<AnnotatedString>? {
-    if (columns.size !in 3..6) return null
+    if (pairedPhotos || columns.size !in 3..6) return null
     val start = if (header) 0 else 1
     val fields = mutableListOf<AnnotatedString>()
     for (i in start..columns.lastIndex) {

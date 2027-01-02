@@ -10,6 +10,9 @@ internal static class FormattedBodyTests
     [
         ("native receipt layout, emphasis and image slots", Receipt),
         ("receipt gutters, amounts and blank lines", Spacing),
+        ("photo rows keep captions, prices and links together", PhotoCaptions),
+        ("complete photo bands use their own names and prices", PhotoBands),
+        ("ambiguous receipt rows keep their original order", PhotoBoundaries),
         ("long wrapped receipts and layout limits", LongReceipt),
         ("formatted receipt links review text and pictures", Review),
         ("formatted receipt links reject ambiguous slots and addresses", InertLinks),
@@ -97,6 +100,165 @@ internal static class FormattedBodyTests
             "A column containing only a picture still counts");
         That(Read(Letter("Start" + string.Concat(Enumerable.Repeat("<br>", 8200)) + "End"))?.Blocks is
             [Paragraph, Blank, Blank, Blank, Paragraph], "Limit a run of breaks without dropping the surrounding text");
+        return Task.CompletedTask;
+    }
+
+    private static Task PhotoCaptions()
+    {
+        const string photos = """
+            <tr><td><a data-spoke-link="2"><img src="spoke-image://local/1" width="160"></a></td>
+            <td><a data-spoke-link="31"><img src="spoke-image://local/0" width="160"></a></td></tr>
+            """;
+        const string captions = """
+            <tr><td><a data-spoke-link="2">Sage notebook</a><br>CA$32.00</td>
+            <td><a data-spoke-link="31">Brass pen</a><br>CA$18.00</td></tr>
+            """;
+        const string notebook = "https://orders.example.org/notebook", pen = "https://orders.example.org/pen";
+        var message = Letter($"<table>{photos}{captions}</table>", formattedLinks: new[] { Target(2, notebook), Target(31, pen) })
+            with { Pictures = new("v", null, [new(0, "Pen", true), new(4, "Notebook", true)]) };
+        var layout = Read(message)!;
+        var table = (Table)layout.Blocks.Single();
+        var order = table.ReadingOrder();
+        That(!new PictureRequest().Sends(new(false, false), opened: true, active: true) &&
+            table.Cells is [{ Row: 0, Column: 0 }, { Row: 0, Column: 1 }, { Row: 1, Column: 0 }, { Row: 1, Column: 1 }],
+            "The remote pictures remain blocked and the source grid stays in row order");
+        That(order is [
+                { Row: 0, Column: 0, Content: [Picture { Index: 1, Width: 160, LinkIndex: 0 }] },
+                { Row: 1, Column: 0, Content: [Paragraph { Parts: [{ Text: "Sage notebook", Style.LinkIndex: 0 }] },
+                    Paragraph { Parts: [{ Text: "CA$32.00", Style.LinkIndex: null }] }] },
+                { Row: 0, Column: 1, Content: [Picture { Index: 0, Width: 160, LinkIndex: 1 }] },
+                { Row: 1, Column: 1, Content: [Paragraph { Parts: [{ Text: "Brass pen", Style.LinkIndex: 1 }] },
+                    Paragraph { Parts: [{ Text: "CA$18.00", Style.LinkIndex: null }] }] }
+            ], "Blocked remote slots keep their own captions and prices in reading order and their wide grid positions");
+        That(layout.Links.Resolve(message, message, 0)?.OriginalString == notebook &&
+            layout.Links.Resolve(message, message, 1)?.OriginalString == pen,
+            "Each photo and caption review the same destination");
+
+        string titles = captions.Replace("<br>CA$32.00", "").Replace("<br>CA$18.00", "");
+        string linkedHtml = $"<table>{photos}{titles}</table>";
+        var linked = (Table)Read(message with { ReaderHtml = linkedHtml })!.Blocks.Single();
+        CheckOrder(linked, 0, 2, 1, 3);
+        var inert = (Table)Read(Letter(linkedHtml))!.Blocks.Single();
+        That(ReferenceEquals(inert.ReadingOrder(), inert.Cells), "Unresolved links cannot identify products");
+        foreach (var (label, value) in new[] { ("Shipping", "Free"), ("Order", "INV-1042"),
+            ("Total (2 items)", "$50.00 USD"), ("Shipping", "MXN 50.00"), ("Discount", "-CA$5.00") })
+        {
+            var details = titles.Replace("Sage notebook", label).Replace("Brass pen", value);
+            foreach (string rows in new[] {
+                (photos + details).Replace("link=\"31\"", "link=\"2\""),
+                photos + details.Replace("link=\"31\"", "link=\"2\""),
+                Images + details
+            })
+            {
+                var summary = (Table)Read(message with { ReaderHtml = $"<table>{rows}</table>" })!.Blocks.Single();
+                That(ReferenceEquals(summary.ReadingOrder(), summary.Cells), $"Keep {label} beside {value}");
+            }
+        }
+        return Task.CompletedTask;
+    }
+
+    private const string Images = """
+        <tr><td><img src="spoke-image://local/1"></td><td><img src="spoke-image://local/0"></td></tr>
+        """;
+    private const string Names = "<tr><td>Notebook</td><td>Pen</td></tr>";
+    private const string Prices = "<tr><td>CA$32.00</td><td>18 kr</td></tr>";
+
+    private static Table PhotoTable(string rows)
+    {
+        var message = Letter($"<table>{rows}</table>") with
+        {
+            Pictures = new("v", null, [new(0, "Pen", true), new(3, "Notebook", true), new(6, "Bag", true), new(9, "Cup", true)])
+        };
+        return (Table)Read(message)!.Blocks.Single();
+    }
+
+    private static void CheckOrder(Table table, params int[] expected)
+    {
+        var source = table.Cells.ToArray();
+        var order = table.ReadingOrder();
+        That(order.Count == expected.Length && order.Select((cell, i) => ReferenceEquals(cell, source[expected[i]])).All(same => same) &&
+            table.Cells.SequenceEqual(source.OrderBy(cell => cell.Row).ThenBy(cell => cell.Column)),
+            "Traversal reuses each original cell without changing the wide grid");
+    }
+
+    private static Task PhotoBands()
+    {
+        const string titles = "<tr><td>Gouache 12</td><td>筆</td></tr>";
+        const string more = """
+            <tr><td><img src="spoke-image://local/2"></td><td><img src="spoke-image://local/3"></td></tr>
+            """;
+        CheckOrder(PhotoTable(Images + Names), 0, 2, 1, 3);
+        CheckOrder(PhotoTable(Images.Replace("/1\"", "/1\" alt=\"Tinte\"") + "<tr><td>tinte</td><td>Pen</td></tr>"),
+            0, 2, 1, 3);
+        CheckOrder(PhotoTable(Images + Prices), 0, 2, 1, 3);
+        CheckOrder(PhotoTable(Images + "<tr><td>US$50</td><td>CAD&#160;<b>18</b></td></tr>"), 0, 2, 1, 3);
+        CheckOrder(PhotoTable(Images + titles + Prices), 0, 2, 4, 1, 3, 5);
+        foreach (var (a, b) in new[] { ("$32.00 USD", "CA$18.00 CAD"), ("CHF 1’200.00", "₹1,00,000.00"),
+            ("MXN 50.00", "50,00 PLN"), ("-CA$5.00", "12.50") })
+            CheckOrder(PhotoTable(Images + titles + $"<tr><td>{a}</td><td>{b}</td></tr>"), 0, 2, 4, 1, 3, 5);
+        CheckOrder(PhotoTable(Images + titles + Prices + more + Prices), 0, 2, 4, 1, 3, 5, 6, 8, 7, 9);
+        CheckOrder(PhotoTable(Images + Names + more + titles + Prices), 0, 2, 1, 3, 4, 6, 8, 5, 7, 9);
+        const string odd = """<tr><td><img src="spoke-image://local/2"></td><td></td></tr><tr><td>Bag</td><td></td></tr>""";
+        var lastItem = PhotoTable(Images + Names + odd);
+        CheckOrder(lastItem, 0, 2, 1, 3, 4, 5);
+        That(lastItem.Cells is [.., { Row: 2, Column: 0 }, { Row: 3, Column: 0 }],
+            "The last product keeps its own column even without a neighbor");
+        var mismatch = PhotoTable(Images + Names + odd + Prices);
+        That(ReferenceEquals(mismatch.ReadingOrder(), mismatch.Cells), "Leave trailing unmatched prices in source order");
+
+        var spaced = PhotoTable(Images.Replace("<img", "<br><img").Replace("</td>", "<br></td>") +
+            "<tr><td><b>Ink</b><br><br>US$5</td><td><br>Brush 2 CAD 10</td></tr>");
+        CheckOrder(spaced, 0, 2, 1, 3);
+        That(spaced.ReadingOrder() is [
+            { Content: [Blank, Picture { Index: 1 }, Blank] },
+            { Content: [Paragraph { Parts: [{ Style.Flags: BodyRun.Bold }] }, Blank, Paragraph] },
+            { Content: [Blank, Picture { Index: 0 }, Blank] },
+            { Content: [Blank, Paragraph] }], "Spacer breaks, inline styles and blocked slots stay in their cells");
+        return Task.CompletedTask;
+    }
+
+    private static Task PhotoBoundaries()
+    {
+        foreach (string rows in new[]
+        {
+            "<tr><td>Deposit</td><td>$30</td></tr><tr><td>Balance</td><td>$80</td></tr>",
+            Images + "<tr><td>Total</td><td>CA$50.00</td></tr>",
+            Images + "<tr><td>Total (2 items)</td><td>CAD 50.00</td></tr>",
+            Images + "<tr><td>Visa 4242</td><td>50 kr</td></tr>",
+            Images + "<tr><td>TAX 2</td><td>CAD 50</td></tr>",
+            Images + "<tr><td>PEN 2</td><td>CA$12.00</td></tr>",
+            Images + "<tr><td>Order total CA$50.00</td><td>US$37.00 EUR 34.00</td></tr>",
+            Images + "<tr><td>Order total CA$50.00</td><td>CA$50.00 / (US$37.00)</td></tr>",
+            Images + "<tr><td>Shipping</td><td>Free</td></tr>",
+            Images + "<tr><td>Item</td><td>Price</td></tr>",
+            Images + "<tr><td>Notebook</td><td>US$50</td></tr>",
+            Images + "<tr><td>CA$50</td><td>Pen</td></tr>",
+            Images + "<tr><td>Ink $5</td><td>CAD 50</td></tr>",
+            Images + "<tr><td>Ink $5</td><td>Brush 2</td></tr>",
+            Images + "<tr><td>Ink $5</td><td>Pen</td></tr>",
+            Images + "<tr><td>Pen</td><td>Notebook</td></tr>",
+            Images + "<tr><td>Notebook</td><td>Brush</td></tr>",
+            Images + "<tr><td>Notebook</td><td><hr>Pen</td></tr>",
+            Images + "<tr><td colspan=\"2\">Shared caption</td></tr>",
+            Images + "<tr><td>Only one caption</td><td></td></tr>",
+            Images + "<tr><td>Notebook</td><td>Pen</td><td></td></tr>",
+            Images.Replace("</td>", " Details</td>") + Prices,
+            Images.Replace("<td>", "<th>").Replace("</td>", "</th>") + Prices,
+            Images + Names.Replace("<td>", "<th>").Replace("</td>", "</th>"),
+            "<thead>" + Images + "</thead>" + Prices,
+            Images + "<tfoot>" + Prices + "</tfoot>",
+            Images.Replace("<td>", "<td colspan=\"bad\">") + Prices,
+            Images.Replace("<td>", "<td rowspan=\"2\">") + Names,
+            Images + "<tr></tr>" + Prices,
+            Images + Names + "<tr><td>Total</td><td>CA$50.00</td></tr>",
+            Images + Names + "<tr><td>$32</td><td>Free</td></tr>",
+            Images + Names + Images.Replace("/1\"", "/3\"").Replace("/0\"", "/2\"") +
+                "<tr><td>Total (2 items)</td><td>US$50</td></tr>"
+        })
+        {
+            var table = PhotoTable(rows);
+            That(ReferenceEquals(table.ReadingOrder(), table.Cells), $"Preserve source order for {rows}");
+        }
         return Task.CompletedTask;
     }
 

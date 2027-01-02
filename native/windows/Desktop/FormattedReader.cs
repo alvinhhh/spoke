@@ -91,11 +91,12 @@ internal sealed partial class Workspace
     {
         var grid = new Grid { ColumnSpacing = 8, RowSpacing = 6 };
         var widths = table.CompactWidths();
-        foreach (var cell in table.Cells)
+        // Tab and automation traversal follow the same children as the stacked layout.
+        // The wide grid still uses each cell's original row and column.
+        var cells = table.ReadingOrder();
+        foreach (var cell in cells)
             grid.Children.Add(FormattedReader(row, cell.Content, pictures, links));
 
-        // Keep children in reading order and in the tree when a narrow pane
-        // forces the cells to wrap onto separate lines.
         bool stacked = false;
         double scale = display.TextScaleFactor;
         int minimum = widths.Sum(w => w == 0 ? 112 : w) + 8 * (widths.Length - 1);
@@ -119,11 +120,11 @@ internal sealed partial class Workspace
                 foreach (int width in widths)
                     grid.ColumnDefinitions.Add(width == 0 ? new ColumnDefinition() :
                         new ColumnDefinition { Width = GridLength.Auto, MaxWidth = width * scale });
-            int rows = stacked ? table.Cells.Count : table.Rows;
+            int rows = stacked ? cells.Count : table.Rows;
             for (int i = 0; i < rows; i++) grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
-            for (int i = 0; i < table.Cells.Count; i++)
+            for (int i = 0; i < cells.Count; i++)
             {
-                var cell = table.Cells[i];
+                var cell = cells[i];
                 var child = (FrameworkElement)grid.Children[i];
                 Grid.SetRow(child, stacked ? i : cell.Row);
                 Grid.SetRowSpan(child, stacked ? 1 : cell.Rows);

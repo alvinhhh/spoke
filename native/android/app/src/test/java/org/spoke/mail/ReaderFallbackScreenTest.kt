@@ -183,6 +183,82 @@ class ReaderFallbackScreenTest {
         assertFalse(fake.operations("readerImages").any { it["action"] == JsonPrimitive("load") })
     }
 
+    private fun openPhotoTable(second: String) {
+        open {
+            copy(readerHtml = """<table><tr>
+                <td><a data-spoke-link="0"><img src="spoke-image://local/0" alt="Sage" width="160"></a></td>
+                <td><a data-spoke-link="1"><img src="spoke-image://local/1" alt="Brass" width="160"></a></td>
+                </tr><tr><td>Sage notebook CA$32.00</td><td>$second</td></tr></table>""",
+                formattedLinks = listOf(FormattedLink(0, "example.org", "https://example.org/sage"),
+                    FormattedLink(1, "example.org", "https://example.org/brass")),
+                pictures = ReaderPictures("catalog", items = listOf(
+                    ReaderPicture(0, "Sage", remote = true), ReaderPicture(0, "Brass", remote = true))))
+        }
+        awaitText("Load images once")
+        awaitText(second)
+    }
+
+    @Test @Config(qualifiers = "w360dp-h1800dp-mdpi")
+    fun largeTypeStacksEachBlockedPhotoWithItsCaptionAndReviewAction() {
+        RuntimeEnvironment.setFontScale(1.5f)
+        openPhotoTable("Brass pen CA$18.00")
+        fun bounds(text: String) = rule.onNodeWithText(text).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val sage = bounds("Sage")
+        val notebook = bounds("Sage notebook CA$32.00")
+        val brass = bounds("Brass")
+        val pen = bounds("Brass pen CA$18.00")
+        assertTrue(sage.bottom <= notebook.top && notebook.bottom <= brass.top && brass.bottom <= pen.top)
+        assertEquals(notebook.left, pen.left, 1f)
+        assertTrue(pictureLoads().isEmpty())
+        for (name in listOf("Sage", "Brass")) {
+            rule.onNodeWithText(name).assertHasClickAction().performClick()
+            awaitText("https://example.org/${name.lowercase()}")
+            rule.onNodeWithText("Cancel").performClick()
+        }
+        assertTrue(pictureLoads().isEmpty())
+    }
+
+    @Test @Config(qualifiers = "w411dp-h1600dp-mdpi")
+    fun longCaptionWrapsInItsOwnPhotoColumnAfterLoading() {
+        val second = "Brass pen with a refillable fine point and matching case CA$18.00"
+        openPhotoTable(second)
+        providePicture(160, 120)
+        rule.onNodeWithText("Load images once").performClick()
+        awaitPictures("Sage", 1)
+        awaitPictures("Brass", 1)
+        val sage = rule.onNodeWithContentDescription("Sage").fetchSemanticsNode().boundsInRoot
+        val brass = rule.onNodeWithContentDescription("Brass").fetchSemanticsNode().boundsInRoot
+        val notebook = rule.onNodeWithText("Sage notebook CA$32.00").fetchSemanticsNode().boundsInRoot
+        val pen = rule.onNodeWithText(second).fetchSemanticsNode().boundsInRoot
+        assertTrue(sage.bottom <= notebook.top && brass.bottom <= pen.top)
+        assertTrue(notebook.right < pen.left && sage.right < brass.left)
+        assertEquals(sage.left, notebook.left, 1f)
+        assertEquals(brass.left, pen.left, 1f)
+        assertEquals(notebook.width, pen.width, 1f)
+        assertTrue(pen.height > notebook.height)
+    }
+
+    @Test @Config(qualifiers = "w360dp-h1800dp-mdpi")
+    fun threeBlockedPhotosStackWithTheirOwnNamesAndSeparatePrices() {
+        RuntimeEnvironment.setFontScale(1.3f)
+        open {
+            copy(readerHtml = """<table>
+                <tr><td><img src="spoke-image://local/0"></td><td></td>
+                    <td><img src="spoke-image://local/1"></td><td><img src="spoke-image://local/2"></td></tr>
+                <tr><td>Journal</td><td>&nbsp;</td><td>Pen</td><td>Case</td></tr>
+                <tr><td>CAD 32</td><td></td><td>18 kr</td><td>US$12</td></tr></table>""",
+                pictures = ReaderPictures("catalog", items = listOf("Sage", "Brass", "Canvas").map {
+                    ReaderPicture(0, it, remote = true)
+                }))
+        }
+        awaitText("Load images once")
+        awaitText("US$12")
+        val labels = listOf("Sage", "Journal", "CAD 32", "Brass", "Pen", "18 kr", "Canvas", "Case", "US$12")
+        val bounds = labels.map { rule.onNodeWithText(it).assertIsDisplayed().fetchSemanticsNode().boundsInRoot }
+        bounds.zipWithNext().forEach { (above, below) -> assertTrue(above.bottom <= below.top) }
+        assertTrue(pictureLoads().isEmpty())
+    }
+
     private fun providePicture(width: Int, height: Int, paint: Bitmap.() -> Unit = { eraseColor(Color.BLUE) }) {
         val bytes = ByteArrayOutputStream()
         Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {

@@ -349,6 +349,91 @@ fn plain_legacy_mail_can_be_checked_once_without_automatic_downloads() {
 }
 
 #[test]
+fn earlier_receipt_layouts_refresh_only_when_content_was_lost() {
+    let case = Case::new(Provider::Graph);
+    let mut previous = case.full.clone();
+    previous.html_version = Some(1);
+    previous.images_scanned = true;
+    for body in [
+        "Order 41",
+        "Notes <https://example.org/notes>",
+        "One\n\n\n\nTwo",
+    ] {
+        previous.body = body.into();
+        assert!(!needs_download(&previous), "Plain mail stays local: {body}");
+    }
+    previous.body = "Order 41".into();
+    previous.remote_images = 2;
+    assert!(
+        previous.needs_html_refresh(),
+        "The old renderer lost the layout"
+    );
+    previous.reader_html = Some("<h2>Order 41</h2>".into());
+    assert!(!needs_download(&previous), "A working layout stays local");
+    previous
+        .body
+        .push_str("\nView order <https://shop.example.org/41>");
+    let mut complete = previous.clone();
+    complete.html_targets = vec!["https://shop.example.org/41".into()];
+    complete.reader_html = Some(r#"<h2>Order 41</h2><a data-spoke-link="0">View order</a>"#.into());
+    assert!(
+        !needs_download(&complete),
+        "The saved button already has a target"
+    );
+    case.read(&Cancel::default(), || Ok(previous.clone()))
+        .unwrap();
+    let reader = || {
+        let state = case.engine.lock().unwrap();
+        let m = state.store.mailbox(&case.target.account_id).unwrap();
+        assert_eq!(
+            m.get::<Value>("sync").unwrap(),
+            Some(json!({"next":"older"}))
+        );
+        m.reader_thread(&case.target.thread_id).unwrap().remove(0)
+    };
+    let before = reader();
+    assert_eq!(before.message.reader_html, previous.reader_html);
+    assert!(before.needs_html_refresh && before.can_request_html);
+    {
+        let state = case.engine.lock().unwrap();
+        let m = state.store.mailbox(&case.target.account_id).unwrap();
+        m.set_reader_formatted(false).unwrap();
+        let disabled = m.reader_thread(&case.target.thread_id).unwrap().remove(0);
+        assert!(disabled.message.reader_html.is_none() && !disabled.needs_html_refresh);
+        m.set_formatted_sender(&previous.from, true).unwrap();
+    }
+    assert!(reader().needs_html_refresh);
+    for deferred in [false, true] {
+        let mut partial = if deferred {
+            complete.clone()
+        } else {
+            case.full.clone()
+        };
+        partial.html_deferred = deferred;
+        assert_eq!(
+            case.read(&Cancel::default(), || Ok(partial)),
+            Err(Error::Unavailable)
+        );
+        let saved = reader();
+        assert_eq!(saved.message.reader_html, previous.reader_html);
+        assert_eq!(saved.message.body, previous.body);
+        assert_eq!(saved.html_refresh_issue.as_deref(), Some("unavailable"));
+        // Both flags keep the explicit retry available. The issue prevents
+        // the reader from repeating the request on every visit.
+        assert!(saved.can_request_html && saved.needs_html_refresh);
+    }
+    case.read(&Cancel::default(), || Ok(complete.clone()))
+        .unwrap();
+    let repaired = reader();
+    assert!(repaired.html_refresh_issue.is_none());
+    assert_eq!(repaired.message.reader_html, complete.reader_html);
+    assert_eq!(repaired.formatted_links.len(), 1);
+    assert!(!repaired.needs_html_refresh && !repaired.can_request_html);
+    case.read(&Cancel::default(), || panic!("duplicate repair"))
+        .unwrap();
+}
+
+#[test]
 fn embedded_picture_alone_triggers_one_legacy_layout_refresh_for_allowed_senders() {
     let case = Case::new(Provider::Gmail);
     let mut receipt = case.full.clone();

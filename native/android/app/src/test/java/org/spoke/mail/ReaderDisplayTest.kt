@@ -971,6 +971,45 @@ class ReaderDisplayTest {
         }
     }
 
+    @Test fun cachedHtmlRequiresBothRefreshFlagsAndSenderPermission() {
+        val receipt = hydrated.copy(needsHtmlRefresh = true, canRequestHtml = true)
+        assertTrue(receipt.autoRefreshHtml())
+        assertFalse(receipt.copy(needsHtmlRefresh = false).wantsReaderHtml())
+        assertFalse(receipt.copy(canRequestHtml = false).wantsReaderHtml())
+        assertFalse(receipt.copy(formatSender = old.from).wantsReaderHtml())
+        for (folder in listOf("spam", "junk", "trash")) assertFalse(receipt.copy(folder = folder).autoRefreshHtml())
+    }
+
+    @Test fun cachedReceiptKeepsItsLayoutUntilVisibleRefreshReturnsTheExactVersion() = runTest {
+        val host = testHost()
+        val cached = old.copy(readerHtml = "<p>Tea</p>", canRequestHtml = true,
+            pictures = layout.copy(version = "layout-1"))
+        val repaired = hydrated.copy(readerHtml = """<p><a href="https://store.example.org/order">Tea</a></p>""")
+        val vm = reader(host, cached)
+        val visit = requireNotNull(vm.visit)
+        vm.refreshReaderHtml(visit, cached) { false }
+        assertTrue(host.fake.operations("loadMessage").isEmpty())
+
+        val gate = CompletableDeferred<Unit>()
+        host.google.beforeSilent = { gate.await() }
+        val refresh = launch { vm.refreshReaderHtml(visit, cached) { true } }
+        runCurrent()
+        assertNotNull(vm.messageLoad)
+        assertEquals(cached.readerHtml, vm.messages.single().readerHtml)
+        assertEquals(cached.pictures, vm.messages.single().pictures)
+        host.fake.deliver(repaired)
+        gate.complete(Unit)
+        runCurrent()
+        assertTrue(refresh.isCompleted)
+        assertEquals(JsonPrimitive(cached.revision), host.fake.operations("loadMessage").single()["messageRevision"])
+        val saved = vm.messages.single()
+        assertEquals(repaired.readerHtml, saved.readerHtml)
+        assertEquals(layout, saved.pictures)
+        assertTrue(visit.openedWith(saved))
+        assertFalse(visit.openedWith(saved.copy(pictures = layout.copy(version = "other"))))
+        assertFalse(saved.wantsReaderHtml())
+    }
+
     @Test fun shortCopiesRequireATapAndAnExactImageReceipt() = runTest {
         val host = testHost()
         val short = old.copy(needsHtmlRefresh = false, canRequestHtml = true)

@@ -43,6 +43,13 @@ final class ReaderImagesTests: XCTestCase {
         old.needsHtmlRefresh = true
         let target = try XCTUnwrap(MessageLoad(old, account: owner))
         XCTAssertTrue(target.automaticFormatting)
+        var partial = old
+        partial.readerHtml = "<h2>Order 41</h2>"
+        XCTAssertNil(MessageLoad(partial, account: owner))
+        partial.canRequestHtml = true
+        XCTAssertTrue(try XCTUnwrap(MessageLoad(partial, account: owner)).automaticFormatting)
+        partial.needsHtmlRefresh = nil
+        XCTAssertNil(MessageLoad(partial, account: owner))
         let result = try JSONDecoder().decode(ProviderResult.self,
             from: Data(#"{"changed":1,"more":false,"readerImageVersion":"new"}"#.utf8))
         let receipt = try XCTUnwrap(target.pictureReceipt(result))

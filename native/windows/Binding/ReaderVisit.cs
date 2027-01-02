@@ -83,14 +83,14 @@ public sealed class ReaderVisit
 
     public bool RequestHtml(ConversationVisit? origin, Message message, bool expanded = false, bool senderRule = false)
     {
-        if (origin == null || !Matches(origin, message) || message.ReaderHtml != null) return false;
+        if (origin == null || !Matches(origin, message)) return false;
         if (senderRule)
         {
             // The local reread after saving the rule may reveal a cached layout.
             if (Mail.FormattingAddress(origin.Thread, message) == null) return false;
         }
-        else if (!(expanded || opened == thread && loaded != null) || !message.NeedsHtmlRefresh ||
-            message.HtmlRefreshIssue != null || requestedHtml.ContainsKey(message.Id)) return false;
+        else if (!(expanded || opened == thread && loaded != null) || !NeedsDownload(message, MessageLoadReason.Automatic) ||
+            requestedHtml.ContainsKey(message.Id)) return false;
         var reason = senderRule ? MessageLoadReason.SenderRule : MessageLoadReason.Automatic;
         return pendingHtml.TryAdd(message.Id, (origin, Content(message), reason));
     }
@@ -98,10 +98,10 @@ public sealed class ReaderVisit
     public bool HasPendingHtml => pendingHtml.Count > 0;
 
     private static bool NeedsDownload(Message message, MessageLoadReason reason) =>
-        message.ReaderHtml == null && !message.IsUnsent() && !message.Labels.Contains("spoke:body-unavailable") &&
+        Mail.OffersHtmlRefresh(message) && !message.IsUnsent() && !message.Labels.Contains("spoke:body-unavailable") &&
         (reason == MessageLoadReason.Automatic
             ? message.NeedsHtmlRefresh && message.HtmlRefreshIssue == null
-            : reason == MessageLoadReason.SenderRule && (message.CanRequestHtml || message.NeedsHtmlRefresh));
+            : reason == MessageLoadReason.SenderRule);
 
     public MessageLoadReason? PendingHtml(ConversationVisit? now, Message message)
     {
@@ -160,7 +160,7 @@ public sealed class ReaderVisit
 
     public HtmlRequest? Hydrating(ConversationVisit? origin, Message message) =>
         origin != null && Matches(origin, message) && Reads(origin.Thread) &&
-        (message.NeedsHtmlRefresh || message.CanRequestHtml) && message.ReaderHtml == null ? new(origin, message.Id) : null;
+        Mail.OffersHtmlRefresh(message) ? new(origin, message.Id) : null;
 
     // Provider completion and the local read can arrive in either order.
     public void RememberHydrated(HtmlRequest request, ConversationVisit? now, string? version)
@@ -207,7 +207,7 @@ public sealed class ReaderVisit
             foreach (var message in messages)
             {
                 if (pendingHtml.TryGetValue(message.Id, out var pending) &&
-                    (message.ReaderHtml != null || Content(message) != pending.Content))
+                    (Content(message) != pending.Content || message.ReaderHtml != null && !Mail.OffersHtmlRefresh(message)))
                     pendingHtml.Remove(message.Id);
                 if (message.AccountId == key.AccountId && message.ThreadId == key.ThreadId && message.Pictures is { } layout)
                     current.Add((message.Id, layout.Version));

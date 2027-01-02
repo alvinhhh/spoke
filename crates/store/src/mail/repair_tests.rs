@@ -344,6 +344,36 @@ fn graph_relist_requires_current_complete_mail_without_local_edits() {
 }
 
 #[test]
+fn graph_relist_can_verify_complete_messages_from_the_previous_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_account(&dir, "work");
+    let m = store.mailbox_mut("work").unwrap();
+    let mut old = graph_copy("old");
+    old.html_version = Some(1);
+    old.body = "Receipt <https://shop.example.org/receipt>".into();
+    assert!(!old.needs_html_refresh());
+    old.reader_html = Some("<p>Receipt</p>".into());
+    assert!(old.needs_html_refresh());
+    let mut partial = graph_copy("partial");
+    partial.html_version = Some(1);
+    partial.html_deferred = true;
+    let mut legacy = graph_copy("legacy");
+    legacy.html_version = Some(0);
+    m.apply(
+        &Page {
+            messages: vec![old, partial, legacy],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    m.mark_gap(None).unwrap();
+    let eligible = m.listing_rechecks(&["old", "partial", "legacy"]).unwrap();
+    assert_eq!(eligible.len(), 1);
+    assert!(eligible.contains_key("old"));
+}
+
+#[test]
 fn graph_relist_rechecks_state_account_and_files_before_clearing_a_gap() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = open_account(&dir, "work");

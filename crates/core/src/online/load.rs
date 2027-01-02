@@ -167,7 +167,12 @@ impl Engine {
                 {
                     return Err(Error::Conflict);
                 }
-                if spoke_sync::body_unavailable(&mail) {
+                // A request to restore a missing link can start with a usable
+                // layout. Keep that copy if the provider only returns text.
+                let lost_layout = prior.reader_html.is_some()
+                    && prior.can_request_html()
+                    && (mail.reader_html.is_none() || mail.html_deferred);
+                if spoke_sync::body_unavailable(&mail) || lost_layout {
                     if prior.can_request_html() && !spoke_sync::body_unavailable(&prior) {
                         m.record_format_failure(&prior, "unavailable")?;
                         state.changed(vec![target.clone()]);

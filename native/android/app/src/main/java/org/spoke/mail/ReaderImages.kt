@@ -57,7 +57,9 @@ import kotlinx.serialization.Serializable
 
 private val rasterTypes = setOf("image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp")
 
-internal fun Message.wantsReaderHtml() = (needsHtmlRefresh || canRequestHtml) && readerHtml == null &&
+// Only both flags together request repair of an already formatted message.
+internal fun Message.wantsReaderHtml() =
+    (if (readerHtml == null) needsHtmlRefresh || canRequestHtml else needsHtmlRefresh && canRequestHtml) &&
     formatSender == null && !isUnsent && !id.startsWith("smtp-copy:") && "spoke:body-unavailable" !in labels
 
 // Short cached letters can be requested explicitly without downloading every plain message on upgrade.

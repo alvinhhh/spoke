@@ -557,6 +557,8 @@ fn cached_revision(
 
 // Use the same test before the GET and under the cursor transaction. Probe
 // recheck before touching payloads, and check file positions without loading blobs.
+// Complete Graph copies from the first formatted reader can still be verified.
+// An outdated layout is recovered on open, not by downloading the mailbox again.
 fn listing_rechecks(
     db: &Connection,
     account: &Account,
@@ -583,7 +585,7 @@ fn listing_rechecks(
            AND json_type(m.payload,'$.revision')='text'
            AND json_type(m.payload,'$.body')='text' AND json_type(m.payload,'$.attachments')='array'
            AND (?3=0 OR (json_type(m.payload,'$.htmlVersion')='integer'
-                         AND json_extract(m.payload,'$.htmlVersion')=?4
+                         AND json_extract(m.payload,'$.htmlVersion') BETWEEN 1 AND ?4
                          AND coalesce(json_type(m.payload,'$.htmlDeferred'),'false')='false'
                          AND json_type(m.payload,'$.bcc')='array' AND json_array_length(m.payload,'$.bcc')=0))
            AND (json_array_length(m.payload,'$.attachments')>0)=m.has_files

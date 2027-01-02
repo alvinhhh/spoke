@@ -42,13 +42,15 @@ internal sealed partial class Workspace
     private StackPanel LoadMessageAction(Letter row, ThreadKey key, LoadPart part = LoadPart.Body)
     {
         bool images = part == LoadPart.Images, formatted = part == LoadPart.Formatting, busy = false;
+        bool updating = formatted && row.Message.ReaderHtml != null;
         var problem = Theme.Text("", Theme.Secondary);
         problem.TextWrapping = TextWrapping.Wrap;
         AutomationProperties.SetLiveSetting(problem, AutomationLiveSetting.Polite);
         string issue = formatted ? Mail.HtmlRefreshReason(row.Message.HtmlRefreshIssue) : "";
         SetNote(problem, issue);
         if (formatted) AutomationProperties.SetAutomationId(problem, "FormattedEmailStatus");
-        string label = issue.Length > 0 ? "Retry formatting" : formatted ? "Load formatted email" : images ? "Find images" : "Load message";
+        string label = issue.Length > 0 ? "Retry formatting" : updating ? "Update layout" :
+            formatted ? "Load formatted email" : images ? "Find images" : "Load message";
         bool Needed(Account owner, Message message) => formatted ? Mail.CanRefreshHtml(owner, key, message) :
             images ? Mail.CanFindImages(owner, key, message) : Mail.CanLoadMessage(owner, key, message);
         var panel = Column(4);
@@ -104,7 +106,8 @@ internal sealed partial class Workspace
             busy = true;
             button.Unloaded += Left;
             SetNote(problem, "");
-            button.Content = formatted ? "Loading formatted email…" : images ? "Finding images…" : "Loading message…";
+            button.Content = updating ? "Updating layout…" : formatted ? "Loading formatted email…" :
+                images ? "Finding images…" : "Loading message…";
             try
             {
                 var secret = await Task.Run(() => access.Secret(owner, ct), ct);
@@ -141,7 +144,8 @@ internal sealed partial class Workspace
                     viewed.IncludeHydrated(ReaderLocation(), fresh.Message))
                     await LoadPictures(fresh, pictures);
                 if (images && Current()) SetNote(problem, "No images were found in this message.");
-                if (formatted && !automatic && Current()) SetNote(problem, issue.Length > 0 ? issue : "Only plain text is available.");
+                if (formatted && !automatic && Current())
+                    SetNote(problem, issue.Length > 0 ? issue : updating ? "No updated layout is available." : "Only plain text is available.");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {

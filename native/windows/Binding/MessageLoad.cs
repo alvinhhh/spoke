@@ -11,8 +11,13 @@ public sealed partial class Mail
         (message.RemoteImages > message.SuspectedTrackers || message.Attachments.Any(file =>
             file.Mime.Split(';', 2)[0].Trim().ToLowerInvariant() is "image/png" or "image/jpeg" or "image/jpg" or "image/gif" or "image/webp")) && CanRead(account, key, message);
 
+    // With a saved layout, only both flags together identify a receipt missing links.
+    internal static bool OffersHtmlRefresh(Message message) => message.ReaderHtml == null
+        ? message.NeedsHtmlRefresh || message.CanRequestHtml
+        : message.NeedsHtmlRefresh && message.CanRequestHtml;
+
     public static bool CanRefreshHtml(Account account, ThreadKey key, Message message) =>
-        (message.CanRequestHtml || message.NeedsHtmlRefresh) && message.ReaderHtml == null && CanRead(account, key, message) &&
+        OffersHtmlRefresh(message) && CanRead(account, key, message) &&
         !message.IsUnsent() && !message.Labels.Contains("spoke:body-unavailable");
 
     public static string HtmlRefreshReason(string? issue) => issue switch

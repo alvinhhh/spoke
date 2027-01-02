@@ -277,8 +277,11 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     var needsHtmlRefresh: Bool? = nil
     var canRequestHtml: Bool? = nil
     var canLoadFormatting: Bool {
-        (needsHtmlRefresh == true || canRequestHtml == true) && !isUnsent &&
-            !id.hasPrefix("smtp-copy:") && !labels.contains("spoke:body-unavailable") && formatSender == nil
+        guard !isUnsent, !id.hasPrefix("smtp-copy:"), !labels.contains("spoke:body-unavailable"),
+              formatSender == nil else { return false }
+        // A layout can be missing an action that survived in its plain text.
+        if readerHtml != nil { return needsHtmlRefresh == true && canRequestHtml == true }
+        return needsHtmlRefresh == true || canRequestHtml == true
     }
     var htmlRefreshIssue: String? = nil
     var formatSender: String? = nil

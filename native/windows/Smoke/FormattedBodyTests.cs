@@ -16,6 +16,7 @@ internal static class FormattedBodyTests
         ("formatted receipt links require the displayed revision", CurrentLinks),
         ("unreadable or unsafe fragments keep the text", Invalid),
         ("formatted reader legacy open and reload", Legacy),
+        ("receipt keeps its layout while missing links refresh", MissingLinks),
         ("receipt redrawn while waiting for sync", QueuedFormatting),
         ("receipt interrupted before the cache write", InterruptedFormatting),
         ("receipt changed flags while waiting for sync", ChangedFormatting),
@@ -279,6 +280,56 @@ internal static class FormattedBodyTests
             "A short legacy alternative allows a manual request only");
         await mail.LoadMessage(account, key, shortCopy, "synthetic");
         That(calls == 2, "One explicit download with no sender setting change");
+    }
+
+    private static async Task MissingLinks()
+    {
+        var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
+        var key = new ThreadKey("a", "t");
+        var plain = new[] { new WebLink(0, Url.Length, Host, Url) };
+        var old = Letter(Anchor, legacy: true, formattedLinks: new[] { Target(0, Url + "1") },
+            webLinks: plain, body: Url, canRequestHtml: true) with { ContentVersion = "body" };
+        var cached = Letter(Anchor + """ <a data-spoke-link="1">Order</a>""",
+            formattedLinks: new[] { Target(0, Url + "1"), Target(1) }, webLinks: plain, body: Url)
+            with { ContentVersion = "body", Revision = "r2", Pictures = old.Pictures! with { Version = "updated" } };
+        int calls = 0;
+        await using var store = new Mail(new Script().On("loadMessage", request =>
+        {
+            calls++;
+            That(request.GetProperty("messageRevision").GetString() == old.Revision, "Refresh the displayed receipt");
+            return new { more = false, changed = 0, readerImageVersion = "updated" };
+        }));
+        var reader = new ReaderVisit();
+        reader.Start(key);
+        reader.Loaded(key, [old]);
+        var here = ConversationVisit.Of(store, key, new SearchSession(), reader)!;
+        That(Mail.CanRefreshHtml(owner, key, old) && !reader.RequestHtml(here, old) && reader.Hydrating(here, old) == null,
+            "A preview can display the saved layout without refreshing it");
+        reader.Open(key);
+        foreach (var current in new[] { old with { NeedsHtmlRefresh = false }, old with { CanRequestHtml = false }, cached })
+            That(!Mail.CanRefreshHtml(owner, key, current) && !reader.RequestHtml(here, current, expanded: true) &&
+                reader.Hydrating(here, current) == null, "Neither flag alone can refresh existing HTML");
+        That(reader.RequestHtml(here, old), "Opening the old layout queues a refresh");
+        reader.Take(key);
+        reader.Loaded(key, [old]);
+        var links = ReaderMessages.Prepare([old], _ => false).BodyAt(0)!.Formatted!.Links;
+        That(calls == 0 && reader.PendingHtml(here, old) == MessageLoadReason.Automatic &&
+            links.Resolve(old, old, 0)?.OriginalString == Url && links.Resolve(old, old, 1)?.OriginalString == Url + "1",
+            "The pending panel keeps the text and formatted destinations until activation");
+        var first = reader.BeginHtml(here, old, MessageLoadReason.Automatic)!;
+        That(!reader.RequeueHtml(here, first, cached) && reader.RequeueHtml(here, first, old),
+            "A redraw before dispatch can resume only the incomplete layout");
+        var hydration = reader.Hydrating(here, old)!;
+        var attempt = reader.BeginHtml(here, old, MessageLoadReason.Automatic)!;
+        var result = await store.LoadMessage(owner, key, old, "synthetic", attempt: attempt);
+        That(calls == 1 && !reader.RequeueHtml(here, attempt, old) && !reader.RequestHtml(here, old, expanded: true),
+            "A completed request cannot repeat on expansion");
+        reader.RememberHydrated(hydration, here, result.ReaderImageVersion);
+        reader.Loaded(key, [cached]);
+        var updated = Read(cached)!.Links;
+        That(reader.IncludeHydrated(here, cached) && !reader.HasPendingHtml && !reader.RequestHtml(here, cached, expanded: true) &&
+            links.Resolve(old, cached, 1) == null && updated.IndexFor(1) == 0 && updated.Resolve(cached, cached, 0)?.OriginalString == Url,
+            "A cache hit supplies the matching pictures and new link without carrying over a stale review");
     }
 
     private static async Task QueuedFormatting()
@@ -552,8 +603,14 @@ internal static class FormattedBodyTests
             reader.RequeueHtml(here, first, eligible) && reader.PendingHtml(here, eligible) == MessageLoadReason.SenderRule &&
             reader.BeginHtml(here, eligible, MessageLoadReason.SenderRule) != null,
             "A saved sender rule survives a redraw even though the reader no longer offers to save it");
-        That(reader.RequestHtml(here, message, senderRule: true), "Another click can use a cached layout");
-        reader.Loaded(key, [eligible with { ReaderHtml = "<p>Cached</p>" }]);
-        That(!reader.HasPendingHtml, "A cached layout needs no provider request");
+        var complete = eligible with { CanRequestHtml = false };
+        foreach (var current in new[] { complete, eligible, complete with { NeedsHtmlRefresh = true } })
+        {
+            That(reader.RequestHtml(here, message, senderRule: true), "Another click can use a cached layout");
+            var cached = current with { ReaderHtml = "<p>Cached</p>" };
+            reader.Loaded(key, [cached]);
+            That(!reader.HasPendingHtml && reader.BeginHtml(here, cached, MessageLoadReason.SenderRule) == null,
+                "A cached layout clears the sender request even if one flag remains");
+        }
     }
 }

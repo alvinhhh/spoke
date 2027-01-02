@@ -103,7 +103,7 @@ pub enum SendingApp {
 }
 
 /// Increment when changes to the reader can recover previously lost content.
-pub const READER_HTML_VERSION: u16 = 1;
+pub const READER_HTML_VERSION: u16 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -171,9 +171,30 @@ impl Message {
     /// An older cache may contain only a short text alternative. Permit an
     /// explicit request for the original even without a hint that it was HTML.
     pub fn can_request_html(&self) -> bool {
-        (self.html_deferred || self.html_version.is_none_or(|v| v < READER_HTML_VERSION))
-            && !self.is_unsent()
-            && !self.id.starts_with("smtp-copy:")
+        if self.is_unsent() || self.id.starts_with("smtp-copy:") {
+            return false;
+        }
+        if self.html_deferred {
+            return true;
+        }
+        match self.html_version {
+            None | Some(0) => true,
+            // Version one could discard a whole layout or hide its only action.
+            // A labeled link survives as "Label <https://…>" in the text copy.
+            // Keep ordinary letters and working layouts local across the upgrade.
+            Some(1) => {
+                if self.reader_html.is_none() {
+                    return self.has_html_parts();
+                }
+                self.html_targets.is_empty()
+                    && self.body.split(" <https://").skip(1).any(|rest| {
+                        rest.split_once('>').is_some_and(|(url, _)| {
+                            !url.is_empty() && !url.contains(char::is_whitespace)
+                        })
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// Avoid automatically re-fetching ordinary plain letters on upgrade.
@@ -181,10 +202,12 @@ impl Message {
         self.can_request_html()
             && (self.html_deferred
                 || self.reader_html.is_some()
-                || self.remote_images != 0
-                || !self.body_images.is_empty()
-                || !self.body_runs.is_empty()
+                || self.has_html_parts()
                 || self.body.contains("\n\n\n\n"))
+    }
+
+    fn has_html_parts(&self) -> bool {
+        self.remote_images != 0 || !self.body_images.is_empty() || !self.body_runs.is_empty()
     }
 }
 

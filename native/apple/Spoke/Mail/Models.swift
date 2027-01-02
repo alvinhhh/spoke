@@ -345,10 +345,20 @@ struct MessageLoad: Equatable, Sendable {
         }
     }
 
-    func loadedImageVersion(_ result: ProviderResult, in message: MailMessage) -> Bool {
-        guard result.changed > 0, let version = result.readerImageVersion, !version.isEmpty else { return false }
-        return message.accountId == key.accountId && message.threadId == key.threadId && message.id == messageId
-            && message.pictures?.version == version && !message.labels.contains("spoke:body-unavailable")
+    struct PictureReceipt {
+        let key: MailKey
+        let messageId: String
+        let version: String
+
+        func matches(_ message: MailMessage) -> Bool {
+            message.accountId == key.accountId && message.threadId == key.threadId && message.id == messageId
+                && message.pictures?.version == version && !message.labels.contains("spoke:body-unavailable")
+        }
+    }
+
+    func pictureReceipt(_ result: ProviderResult) -> PictureReceipt? {
+        guard result.changed > 0, let version = result.readerImageVersion, !version.isEmpty else { return nil }
+        return PictureReceipt(key: key, messageId: messageId, version: version)
     }
 
     static func failure(_ error: Error) -> String {

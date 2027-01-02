@@ -414,7 +414,7 @@ struct ReadingPane: View {
                     if let issue = model.threadFailure {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(issue).foregroundStyle(MailColor.secondary)
-                            Button("Try again") { model.open(row.id) }
+                            Button("Try again") { model.retryThread(row.id) }
                                 .accessibilityIdentifier("reader.retry")
                         }
                         .padding(.vertical, 22)
@@ -1518,7 +1518,7 @@ struct MessageCard: View {
                     if (record.suspectedTrackers ?? 0) > 0 {
                         Label("Possible tracking image blocked", systemImage: "eye.slash")
                     }
-                    if reviewsLinks, let loadTarget, loadTarget.refreshFormatting, !loadTarget.automaticFormatting {
+                    if reviewsLinks, let loadTarget, loadTarget.refreshFormatting {
                         FormattingRequest(target: loadTarget)
                     }
                     if reviewsLinks, record.readerHtml?.isEmpty == false, searchHit == nil {
@@ -1626,7 +1626,7 @@ private struct FormattingRefresh: View {
             .onGeometryChange(for: Bool.self) { area in
                 ReaderImagePolicy.onScreen(size: area.size, viewport: area.bounds(of: .scrollView))
             } action: { visible = $0 }
-            .task(id: ready) {
+            .task(id: ready ? target : nil) {
                 guard ready else { return }
                 // Do not hit the provider while arrowing through a list.
                 try? await Task.sleep(for: .milliseconds(250))
@@ -1640,7 +1640,7 @@ private struct FormattingRequest: View {
     let target: MessageLoad
 
     var body: some View {
-        if target.formattingIssue == nil, model.messageLoadIssue?.target != target {
+        if target.formattingIssue == nil, model.messageLoadIssue(for: target) == nil {
             Button(model.loadingMessage == target ? "Loading original…" : "Check for formatted email") {
                 model.loadMessage(target)
             }
@@ -1656,8 +1656,7 @@ private struct FormattingRetry: View {
     let target: MessageLoad
 
     var body: some View {
-        let currentIssue = model.messageLoadIssue.flatMap { $0.target == target ? $0.text : nil }
-        if let issue = currentIssue ?? target.formattingIssue {
+        if let issue = model.messageLoadIssue(for: target) ?? target.formattingIssue {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: issue).foregroundStyle(MailColor.secondary)
                 Button("Retry formatting") { model.loadMessage(target) }
@@ -1676,8 +1675,8 @@ private struct MessageLoadControl: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let issue = model.messageLoadIssue, issue.target == target {
-                Text(verbatim: issue.text).foregroundStyle(MailColor.secondary)
+            if let issue = model.messageLoadIssue(for: target) {
+                Text(verbatim: issue).foregroundStyle(MailColor.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else if hasText {
                 Text("Partial message.").foregroundStyle(MailColor.secondary)

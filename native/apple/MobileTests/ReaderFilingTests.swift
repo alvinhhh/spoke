@@ -102,6 +102,34 @@ final class ReaderFilingTests: XCTestCase {
         XCTAssertEqual(mail.canRefreshFormatting(load), expected, file: file, line: line)
     }
 
+    func testCompactRetryKeepsTheOpenButBackDiscardsDelayedImages() async throws {
+        try await withInbox { mail, _ in
+            let receipt = versioned(try XCTUnwrap(mail.messages.last), "receipt")
+            mail.marked.removeAll()
+            mail.markReadOnOpen = false
+            for leave in [true, false] {
+                mail.leaveReader()
+                mail.selectConversation(reading, besideList: false)
+                let failure = try XCTUnwrap(mail.beginThreadRead(reading, showMobile: false))
+                mail.finishThreadRead(.failure(MailFailure(code: "storage")), for: reading, generation: failure)
+                XCTAssertTrue(mail.mobileThread)
+                XCTAssertNotNil(mail.threadFailure)
+                mail.retryThread(reading)
+                let retry = try XCTUnwrap(mail.beginThreadRead(reading, showMobile: false))
+                if leave { mail.leaveReader() }
+                mail.finishThreadRead(.success([receipt]), for: reading, generation: retry)
+                XCTAssertEqual(mail.mobileThread, !leave)
+                XCTAssertEqual(mail.openedImages(in: receipt), !leave)
+                if leave {
+                    XCTAssertNil(mail.selection)
+                    XCTAssertTrue(mail.messages.isEmpty)
+                } else {
+                    try assertEligibility(true, for: receipt, in: mail)
+                }
+            }
+        }
+    }
+
     func testSplitReaderDoneAdvancesToNeighborAndUndoRestoresOnlyOpenedVersions() async throws {
         try await withInbox { mail, engine in
             let index = try XCTUnwrap(mail.rows.firstIndex { $0.id == reading })

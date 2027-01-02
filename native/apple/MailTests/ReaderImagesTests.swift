@@ -45,12 +45,13 @@ final class ReaderImagesTests: XCTestCase {
         XCTAssertTrue(target.automaticFormatting)
         let result = try JSONDecoder().decode(ProviderResult.self,
             from: Data(#"{"changed":1,"more":false,"readerImageVersion":"new"}"#.utf8))
-        XCTAssertTrue(target.loadedImageVersion(result, in: letter()))
+        let receipt = try XCTUnwrap(target.pictureReceipt(result))
+        XCTAssertTrue(receipt.matches(letter()))
         for other in [old, letter("newer"), letter("receipt", "home"), letter("receipt", "work", "other")] {
-            XCTAssertFalse(target.loadedImageVersion(result, in: other))
+            XCTAssertFalse(receipt.matches(other))
         }
-        XCTAssertFalse(target.loadedImageVersion(.init(more: false, changed: 0, incomplete: nil,
-                                                        readerImageVersion: "new"), in: letter()))
+        XCTAssertNil(target.pictureReceipt(.init(more: false, changed: 0, incomplete: nil, readerImageVersion: "new")))
+        XCTAssertNil(target.pictureReceipt(.init(more: false, changed: 1, incomplete: nil, readerImageVersion: "")))
         XCTAssertNil(target.formattingIssue)
         for issue in ["notFound", "tooLarge", "unavailable"] {
             old.htmlRefreshIssue = issue

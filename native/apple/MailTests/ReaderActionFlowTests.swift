@@ -421,6 +421,69 @@ final class ReaderActionFlowTests: XCTestCase {
         }
     }
 
+    func testRetryRestoresOnlyAnExplicitOpenUnderTheSameImageSettings() async throws {
+        try await withInbox { mail, _ in
+            mail.markReadOnOpen = false
+            mail.showsSplitReader = true
+            let key = try XCTUnwrap(mail.selection)
+            var receipt = try XCTUnwrap(mail.messages.last)
+            receipt.pictures = PictureLayout(version: "invoice", sender: nil,
+                                              items: [.init(offset: 0, alt: "Invoice", remote: true)])
+            receipt.needsHtmlRefresh = true
+            receipt.contentVersion = "receipt"
+            mail.accounts = [MailAccount(id: key.accountId, provider: .imap, email: "work@example.test",
+                                         name: "Work", aliases: [], signature: "", sample: false)]
+            let target = try XCTUnwrap(mail.messageLoad(for: receipt))
+
+            @MainActor func failFirstRead(explicit: Bool) throws {
+                mail.messages = []
+                let read = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
+                if explicit { mail.readSelection() }
+                mail.finishThreadRead(.failure(MailFailure(code: "storage")), for: key, generation: read)
+                XCTAssertNotNil(mail.threadFailure)
+            }
+            @MainActor func finishRead(allowed: Bool) throws {
+                // A coalesced refresh supplies the body before the original read returns.
+                let read = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
+                mail.finishThreadRead(.success([receipt]), for: key, generation: read)
+                XCTAssertEqual(mail.openedImages(in: receipt), allowed)
+                XCTAssertEqual(mail.canRefreshFormatting(target), allowed)
+            }
+
+            try failFirstRead(explicit: false)
+            mail.retryThread(key)
+            try finishRead(allowed: false)
+            try failFirstRead(explicit: true)
+            try finishRead(allowed: false)
+            try failFirstRead(explicit: true)
+            mail.readerImageChanges[key.accountId, default: 0] &+= 1
+            mail.retryThread(key)
+            try finishRead(allowed: false)
+            try failFirstRead(explicit: true)
+            mail.retryThread(key)
+            try finishRead(allowed: true)
+
+            // Return can follow a failed prefetch, with or without a saved copy.
+            for cached in [false, true] {
+                mail.showsSplitReader = false
+                mail.readerPresented = false
+                mail.messages = cached ? [receipt] : []
+                let read = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
+                mail.finishThreadRead(.failure(MailFailure(code: "storage")), for: key, generation: read)
+                mail.readSelection()
+                XCTAssertFalse(mail.openedImages(in: receipt))
+                mail.retryThread(key)
+                try finishRead(allowed: true)
+            }
+            mail.readerPresented = false
+            try failFirstRead(explicit: true)
+            let retry = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
+            mail.finishThreadRead(.failure(MailFailure(code: "storage")), for: key, generation: retry)
+            mail.retryThread(key)
+            try finishRead(allowed: true)
+        }
+    }
+
     func testCompactImageVisitWaitsForPresentationAndFollowsTheRequestedThreadOnly() async throws {
         try await withInbox { mail, _ in
             let key = try XCTUnwrap(mail.selection)
@@ -745,6 +808,224 @@ final class ReaderActionFlowTests: XCTestCase {
             latest.contentVersion = "replaced"
             mail.messages = [latest]
             XCTAssertFalse(mail.canRefreshFormatting(try XCTUnwrap(mail.messageLoad(for: latest))))
+        }
+    }
+
+    private func legacyMessage(_ sample: MailMessage, revision: String, content: String = "original") -> MailMessage {
+        MailMessage(id: sample.id, accountId: sample.accountId, threadId: sample.threadId,
+                    internetId: "", inReplyTo: "", references: [], from: sample.from, senderName: sample.senderName,
+                    subject: sample.subject, body: sample.body, revision: revision, to: [], cc: [], at: sample.at,
+                    attachments: [], labels: [], unread: false, starred: false, needsHtmlRefresh: true,
+                    contentVersion: content, folder: "inbox")
+    }
+
+    private func openLegacyMessage(in mail: Workspace) throws -> MessageLoad {
+        mail.showsSplitReader = true
+        mail.markReadOnOpen = false
+        let message = legacyMessage(try XCTUnwrap(mail.messages.last), revision: "1")
+        mail.accounts = [MailAccount(id: message.accountId, provider: .imap, email: "test@example.test",
+                                     name: "Test", aliases: [], signature: "", sample: false)]
+        mail.messages = [message]
+        mail.readSelection()
+        let target = try XCTUnwrap(mail.messageLoad(for: message))
+        XCTAssertTrue(mail.canRefreshFormatting(target))
+        return target
+    }
+
+    private func withPausedLoad(
+        _ target: MessageLoad, in mail: Workspace, currentOnResume: Bool,
+        _ check: @MainActor (Task<Void, Never>, @MainActor () async -> Void) async throws -> Void
+    ) async throws {
+        var pending: CheckedContinuation<Void, Never>?
+        let task = try XCTUnwrap(mail.loadMessage(target, using: { isCurrent in
+            XCTAssertTrue(isCurrent())
+            try Task.checkCancellation()
+            await withCheckedContinuation { pending = $0 }
+            XCTAssertEqual(isCurrent(), currentOnResume)
+            throw MailFailure(code: "offline")
+        }))
+        @MainActor func finish() async {
+            pending?.resume()
+            pending = nil
+            await task.value
+        }
+        do {
+            try await ready { pending != nil }
+            try await check(task, finish)
+        } catch {
+            task.cancel()
+            await finish()
+            throw error
+        }
+        await finish()
+    }
+
+    func testFormattingRetriesChangedRevisionOnlyForOpenedContent() async throws {
+        try await withInbox { mail, _ in
+            let first = try openLegacyMessage(in: mail)
+            let revised = legacyMessage(try XCTUnwrap(mail.messages.last), revision: "2")
+            try await withPausedLoad(first, in: mail, currentOnResume: false) { _, _ in
+                mail.messages = [revised]
+            }
+            XCTAssertNil(mail.messageLoadIssue(for: first))
+            let next = try XCTUnwrap(mail.messageLoad(for: revised))
+            XCTAssertTrue(mail.canRefreshFormatting(next))
+            let retry = try XCTUnwrap(mail.loadMessage(next, using: { _ in throw MailFailure(code: "offline") }))
+            await retry.value
+            XCTAssertNotNil(mail.messageLoadIssue(for: next))
+            XCTAssertNil(mail.loadingMessage)
+            XCTAssertFalse(mail.canRefreshFormatting(next))
+
+            let flagged = legacyMessage(revised, revision: "3")
+            mail.messages = [flagged]
+            let flaggedTarget = try XCTUnwrap(mail.messageLoad(for: flagged))
+            XCTAssertEqual(mail.messageLoadIssue(for: flaggedTarget), mail.messageLoadIssue(for: next))
+            XCTAssertFalse(mail.canRefreshFormatting(flaggedTarget))
+
+            let changed = legacyMessage(revised, revision: "3", content: "replacement")
+            mail.messages = [changed]
+            let replacement = try XCTUnwrap(mail.messageLoad(for: changed))
+            XCTAssertFalse(mail.canRefreshFormatting(replacement))
+            mail.readSelection()
+            XCTAssertTrue(mail.canRefreshFormatting(replacement))
+        }
+    }
+
+    private func formattedReceipt(in mail: Workspace) throws -> MailMessage {
+        var receipt = try XCTUnwrap(mail.messages.last)
+        receipt.needsHtmlRefresh = nil
+        receipt.readerHtml = "<p>Invoice</p>"
+        receipt.pictures = PictureLayout(version: "invoice", sender: nil,
+                                         items: [.init(offset: 0, alt: "Invoice", remote: true)])
+        return receipt
+    }
+
+    func testFormattingReceiptCanArriveAfterTheUpdatedMessage() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            let receipt = try formattedReceipt(in: mail)
+            let task = try XCTUnwrap(mail.loadMessage(target, using: { current in
+                let read = try XCTUnwrap(mail.beginThreadRead(target.key, showMobile: false))
+                mail.finishThreadRead(.success([receipt]), for: target.key, generation: read)
+                XCTAssertFalse(current())
+                XCTAssertFalse(mail.openedImages(in: receipt))
+                return ProviderResult(more: false, changed: 1, incomplete: nil, readerImageVersion: "invoice")
+            }))
+            await task.value
+            XCTAssertTrue(mail.openedImages(in: receipt))
+            var replacement = receipt
+            replacement.pictures = PictureLayout(version: "other", sender: nil, items: [])
+            XCTAssertFalse(mail.openedImages(in: replacement))
+            mail.readerImageChanges[target.key.accountId, default: 0] &+= 1
+            XCTAssertFalse(mail.openedImages(in: receipt))
+        }
+    }
+
+    func testUndoRestoresTheDownloadedPicturesOnlyForTheOriginalReceipt() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            let receipt = try formattedReceipt(in: mail)
+            let task = try XCTUnwrap(mail.loadMessage(target, using: { _ in
+                mail.messages = [receipt]
+                return ProviderResult(more: false, changed: 1, incomplete: nil, readerImageVersion: "invoice")
+            }))
+            await task.value
+            XCTAssertTrue(mail.openedImages(in: receipt))
+            mail.perform(.archive, label: "Done")
+            mail.undoLast()
+            try await settle(mail)
+            XCTAssertEqual(mail.selection, target.key)
+            XCTAssertTrue(mail.openedImages(in: receipt))
+            var edited = receipt
+            edited.pictures = PictureLayout(version: "edited", sender: nil, items: [])
+            XCTAssertFalse(mail.openedImages(in: edited))
+        }
+    }
+
+    func testFinishingWhileComposingUpdatesTheLocalCopyWithoutClosingTheEditor() async throws {
+        try await withInbox { mail, engine in
+            let target = try openLegacyMessage(in: mail)
+            let receipt = try formattedReceipt(in: mail)
+            let editor = EditorSession(engine: engine,
+                draft: ComposeDraft(id: "draft", accountId: target.account.id, revision: 1),
+                account: target.account, sender: target.account.email, existing: false)
+            let task = try XCTUnwrap(mail.loadMessage(target, using: { current in
+                mail.editor = editor
+                XCTAssertFalse(current())
+                return ProviderResult(more: false, changed: 1, incomplete: nil, readerImageVersion: "invoice")
+            }))
+            await task.value
+            XCTAssertTrue(mail.editor === editor)
+            XCTAssertFalse(mail.readerImagesVisible)
+            XCTAssertFalse(mail.messages.contains { $0.needsHtmlRefresh == true })
+            mail.editor = nil
+            XCTAssertTrue(mail.openedImages(in: receipt))
+        }
+    }
+
+    func testFormattingReceiptSurvivesALocalReadFailureInTheSameVisit() async throws {
+        try await withInbox { mail, engine in
+            let target = try openLegacyMessage(in: mail)
+            let receipt = try formattedReceipt(in: mail)
+            let task = try XCTUnwrap(mail.loadMessage(target, using: { _ in
+                await engine.shutdown()
+                return ProviderResult(more: false, changed: 1, incomplete: nil, readerImageVersion: "invoice")
+            }))
+            await task.value
+            XCTAssertNotNil(mail.threadFailure)
+            XCTAssertFalse(mail.readerImagesVisible)
+            mail.retryThread(target.key)
+            let read = try XCTUnwrap(mail.beginThreadRead(target.key, showMobile: false))
+            mail.finishThreadRead(.success([receipt]), for: target.key, generation: read)
+            XCTAssertTrue(mail.openedImages(in: receipt))
+            mail.selection = nil
+            XCTAssertFalse(mail.openedImages(in: receipt))
+        }
+    }
+
+    func testCancelledFormattingLoadCannotClearTheSameTargetOnReturn() async throws {
+        try await withInbox { mail, _ in
+            let target = try openLegacyMessage(in: mail)
+            try await withPausedLoad(target, in: mail, currentOnResume: false) { old, finishOld in
+                mail.selection = nil
+                XCTAssertTrue(old.isCancelled)
+                XCTAssertNil(mail.loadingMessage)
+                mail.selection = target.key
+                mail.readSelection()
+                XCTAssertTrue(mail.canRefreshFormatting(target))
+                try await withPausedLoad(target, in: mail, currentOnResume: true) { _, _ in
+                    await finishOld()
+                    XCTAssertEqual(mail.loadingMessage, target)
+                    XCTAssertNil(mail.messageLoadIssue(for: target))
+                }
+            }
+            XCTAssertNil(mail.loadingMessage)
+            XCTAssertNotNil(mail.messageLoadIssue(for: target))
+        }
+    }
+
+    func testAnotherMessageLoadKeepsTheFirstRetryInTheSameConversation() async throws {
+        try await withInbox { mail, _ in
+            mail.markReadOnOpen = false
+            mail.search("800")
+            try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+            let earlier = legacyMessage(try XCTUnwrap(mail.messages.first { $0.id == "q1" }), revision: "1")
+            let latest = try openLegacyMessage(in: mail)
+            mail.messages.insert(earlier, at: 0)
+            mail.readSelection()
+            let first = try XCTUnwrap(mail.messageLoad(for: earlier))
+            let unavailable = MailFailure(code: "offline")
+            let one = try XCTUnwrap(mail.loadMessage(first, using: { _ in throw unavailable }))
+            await one.value
+            let two = try XCTUnwrap(mail.loadMessage(latest, using: { _ in throw MailFailure(code: "rateLimited") }))
+            await two.value
+            XCTAssertEqual(mail.messageLoadIssue(for: first), MessageLoad.failure(unavailable))
+            XCTAssertEqual(mail.messageLoadIssue(for: latest), MessageLoad.failure(MailFailure(code: "rateLimited")))
+            XCTAssertFalse(mail.canRefreshFormatting(first))
+            XCTAssertFalse(mail.canRefreshFormatting(latest))
+            mail.selection = nil
+            XCTAssertNil(mail.messageLoadIssue(for: first))
+            XCTAssertNil(mail.messageLoadIssue(for: latest))
         }
     }
 

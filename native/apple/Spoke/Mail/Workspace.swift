@@ -46,8 +46,8 @@ final class Workspace {
     private(set) var readerVisitID: UInt64 = 0
     private var openedPictures: [String: String] = [:]
     private var openedForFormatting: [String: String] = [:]
-    @ObservationIgnored private var requestedFormatting = Set<String>()
     @ObservationIgnored private var awaitingPictures: ImageScope?
+    @ObservationIgnored private var failedOpen: ImageScope?
 
     struct ImageScope: Equatable {
         let key: MailKey
@@ -73,8 +73,10 @@ final class Workspace {
 
     func openedImages(in message: MailMessage) -> Bool {
         guard !message.isUnsent, let version = message.pictures?.version,
-              imageVisit == MailKey(accountId: message.accountId, threadId: message.threadId) else { return false }
-        return openedPictures[message.id] == version
+              let key = imageVisit, key == MailKey(accountId: message.accountId, threadId: message.threadId) else { return false }
+        if openedPictures[message.id] == version { return true }
+        guard let loaded = messageAttempts[message.id]?.pictures, loaded.scope == imageScope(for: key) else { return false }
+        return loaded.receipt.matches(message)
     }
 
     func allowVisibleImages(in scope: ImageScope, message: MailMessage? = nil) {
@@ -121,8 +123,6 @@ final class Workspace {
                 }
                 resetOnlineSearch()
                 invalidateDraftVisit()
-                messageTask?.cancel()
-                messageLoadIssue = nil
                 cancelInboxRefresh()
                 observedChanges = 0
                 nextDeliveryCheck = .distantPast
@@ -162,8 +162,7 @@ final class Workspace {
             if let id = selection?.accountId,
                accounts.first(where: { $0.id == id }) != oldValue.first(where: { $0.id == id }) {
                 invalidateDraftVisit()
-                messageTask?.cancel()
-                messageLoadIssue = nil
+                cancelMessageLoad()
                 threadFollowUps = nil
                 refreshFollowUps()
             }
@@ -268,8 +267,6 @@ final class Workspace {
             updateSelectedRow()
             if threadFollowUps != nil { threadFollowUps = nil }
             threadFailure = nil
-            messageTask?.cancel()
-            messageLoadIssue = nil
             if replyReview != nil { replyReview = nil }
             if pendingMode != .new && sheet == .chooseFrom { sheet = nil }
         }
@@ -285,7 +282,7 @@ final class Workspace {
     }
     private(set) var threadFailure: String?
     private(set) var loadingMessage: MessageLoad?
-    private(set) var messageLoadIssue: (target: MessageLoad, text: String)?
+    private var messageAttempts: [String: MessageAttempt] = [:]
     var editor: EditorSession? {
         didSet {
             guard editor !== oldValue else { return }
@@ -1360,7 +1357,10 @@ final class Workspace {
     @ObservationIgnored private var refreshEvents: AsyncStream<RefreshEvent>.Continuation?
     @ObservationIgnored private var pendingRefresh: RefreshTrigger?
     @ObservationIgnored private var remoteTask: Task<Void, Never>?
-    @ObservationIgnored private var messageTask: Task<Void, Never>?
+    // A cancelled read can still be draining its account's queue. It must
+    // finish before an account change, but needn't block the next reader.
+    @ObservationIgnored private var messageTasks: [UInt64: Task<Void, Never>] = [:]
+    @ObservationIgnored private var messageRequest: UInt64 = 0
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var sequence = 0
     @ObservationIgnored private var messageGeneration = 0
@@ -1585,9 +1585,9 @@ final class Workspace {
     // saved in the meantime). Keep the search and its retry action in that case.
     func stopAccountWork() async {
         onlineRequest = nil
-        let running = [remoteTask, syncTask, messageTask]
-        for task in running { task?.cancel() }
-        for task in running { await task?.value }
+        let running = [remoteTask, syncTask].compactMap { $0 } + messageTasks.values
+        for task in running { task.cancel() }
+        for task in running { await task.value }
     }
 
     func confirmAddress(_ offer: AddressChange) async throws {
@@ -2230,6 +2230,17 @@ final class Workspace {
         }
     }
 
+    func retryThread(_ key: MailKey) {
+        guard selection == key, threadFailure != nil else { return }
+        let visit = failedOpen
+        open(key)
+        // Retry only the explicit open that failed. A passive highlight or
+        // an automatic reread must not grant access to newly arrived images.
+        if pendingRead == key, visit == imageScope(for: key) {
+            requestReadVisit()
+        }
+    }
+
     // A refresh can replace a read before or after navigation. Only the most
     // recent read for the current selection may finish presenting the thread.
     func beginThreadRead(_ key: MailKey, showMobile: Bool) -> Int? {
@@ -2285,9 +2296,14 @@ final class Workspace {
         #endif
         defer {
             finishImageAdvance()
+            if threadFailure == nil { failedOpen = nil }
             if let scope = awaitingPictures, scope.key == key {
                 awaitingPictures = nil
-                if threadFailure == nil, !messages.isEmpty { allowVisibleImages(in: scope) }
+                if threadFailure == nil, !messages.isEmpty {
+                    allowVisibleImages(in: scope)
+                } else if messages.isEmpty {
+                    failedOpen = scope
+                }
             }
             if refreshAfterRead == key {
                 refreshAfterRead = nil
@@ -2347,12 +2363,41 @@ final class Workspace {
         return target
     }
 
+    // A conversation can have several visible receipts. Keep a failure on
+    // the body that produced it, even while the next receipt is loading.
+    private struct MessageAttempt {
+        let contentVersion: String?
+        let revision: String?
+        let issue: String?
+        var pictures: (scope: ImageScope, receipt: MessageLoad.PictureReceipt)?
+
+        init(_ target: MessageLoad, error: Error? = nil) {
+            contentVersion = target.contentVersion
+            // Flag changes can invalidate a queued request. A real provider
+            // failure still needs a manual retry for the same content.
+            let conflict = (error as? MailFailure)?.code == "conflict"
+            revision = target.automaticFormatting && contentVersion != nil && !conflict ? nil : target.revision
+            issue = error.map(MessageLoad.failure)
+        }
+    }
+
+    private func messageAttempt(for target: MessageLoad) -> MessageAttempt? {
+        guard selection == target.key, let attempt = messageAttempts[target.messageId],
+              attempt.contentVersion == target.contentVersion,
+              attempt.revision == nil || attempt.revision == target.revision else { return nil }
+        return attempt
+    }
+
+    func messageLoadIssue(for target: MessageLoad) -> String? {
+        messageAttempt(for: target)?.issue
+    }
+
     func canRefreshFormatting(_ target: MessageLoad) -> Bool {
         guard target.automaticFormatting, target.formattingIssue == nil, !offline, !offlineAccounts.contains(target.account.id),
               !removingAccount, !changingAddress,
               loadingMessage == nil, readerImagesVisible, selection == target.key, imageVisit == target.key,
               let version = target.contentVersion, openedForFormatting[target.messageId] == version,
-              !requestedFormatting.contains(target.messageId),
+              messageAttempt(for: target) == nil,
               !pausedByProvider().contains(target.account.id),
               let mail = messages.first(where: { $0.id == target.messageId }),
               messageLoad(for: mail) == target else { return false }
@@ -2376,48 +2421,77 @@ final class Workspace {
         loadMessage(target)
     }
 
+    private func cancelMessageLoad() {
+        messageTasks[messageRequest]?.cancel()
+        messageRequest &+= 1
+        if loadingMessage != nil { loadingMessage = nil }
+        if !messageAttempts.isEmpty { messageAttempts.removeAll() }
+    }
+
     func loadMessage(_ target: MessageLoad) {
-        guard let engine, loadingMessage == nil, !removingAccount, !changingAddress else { return }
-        let visit = selectionVersion
-        let imageScope = imageScope(for: target.key)
+        guard let engine else { return }
+        loadMessage(target) { current in
+            try await self.access.loadMessage(target, engine: engine, isCurrent: current)
+        }
+    }
+
+    @discardableResult
+    func loadMessage(_ target: MessageLoad,
+                     using fetch: @escaping @MainActor (_ isCurrent: @MainActor () -> Bool) async throws -> ProviderResult)
+        -> Task<Void, Never>? {
+        guard let engine, loadingMessage == nil, !removingAccount, !changingAddress else { return nil }
+        messageRequest &+= 1
+        let request = messageRequest
+        let scope = imageScope(for: target.key)
+        @MainActor func sameVisit() -> Bool {
+            !Task.isCancelled && self.engine === engine && messageRequest == request && selection == target.key
+                && !departing.contains(target.key)
+        }
         @MainActor func current() -> Bool {
-            guard !Task.isCancelled, self.engine === engine, selectionVersion == visit, selection == target.key,
-                  !departing.contains(target.key),
-                  let record = messages.first(where: { $0.id == target.messageId }) else { return false }
+            guard sameVisit(), let record = messages.first(where: { $0.id == target.messageId }) else { return false }
             return messageLoad(for: record) == target
         }
-        guard current() else { return }
-        if target.refreshFormatting { requestedFormatting.insert(target.messageId) }
-        messageLoadIssue = nil
+        guard current() else { return nil }
+        messageAttempts[target.messageId] = nil
         loadingMessage = target
         // Join the selected account's network queue after its current page.
         // Keep this request separate from a refresh spanning many mailboxes.
-        messageTask = Task {
-            defer { loadingMessage = nil; messageTask = nil }
+        let task = Task {
+            defer {
+                messageTasks[request] = nil
+                if messageRequest == request { loadingMessage = nil }
+            }
             guard current() else { return }
             do {
-                let result = try await access.loadMessage(target, engine: engine, isCurrent: current)
-                guard current() else { return }
-                // Another reader may already have cached it, with no new change to observe.
-                refreshVisiblePage()
+                let result = try await fetch(current)
+                guard sameVisit() else { return }
+                // The watch can deliver the formatted body before this result,
+                // or a failed local read can delay it until the user retries.
+                var attempt = MessageAttempt(target)
+                if imageVisit == target.key, scope == imageScope(for: target.key),
+                   let receipt = target.pictureReceipt(result) {
+                    attempt.pictures = (scope, receipt)
+                }
+                if target.refreshFormatting || attempt.pictures != nil { messageAttempts[target.messageId] = attempt }
+                // A reply may now cover the reader. Update the local copy
+                // without interrupting the editor or requesting more mail.
+                guard let record = messages.first(where: { $0.id == target.messageId }),
+                      MessageLoad(record, account: target.account) == target else { return }
+                if editor == nil && pendingEditor == nil { refreshVisiblePage() }
                 open(target.key)
                 await threadTask?.value
-                // Only the message the reader requested inherits this visit.
-                // A new arrival in the same thread still needs its own open.
-                if !Task.isCancelled, selectionVersion == visit, imageVisit == target.key,
-                   let refreshed = messages.first(where: { $0.id == target.messageId }),
-                   target.loadedImageVersion(result, in: refreshed) {
-                    allowVisibleImages(in: imageScope, message: refreshed)
-                }
             } catch {
                 guard current(), !(error is CancellationError) else { return }
-                messageLoadIssue = (target, MessageLoad.failure(error))
-                if target.refreshFormatting, (error as? MailFailure)?.code == "unavailable" {
-                    // Read the provider's persistent reason without losing the saved text.
+                messageAttempts[target.messageId] = MessageAttempt(target, error: error)
+                if target.refreshFormatting, let failure = error as? MailFailure,
+                   failure.code == "unavailable" || failure.code == "conflict" {
+                    // Pick up a newer revision or the provider's persistent reason.
                     open(target.key)
                 }
             }
         }
+        messageTasks[request] = task
+        return task
     }
 
     #if os(macOS)
@@ -2436,7 +2510,12 @@ final class Workspace {
     // Selection also drives prefetch, sync and list navigation. A read belongs
     // to one explicit visit and only to the revisions actually opened.
     private func requestReadVisit() {
-        guard let row = selectedRow, threadFailure == nil else { return }
+        guard let row = selectedRow else { return }
+        // A keyboard open can come after the highlighted row failed to prefetch.
+        guard threadFailure == nil else {
+            if readerVisible && sheet == nil && editor == nil { failedOpen = imageScope(for: row.id) }
+            return
+        }
         // A highlighted row can be a prefetch. Only explicit opens count,
         // including when the user leaves messages unread.
         allowVisibleImages(in: imageScope(for: row.id))
@@ -2494,14 +2573,15 @@ final class Workspace {
 
     private func resetReadVisit() {
         cancelSummary()
+        cancelMessageLoad()
         readerVisitID &+= 1
         imageVisit = nil
         readerFiling = nil
         pendingAdvance = nil
         awaitingPictures = nil
+        failedOpen = nil
         if !openedPictures.isEmpty { openedPictures.removeAll() }
         if !openedForFormatting.isEmpty { openedForFormatting.removeAll() }
-        requestedFormatting.removeAll()
         readVisitGeneration = nil
         readInFilter = nil
     }
@@ -2693,7 +2773,7 @@ final class Workspace {
         enum Visit {
             case skipped
             case loading(MailRow.ActionTarget)
-            case opened(pictures: [String: String], formatting: [String: String], requested: Set<String>)
+            case opened(pictures: [String: String], formatting: [String: String], attempts: [String: MessageAttempt])
         }
         let token: UUID
         let source: ImageScope
@@ -2708,7 +2788,12 @@ final class Workspace {
         if awaitingPictures == scope, pendingRead == scope.key, messages.isEmpty, let row = selectedRow {
             return .loading(row.actionTarget)
         }
-        return .opened(pictures: openedPictures, formatting: openedForFormatting, requested: requestedFormatting)
+        var pictures = openedPictures
+        // Undo can restore a finished load, never a receipt still in flight.
+        for message in messages where openedImages(in: message) {
+            pictures[message.id] = message.pictures?.version
+        }
+        return .opened(pictures: pictures, formatting: openedForFormatting, attempts: messageAttempts)
     }
 
     private func restoreReader(_ edit: ReaderFiling, reopening: Bool = false) {
@@ -2722,11 +2807,11 @@ final class Workspace {
             // complete an explicit open interrupted before any body arrived.
             guard reopening, pendingRead == row.key, messages.isEmpty, selectedRow?.actionTarget == row else { return }
             pendingAdvance = (messageGeneration, (row, edit.source.settings), true)
-        case .opened(let pictures, let formatting, let requested):
+        case .opened(let pictures, let formatting, let attempts):
             imageVisit = edit.source.key
             openedPictures = pictures
             openedForFormatting = formatting
-            requestedFormatting = requested
+            messageAttempts = attempts
         }
     }
 

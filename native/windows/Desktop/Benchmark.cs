@@ -185,7 +185,7 @@ internal sealed partial class Workspace
                     layout = new(app.notice.IsOpen, app.list.ActualHeight);
             };
             // Raised on this thread right after a frame has gone to the compositor. What the controls hold then is what that frame shows.
-            CompositionTarget.Rendered += (_, _) => Drawn();
+            CompositionTarget.Rendered += Drawn;
             trial = new("start", () => Listed(BenchmarkFixture.Inbox))
                 { Start = run.Requested, Received = BenchmarkRun.Entered, Expected = BenchmarkFixture.Inbox };
             _ = Go();
@@ -224,7 +224,7 @@ internal sealed partial class Workspace
                 failed ??= "Undo lost the selected row or the order of the inbox.";
         }
 
-        private void Drawn()
+        private void Drawn(object? sender, object args)
         {
             CheckRestored();
             if (trial is not { Drawn: 0 } current) return;
@@ -286,6 +286,7 @@ internal sealed partial class Workspace
                     failure += $" Last placement failure: {action.LastFrame}.";
             }
             ended = true;
+            CompositionTarget.Rendered -= Drawn;
             trial = null;
             try
             {

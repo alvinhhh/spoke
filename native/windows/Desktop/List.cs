@@ -362,6 +362,7 @@ internal sealed partial class Workspace
             }
             if (!keepButton && HasFocus(newMail) && DispatcherQueue.TryEnqueue(() =>
                 {
+                    if (closeAccepted) return;
                     if (HasFocus(newMail)) menu.Focus(FocusState.Keyboard);
                     Reached();
                 })) return Task.CompletedTask;

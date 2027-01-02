@@ -1859,6 +1859,11 @@ try {
     Stop-Spoke
     Write-Output 'Passed: Spoke closes by itself with exit code 0.'
 
+    # Close at the first visible window, without waiting for the store or inbox.
+    Start-Spoke -Sample
+    Stop-Spoke
+    Write-Output 'Passed: closing the sample window on launch returns exit code 0.'
+
     Start-Spoke -Sample
     Assert-SampleInbox $StartSeconds
     Wait-Until 'the shortcut preference to survive restart' $StepSeconds { $script:ui.Absent($button, 'Hide keyboard shortcuts') }

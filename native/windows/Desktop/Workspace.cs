@@ -22,6 +22,7 @@ internal sealed partial class Workspace : Window
     private readonly QuerySlot login = new();
     private readonly OutboxEdits outboxEdits = new();
     private readonly UISettings display = new();
+    private readonly Microsoft.UI.Dispatching.DispatcherQueue dispatcher;
     private Mail mail = null!;
     private Accounts auth = null!;
     private SyncPump pump = null!;
@@ -34,7 +35,8 @@ internal sealed partial class Workspace : Window
     private DateTimeOffset left = DateTimeOffset.MaxValue;
     // Fictional mail, only in the test programs and fixed when they are built. Nothing in the window leads there or back.
     private readonly bool sample;
-    private bool closing, closed, polling;
+    // A close can still be canceled until the draft and Outbox checks finish.
+    private bool closing, closeAccepted, closed, polling;
     private long? noticeEnds;
     private long version;
 
@@ -46,11 +48,8 @@ internal sealed partial class Workspace : Window
         this.vault = vault;
         this.sample = sample;
         this.alertPort = alertPort;
-        if (alertPort != null)
-        {
-            var dispatcher = DispatcherQueue;
-            alertPort.Clicked += click => dispatcher.TryEnqueue(() => AlertClicked(click));
-        }
+        dispatcher = DispatcherQueue;
+        if (alertPort != null) alertPort.Clicked += click => dispatcher.TryEnqueue(() => AlertClicked(click));
         Title = "Spoke";
         Content = root;
         root.Style = Theme.Get<Style>("WindowStyle");
@@ -76,11 +75,12 @@ internal sealed partial class Workspace : Window
         root.SizeChanged += (_, _) => Arrange();
         root.Loaded += async (_, _) =>
         {
-            if (mail != null || !opening.IsCompleted) return;
+            if (closeAccepted || mail != null || !opening.IsCompleted) return;
 #if !SPOKE_BENCHMARK
             SizeMailWindow();
 #endif
             await Start();
+            if (closeAccepted) return;
             StartUpdates();
             var pending = launchClicks;
             launchClicks = null;
@@ -88,9 +88,10 @@ internal sealed partial class Workspace : Window
                 foreach (var click in pending) alerts?.QueueClick(click);
             VisitAlerts();
         };
-        display.TextScaleFactorChanged += (_, _) => DispatcherQueue.TryEnqueue(() => { Arrange(); Redraw(); });
+        display.TextScaleFactorChanged += TextScaleChanged;
         timer.Tick += (_, _) =>
         {
+            if (closing) return;
             if (accounts.Length == 0)
             {
                 if (alerts?.NeedsCleanup != true) timer.Stop();
@@ -405,14 +406,14 @@ internal sealed partial class Workspace : Window
         catch (Exception e) { if (!closing) Recover(e); }
     }
 
-    private Task Open() => Removing() ? Task.CompletedTask : opening.IsCompleted ? opening = Switch() : opening;
+    private Task Open() => closeAccepted || Removing() ? Task.CompletedTask : opening.IsCompleted ? opening = Switch() : opening;
 
     // The next store opens completely first. If that fails, the current one keeps working.
     private async Task Switch()
     {
         var next = await Session.Open(vault, sample);
         // A draft can have been opened while that took its time. It is saved to its own store before that one closes, or everything stays.
-        while (composer != null || changes.Busy || outboxEdits.Busy)
+        while (!closeAccepted && (composer != null || changes.Busy || outboxEdits.Busy))
         {
             if (outboxEdits.Busy)
             {
@@ -424,6 +425,13 @@ internal sealed partial class Workspace : Window
             }
             if (changes.Busy) { await changes.WhenIdle; continue; }
             if (await Leave()) continue;
+            await next.Mail.DisposeAsync();
+            return;
+        }
+        // Shut waits for this switch. A store that finished opening after the
+        // close decision never needs to become the window's active store.
+        if (closeAccepted)
+        {
             await next.Mail.DisposeAsync();
             return;
         }
@@ -466,6 +474,7 @@ internal sealed partial class Workspace : Window
 
     private async Task Home()
     {
+        if (closeAccepted) return;
         if (accounts.Length == 0)
         {
             Welcome();
@@ -480,10 +489,10 @@ internal sealed partial class Workspace : Window
             stage.Children.Add(desk);
         }
         ResetInbox();
-        timer.Start();
+        if (!closing) timer.Start();
         _ = Run(Sync);
         await Load(reset: true, focus: true);
-        await CountOutbox();
+        if (!closeAccepted) await CountOutbox();
     }
 
     // Local due work and changes. Mail for connected accounts moves in Sync, which must not hold this up.
@@ -643,10 +652,18 @@ internal sealed partial class Workspace : Window
         left = active ? DateTimeOffset.MaxValue : DateTimeOffset.UtcNow;
     }
 
+    private void TextScaleChanged(UISettings sender, object args) => dispatcher.TryEnqueue(() =>
+    {
+        if (closeAccepted) return;
+        Arrange();
+        Redraw();
+    });
+
     private void Reconnected(object? sender, NetworkAvailabilityEventArgs e)
     {
-        if (e.IsAvailable) DispatcherQueue.TryEnqueue(() =>
+        if (e.IsAvailable) dispatcher.TryEnqueue(() =>
         {
+            if (closeAccepted) return;
             pump?.Request();
             _ = Run(Sync);
         });
@@ -705,16 +722,22 @@ internal sealed partial class Workspace : Window
             if (!draftWarning && receipt != default)
                 Notify(receipt.Message(), receipt.Issue != null ? InfoBarSeverity.Warning : InfoBarSeverity.Informational);
             if (stage.Children.Contains(desk) || (accounts.Length == 0 && alerts?.NeedsCleanup == true)) timer.Start();
+            // Startup can finish while a close confirmation is still open.
+            if (mail != null && opening.IsCompleted) StartUpdates();
             if (receipt != default && MailShown) _ = Run(Poll);
             return;
         }
+        closeAccepted = true;
         root.IsHitTestVisible = false;
+        display.TextScaleFactorChanged -= TextScaleChanged;
         NetworkChange.NetworkAvailabilityChanged -= Reconnected;
+        // A pending page may have installed a new layout timer during the close prompt.
+        endPositioning?.Invoke();
         Stop();
         // A sign-in that already reached the engine either finishes or removes its account first.
         foreach (var task in new[] { opening, signing, modelChange, pairingWindow, appearanceWrite, viewedWrite })
             try { await task; } catch (Exception) { }
-        // An in-flight switch may have installed another store while shutdown waited.
+        // Drain the active store after any switch has finished.
         alerts?.Stop();
         if (alerts != null) await alerts.DrainWrites();
         if (mail != null) await mail.DisposeAsync();
@@ -723,6 +746,9 @@ internal sealed partial class Workspace : Window
         await EndAlerts();
         StopUpdates();
         App.AfterExit = afterExit;
+        // An early close may have had nothing to await. Let the original
+        // AppWindow.Closing handler return before closing the window again.
+        await Task.Yield();
         closed = true;
         Close();
     }

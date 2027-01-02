@@ -57,12 +57,12 @@ import kotlinx.serialization.Serializable
 
 private val rasterTypes = setOf("image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp")
 
-// A version 1 layout may have lost a button without leaving a trace in the text.
+// Older layouts can omit actions (v1) or embedded pictures (v2).
 // Only both flags together allow automatic repair of an existing layout.
 internal fun Message.wantsReaderHtml(): Boolean {
     if (formatSender != null || isUnsent || id.startsWith("smtp-copy:") || "spoke:body-unavailable" in labels) return false
     if (readerHtml == null) return needsHtmlRefresh || canRequestHtml
-    return canRequestHtml && (needsHtmlRefresh || htmlVersion == 1)
+    return canRequestHtml && (needsHtmlRefresh || htmlVersion == 1 || htmlVersion == 2)
 }
 
 // Short cached letters can be requested explicitly without downloading every plain message on upgrade.

@@ -12,7 +12,11 @@ import androidx.compose.ui.unit.em
 internal sealed interface ReaderBlock {
     class Line(val text: AnnotatedString, val align: TextAlign, val ranges: List<ReaderRange>) : ReaderBlock
     data class Picture(val index: Int, val width: Int?, val align: TextAlign, val slot: Int?,
-                       val height: Int? = null, val alt: String = "", val review: (() -> Unit)? = null) : ReaderBlock {
+                       val height: Int? = null, val alt: String = "", val review: (() -> Unit)? = null,
+                       private val adjacentTitle: String? = null) : ReaderBlock {
+        fun repeatsTitle(label: String) = slot == null && review == null &&
+            adjacentTitle != null && adjacentTitle == label.captionText()
+
         override fun toString() = "Picture(index=$index)"
     }
     data class Cells(val columns: List<List<ReaderBlock>>, val header: Boolean = false,
@@ -122,6 +126,18 @@ private val amount = Regex(
 private val captionSpaces = Regex("""[\s\p{Zs}]+""")
 private fun String.captionText() = captionSpaces.replace(this, " ").trim()
 
+// The manifest can supply different alt text. Compare the displayed label only
+// at render time, keeping the picture and its original description intact.
+private fun List<ReaderBlock>.withProductTitle(next: List<ReaderBlock>?): List<ReaderBlock> {
+    val picture = firstOrNull() as? ReaderBlock.Picture ?: return this
+    val rest = drop(1)
+    val lines = rest.ifEmpty { next ?: return this }
+    if (lines.any { it !is ReaderBlock.Line }) return this
+    val title = (lines.firstOrNull() as? ReaderBlock.Line)?.text?.text?.captionText() ?: return this
+    if (title.none(Char::isLetter) || title.priceStart() == 0) return this
+    return listOf(picture.copy(adjacentTitle = title)) + rest
+}
+
 // Only inspect a short price at the end of a caption. A bare integer can just
 // as easily be an order number or the last digits of a card.
 private fun String.priceStart(): Int? {
@@ -211,7 +227,7 @@ private class ReceiptTable(val parent: MutableList<ReaderBlock>) {
                 if (amounts != products.size || prices != null) return null
             } else if (prices == null && identified != products.size && priced != products.size) return null
             bands.add(ReaderBlock.Cells(products.map { i ->
-                photos[i] + captions[i] + prices?.get(i).orEmpty()
+                photos[i].withProductTitle(captions[i]) + captions[i] + prices?.get(i).orEmpty()
             }, pairedPhotos = true))
         }
         return bands
@@ -236,7 +252,7 @@ private class ReceiptTable(val parent: MutableList<ReaderBlock>) {
             }
             val size = block.columns.size
             val indices = positions.getValue(size)
-            val cells = indices.map { block.columns[it] }
+            val cells = indices.mapTo(mutableListOf()) { block.columns[it] }
             if (cells.none { it.isNotEmpty() }) continue
             if (cells.size == 1) {
                 parent.addAll(cells.single())
@@ -253,6 +269,10 @@ private class ReceiptTable(val parent: MutableList<ReaderBlock>) {
                 } == true)
             if (heading) labels[size] = names
             else if (block.header) labels.remove(size)
+            if (!heading && !block.header && cells.size in 2..4 && cells.first().firstOrNull() is ReaderBlock.Picture &&
+                cells.last().singleLine()?.text?.text?.captionText()?.priceStart() == 0) {
+                cells[0] = cells.first().withProductTitle(if (cells.size > 2) cells[1] else null)
+            }
             parent.add(ReaderBlock.Cells(cells, heading || block.header, if (heading) emptyList() else labels[size].orEmpty()))
         }
     }

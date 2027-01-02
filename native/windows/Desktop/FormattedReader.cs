@@ -50,7 +50,7 @@ internal sealed partial class Workspace
                 case FormattedBody.Picture picture:
                     // The layout never carries a source. The same slot and permission checks serve both views.
                     var slot = pictures!.Slots[picture.Index];
-                    string alt = slot.Item.Alt?.Trim() ?? "";
+                    string alt = picture.Fallback(slot.Item.Alt);
                     slot.Place(alt.Length == 0 && picture.LinkIndex is int imageLink ? $"Review link to {links[imageLink].Host}" : alt);
                     slot.DeclaredSize = (picture.Width, picture.Height);
                     slot.Host.HorizontalAlignment = picture.Align switch

@@ -452,6 +452,14 @@ private fun Modifier.pictureBackdrop(picture: ReaderBitmap, surface: Color): Mod
     }
 }
 
+internal fun ReaderBlock.Picture?.fallbackLabel(alt: String, blocked: Boolean, failed: Boolean): String? = when {
+    this?.repeatsTitle(alt) == true -> null
+    alt.isNotEmpty() -> alt
+    blocked -> "Remote image blocked"
+    failed -> "Image unavailable"
+    else -> "Loading image…"
+}
+
 @Composable private fun InlinePicture(
     prefs: ImagePreferences, message: Message, index: Int, image: ReaderPicture, access: ImageAccess,
     permission: Int, active: Boolean, reading: () -> Boolean, hint: ReaderBlock.Picture?, layout: PictureLayout,
@@ -497,6 +505,8 @@ private fun Modifier.pictureBackdrop(picture: ReaderBitmap, surface: Color): Mod
             }
         }
     }
+    val label = hint.fallbackLabel(alt, blocked, failed)
+    if (shown == null && blocked && label == null) return
     BoxWithConstraints(Modifier.padding(vertical = 4.dp)) {
         val size = pictureSize(maxWidth.value, hint, shown?.sourceWidth, shown?.sourceHeight, layout.pictureCount, layout.thumbnailCount)
         if (shown != null && size != null) {
@@ -504,14 +514,10 @@ private fun Modifier.pictureBackdrop(picture: ReaderBitmap, surface: Color): Mod
                 Modifier.size(size.width.dp, size.height.dp).pictureBackdrop(shown, MaterialTheme.colorScheme.surface),
                 contentScale = ContentScale.Fit)
         } else {
-            val label = alt.ifEmpty { when {
-                blocked -> "Remote image blocked"
-                failed -> "Image unavailable"
-                else -> "Loading image…"
-            } }
             val reserve = if (!blocked && !failed && active) size?.height ?: 0f else 0f
             Column(Modifier.heightIn(min = reserve.dp), verticalArrangement = Arrangement.Center) {
-                Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (label != null) Text(label, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (failed && !blocked) TextButton(enabled = active, onClick = { failed = false }) { Text("Retry image") }
             }
         }

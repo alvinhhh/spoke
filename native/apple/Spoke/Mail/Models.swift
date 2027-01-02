@@ -280,9 +280,10 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     var canLoadFormatting: Bool {
         guard !isUnsent, !id.hasPrefix("smtp-copy:"), !labels.contains("spoke:body-unavailable"),
               formatSender == nil else { return false }
-        // The first layout format could omit an action. When there is no
-        // evidence in the text, only the reader can ask to refresh it.
-        if readerHtml != nil { return canRequestHtml == true && (needsHtmlRefresh == true || htmlVersion == 1) }
+        // Older layouts can omit actions (v1) or embedded pictures (v2).
+        if readerHtml != nil {
+            return canRequestHtml == true && (needsHtmlRefresh == true || htmlVersion == 1 || htmlVersion == 2)
+        }
         return needsHtmlRefresh == true || canRequestHtml == true
     }
     var htmlRefreshIssue: String? = nil

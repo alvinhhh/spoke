@@ -52,15 +52,20 @@ final class ReaderImagesTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(MessageLoad(partial, account: owner)).loadForSender)
         partial.needsHtmlRefresh = nil
         XCTAssertNil(MessageLoad(partial, account: owner))
-        for version in [0, 1, 2, 3] {
+        partial.needsHtmlRefresh = false
+        for version in [0, 1, 2, 3, 99] {
             partial.htmlVersion = version
             let decoded = try JSONDecoder().decode(MailMessage.self, from: JSONEncoder().encode(partial))
             let request = MessageLoad(decoded, account: owner)
-            if version == 1 {
+            if version == 1 || version == 2 {
                 let action = try XCTUnwrap(request)
                 XCTAssertTrue(action.hasSavedLayout && action.refreshFormatting)
+                XCTAssertTrue(action.manualLayoutRefresh)
                 XCTAssertFalse(action.automaticFormatting)
                 XCTAssertFalse(action.loadForSender)
+                var blocked = decoded
+                blocked.canRequestHtml = false
+                XCTAssertNil(MessageLoad(blocked, account: owner))
             } else {
                 XCTAssertNil(request)
             }

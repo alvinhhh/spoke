@@ -81,6 +81,7 @@ internal sealed partial class Workspace
         private string? description;
         public bool Waiting => description != null && !Shown && !Failed && !Refused;
         public void Place(string text) => Describe(description = text);
+        public string? Caption => string.IsNullOrEmpty(description) ? null : Item.Alt?.Trim();
         public void Retry()
         {
             Failed = false;
@@ -325,7 +326,7 @@ internal sealed partial class Workspace
                     foreach (var slot in denied)
                     {
                         slot.Refused = true;
-                        slot.Describe(slot.Item.Alt?.Trim() is { Length: > 0 } alt ? $"{alt} (image blocked)" : "Image blocked");
+                        slot.Describe(slot.Caption is { Length: > 0 } alt ? $"{alt} (image blocked)" : "Image blocked");
                     }
             }
             while (set.Again);
@@ -397,7 +398,7 @@ internal sealed partial class Workspace
             catch (Exception)
             {
                 slot.Failed = true;
-                slot.Describe(slot.Item.Alt?.Trim() is { Length: > 0 } alt ? $"{alt} (image unavailable)" : "Image unavailable");
+                slot.Describe(slot.Caption is { Length: > 0 } alt ? $"{alt} (image unavailable)" : "Image unavailable");
             }
         }
     }

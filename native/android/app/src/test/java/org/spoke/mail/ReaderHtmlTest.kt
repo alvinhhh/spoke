@@ -64,6 +64,60 @@ class ReaderHtmlTest {
     private fun photoRows(rows: String) =
         requireNotNull(parseReaderHtml("<table>$rows</table>", (0..5).toSet())).blocks.map { it as ReaderBlock.Cells }
 
+    @Test fun productFallbackUsesTheDisplayedAltAndKeepsTheTitleAndPicture() {
+        val name = "Sage notebook with dotted pages & linen cover"
+        val image = photo(0, " alt=\"Sage notebook with dotted pages &amp; linen cover\"")
+        val item = """<a data-spoke-link="2"><b>Sage&nbsp;notebook</b> with dotted pages &amp; linen cover</a><br>Qty 2"""
+        val doc = requireNotNull(parseReaderHtml("<table>" + row(image, "", item, "CA$32.00") + "</table>", setOf(0)))
+        val cells = (doc.blocks.single() as ReaderBlock.Cells).columns
+        val picture = cells.first().single() as ReaderBlock.Picture
+        assertEquals(setOf(0), doc.ordinals)
+        assertEquals(name, picture.alt)
+        assertNull(picture.fallbackLabel(picture.alt, blocked = true, failed = false))
+        assertNull(picture.fallbackLabel(picture.alt, blocked = false, failed = true))
+        for (alt in listOf("Sage notebook", name.lowercase(), "$name (back view)")) {
+            assertEquals(alt, picture.fallbackLabel(alt, blocked = true, failed = false))
+        }
+        val title = cells[1].first() as ReaderBlock.Line
+        assertEquals(name.replaceFirst(" ", "\u00a0"), title.text.text)
+        assertEquals(2, title.ranges.single().slot)
+        assertEquals("Qty 2", (cells[1].last() as ReaderBlock.Line).text.text)
+        assertEquals("CA$32.00", cells.last().singleLine()?.text?.text)
+    }
+
+    @Test fun galleryFallbackKeepsDistinctCaptionsAndMatchingLinkedPictures() {
+        val images = row(photo(0, " alt=\"Sage notebook\""), photo(1, " alt=\"Brass pen, detail\""),
+            """<a data-spoke-link="3">${photo(2, " alt=\"Blue ink\"")}</a>""")
+        val names = row("Sage notebook", "Brass pen", "Blue ink")
+        val band = photoRows(images + names + row("$32", "$18", "$9")).single()
+        assertTrue(band.pairedPhotos)
+        val pictures = band.columns.map { it.first() as ReaderBlock.Picture }
+        assertEquals(listOf(null, "Brass pen, detail", "Blue ink"),
+            pictures.map { it.fallbackLabel(it.alt, blocked = true, failed = false) })
+        assertEquals(3, pictures.last().slot)
+        assertEquals("Blue ink", pictures.last().fallbackLabel("Blue ink", blocked = false, failed = true))
+    }
+
+    @Test fun sameCellThumbnailUsesOnlyTheFollowingProductTitle() {
+        val rows = photoRows(row(photo(0) + "<b>Brass pen</b>", "$18") +
+            row(photo(1, " alt=\"Blue ink refill\"") + "Blue ink", "$9"))
+        val first = rows.first().columns.first()
+        val picture = first.first() as ReaderBlock.Picture
+        assertNull(picture.fallbackLabel("Brass pen", blocked = true, failed = false))
+        assertEquals("Brass pen", (first.last() as ReaderBlock.Line).text.text)
+        val second = rows.last().columns.first().first() as ReaderBlock.Picture
+        assertEquals("Blue ink refill", second.fallbackLabel(second.alt, blocked = true, failed = false))
+    }
+
+    @Test fun ambiguousRowsKeepThePictureLabel() {
+        val image = photo(0, " alt=\"Sage notebook\"")
+        for (html in listOf(row(image, "Sage notebook", "Details"), row(image, "Other<br>Sage notebook", "$32"),
+            row(image + photo(1), "Sage notebook", "$32"), row(image, "Sage notebook and pen", "$32"))) {
+            val picture = photoRows(html).single().columns.first().first() as ReaderBlock.Picture
+            assertEquals(html, picture.alt, picture.fallbackLabel(picture.alt, blocked = true, failed = false))
+        }
+    }
+
     @Test fun labelsAndSingleAmountsStayTogetherBelowPhotos() {
         for ((label, value) in listOf(
             "Total (2 items)" to "CA$50.00", "Order 1042" to "CAD 50.00",

@@ -985,35 +985,38 @@ class ReaderDisplayTest {
         for (folder in listOf("spam", "junk", "trash")) assertFalse(receipt.copy(folder = folder).autoRefreshHtml())
     }
 
-    @Test fun onlyVersionOneAllowsManualRepairOfAnUnflaggedLayout() {
-        val receipt = hydrated.copy(htmlVersion = 1, canRequestHtml = true)
-        assertTrue(receipt.canLoad(owner))
-        assertFalse(receipt.autoRefreshHtml())
-        assertTrue(receipt.copy(needsHtmlRefresh = true).autoRefreshHtml())
-        for (version in listOf(null, 0, 2, 3)) {
+    @Test fun onlyVersionsOneAndTwoAllowManualRepairWithoutARefreshHint() {
+        val receipt = hydrated.copy(canRequestHtml = true)
+        for (version in listOf(1, 2)) {
+            val saved = receipt.copy(htmlVersion = version)
+            assertTrue(saved.canLoad(owner))
+            assertFalse(saved.autoRefreshHtml())
+            assertTrue(saved.copy(needsHtmlRefresh = true).autoRefreshHtml())
+            for (blocked in listOf(saved.copy(canRequestHtml = false),
+                saved.copy(canRequestHtml = false, needsHtmlRefresh = true),
+                saved.copy(formatSender = old.from), saved.copy(id = "smtp-copy:local"),
+                saved.copy(folder = "drafts"), saved.copy(folder = "outbox"),
+                saved.copy(labels = listOf("spoke:body-unavailable")))) {
+                assertFalse(blocked.wantsReaderHtml())
+            }
+        }
+        for (version in listOf(null, 0, 3, 99)) {
             val other = receipt.copy(htmlVersion = version)
             assertFalse(other.canLoad(owner))
             assertNull(other.copy(htmlRefreshIssue = "notFound").formattingProblem())
             assertTrue(other.copy(needsHtmlRefresh = true).autoRefreshHtml())
         }
-        for (blocked in listOf(receipt.copy(canRequestHtml = false),
-            receipt.copy(canRequestHtml = false, needsHtmlRefresh = true),
-            receipt.copy(formatSender = old.from), receipt.copy(id = "smtp-copy:local"),
-            receipt.copy(folder = "drafts"), receipt.copy(folder = "outbox"),
-            receipt.copy(labels = listOf("spoke:body-unavailable")))) {
-            assertFalse(blocked.wantsReaderHtml())
-        }
     }
 
     @Test fun manualReceiptRequiresATapAndTheCurrentRevisionAndLayoutReceipt() = runTest {
-        val cached = old.copy(readerHtml = "<p>Tea</p>", htmlVersion = 1, needsHtmlRefresh = false,
-            canRequestHtml = true, pictures = layout.copy(version = "layout-1"))
-        for (version in listOf(layout.version, "unrelated")) {
+        for (htmlVersion in listOf(1, 2)) for (version in listOf(layout.version, "unrelated")) {
+            val cached = old.copy(readerHtml = "<p>Tea</p>", htmlVersion = htmlVersion, needsHtmlRefresh = false,
+                canRequestHtml = true, pictures = layout.copy(version = "layout-1"))
             val host = testHost()
             val vm = reader(host, cached)
             val visit = requireNotNull(vm.visit)
             val shown = vm.messages.single()
-            assertEquals(1, shown.htmlVersion)
+            assertEquals(htmlVersion, shown.htmlVersion)
             assertTrue(vm.canLoadMessage(visit, shown))
             assertFalse(visit.claimHtmlRefresh(shown))
             vm.refreshReaderHtml(visit, shown) { true }
@@ -1022,7 +1025,7 @@ class ReaderDisplayTest {
             assertFalse(visit.triedHtml(shown))
             assertTrue(host.fake.operations("loadMessage").isEmpty())
 
-            val repaired = hydrated.copy(htmlVersion = 2, readerHtml = "<p>Tea</p><p>View order</p>")
+            val repaired = hydrated.copy(htmlVersion = 3, readerHtml = "<p>Tea</p><p>View order</p>")
             host.fake.answers["loadMessage"] = Json.parseToJsonElement(
                 """{"more":false,"changed":1,"readerImageVersion":"$version"}""")
             host.fake.deliver(repaired)

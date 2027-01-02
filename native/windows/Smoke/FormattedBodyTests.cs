@@ -11,6 +11,7 @@ internal static class FormattedBodyTests
         ("native receipt layout, emphasis and image slots", Receipt),
         ("receipt gutters, amounts and blank lines", Spacing),
         ("photo rows keep captions, prices and links together", PhotoCaptions),
+        ("blocked thumbnails only repeat a title if linked", OfflineCaptions),
         ("complete photo bands use their own names and prices", PhotoBands),
         ("ambiguous receipt rows keep their original order", PhotoBoundaries),
         ("long wrapped receipts and layout limits", LongReceipt),
@@ -20,7 +21,8 @@ internal static class FormattedBodyTests
         ("unreadable or unsafe fragments keep the text", Invalid),
         ("formatted reader legacy open and reload", Legacy),
         ("receipt keeps its layout while missing links refresh", MissingLinks),
-        ("version 1 receipts without link evidence refresh only on click", ManualLayout),
+        ("version 1 receipts refresh only on click without a refresh hint", () => ManualLayout(1)),
+        ("version 2 receipts refresh only on click without a refresh hint", () => ManualLayout(2)),
         ("receipt redrawn while waiting for sync", QueuedFormatting),
         ("receipt interrupted before the cache write", InterruptedFormatting),
         ("receipt changed flags while waiting for sync", ChangedFormatting),
@@ -179,6 +181,36 @@ internal static class FormattedBodyTests
         That(order.Count == expected.Length && order.Select((cell, i) => ReferenceEquals(cell, source[expected[i]])).All(same => same) &&
             table.Cells.SequenceEqual(source.OrderBy(cell => cell.Row).ThenBy(cell => cell.Column)),
             "Traversal reuses each original cell without changing the wide grid");
+    }
+
+    private static Task OfflineCaptions()
+    {
+        var receipt = PhotoTable("""
+            <tr><td><img src="spoke-image://local/1"></td>
+                <td><strong>Archival linen</strong> notebook<br>Quantity 1</td><td>$32.00</td></tr>
+            <tr><td><img src="spoke-image://local/0"></td><td>Pen</td><td>$8.00</td></tr>
+            <tr><td colspan="2">Total</td><td>$40.00</td></tr>
+            """);
+        var notebook = (Picture)receipt.Cells[0].Content.Single();
+        That(notebook.Fallback(" Archival  linen notebook ") == "" &&
+            notebook.Fallback("Archival linen notebook, green") == "Archival linen notebook, green" &&
+            notebook.Fallback("ARCHIVAL linen notebook") == "ARCHIVAL linen notebook" &&
+            (notebook with { LinkIndex = 0 }).Fallback("Archival linen notebook") == "Archival linen notebook",
+            "A matching title is already visible; a link or a different description stays");
+        var gallery = PhotoTable(Images + Names);
+        That(((Picture)gallery.Cells[0].Content.Single()).Fallback("Notebook") == "" &&
+            ((Picture)gallery.Cells[1].Content.Single()).Fallback("Blue ink") == "Blue ink",
+            "Grouped pictures use their own captions");
+        var line = PhotoTable("""
+            <tr><td><img src="spoke-image://local/0">Pen</td><td>$8.00</td></tr>
+            """);
+        That(((Picture)line.Cells[0].Content[0]).Fallback("Pen") == "", "A price and a name in the same row");
+        var unrelated = PhotoTable("""
+            <tr><td><img src="spoke-image://local/0"></td><td>Pen</td><td>Pending</td></tr>
+            """);
+        That(((Picture)unrelated.Cells[0].Content.Single()).Fallback("Pen") == "Pen",
+            "A layout table still shows the whole caption");
+        return Task.CompletedTask;
     }
 
     private static Task PhotoBands()
@@ -496,13 +528,13 @@ internal static class FormattedBodyTests
             "A cache hit supplies the matching pictures and new link without carrying over a stale review");
     }
 
-    private static async Task ManualLayout()
+    private static async Task ManualLayout(int htmlVersion)
     {
         var owner = new Account("a", "gmail", "sam@example.org", "Sam", [], "", false);
         var key = new ThreadKey("a", "t");
         const string table = "<table><tr><td>Collect</td><td>Tea</td></tr></table>";
-        var old = Letter(table, canRequestHtml: true, htmlVersion: 1);
-        That(old.HtmlVersion == 1 && !Wire.Encode(old).Contains("htmlVersion") && Mail.CanRefreshHtml(owner, key, old) &&
+        var old = Letter(table, canRequestHtml: true, htmlVersion: htmlVersion);
+        That(old.HtmlVersion == htmlVersion && !Wire.Encode(old).Contains("htmlVersion") && Mail.CanRefreshHtml(owner, key, old) &&
             Read(old) is { Blocks: [Table], Links.Count: 0 }, "A saved table with no known destination can be refreshed manually");
         int calls = 0;
         await using var store = new Mail(new Script().On("loadMessage", request =>
@@ -518,18 +550,19 @@ internal static class FormattedBodyTests
         reader.Open(key);
         reader.Loaded(key, [old]);
         var here = ConversationVisit.Of(store, key, results, reader)!;
-        foreach (var version in new object?[] { null, -1, 0, 2, 99, "1", 1.5, new { value = 1 } })
+        foreach (var version in new object?[] { null, -1, 0, 3, 99, "1", "2", 1.5, new { value = 1 } })
         {
             var other = Letter(table, canRequestHtml: true, htmlVersion: version);
             That(!Mail.CanRefreshHtml(owner, key, other) && reader.BeginHtml(here, other, MessageLoadReason.Manual) == null &&
-                Read(other) is { Blocks: [Table] }, "Only numeric version 1 allows recovery of a one-flag layout");
+                Read(other) is { Blocks: [Table] }, "Only numeric versions 1 and 2 allow manual recovery without a refresh hint");
         }
-        That(!Mail.CanRefreshHtml(owner, key, old with { CanRequestHtml = false, NeedsHtmlRefresh = true }) &&
+        That(!Mail.CanRefreshHtml(owner, key, old with { CanRequestHtml = false }) &&
+            !Mail.CanRefreshHtml(owner, key, old with { CanRequestHtml = false, NeedsHtmlRefresh = true }) &&
             !reader.RequestHtml(here, old) && !reader.RequestHtml(here, old, expanded: true) &&
             !reader.RequestHtml(here, old, senderRule: true), "Opening, expanding and sender actions leave the layout alone");
         var plain = old with { ReaderHtml = null, CanRequestHtml = false, FormatSender = "orders@example.org" };
         That(reader.RequestHtml(here, plain, senderRule: true) && reader.PendingHtml(here, old) == null,
-            "A queued sender rule cannot download a newly revealed version 1 layout");
+            "A queued sender rule cannot download a newly revealed manual-only layout");
         reader.Loaded(key, [old]);
         var confirmed = old with { NeedsHtmlRefresh = true };
         That(!reader.HasPendingHtml && reader.RequestHtml(here, confirmed), "Both flags still allow an automatic refresh");
@@ -548,7 +581,7 @@ internal static class FormattedBodyTests
         var hydration = reader.Hydrating(here, failed) ?? throw new InvalidOperationException("Expected the opened receipt");
         var retry = reader.BeginHtml(here, failed, MessageLoadReason.Manual) ?? throw new InvalidOperationException("Expected a retry");
         var result = await store.LoadMessage(owner, key, failed, "synthetic", attempt: retry);
-        var cached = Letter(table.Replace("Collect", Anchor), formattedLinks: new[] { Target(0) }, htmlVersion: 2)
+        var cached = Letter(table.Replace("Collect", Anchor), formattedLinks: new[] { Target(0) }, htmlVersion: 3)
             with { Revision = "r2", Pictures = old.Pictures! with { Version = "updated" } };
         reader.Start(key);
         reader.Open(key);

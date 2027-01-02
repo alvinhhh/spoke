@@ -11,11 +11,11 @@ public sealed partial class Mail
         (message.RemoteImages > message.SuspectedTrackers || message.Attachments.Any(file =>
             file.Mime.Split(';', 2)[0].Trim().ToLowerInvariant() is "image/png" or "image/jpeg" or "image/jpg" or "image/gif" or "image/webp")) && CanRead(account, key, message);
 
-    // Version 1 may have omitted links without leaving any evidence in the text.
+    // Older layouts can omit actions (v1) or embedded pictures (v2).
     // Only a confirmed omission (both flags) can queue a saved layout for download.
     internal static bool OffersHtmlRefresh(Message message, bool queued = false) => message.ReaderHtml == null
         ? message.NeedsHtmlRefresh || message.CanRequestHtml
-        : message.CanRequestHtml && (message.NeedsHtmlRefresh || !queued && message.HtmlVersion == 1);
+        : message.CanRequestHtml && (message.NeedsHtmlRefresh || !queued && message.HtmlVersion is 1 or 2);
 
     public static bool CanRefreshHtml(Account account, ThreadKey key, Message message) =>
         OffersHtmlRefresh(message) && CanRead(account, key, message) &&

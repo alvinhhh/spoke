@@ -320,6 +320,128 @@ final class FormattedMailTests: XCTestCase {
     }
 
     @MainActor
+    func testOfflineProductNamesHaveRoomAndLinkedCaptionsRemainUsable() async throws {
+        let page = Page(#"""
+            <table>
+              <tr><td><img src="spoke-image://local/0" width="88" alt="Archival linen notebook, refillable cover"></td>
+                <td><strong>Archival linen notebook, refillable cover</strong><br>Quantity 1</td><td>$32.00</td></tr>
+              <tr><td><a data-spoke-link="1"><img src="spoke-image://local/1" width="88" alt="Bottle of blue ink"></a></td>
+                <td>Bottle of blue ink</td><td>$8.00</td></tr>
+              <tr><td><img src="spoke-image://local/2" width="88"></td>
+                <td>Spare nib</td><td>$2.50</td></tr>
+              <tr><td colspan="2">Total</td><td>$42.50</td></tr>
+            </table>
+            """#, links: [1])
+        defer { page.close() }
+        page.controller.update(pictures: [], dark: true, pointSize: 24)
+        try await page.loaded()
+        let photo = try picture(176, height: 176, index: 0)
+        for loaded in [false, true, false] {
+            page.controller.update(pictures: loaded ? [photo] : [], dark: true, pointSize: 24)
+            try await page.wait {
+                try await page.check("""
+                    return document.images.length === \(loaded ? 1 : 0) &&
+                        [...document.images].every(i => !i.hidden && i.naturalWidth);
+                    """)
+            }
+            let readable = try await page.check("""
+                const main = document.querySelector('main');
+                const [first, second, third, last] = main.querySelector('table').rows;
+                const link = second.querySelector('[role=link]');
+                return main.scrollWidth <= main.clientWidth &&
+                    main.innerText.split('Archival linen notebook').length === 2 &&
+                    link.tabIndex === 0 && link.innerText === 'Bottle of blue ink' &&
+                    link.querySelector('.picture').offsetWidth > innerWidth * .85 &&
+                    second.cells[1].offsetWidth > innerWidth * .85 && third.cells[1].offsetWidth > innerWidth * .85 &&
+                    last.cells[0].offsetTop === last.cells[1].offsetTop &&
+                    (document.images.length ? document.images[0].offsetWidth >= 56 &&
+                        document.images[0].alt === 'Archival linen notebook, refillable cover' &&
+                        first.cells[1].offsetLeft >= document.images[0].offsetWidth :
+                        first.cells[1].offsetWidth > innerWidth * .85);
+                """)
+            XCTAssertTrue(readable, "photo shown \(loaded)")
+        }
+    }
+
+    @MainActor
+    func testUnlabelledThumbnailKeepsItsReviewLinkAcrossImageChanges() async throws {
+        let page = Page(#"""
+            <table><tr><td><a data-spoke-link="0"><img src="spoke-image://local/0" width="88" alt=""></a></td>
+              <td>Blue ink</td><td>$8.00</td></tr>
+              <tr><td colspan="2">Total</td><td>$8.00</td></tr></table>
+            """#, links: [0])
+        defer { page.close() }
+        try await page.loaded()
+        let offline = """
+            const main = document.querySelector('main');
+            const [item, total] = main.querySelector('table').rows;
+            const link = item.querySelector('[role=link]');
+            const caption = link.querySelector('.picture>span').getBoundingClientRect();
+            return link.tabIndex === 0 && link.innerText === 'Review link' &&
+                caption.width > innerWidth * .85 && caption.height > 0 &&
+                caption.bottom <= item.cells[1].getBoundingClientRect().top + 1 &&
+                item.cells[1].offsetWidth > innerWidth * .85 && main.scrollWidth <= main.clientWidth &&
+                total.cells[0].innerText === 'Total' && total.cells[1].innerText === '$8.00' &&
+                total.cells[0].offsetTop === total.cells[1].offsetTop;
+            """
+        let blocked = try await page.check(offline)
+        XCTAssertTrue(blocked)
+        // An unknown local URL fails in the scheme handler. Inspect the pending
+        // image in the same turn, before WebKit can deliver the error.
+        let pending = try await page.check("""
+            document.querySelector('[role=link]').focus();
+            window.updateLetter({0:{url:'spoke-image://local/missing',width:88,height:88}}, true, 24);
+            if (!document.images[0]?.hidden || document.images[0].alt !== '') return false;
+            \(offline)
+            """)
+        XCTAssertTrue(pending)
+        try await page.wait { try await page.check("return !document.images.length;") }
+        let failed = try await page.check(offline)
+        XCTAssertTrue(failed)
+        page.controller.update(pictures: try [picture(176, height: 176, index: 0)], dark: true, pointSize: 24)
+        try await page.wait {
+            try await page.check("return document.images[0]?.naturalWidth === 176 && !document.images[0].hidden;")
+        }
+        let loaded = try await page.check("""
+            const link = document.querySelector('[role=link]');
+            return document.activeElement === link && link.getAttribute('aria-label') === 'Review link' &&
+                !link.innerText.includes('Review link') && link.querySelector('img').alt === '' &&
+                document.images[0].offsetWidth >= 56;
+            """)
+        XCTAssertTrue(loaded)
+        page.controller.update(pictures: [], dark: true, pointSize: 24)
+        try await page.wait { try await page.check("return !document.images.length;") }
+        let revoked = try await page.check(offline)
+        XCTAssertTrue(revoked)
+        XCTAssertEqual(page.failures, 0)
+    }
+
+    @MainActor
+    func testReviewFallbackAppearsOnceOnlyForValidLinksWithoutTextOrCaptions() async throws {
+        let page = Page(#"""
+            <a data-spoke-link="0">&nbsp;<span><img src="spoke-image://local/0" alt=" "></span><img src="spoke-image://local/1"></a>
+            <a data-spoke-link="1"><img src="spoke-image://local/2"><strong>Receipt</strong></a>
+            <a data-spoke-link="2"><img src="spoke-image://local/3"><img src="spoke-image://local/4" alt="Ink bottle"></a>
+            <a data-spoke-link="3"><img src="spoke-image://local/5"></a>
+            <img src="spoke-image://local/6" alt="">
+            """#, links: [0, 1, 2])
+        defer { page.close() }
+        try await page.loaded()
+        let labels = try await page.check("""
+            const main = document.querySelector('main');
+            const links = [...main.querySelectorAll('[role=link]')];
+            const named = links[2].querySelector('.picture:not([hidden])>span');
+            return links.map(link => link.innerText.trim()).join('|') === 'Review link|Receipt|Ink bottle' &&
+                getComputedStyle(named).color === getComputedStyle(links[2]).color &&
+                getComputedStyle(named).textDecorationLine.includes('underline') &&
+                links.slice(1).every(link => !link.hasAttribute('aria-label')) &&
+                main.querySelectorAll('.picture:not([hidden])').length === 2 &&
+                main.innerText.split('Review link').length === 2;
+            """)
+        XCTAssertTrue(labels)
+    }
+
+    @MainActor
     func testPhotosInSingleCellWrappersKeepTheirColumnAndLink() async throws {
         let page = Page(#"""
             <table>
@@ -351,7 +473,9 @@ final class FormattedMailTests: XCTestCase {
                             const art = row.querySelector('img, .picture').getBoundingClientRect();
                             const name = row.cells[row.cells.length - 2].getBoundingClientRect();
                             const price = row.cells[row.cells.length - 1].getBoundingClientRect();
-                            return art.width >= 56 && art.right <= name.left + 1 &&
+                            const above = !document.images.length && innerWidth <= 500;
+                            return (above ? art.width > innerWidth * .8 && art.bottom <= name.top + 1 :
+                                    art.width >= 56 && art.right <= name.left + 1) &&
                                 (innerWidth > 500 ? price.left >= name.right - 1 :
                                     price.top >= name.bottom - 1 && name.width > innerWidth * .6);
                         }) && (document.images.length > 0 || main.innerText.includes('Sage notebook'));

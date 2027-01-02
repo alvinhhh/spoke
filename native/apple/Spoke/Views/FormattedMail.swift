@@ -404,6 +404,16 @@ private extension LetterController {
       table.products>*>tr.line>td { grid-column:2; text-align:start!important }
       table.products>*>tr.line>td:first-child { grid-column:1; grid-row:1 / 4 }
       table.products>*>tr.line>td:first-child table { table-layout:fixed }
+      /* A caption needs room to read. Only keep the thumbnail column
+         while it has an actual picture. */
+      table.products>*>tr.line:has(>td.thumbnail):not(:has(img:not([hidden])))>td {
+        grid-column:1 / -1; grid-row:auto
+      }
+      td.thumbnail:has(.picture[hidden]) { display:none }
+      td.thumbnail .picture.column:has(>span:not([hidden])) {
+        max-width:100%; contain:none; vertical-align:top
+      }
+      td.thumbnail .picture>span { text-align:start; background:none; padding:0 }
       table.products>*>tr.line>td:last-child { font-weight:600 }
       table.products>*>tr.line>td[data-label]::before {
         content:attr(data-label) ' '; font-size:.9em; color:var(--quiet); font-weight:500
@@ -440,6 +450,8 @@ private extension LetterController {
     }
     .picture>span { display:block; background:var(--tint); color:var(--quiet); font-size:.9rem;
                     padding:.22em .48em; align-content:center; border-radius:.3em; text-align:center }
+    [role=link] .picture>span { color:inherit; text-decoration:underline }
+    .picture>.review { background:none; padding:0; text-align:start }
     img { display:block; width:100%; height:auto; max-height:4096px; object-fit:contain;
           -webkit-user-drag:none; -webkit-touch-callout:none; pointer-events:none }
     :root.dark img[data-backdrop="light"], :root:not(.dark) img[data-backdrop="dark"] {
@@ -460,21 +472,23 @@ private extension LetterController {
       'blockquote pre code kbd samp ul ol li dl dt dd table caption thead tbody tfoot tr th td').split(' '));
     const ordinals = new Set(), linkSlots = new Set(links.map(String));
     const report = value => window.webkit.messageHandlers.letter.postMessage(value);
+    const hasLabel = text => /[^\s\p{Default_Ignorable_Code_Point}]/u.test(text);
     const picture = node => {
       const match = /^spoke-image:\/\/local\/(0|[1-9]\d?)$/.exec(node.getAttribute('src') || '');
       if (!match || Number(match[1]) >= 64 || ordinals.has(match[1])) throw Error('Unexpected image');
       ordinals.add(match[1]);
       const slot = document.createElement('span'), label = document.createElement('span');
       slot.className = 'picture';
-      label.textContent = (node.getAttribute('alt') || '').trim();
+      const alt = (node.getAttribute('alt') || '').trim();
+      if (hasLabel(alt)) label.textContent = alt;
       slot.append(label);
       const dimension = key => {
         const value = (node.getAttribute(key) || '').trim();
         return /^\d+$/.test(value) ? Math.min(1024, Number(value)) : 0;
       };
       const width = dimension('width'), height = dimension('height');
-      if (width && height && height <= 60) label.style.minHeight = height + 'px';
-      slots.push({slot, label, width, height, index:match[1]});
+      if (label.textContent && width && height && height <= 60) label.style.minHeight = height + 'px';
+      slots.push({slot, label, alt, width, height, index:match[1]});
       return slot;
     };
     function decorate(from, to) {
@@ -556,6 +570,20 @@ private extension LetterController {
       if (labels) rows[0].classList.add('legend');
       for (let i = start; i < rows.length; i++) {
         rows[i].classList.add(i < end ? 'line' : 'summary');
+        if (i < end) {
+          const [art, item] = grid[i];
+          const pictures = art.querySelectorAll('.picture');
+          const text = node => node.textContent.trim().replace(/\s+/g, ' ');
+          if (pictures.length === 1 && text(art) === text(pictures[0]) && !art.querySelector('hr')) {
+            art.classList.add('thumbnail');
+            // A linked picture is still an action, even when its label
+            // matches the product name. Keep that link usable offline.
+            const caption = text(pictures[0]);
+            if (caption && !art.querySelector('[role=link]') && (caption === text(item) ||
+                [...item.childNodes].some(child => text(child) === caption)))
+              pictures[0].classList.add('repeated');
+          }
+        }
         if (labels && i < end)
           grid[i].slice(1).forEach((c, j) => c.dataset.label = title[j + 1].textContent.trim());
       }
@@ -634,10 +662,19 @@ private extension LetterController {
           if (node.attributes.length !== 1 || !/^(0|[1-9]\d?)$/.test(slot || '') || Number(slot) >= 32)
             throw Error('Unexpected link');
           const label = document.createElement('span');
+          const firstPicture = slots.length;
           copy(node, label, depth+1);
           if (linkSlots.has(slot)) {
             label.setAttribute('role', 'link');
             label.tabIndex = 0;
+            // The copied link includes all its captions. Name an otherwise empty
+            // link once and keep its accessible name when the picture loads.
+            if (slots.length > firstPicture && !hasLabel(label.textContent)) {
+              const fallback = slots[firstPicture].label;
+              fallback.className = 'review';
+              fallback.textContent = 'Review link';
+              label.setAttribute('aria-label', fallback.textContent);
+            }
             const review = event => {
               if (!event.isTrusted || event.defaultPrevented || !getSelection().isCollapsed) return;
               if (event.type === 'keydown' && (event.key !== 'Enter' || event.repeat)) return;
@@ -671,12 +708,12 @@ private extension LetterController {
         if (entry.url === (data?.url || '')) continue;
         entry.url = data?.url || '';
         slot.replaceChildren(label);
-        label.hidden = !label.textContent;
+        label.hidden = !label.textContent || slot.classList.contains('repeated');
         slot.hidden = label.hidden;
         slot.style.setProperty('--limit', width ? 'max(6rem, ' + width + 'px)' : '');
         if (!data) continue;
         const img = document.createElement('img');
-        img.alt = label.textContent;
+        img.alt = entry.alt;
         img.hidden = true;
         img.onload = () => {
           if (img.parentNode !== slot) return;

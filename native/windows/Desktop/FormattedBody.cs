@@ -14,7 +14,17 @@ internal sealed class FormattedBody
     internal abstract record Block;
     internal sealed record Span(string Text, Style Style);
     internal sealed record Paragraph(List<Span> Parts, Style Style) : Block;
-    internal sealed record Picture(int Index, int Width, int? Height, string Align, int? LinkIndex) : Block;
+    internal sealed record Picture(int Index, int Width, int? Height, string Align, int? LinkIndex) : Block
+    {
+        internal string? AdjacentTitle { get; set; }
+
+        internal string Fallback(string? alt)
+        {
+            string label = alt?.Trim() ?? "";
+            return LinkIndex == null && AdjacentTitle != null && Spaces.Replace(label, " ") == AdjacentTitle
+                ? "" : label;
+        }
+    }
     internal sealed record Rule : Block;
     internal sealed record Blank : Block;
     internal sealed record Cell(int Row, int Column, int Rows, int Columns, List<Block> Content);
@@ -22,6 +32,36 @@ internal sealed class FormattedBody
     {
         private List<Cell>? grouped;
         internal IReadOnlyList<Cell> ReadingOrder() => grouped ?? Cells;
+
+        // Keep the original picture for loading and accessibility. Only an
+        // exact match with a visible item name can replace its fallback.
+        internal void PairTitles()
+        {
+            static void Pair(Picture photo, IEnumerable<Block> blocks)
+            {
+                if (photo.LinkIndex != null || blocks.FirstOrDefault(b => b is not Blank) is not Paragraph title) return;
+                string text = string.Concat(title.Parts.Select(part => part.Text)).Trim();
+                if (text.Length is 0 or > 512 || !text.Any(char.IsLetter)) return;
+                photo.AdjacentTitle = Spaces.Replace(text, " ");
+            }
+
+            if (grouped != null)
+            {
+                for (int i = 0; i + 1 < grouped.Count; i++)
+                    if (Photo(grouped[i]) is { } photo) Pair(photo, grouped[i + 1].Content);
+                return;
+            }
+            if (Columns is < 2 or > 4) return;
+            foreach (var row in Cells.GroupBy(c => c.Row))
+            {
+                var first = row.First();
+                if (first.Column != 0 || first.Content is not [Picture picture, ..] ||
+                    row.Count() != Columns || row.Any(c => c.Rows != 1 || c.Columns != 1) ||
+                    Classify(row.Last(), null) != Caption.Amount) continue;
+                if (first.Content.Count > 1) Pair(picture, first.Content.Skip(1));
+                else if (Columns > 2) Pair(picture, row.ElementAt(1).Content);
+            }
+        }
 
         // Commit the alternative traversal only if the entire grid consists of
         // complete product bands. A trailing summary can change the meaning of a row.
@@ -475,6 +515,7 @@ internal sealed class FormattedBody
             Column = offsets[cell.Column], Columns = offsets[cell.Column + cell.Columns] - offsets[cell.Column]
         })]);
         if (plainRows) grid.GroupPhotos(names);
+        grid.PairTitles();
         blocks.Add(grid);
     }
 }

@@ -1505,6 +1505,27 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertEqual(mail.undo, [first.receipt])
     }
 
+    func testReofferedSendUsesItsOriginalDeadlineInsteadOfANoticeTimer() async throws {
+        let (mail, _) = try await inbox()
+        let sent = try await send("Returning to my send", from: mail)
+        let shown = try XCTUnwrap(mail.notice)
+        let deadline = try XCTUnwrap(shown.sendDeadline)
+
+        // Make the generic notice timer finish first, as it can after an archive is undone.
+        mail.announce(shown.message, receipt: sent.receipt, for: .zero)
+        try await pause()
+        XCTAssertLessThan(ContinuousClock.now, deadline)
+        XCTAssertEqual(mail.notice?.receipt, sent.receipt)
+        XCTAssertEqual(mail.notice?.sendDeadline, deadline)
+        XCTAssertTrue(mail.undoShortcutTargets(sent.receipt))
+
+        // A later, unrelated notice must still get its own timer.
+        mail.announce("Moved to Done", for: .zero)
+        XCTAssertEqual(mail.notice?.message, "Moved to Done")
+        try await ready { mail.notice?.receipt == sent.receipt }
+        XCTAssertEqual(mail.notice?.sendDeadline, deadline)
+    }
+
     func testUndoingAnArchiveOffersTheSendAgainForItsRemainingTime() async throws {
         let (mail, _) = try await inbox()
         let sent = try await send("Before archiving", from: mail)

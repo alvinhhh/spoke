@@ -3322,6 +3322,7 @@ final class Workspace {
     func announce(_ text: String, receipt: String? = nil, for time: Duration = .seconds(6),
                   restored: MailWindow.Anchor? = nil) {
         noticeTask?.cancel()
+        noticeTask = nil
         let send = receipt.flatMap { id in undoEntries.last(where: { $0.id == id })?.send }
         notice = Notice(message: text, receipt: receipt, sendDeadline: send?.deadline,
                         sendDuration: send?.duration ?? .seconds(10), scheduled: send?.scheduled == true, restored: restored)
@@ -3331,6 +3332,8 @@ final class Workspace {
             if receipt != nil { return }
         }
         #endif
+        // The queued send expires its receipt and notice together at the original deadline.
+        guard send == nil else { return }
         noticeTask = Task {
             try? await Task.sleep(for: time)
             if !Task.isCancelled { notice = nil }
@@ -5267,7 +5270,7 @@ extension Workspace {
     func showOtherSend(for receipt: String) {
         guard sheet == nil, editor == nil, pendingEditor == nil,
               let entry = otherSend(for: receipt), let send = entry.send else { return }
-        announce(send.label, receipt: entry.id, for: ContinuousClock.now.duration(to: send.deadline))
+        announce(send.label, receipt: entry.id)
     }
 
     /// Hides the notice without treating it as the user's choice to dismiss a send.
@@ -5294,7 +5297,7 @@ extension Workspace {
                 guard let send = $0.send else { return false }
                 return !send.dismissed && send.deadline > .now && $0.applies(to: self.accountId)
             }), let send = entry.send {
-                announce(send.label, receipt: entry.id, for: ContinuousClock.now.duration(to: send.deadline))
+                announce(send.label, receipt: entry.id)
             } else if !sendOutcomes.isEmpty {
                 let (account, canceled) = sendOutcomes.removeFirst()
                 let here = accountId == nil || accountId == account.id
@@ -5379,7 +5382,7 @@ extension Workspace {
         let entry = UndoEntry(id: receipt, accounts: [item.accountId], anchor: nil, send: send)
         undoEntries.append(entry)
         trimUndoHistory()
-        announce(send.label, receipt: receipt, for: time)
+        announce(send.label, receipt: receipt)
         Task { [weak self, token = entry.token, deadline = send.deadline] in
             try? await Task.sleep(until: deadline, clock: .continuous)
             self?.expireSend(token)
